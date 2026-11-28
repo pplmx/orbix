@@ -264,6 +264,27 @@ That is the piece to start from: the renderer is settled, the offset unit is set
 remaining question is where the streamed path can see the whole sequence. Reverted again; the suite
 is green at this commit.
 
+**A fourth attempt got one layer further and then hit a different wall.** Giving the streaming loop
+a `streamIDs` slice and re-rendering the whole prefix per token does give the streamed entries the
+same shape as the blocking ones -- they stop being empty -- and the blocking path stays correct
+once `raw` is put back to the token's own bytes rather than the rendered text. Setting `raw` to the
+rendered text collapses the conversion `renderedCovering` exists to do: the budget is spent on the
+first entry, and an untruncated reply comes back with one entry and every offset 0. That is worth
+knowing on its own; the helper now says so.
+
+What it did not fix is the entry lists agreeing. The streamed list came back with 9 entries where
+the blocking one had 7, each carrying a replacement character, because calling `renderTokenTexts`
+on a prefix applies its trailing `Flush` to whatever the prefix's last token is -- so a token that
+only continues a character gets flushed as `U+FFFD`, and the next iteration's replay does it again
+under a different last token. A prefix renderer needs the flush to belong to the *end of the
+sequence*, not to the end of the prefix.
+
+So the next attempt should not reuse `renderTokenTexts` for prefixes. Either the streamed loop
+buffers ids until the reply ends -- which is the `held` slice this section already points at -- or
+the renderer grows a variant that takes a `final bool` and only flushes on the last call.
+
+Reverted a third time; the suite is green at this commit.
+
 Two attempts after this was written went into the two obstacles above and came back out, and
 between them they pinned down the recipe the blocking path needs, which was the part still vague:
 

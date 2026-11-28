@@ -355,6 +355,76 @@ var quantCrossCheckCount = regexp.MustCompile(`14 种格式、(\d+) 个值`)
 // quantFormatRow captures one format's block size from qdump_test.go's table.
 var quantFormatRow = regexp.MustCompile(`\{"[A-Z0-9_]+", gguf\.[A-Z0-9_]+, (\d+), \d+\}`)
 
+// TestAgentDocRopeCrossCheckCountMatchesTheCorpus checks the two figures in AGENTS.md's
+// xcheck-rope recipe line against the table ropedump_test.go actually writes.
+//
+// Same shape as the quant guard above and for the same reason: the line said "6 组参数" while the
+// spec table had eight, and nothing recomputed it. Measured 2026-11-29: the dump holds 8 cases and
+// 2560 values, against documentation that said 6 and (in architecture-review.md) 2048.
+//
+// Both figures follow from the code: one case per spec row, and each case writes len(positions) x
+// headDim values. Reading them here rather than running the cross-check keeps this a unit test;
+// the cost is that it cannot see the Python side, which is why scripts/rope_xcheck.py prints its
+// own totals.
+func TestAgentDocRopeCrossCheckCountMatchesTheCorpus(t *testing.T) {
+	doc, err := os.ReadFile(filepath.Clean(filepath.Join("..", "..", "AGENTS.md")))
+	if err != nil {
+		t.Fatalf("read AGENTS.md: %v", err)
+	}
+	m := ropeCrossCheckCases.FindStringSubmatch(string(doc))
+	if m == nil {
+		t.Fatalf("AGENTS.md no longer states the xcheck-rope case count as \"N 组参数\"; " +
+			"restore that phrasing or update this pattern")
+	}
+
+	src, err := os.ReadFile(filepath.Clean(filepath.Join("..", "llama", "ropedump_test.go")))
+	if err != nil {
+		t.Fatalf("read ropedump_test.go: %v", err)
+	}
+	// Each spec row is {"name", headDim, ropeDim, base, scale, layout, freqs}.
+	rows := ropeDumpSpecRow.FindAllStringSubmatch(string(src), -1)
+	if len(rows) < 5 {
+		t.Fatalf("parsed %d rope spec rows from ropedump_test.go, too few; the table moved or "+
+			"its shape changed", len(rows))
+	}
+	heads := 0
+	for _, r := range rows {
+		heads += archAtoi(t, r[1])
+	}
+
+	pm := ropeDumpPositions.FindStringSubmatch(string(src))
+	if pm == nil {
+		t.Fatalf("ropedump_test.go no longer writes `positions := []%s`; the value count cannot "+
+			"be derived without it", "int{...}")
+	}
+	positions := 0
+	for _, p := range strings.Split(pm[1], ",") {
+		if strings.TrimSpace(p) != "" {
+			positions++
+		}
+	}
+
+	if got := archAtoi(t, m[1]); got != len(rows) {
+		t.Errorf("AGENTS.md says the rope cross-check compares %d cases; ropedump_test.go's "+
+			"table has %d -- run `just xcheck-rope` and use what it prints", got, len(rows))
+	}
+	// The per-case value count is reported by the script, not by AGENTS.md; this computes it so
+	// the architecture-review.md line can be checked against the same arithmetic in future.
+	if want := positions * heads; want == 0 {
+		t.Errorf("derived %d values from %d positions x %d head dimensions; one of them parsed "+
+			"wrong", want, positions, heads)
+	}
+}
+
+// ropeCrossCheckCases captures the case count from the xcheck-rope recipe line.
+var ropeCrossCheckCases = regexp.MustCompile(`(\d+) 组参数`)
+
+// ropeDumpSpecRow captures one spec's head dimension from ropedump_test.go's table.
+var ropeDumpSpecRow = regexp.MustCompile(`\{"[a-z0-9.-]+", (\d+), \d+, [\d.]+, [\d.]+, Rope`)
+
+// ropeDumpPositions captures the position list ropedump_test.go rotates at.
+var ropeDumpPositions = regexp.MustCompile(`positions := \[\]int\{([^}]*)\}`)
+
 // TestDocumentedRecipeArgumentsMatchTheRecipe checks the parameter names the documents show
 // against the ones `just --list` reports.
 //

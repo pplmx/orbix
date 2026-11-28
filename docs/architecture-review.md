@@ -20,8 +20,8 @@
 | `internal/otel`     | 807       | 35             | 14       | 1817      | 2.25      |
 | `internal/kernel`   | 711       | 28             | 20       | 2182      | 3.07      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 2491      | 177.93    |
-| **合计**            | **30492** | **792**        | **451**  | **71932** | **2.36**  |
+| `internal/arch`     | 14        | 0              | 0        | 2561      | 182.93    |
+| **合计**            | **30492** | **792**        | **451**  | **72002** | **2.36**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -1009,7 +1009,10 @@ API 面也复核了：`engine` 的导出签名里只出现 `Sampler`（`Greedy()
 行尾的数字是**快照**，不是门槛：它们随语料、格式数与 fixture 规模增长，每条命令自己打印当前值，
 所以没有守卫，改语料时按输出更新这里。2026-11-28 一次复算把三处过期的改了过来——jinja 的 967
 实际 1016、预分词器的「2 families, 104 inputs」实际 10 families 1200 inputs、RoPE 的 6 cases
-实际 8——三处都是「没人跑那条命令」，不是跑错了，和第六节说的同一类过期。
+实际 8——三处都是「没人跑那条命令」，不是跑错了，和第六节说的同一类过期。2026-11-29 复算时
+这条命令的值数又过期了一次：写着 2048，实际 2560，其余三条（pre 10 families/1200 inputs、
+quant 14 formats/14750 values、fixture 18 keys/21 tensors）都还准。值数随用例增长，比 case 数更容易
+过期，因为它也跟着每个 case 的 head_dim 变。
 
 ```bash
 go test -count=1 ./...                                    # 24s
@@ -1026,7 +1029,7 @@ ORBIX_QUANTDUMP=/tmp/q.json go test ./internal/quant/ -run TestDumpDequant
 uv run --offline python3 scripts/quant_xcheck.py /tmp/q.json               # 14 formats
 
 ORBIX_ROPEDUMP=/tmp/rope.json go test ./internal/llama/ -run TestDumpRope
-uv run --offline --with numpy python3 scripts/rope_xcheck.py /tmp/rope.json # 8 cases, 2048 values
+uv run --offline --with numpy python3 scripts/rope_xcheck.py /tmp/rope.json # 8 cases, 2560 values
 
 uv run --offline --with gguf python3 scripts/fixture_xcheck.py   # 18 keys, 21 tensors
 ```

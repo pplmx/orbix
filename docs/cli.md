@@ -5,6 +5,13 @@ previous one computed instead of prefilling them. Reuse is whole-block only, so 
 shorter than one block has nothing to attach -- `/stats` reports the positions actually reused,
 which is 0 until the history outgrows a block.
 
+Measured 2026-11-29 on gemma-3-270m with `--max-tokens 6` and two turns: an opening message of
+one word reports `reused: 0`, while a twenty-word opening reports `reused: 16` -- one block of
+16 positions, which is the block size. A `--system` prompt has the same effect, since it is
+present verbatim in every turn's prompt. The number is the answer to "did reuse happen", not a
+measure of whether the flag is on: a two-turn session of short messages legitimately reuses
+nothing, and reading that as a broken flag sends you looking in the wrong place.
+
 `/stats` also reports the KV pool, `N of M blocks free (S positions each, T total)`, because
 running out is one of two failures a session hits repeatedly, the other being the conversation
 outgrowing the window. Both errors say retrying changes nothing and which flag is the way out.

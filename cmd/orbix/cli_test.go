@@ -170,14 +170,30 @@ func TestRunUnknownCommand(t *testing.T) {
 }
 
 func TestModelInspectRequiresPath(t *testing.T) {
-	if err := run([]string{"model", "inspect"}); err == nil {
-		t.Fatal("model inspect with no path succeeded, want error")
+	// Three arguments, three different mistakes, three different fixes. Asserting only that
+	// each failed would let all three collapse onto one message -- and the wrong one would
+	// still send the caller to the right flag only by luck. Measured: the three read
+	// "want exactly one file path, got 0", "missing subcommand, want \"inspect\"" and
+	// "unknown subcommand \"bogus\", want \"inspect\"".
+	cases := []struct {
+		args []string
+		want []string
+	}{
+		{[]string{"model", "inspect"}, []string{"one file path", "got 0"}},
+		{[]string{"model"}, []string{"missing subcommand", "inspect"}},
+		{[]string{"model", "bogus"}, []string{"unknown subcommand", "bogus", "inspect"}},
 	}
-	if err := run([]string{"model"}); err == nil {
-		t.Fatal("model with no subcommand succeeded, want error")
-	}
-	if err := run([]string{"model", "bogus"}); err == nil {
-		t.Fatal("model bogus succeeded, want error")
+	for _, c := range cases {
+		err := run(c.args)
+		if err == nil {
+			t.Errorf("%v succeeded, want error", c.args)
+			continue
+		}
+		for _, w := range c.want {
+			if !strings.Contains(err.Error(), w) {
+				t.Errorf("%v: error %q does not mention %q", c.args, err, w)
+			}
+		}
 	}
 }
 

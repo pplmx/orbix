@@ -42,4 +42,11 @@
 // <-e.stopped, and that goroutine's own ticker flush was equally unbounded, which still took
 // 4522ms. Both are bounded now, so the shutdown pays at most CloseBudget and whatever is
 // still queued at that point is counted as dropped instead of silently lost.
+//
+// Re-measured 2026-11-29 against a collector that accepts and never answers, three queued spans,
+// CloseBudget 2s: Close returned after 2.002s with Dropped() reporting 3. The budget is the whole
+// cost, and the spans are counted rather than lost -- both halves of the sentence above, from one
+// run. End to end through the server the reading is different and not a contradiction: SIGTERM to
+// exit was 6-7ms, because a request's span reaches the queue only after the engine finishes it, so
+// a shutdown that follows a completed request closely usually has nothing to flush.
 package otel

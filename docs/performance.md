@@ -143,6 +143,22 @@ Orbix is a learning project, and these are the shapes to expect:
   numbers that turned out to describe an impossible direction, and they survived re-measurement
   where those did not.
 
+  Run again on 2026-11-29 on an idle 128-core host (load 4.3, 94.6% idle), same command and same
+  checkpoint: 32.0 ms per token decoding (31.7-32.3 over three runs), 275 ms batched against
+  1923 ms sequential (1914-1954). The per-run ratio is 7.14x, 6.95x, 6.73x, **6.99x at the
+  median**. Spread within each benchmark was 1.7-4.3%, so the numbers are stable; what moved is
+  the ratio.
+
+  That makes three independent readings of the same comparison -- 6.30x when written, 6.84x in
+  an earlier re-measurement, 6.99x here -- and the two later ones bracket the recorded figure
+  from above. The individual costs are consistent with the paragraph's own numbers (32.0 vs the
+  28.3 first recorded, 7%; 1923 vs 1799, 7%), and both of those went the same way, which is what
+  shrinks the batched cost's advantage: the gain here comes from the sequential path paying more,
+  not the batched path paying less (275 vs 276 ms). A shared machine's load drifts more than the
+  effect being measured -- this document says so two paragraphs up -- so the honest reading is
+  that 6.30x is the low end of a spread rather than the value, and the ratio should not be quoted
+  to two decimal places at all.
+
 - **A shared prompt costs almost nothing the second time.** With `--prefix-cache`, a request
   whose prompt starts with blocks the pool already computed attaches them instead of prefilling
   again. This is the case a chat application has -- a system prompt and earlier turns re-sent

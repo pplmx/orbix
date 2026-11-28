@@ -853,6 +853,25 @@ and belongs in a volume or a derived image; the default `CMD` names `/models/mod
 placeholder so that a run without a `--model` fails with a path rather than starting a server
 with nothing to serve.
 
+**`healthcheck` honours `http_proxy`, which a container can turn into a restart loop.** It builds a
+plain `http.Client`, so `HTTP_PROXY`/`http_proxy` applies to it like any other Go request. When
+something on the network answers the proxy instead of the server, the probe reports what it got
+from the proxy -- measured here against an unroutable address through this machine's squid:
+`answered 403, want 200`, a message that points at a server that never saw the request. Inside a
+container that means a `HEALTHCHECK` failing forever while the server is healthy, and Docker
+restarting it on that basis.
+
+The fix is a `NO_PROXY` naming the host the probe targets. Go's proxy resolution already exempts
+`localhost` and `127.0.0.1` on its own -- measured, `healthcheck --addr http://127.0.0.1:PORT`
+answers `ok` with `http_proxy` pointing at a dead port -- so the Dockerfile's own `HEALTHCHECK`,
+which probes `127.0.0.1`, is unaffected however the environment is set. What is not exempt is any
+other name: a deployment probing `http://orbix:8080` or a service IP needs `-e NO_PROXY=orbix` (or
+that IP) beside the proxy variables, and without it the probe reports whatever the proxy answers.
+
+Verified on this machine against an unroutable address: with the proxy set and no exemption the
+probe said `answered 403, want 200`; adding that address to `NO_PROXY` turned the same command
+into `context deadline exceeded`, which is the real network saying the host is unreachable.
+
 Two details in that file are easy to get wrong, and both were found by building from the exact
 context `.dockerignore` produces rather than from the working tree:
 

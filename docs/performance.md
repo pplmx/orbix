@@ -101,6 +101,11 @@ Orbix is a learning project, and these are the shapes to expect:
   and the count actually produced.
 
 - **Scheduling turns concurrency into throughput.** A round prefills every pending prompt and decodes every active sequence in one pass, so total throughput scales with concurrency: on stories15M-q4_0 with 32 generated tokens per request it goes 239 tok/s at one stream to 655 tok/s at sixteen, medians of seven interleaved runs. Per-stream speed still drops as streams are added, because the model is one shared resource.
+  Re-run 2026-11-29 with `orbix bench --concurrency 1|16 --max-tokens 32 --requests 16`, three
+  pairs: sixteen streams held at 657.4/661.1/659.2 tok/s, so that end reproduces, while one
+  stream read 258.5/253.6/255.8 -- 6 to 8% above the recorded 239. Read the pair for its
+  direction (roughly 2.5x either way); the single-stream figure is the one that moves, which is
+  also the one that most depends on what else the host is doing.
 
 - **The same shape holds on a real checkpoint, not only on the tiny one.** Measured on
   gemma-3-270m-it-Q8_0 with a 4-token prompt and 30 generated tokens, one process, four load

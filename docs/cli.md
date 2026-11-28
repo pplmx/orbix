@@ -252,6 +252,17 @@ at `WARN`, on the reasoning that a client's mistake is not a server failure and 
 those as warnings teaches a reader to ignore the level. A `503` from a saturated queue
 *is* logged at `WARN`: capacity running out is the operator's problem.
 
+**The wrapper forwards `Flush`, which is what keeps SSE unbuffered.** Measured on one server,
+a 20-token streaming request arrived as 5 frames spanning 0.56 s with gaps of 49 ms, 306 ms,
+172 ms and 31 ms -- incremental, not one buffered dump at the end. It matters because the log
+wrapper replaces the `http.ResponseWriter`: a wrapper that does not implement `http.Flusher`
+makes every `Flush` a no-op and turns a working stream into one that arrives all at once, which
+looks like a proxy problem rather than a server one. Nothing in the repository implements
+`Hijacker`, `ReaderFrom` or `Pusher`, so `Flush` is the only of those interfaces the wrapper has
+to forward today. `TestRecordingWriterPreservesFlush` covers the one it does: deleting the method
+makes that test fail, so a future wrapper cannot drop it silently. A future need for `Hijacker`
+or `ReaderFrom` would need both the forwarding and a test like it -- there is nothing to copy.
+
 **The 5xx records also rename their message.** `msg` is `"request"` for a completed request
 and `"request failed"` for a 5xx, so counting traffic with `grep 'msg=request'` silently drops
 every failed request -- measured on one session, 7 matches against 21 requests actually served.

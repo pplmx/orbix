@@ -208,9 +208,18 @@ where it found five.
 复算命令：
 
 ```bash
-grep -rn "eng.Pump()" --include=*.go internal cmd | grep -v _test
-grep -rn "gguf.Open" cmd/orbix/*.go
+# Pump call sites that are code, not prose: the raw grep also matches two comment lines in
+# engine.go that describe the sites, so it prints five where there are three.
+grep -rn "eng.Pump()" --include=*.go internal cmd | grep -v _test | grep -v "//"
+# Four real openings remain, and each has a reason: run.go and bench_suite.go open for
+# metadata only, model.go for `model inspect`, and model_files.go is the shared openModel.
+grep -rn "gguf.Open(" cmd/orbix/*.go | grep -v _test
 ```
+
+Measured 2026-11-29: three Pump sites (`engine/drive.go:42`, `internal/server/server.go:245`,
+`cmd/orbix/chat.go:418`) and four `gguf.Open` call sites. The bare `grep -rn "eng.Pump()"`
+prints five lines because two of them are comments in `engine.go` that name the callers; a
+reader checking this claim without stripping comments concludes the document is wrong.
 
 ## 五、`cmd/orbix` 是第四个"逻辑层"
 
@@ -938,10 +947,14 @@ API 面也复核了：`engine` 的导出签名里只出现 `Sampler`（`Greedy()
 这一轮没有改代码，因为查的四件事都经得起检验。记录在这里是为了让后来者不必重查。
 
 **「`best_of` 失败时每个 channel 起一个 goroutine，是无界的。」** 不是。
-`internal/server/server.go:1581` 那个循环确实每 channel 起一个 goroutine，但 `maxChoices = 8`
-（`server.go:872`）且 `maxBestOf = maxChoices`（`bestof.go:14`），两个字段都在 `invalid` 表里校验，
-所以循环最多 8 次。另外两处 `go func()`：`streamChoices` 的 `wg.Wait` 一个，`serve.go:360` 的
-`httpSrv.Serve` 一个。三处都有界。
+`streamChoices` 里那个 `for i, ch := range chans` 循环确实每 channel 起一个 goroutine，但
+`maxChoices = 8`（`server.go:872`）且 `maxBestOf = maxChoices`（`bestof.go:14`），两个字段都在
+`invalid` 表里校验，所以循环最多 8 次。另外两处 `go func()`：`streamChoices` 的 `wg.Wait` 一个，
+`serve.go` 的 `httpSrv.Serve` 一个。三处都有界。
+
+（这条原本引 `server.go:1581`，2026-11-29 复算时那一行是一条注释，循环已移到 `server.go:2020`。
+上文的其它 `file:line` 是写分析时的位置，4.4 节已经说明偏移；这一条是本节唯一声称"当前"的引用，
+所以改成了按函数名定位——常量 `maxChoices` 和 `maxBestOf` 才是这条论证的依据，行号不是。）
 
 **「`preFamilyOf` 的 271 行里应该有可合并的重复。」** 没有。34 个 `case` 全部返回 `preRule`
 字面量（非字面量返回 0 个），按空白归一化后是 **33 条不同的规则**，只有 `preQwen2` 与

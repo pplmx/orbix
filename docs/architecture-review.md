@@ -374,6 +374,14 @@ fuzz 的 seed 语料只有两个文件，都在 `internal/gguf/testdata/fuzz/Fuz
 
 覆盖率与 checkpoint 门禁：74 处 `t.Skip` 分布在 26 个测试文件里（2026-11-28 复算；此前的读数依次是 75/27、76/28、77/29、76/29、75/28、74/28、73 和 28，写下时是 65 和 24），由 **14** 个环境变量控制——`MODEL`、`QWEN2_MODEL`、`QWEN3_MODEL`、`GEMMA_MODEL`、`GEMMA2_MODEL`、`GEMMA3_MODEL`、`MISTRAL_MODEL`、`MIXTRAL_MODEL`、`MODEL_KQUANT`、`MODEL_Q4_1`、`MODEL_Q5_0`、`MODEL_Q5_1`、`MODEL_IQ4_NL`、`CODER_MODEL`。复算当时本机没有任何 `.gguf`，所以那一轮**所有与真实权重相关的结论都没有被复测**；CI 的 skipped-tests 报告行存在的意义就是这个。
 
+**2026-11-29 补测了这一点。** 本机凑到六个真实 checkpoint（stories15M-q4_0、`hf_to_gguf.py` 转出的
+Qwen2 F32、gemma-2-2b、gemma-3-270m-it-Q8_0、同 gemma-2 作 `MODEL_KQUANT`、一份真 Q4_1），六个门禁
+设齐后跑 `go test ./...`：**13 个包全部 ok、0 个 FAIL**，其中 `internal/llama` 用了 193 秒。也就是说
+那些与真实权重相关的结论现在被复测过了，不是"因为跳过所以看不见"。剩下 9 条顶层 skip 仍然是本机
+没有的文件（三个 dump 开关、GEMMA/MISTRAL/MIXTRAL/CODER 四个门禁、
+`TestGenerateReferenceInputs`、需要 Qwen3 0.6B 形状的 `QWEN3_MODEL`），它们的状态仍是**未验证**，
+不要读成"通过"。
+
 少掉的那一处是 `TestParseScalesLinearlyInTagCount` 里的计时器精度保护：判据从「两个规模的时间比」改成「20000 个标签的绝对预算」之后，零值分支落进比较本身，不再需要单独 `t.Skip`。那次改写的原因见那条测试的注释——比值形式的阈值在共享 runner 上把机器负载报成了回归，两次。
 
 再少一处（76/28，2026-11-28 当轮）：`TestTCPResetStopsGeneration` 的 `MODEL` 门禁换成了 fixture 兜底。它原先的理由是「fixture 生成太快，reset 落不进流的中段」，实测是错的——fixture 上 reset 落在两个 SSE 块之后、40 个预算里还剩 38 个没生成，注入 `Cancel: nil` 后八次跑八次失败（31 到 35 个 token 越过 reset）。门禁只让这条性质在没 checkpoint 的机器上一次都没被检查过。连带把预算从 200 收到 40：fixture 的窗口是 64 个位置、prompt 占 20，200 预算下注入后只跑到 35 到 41 个，而判据是 `budget/4 = 50`，窗口永远够不到那个数，于是那条测试无论取消接得对不对都会绿。

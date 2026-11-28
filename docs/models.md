@@ -468,6 +468,13 @@ The command's count is the top-level `SKIP` lines, which is why it reads 9 where
 16 distinct names. The other 7 are subtests -- `TestRealWeightMatrixStats/Q5_0` and its siblings print
 an indented `SKIP` under a parent that passes, and the recipe does not count those.
 
+**A skip count says what did not run, not what passed.** Measured 2026-11-29 with the same six gates
+set, `go test ./...` (no `-v`) reports 13 packages ok and none failing, with `internal/llama` taking
+193 s. That is the gap between "9 skipped" and "everything the gates cover actually ran", and the two
+numbers answer different questions: the recipe counts the ways a run can be smaller than it looks,
+the suite result says the rest held. Neither is a coverage claim for the 9 -- those are still
+unverified on a machine without the files they want.
+
 **Setting a variable is not the same as covering the gate**, and the difference is silent. Four
 gates check that the file they are given is the checkpoint their expected values came from, and
 skip -- rather than fail -- when it is not:

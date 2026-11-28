@@ -1652,7 +1652,7 @@ func TestChatRefusesAFileWithoutAContextLength(t *testing.T) {
 		t.Fatal("the fixture still carries the key, so this is not testing the missing-key path")
 	}
 
-	m, err := openModel(path)
+	m, err := openModel("test", path)
 	if err == nil {
 		t.Fatalf("openModel accepted a file with no context length and produced %+v", m)
 	}

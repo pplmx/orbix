@@ -19,7 +19,7 @@ func TestChatFormatNamesWhichTranscriptIsInUse(t *testing.T) {
 		// keeps it.
 		const tmpl = `{% for m in messages %}{{ m.role }}: {{ m.content }}{% endfor %}`
 		path := gguftest.Model{NoEOS: true, ContextLen: 256, ChatTemplate: tmpl}.Write(t, t.TempDir())
-		m, err := openModel(path)
+		m, err := openModel("test", path)
 		if err != nil {
 			t.Fatalf("openModel: %v", err)
 		}
@@ -41,7 +41,7 @@ func TestChatFormatNamesWhichTranscriptIsInUse(t *testing.T) {
 
 	t.Run("a model without one", func(t *testing.T) {
 		path := gguftest.Model{NoEOS: true, ContextLen: 256}.Write(t, t.TempDir())
-		m, err := openModel(path)
+		m, err := openModel("test", path)
 		if err != nil {
 			t.Fatalf("openModel: %v", err)
 		}
@@ -72,11 +72,11 @@ func TestChatFormatDiffersBetweenTheTwoModels(t *testing.T) {
 	}.Write(t, t.TempDir())
 	withoutTemplate := gguftest.Model{NoEOS: true, ContextLen: 256}.Write(t, t.TempDir())
 
-	a, err := openModel(withTemplate)
+	a, err := openModel("test", withTemplate)
 	if err != nil {
 		t.Fatalf("openModel(with template): %v", err)
 	}
-	b, err := openModel(withoutTemplate)
+	b, err := openModel("test", withoutTemplate)
 	if err != nil {
 		t.Fatalf("openModel(without template): %v", err)
 	}

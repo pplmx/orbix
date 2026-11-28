@@ -88,7 +88,7 @@ func cmdBench(args []string) error {
 	// flag was on -- and the same guard, from the same place. bench used to run it under a
 	// weaker condition than serve (it did not require --blocks), so one command line could be
 	// refused by serve and accepted here.
-	m, err := openModel(*model)
+	m, err := openModel("bench", *model)
 	if err != nil {
 		return err
 	}

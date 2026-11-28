@@ -39,7 +39,7 @@ func TestOpenModelParsesTheFileOnce(t *testing.T) {
 	var m *modelFiles
 	n := ggufOpens(t, func() {
 		var err error
-		m, err = openModel(path)
+		m, err = openModel("test", path)
 		if err != nil {
 			t.Fatalf("openModel: %v", err)
 		}
@@ -219,11 +219,34 @@ func TestRunStillOpensTheModelSeparately(t *testing.T) {
 func TestOpenModelRefusesAMissingFile(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "nope.gguf")
 	before := gguf.OpenCount()
-	if _, err := openModel(missing); err == nil {
+	if _, err := openModel("test", missing); err == nil {
 		t.Fatal("openModel accepted a path that does not exist")
 	}
 	// A failed Open is not counted, so the counter means "parses", not "attempts".
 	if got := gguf.OpenCount() - before; got != 0 {
 		t.Errorf("a failed open was counted %d times", got)
+	}
+}
+
+// TestOpenModelNamesTheCommandInItsErrors covers what a mistyped --model looks like.
+//
+// All three commands that load a model went through openModel, which returned the bare
+// os.Open error: `orbix: open /path: no such file or directory`. Every other error these
+// commands produce is prefixed with the command's own name, so the one a user is most likely
+// to hit first was the one that did not say which command refused to start.
+func TestOpenModelNamesTheCommandInItsErrors(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "nope.gguf")
+	for _, prefix := range []string{"run", "chat", "serve", "bench"} {
+		_, err := openModel(prefix, missing)
+		if err == nil {
+			t.Fatalf("%s: a missing model was accepted", prefix)
+		}
+		if !strings.HasPrefix(err.Error(), prefix+": ") {
+			t.Errorf("%s: error = %q, want it to start with %q", prefix, err, prefix+": ")
+		}
+		// The path has to survive, or the message names the command and not the file.
+		if !strings.Contains(err.Error(), missing) {
+			t.Errorf("%s: error = %q, want it to name %q", prefix, err, missing)
+		}
 	}
 }

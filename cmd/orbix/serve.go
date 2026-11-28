@@ -167,7 +167,7 @@ func cmdServe(args []string) error {
 	// about, like the --blocks check above. Both configurations start a server that serves text,
 	// so the only signal would be the line claiming a feature the operator asked for, and a
 	// warning under it reads as advice rather than as "this did not happen".
-	m, err := openModel(*model)
+	m, err := openModel("serve", *model)
 	if err != nil {
 		return err
 	}

@@ -625,7 +625,7 @@ func chatCommand(out io.Writer, line string, history *[]chatTurn, stats func() e
 // is in use -- because that is part of saying what was opened, not part of a turn.
 func openChatSession(out io.Writer, opts *chatOptions) (*engine.Engine, *modelFiles, error) {
 	// One open for the metadata, the config, the tokenizer and the template; see openModel.
-	m, err := openModel(opts.model)
+	m, err := openModel("chat", opts.model)
 	if err != nil {
 		return nil, nil, err
 	}

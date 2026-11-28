@@ -40,22 +40,27 @@ type modelFiles struct {
 // command wants both, and the order matters: the renderer reads tokenizer.chat_template out of
 // the same directory the tokenizer was built from, so building them from one *gguf.File is what
 // guarantees they agree about the vocabulary.
-func openModel(path string) (*modelFiles, error) {
+func openModel(prefix, path string) (*modelFiles, error) {
+	// Each failure carries the command's own name, like every other error these commands
+	// produce. Without it the first thing a user sees for a mistyped --model is
+	// `orbix: open /path: no such file or directory`, which reads as a bare stat failure and
+	// not as this command refusing to start; measured across chat, serve and bench, which all
+	// reached this function and all printed exactly that.
 	f, err := gguf.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", prefix, err)
 	}
 	cfg, err := llama.LoadConfig(f)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", prefix, err)
 	}
 	tok, err := tokenize.New(f)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", prefix, err)
 	}
 	renderer, err := engine.NewChatRenderer(f)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", prefix, err)
 	}
 	// Probe the template once, here, so a caller that prints a banner can trust it.
 	//

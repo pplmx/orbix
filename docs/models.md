@@ -17,15 +17,15 @@ which is a different claim from having shipped.
 | **Gemma 2**             | `gemma2`             | done          |
 | **Gemma 3**             | `gemma3`             | v0.4          |
 
-| Quantization                   | Status |
-| ------------------------------ | ------ |
-| `F32`, `F16`                   | v0.1   |
-| `Q8_0`                         | v0.1   |
-| `Q4_0`, `Q4_1`                 | v0.2   |
-| `Q5_0`, `Q5_1`                 | v0.3   |
-| `BF16`                         | done   |
-| `IQ4_NL`                       | done   |
-| `K-quants` (`Q2_K`-`Q6_K`)     | done   |
+| Quantization                       | Status |
+| ---------------------------------- | ------ |
+| `F32`, `F16`                       | v0.1   |
+| `Q8_0`                             | v0.1   |
+| `Q4_0`, `Q4_1`                     | v0.2   |
+| `Q5_0`, `Q5_1`                     | v0.3   |
+| `BF16`                             | done   |
+| `IQ4_NL`                           | done   |
+| `Q2_K` `Q3_K` `Q4_K` `Q5_K` `Q6_K` | done   |
 
 GGUF parsing and tokenization are implemented in pure Go from the start; the quantization table
 expands incrementally. ggml names more formats than this package decodes: fifteen of the weight

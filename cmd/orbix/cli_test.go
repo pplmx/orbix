@@ -2627,3 +2627,89 @@ func commandFlagNames(t *testing.T, command string) map[string]bool {
 	}
 	return names
 }
+
+// TestUsageBannerAndDispatchNameTheSameCommands closes a gap the count guards leave open.
+//
+// TestAgentDocCLIScaleMatchesTheTree compares AGENTS.md's number against the dispatch, and
+// internal/arch's TestFlagDocCoversEveryCommand walks the commands `orbix help` prints -- but
+// neither compares the two lists to each other. Renaming a case in the dispatch keeps the count
+// at eight and leaves the banner untouched, so both stay green while the banner advertises a
+// command that no longer exists. Measured by renaming "bench" to "benchmark":
+// `orbix bench` answered `unknown command "bench"` while `orbix help` still listed it.
+func TestUsageBannerAndDispatchNameTheSameCommands(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	saved := os.Stdout
+	os.Stdout = w
+	usage()
+	os.Stdout = saved
+	if err := w.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("read banner: %v", err)
+	}
+
+	var banner []string
+	inBlock := false
+	for _, line := range strings.Split(string(out), "\n") {
+		switch {
+		case strings.HasPrefix(line, "Commands:"):
+			inBlock = true
+		case !inBlock:
+		case strings.TrimSpace(line) == "":
+			inBlock = false
+		default:
+			banner = append(banner, strings.Fields(line)[0])
+		}
+	}
+	if len(banner) != 8 {
+		t.Fatalf("the banner lists %d commands, want 8: %v", len(banner), banner)
+	}
+
+	// The dispatch, read from the same source the arch guard reads: the first switch in main.go.
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatalf("read main.go: %v", err)
+	}
+	start := strings.Index(string(src), "switch")
+	if start < 0 {
+		t.Fatal("main.go has no switch")
+	}
+	body := string(src)[start:]
+	if end := strings.Index(body, "\n\t}\n"); end >= 0 {
+		body = body[:end]
+	}
+	var dispatch []string
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "case ") {
+			continue
+		}
+		for _, part := range strings.Split(strings.TrimPrefix(line, "case "), ",") {
+			part = strings.TrimSpace(part)
+			if !strings.HasPrefix(part, `"`) {
+				continue
+			}
+			if q := strings.Index(part[1:], `"`); q >= 0 {
+				part = part[:q+2]
+			}
+			if name := strings.Trim(part, `"`); !strings.HasPrefix(name, "-") {
+				dispatch = append(dispatch, name)
+			}
+		}
+	}
+	if len(dispatch) != 8 {
+		t.Fatalf("the dispatch has %d commands, want 8: %v", len(dispatch), dispatch)
+	}
+
+	slices.Sort(banner)
+	slices.Sort(dispatch)
+	if !slices.Equal(banner, dispatch) {
+		t.Errorf("the banner advertises %v but the dispatch accepts %v; a name in one and not "+
+			"the other means `orbix <name>` fails while `orbix help` still offers it", banner, dispatch)
+	}
+}

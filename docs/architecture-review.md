@@ -985,10 +985,12 @@ API 面也复核了：`engine` 的导出签名里只出现 `Sampler`（`Greedy()
 **「`preFamilyOf` 的 271 行里应该有可合并的重复。」** 没有。34 个 `case` 全部返回 `preRule`
 字面量（非字面量返回 0 个），按空白归一化后是 **33 条不同的规则**，只有 `preQwen2` 与
 `preBailingMoE` 共享一条。这不是可以压缩的逻辑，是 34 条各自独立的数据。
+（2026-11-29 逐条复算：34 个 case、0 个非字面量、33 条规则、共享的正是那两个 family，与上面
+逐字吻合。函数本身那时是 277 行，不是 271——见第十节的行数表。）
 
 **「`bench` 的表格用 `\t` 分隔，而 `docs/cli.md` 的样例是空格对齐。」** 一致。
-`bench_suite.go:215` 是 `tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)`，`\t` 展开成至少两空格的列对齐，
-文档样例就是它输出的样子。
+`bench_suite.go` 里是 `tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)`，`\t` 展开成至少两空格的列对齐，
+文档样例就是它输出的样子。（写这段时它在第 215 行，2026-11-29 在第 261 行；按调用找，别按行号。）
 
 **「`/stats` 的 `kv pool:` 行没有测试。」** 有。`chat_test.go:1288` 断言了它的四个组成部分：
 `kv pool:`、`of 4 blocks free`、`16 positions each`、`64 total`。

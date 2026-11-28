@@ -51,27 +51,27 @@ just skips   # 数一次运行里实际跳过了多少个测试，CI 每轮打�
              # 它先打一行 `gates set: N of 14`，再打 `skipped: M`：一个数字单独看没有意义，
              # 只有配上当时设了几个检查点才知道它说的是什么。实测（2026-11-28）：
              # 0 个 → 27；4 个（gemma2 Q3_K_L 充当 MODEL/GEMMA2_MODEL/MODEL_KQUANT、
-             # gemma3 270M 充当 GEMMA3_MODEL）→ 20（那一档测于那六条还带门禁的时候，现在更低）。
+             # gemma3 270M 充当 GEMMA3_MODEL）→ 17（2026-11-28 复算，此前记的 20 已过期）。
              # **27 是「没有任何真实权重」的数，不是仓库的常数**：它随 gated 测试增删而变。
              # 本会话先涨到 34（加了两条 gemma 门禁测试），随后六条改用 fixture 兜底
              # （`TestTCPResetStopsGeneration`、`TestTensorDecodesTheSameTwice`、
              # `TestRoundTripEveryRune`、`TestRoundTripEveryRuneByteLevel`、
              # `TestRoundTripText`、`TestRoundTripTextByteLevel`）掉到 28，再一条
              # （`TestDocsExplainTheirVersionMarkers`）改成按 tag 列表核对后掉到 27。
-             # 5 个和 6 个那两档这一轮没能复算——手头只有 gemma2 与 gemma3 两个文件，用它们
-             # 冒充 MODEL/QWEN2_MODEL 等会让 suite 失败，而 `just skips` 在失败时不报数字
-             # （这是它该有的行为）。要更新那两档得先凑齐六个真文件。2026-11-26 的读数是
-             # 5 个 → 13、6 个 → 10；最后剩下的那些要的是这台机器没有的东西：IQ4_NL/Q4_1/
-             # Q5_0/Q5_1 四种格式、gemma-1、mistral-v2、一个 MoE 文件、三个只在设了
-             # ORBIX_*DUMP 时执行的 dump 测试，以及四个需要别的真实文件的（prefix cache 复用、
-             # 真实权重矩阵统计、gemma3 的 prompt token ids、FIM 的 prompt ids）。
-             # 这些数字都没有守卫，换机器就要重数。4 个档一度不可测，因为 gemma3 的两个
-             # reference fixture 每次带门禁都报红，`just skips` 就只肯说「这轮是坏的」；
-             # 把那两个 fixture 标成记录已被取代的读数之后才拿到数字——一份「已知失效但仍红」
-             # 的测试会让整条配方失去读数，代价不止是噪声。
-             # 它与 architecture-review.md 的「74 处 t.Skip」不是一回事：那是代码里的跳过点，
-             # 这里是运行时真正跳过的。后者少于前者，因为有的跳过点在子测试里、有的在同一轮
-             # 被别的路径覆盖。suite 失败时这条配方会先打印计数再以非零退出。
+             # 5 个那档 2026-11-28 首次真正测到：**11**（此前记的 13 没人复算过）。
+             # **换一个 checkpoint 顶同一门禁会假红**：用 HF 现成的 Q4_0 当 QWEN2_MODEL，
+             # `TestMatchesNumPyReferenceOnRealWeights/qwen2` 报 layer 0 就分叉、relative
+             # 8.6e-02..2.3e-01，读起来像算子错了。真相是参考 JSON 由 `hf_to_gguf.py` 转出的
+             # 那个 F32 算的，换文件当然对不上；按 docs/models.md 转一遍就 PASS。这类假红不报
+             # 超时，比时间上限那一类更难分辨。
+             # 6 个那档仍未复算：缺 QWEN3_MODEL 的真文件，用 qwen2 顶会让四条测试变红，
+             # `just skips` 就只肯说这一轮是坏的。2026-11-26 的读数 6 个 → 10。剩下的要的是
+             # 这台机器没有的东西：四种 32-weight 量化格式、gemma-1、mistral-v2、一个 MoE 文件、
+             # 三个 ORBIX_*DUMP dump 测试，以及四个需要别的真实文件的。
+             # 这些数字都没有守卫，换机器就要重数。4 个档一度不可测：gemma3 的两个 reference
+             # fixture 带门禁就报红，配方只肯说「这轮是坏的」——一份「已知失效但仍红」的测试
+             # 会让整条配方失去读数。它与 architecture-review.md 的「74 处 t.Skip」不是一回事：
+             # 那是代码里的跳过点，这里是运行时真正跳过的；后者更少，因为有的跳过点在子测试里。
 just coverage # 按函数看覆盖率，每个包都被 instrumented——这是回答「这段代码没人用吗」的那条。
              # `go test -cover ./pkg` 只 instrument 自己，被别的包的测试调用的函数会显示 0%，
              # 本节「覆盖率按包看」那段讲的就是这个坑；这条配方给出另一个数。实测引擎各包

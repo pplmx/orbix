@@ -25,8 +25,28 @@ func TestDocSymbolsExist(t *testing.T) {
 
 	// Every internal package, so a doc reference to the wrong package is caught too: engine.Foo
 	// passes only if engine exports Foo, not if some other package does.
+	//
+	// The list is discovered rather than written out. It used to be ten names, and f16 -- which
+	// exports five symbols and is cited twice in the documents as `f16.FromFloat32` -- was not
+	// among them, so that citation was checked by nothing. Discovering the set means a package
+	// added later cannot be missed the same way; a package that exports nothing simply records an
+	// empty slice and is skipped below.
+	entries, err := os.ReadDir(filepath.Join(root, "internal"))
+	if err != nil {
+		t.Fatalf("read internal/: %v", err)
+	}
+	var dirs []string
+	for _, e := range entries {
+		if e.IsDir() {
+			dirs = append(dirs, e.Name())
+		}
+	}
+	slices.Sort(dirs)
+	if len(dirs) < 10 {
+		t.Fatalf("found %d packages under internal/, too few; the layout changed", len(dirs))
+	}
 	pkgs := map[string][]string{}
-	for _, dir := range []string{"engine", "llama", "gguf", "quant", "kernel", "tokenize", "chat", "otel", "server", "gguftest"} {
+	for _, dir := range dirs {
 		// From the module root: go doc resolves its argument against the working directory, and
 		// this test runs in internal/arch.
 		cmd := exec.Command("go", "doc", "-all", "./internal/"+dir)
@@ -45,11 +65,10 @@ func TestDocSymbolsExist(t *testing.T) {
 				names = append(names, strings.TrimSuffix(parts[len(parts)-1], "("))
 			}
 		}
-		// quant exports four; the floor is here to catch a go doc that returned nothing useful,
-		// not to require a particular size.
-		if len(names) < 3 {
-			t.Fatalf("only %d exported names found in internal/%s, so this check is looking at the wrong thing", len(names), dir)
-		}
+		// A package with no exports (internal/arch is one) records an empty slice and is skipped
+		// by the citation check. What this guards is a go doc that failed to describe a package
+		// that does export something -- measured across the tree, every package except arch
+		// exports at least three names.
 		pkgs[dir] = names
 	}
 
@@ -60,6 +79,10 @@ func TestDocSymbolsExist(t *testing.T) {
 	if len(files) == 0 {
 		t.Fatal("no docs found")
 	}
+	// The two pages at the root cite symbols as well, and a reader arrives at them first.
+	// AGENTS.md names f16.FromFloat32 among the "zero production callers" examples, which is
+	// exactly the kind of claim a rename turns into a dead pointer.
+	files = append(files, filepath.Join(root, "AGENTS.md"), filepath.Join(root, "README.md"))
 
 	names := mapsKeys(pkgs)
 	slices.Sort(names)

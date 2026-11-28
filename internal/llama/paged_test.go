@@ -203,11 +203,27 @@ func TestBlockPoolExhaustion(t *testing.T) {
 
 func TestBlockPoolRejectsBadOptions(t *testing.T) {
 	cfg := testConfig()
-	if _, err := NewBlockPool(cfg, BlockPoolOptions{Blocks: 0}); err == nil {
-		t.Error("NewBlockPool accepted zero blocks")
+	cases := []struct {
+		what string
+		cfg  Config
+		opts BlockPoolOptions
+		want string
+	}{
+		// Two different mistakes: one is a pool with no blocks, the other a pool over a
+		// config that describes no layers. Both are refused by the same constructor, so the
+		// message is the only thing that says which -- and "invalid options" would cover both.
+		{"zero blocks", cfg, BlockPoolOptions{Blocks: 0}, "block count"},
+		{"an empty config", Config{}, BlockPoolOptions{Blocks: 4}, "valid config"},
 	}
-	if _, err := NewBlockPool(Config{}, BlockPoolOptions{Blocks: 4}); err == nil {
-		t.Error("NewBlockPool accepted an empty config")
+	for _, c := range cases {
+		_, err := NewBlockPool(c.cfg, c.opts)
+		if err == nil {
+			t.Errorf("NewBlockPool accepted %s", c.what)
+			continue
+		}
+		if !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: error %q does not mention %q", c.what, err, c.want)
+		}
 	}
 }
 

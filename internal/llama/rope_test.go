@@ -193,17 +193,40 @@ func TestKVCacheRejectsBadArguments(t *testing.T) {
 		t.Fatal(err)
 	}
 	dim := cfg.kvDim()
-	if _, _, err := c.appendKV(cfg.Layers, make([]float32, dim), make([]float32, dim), 0); err == nil {
-		t.Error("appendKV accepted an out-of-range layer")
+	// The paged cache's version of this test asserts the message too, and the reason is the
+	// same here: three of the four words below are interchangeable in a paraphrase, so
+	// "it failed" cannot say which argument was wrong.
+	cases := []struct {
+		what string
+		want string
+		call func() error
+	}{
+		{"an out-of-range layer", "layer", func() error {
+			_, _, err := c.appendKV(cfg.Layers, make([]float32, dim), make([]float32, dim), 0)
+			return err
+		}},
+		{"a position at capacity", "position", func() error {
+			_, _, err := c.appendKV(0, make([]float32, dim), make([]float32, dim), 2)
+			return err
+		}},
+		{"a wrong-width vector", "kv width", func() error {
+			_, _, err := c.appendKV(0, make([]float32, 1), make([]float32, 1), 0)
+			return err
+		}},
+		{"a zero size", "cache size", func() error {
+			_, err := NewKVCache(cfg, 0)
+			return err
+		}},
 	}
-	if _, _, err := c.appendKV(0, make([]float32, dim), make([]float32, dim), 2); err == nil {
-		t.Error("appendKV accepted a position at capacity")
-	}
-	if _, _, err := c.appendKV(0, make([]float32, 1), make([]float32, 1), 0); err == nil {
-		t.Error("appendKV accepted a wrong-width vector")
-	}
-	if _, err := NewKVCache(cfg, 0); err == nil {
-		t.Error("NewKVCache accepted a zero size")
+	for _, c := range cases {
+		err := c.call()
+		if err == nil {
+			t.Errorf("accepted %s", c.what)
+			continue
+		}
+		if !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: error %q does not mention %q", c.what, err, c.want)
+		}
 	}
 }
 

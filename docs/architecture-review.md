@@ -143,7 +143,12 @@ MatMulTransposed(gate, xn, wGate) → MatMulTransposed(up, xn, wUp)
 
 - `internal/llama/reference_test.go` 与 `reference_real_test.go`（后者是 numpy 交叉验证，六个 checkpoint 门禁）都是**逐 token 调 `Forward`**，并把每层的 residual 抓出来定位分叉点。它们是这个包唯一与外部实现对齐的证据。
 - `TestBatchMatchesSequential`、`TestQwen2PrefillMatchesForward`、`TestQwen3PrefillMatchesPerTokenForward`、`TestDecodeStepMatchesForward`、`TestDecodeStepContinuesLikeForward`、`TestPagedPrefillMatchesContiguous`、`TestMoEDecodeMatchesPrefill` 全部以 `Forward` 为 `want`。`qwen3_test.go:144` 的注释把理由写得很清楚：numpy 参考只走单 token，所以它**看不见**批量路径漏掉一步；批量路径的正确性靠与 `Forward` 对齐来保证。
-- 实测：35 处 `Forward(cache, …)` 调用点是这些断言的参考侧。
+- 实测：`Forward(cache, …)` 在测试里 **41 处**（2026-11-29 复算；写这一节时是 35），这些就是那些
+  断言的参考侧。非测试代码里另有 2 处，但其中一处是 `forward.go` 的定义，真正的生产调用只有
+  `generate.go` 里的 `m.Forward(cache, …)` 一行——这就是上表说的"只有 `Model.Generate`，
+  而 `Generate` 只有 `cmd/orbix run` 一个调用方"。复算：
+  `grep -rn "Forward(cache" --include=*_test.go internal | wc -l`（41）与
+  `grep -rn "Forward(cache" --include=*.go internal | grep -v _test`（2 行，一行是定义）。
 
 所以删掉它会同时抽掉三层地基——numpy 对齐、prefill 对齐、decode 对齐——换来 190 行。**这个交换不成立，建议作废。**
 

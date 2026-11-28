@@ -23,12 +23,33 @@ Orbix is a learning project, and these are the shapes to expect:
   spans 1.2 ms, so the direction is larger than the noise -- which is the condition for stating
   a trend at all.
 
-  Re-measured 2026-11-29 with the same command on the same host: 32 gave 5.11/5.43/6.22, 64 gave
-  4.34/4.34/4.44, 128 gave 3.90/3.91/4.02, 256 gave 3.52/3.53/3.63 and 512 gave 3.24/3.28/3.28.
-  Four of the five lengths land within 3% of the table; 32 is the one that moves, with a spread
-  of 1.1 ms against the recorded 0.4. The monotone direction holds in all three runs both times,
-  which is the claim the paragraph makes; the shortest prompt is the least stable because the
-  fixed per-call cost dominates it. **`BenchmarkPrefillByLength` was written for this paragraph**: nothing in the
+  Re-measured 2026-11-29 on the same host at load average 0.66, `-count=5`:
+
+  | prompt tokens | ms/token, five runs           | spread |
+  | ------------- | ----------------------------- | ------ |
+  | 32            | 5.09, 5.21, 5.42, 5.47, 6.00  | 0.91   |
+  | 64            | 4.33, 4.34, 4.36, 4.37, 4.42  | 0.09   |
+  | 128           | 3.87, 3.89, 3.89, 3.89, 3.90  | 0.03   |
+  | 256           | 3.51, 3.52, 3.54, 3.56, 3.57  | 0.06   |
+  | 512           | 3.24, 3.24, 3.26, 3.29, 3.30  | 0.06   |
+
+  32 is the only row that moves, and its spread is ten to thirty times the others'. That is not
+  noise around a steady value. Measured directly rather than inferred -- the same loop over
+  prompts of 1, 2, 4, 8, 16 and 32 tokens gives 31.1, 33.8, 47.0, 67.1, 100.7 and 160.8 ms. A
+  line through the first and last of those is `26.9 ms + 4.18 ms/token`; the middle of the range
+  sits up to 11% above it (n=8 predicts 60.4, measures 67.1), so the fit describes the ends and
+  not the shape. At n=32 the constant is 0.84 ms/token of the 5.03 measured, so both the level
+  and its spread are roughly a per-call cost divided by 32 instead of by 512.
+
+  The constant is not `cache.Reset`: benchmarking only the reset gives 0.3 ns/op at both n=32 and
+  n=512, about 1e-8 of the effect. Where the rest of it goes is not established here.
+
+  That series ran at load average 9.12, the five-run table at 0.66, and n=32 landed at 5.03 and
+  5.09 ms/token -- 1.2% apart. `Prefill` does fan out (`m.run.Parallel(n, ...)` splits the
+  positions across min(workers, n) goroutines), so that agreement is not explained by the
+  benchmark avoiding concurrency. It matters because it separates two explanations for the
+  spread: load would move every row (it did not -- 512 stayed at 3.24), and the 32-token row is
+  the one that moves in both runs. **`BenchmarkPrefillByLength` was written for this paragraph**: nothing in the
   repository varied the prompt length before, because `benchPrompt` fixes 64 tokens, so the claim
   had no command behind it.
 

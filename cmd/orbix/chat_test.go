@@ -594,6 +594,31 @@ func TestDrainChatEvents(t *testing.T) {
 		}
 	})
 
+	t.Run("a terminal event in the same round as tokens is still recorded", func(t *testing.T) {
+		// The engine can finish a sequence in a round that also produced tokens, so the last
+		// event carries both. Reading only the closing loop would report no reason for such a
+		// turn -- measured, a stop that landed one round early recorded finishReason "".
+		ch := make(chan engine.Event, 3)
+		ch <- engine.Event{HasToken: true, Token: 3}
+		ch <- engine.Event{Done: true, FinishReason: "stop", Generated: 7}
+		close(ch)
+
+		var out strings.Builder
+		var ended chatTurnResult
+		if err := drainChatEvents(ch, &out, newDecoder(t), &ended); err != nil {
+			t.Fatalf("drainChatEvents: %v", err)
+		}
+		if ended.finishReason != "stop" {
+			t.Errorf("finishReason = %q, want stop from the terminal event", ended.finishReason)
+		}
+		if ended.generated != 7 {
+			t.Errorf("generated = %d, want the 7 the terminal event reported", ended.generated)
+		}
+		if out.String() != ended.reply {
+			t.Errorf("displayed %q but collected %q", out.String(), ended.reply)
+		}
+	})
+
 	t.Run("a write error is returned rather than ignored", func(t *testing.T) {
 		wantErr := errors.New("broken pipe")
 		ch := make(chan engine.Event, 1)

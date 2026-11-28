@@ -1192,6 +1192,14 @@ quant 14 formats/14750 values、fixture 18 keys/21 tensors）都还准。值数�
 两次都精确指出了格式、索引、两侧的值和差异个数。所以下面那行 "14 formats, 14 agree, 0 differ,
 14750 values" 是**比较过的 0**，不是没比较的 0。
 
+**dump 这一半也查过，因为对照的另一半是它。** `TestDumpDequant` 导出的 `bits` 是 `Decode` 的真实
+输出（循环里直接调 `Decode(f.typ, s, dst)`，不是测试自己重算一遍），覆盖 14 种格式——与
+`dequant.go` 注册的 14 个解码器逐一对上，没有漏项。每个格式喂两个语料：算术模式
+`byte = i*37+11` 两块，固定种子的随机 8 块。随机那一份不是装饰：注释记着算术语料太规律，"measured,
+it produced 64 values for the 32-weight formats and 512 for the 256-weight ones"。实测 Q4_K 的
+1920 字节是 13 个 144 字节超块，各块的 scale 字节互不相同，所以"每块有独立 6 位 scale"这条路径确实
+被走到了——一个只喂单块参数的语料会让子块索引的 bug 整个漏掉。
+
 `rope_xcheck.py` 同样验过：把某个 case 的 `pos` 列表改一个值，它报
 `DIFFER normal-64-64-10000-1 at pos 1 dim 0: python np.float32(-1.0968063) (0xbf8c6426) go
 0.5910404324531555 (0x3f174e6d); 64 of 256 differ`，也是 case 名、位置、维度和两侧的值都点了名。
@@ -1213,7 +1221,7 @@ ORBIX_PREDUMP=/tmp/pre.json go test ./internal/tokenize/ -run TestDumpPreSplit
 uv run --offline --with regex python3 scripts/pre_xcheck.py /tmp/pre.json   # 10 families, 1200 inputs
 
 ORBIX_QUANTDUMP=/tmp/q.json go test ./internal/quant/ -run TestDumpDequant
-uv run --offline python3 scripts/quant_xcheck.py /tmp/q.json               # 14 formats
+uv run --offline python3 scripts/quant_xcheck.py /tmp/q.json               # 14 formats, 14750 values
 
 ORBIX_ROPEDUMP=/tmp/rope.json go test ./internal/llama/ -run TestDumpRope
 uv run --offline --with numpy python3 scripts/rope_xcheck.py /tmp/rope.json # 8 cases, 2560 values

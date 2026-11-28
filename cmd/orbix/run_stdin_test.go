@@ -51,8 +51,16 @@ func TestPromptFromStdin(t *testing.T) {
 func TestPromptFromStdinRefusesEmpty(t *testing.T) {
 	for _, input := range []string{"", "\n", "\r\n\r\n"} {
 		fs := flag.NewFlagSet("run", flag.ContinueOnError)
-		if _, err := promptFromStdin(strings.NewReader(input), fs); err == nil {
+		_, err := promptFromStdin(strings.NewReader(input), fs)
+		if err == nil {
 			t.Errorf("an input of %q was accepted as a prompt", input)
+			continue
+		}
+		// The comment above says naming the right problem is the whole reason this
+		// refusal exists, and "err was not nil" cannot tell that message apart from the
+		// tokenizer's "prompt encoded to no tokens" it was written to replace.
+		if !strings.Contains(err.Error(), "standard input was empty") {
+			t.Errorf("input %q: error %q does not say the input was empty", input, err)
 		}
 	}
 }

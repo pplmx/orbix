@@ -213,6 +213,34 @@ func TestArchitectureDocAgreesWithTheLayerTable(t *testing.T) {
 			"the parser probably stopped matching", len(docPos))
 	}
 
+	// The loop below only visits packages the table names, so a package missing from the table
+	// is checked for nothing -- the same one-way gap the size table had. The document covers
+	// that case explicitly ("Two layers are off that path ..."), so the rule is: every package in
+	// the layer table is either in the table or named in that paragraph. Adding a package to
+	// `layer` without saying where it sits in the reading order now fails here.
+	offPath := ""
+	if i := strings.Index(string(doc), "off that path"); i >= 0 {
+		start := strings.LastIndex(string(doc)[:i], "\n\n")
+		if start < 0 {
+			start = 0
+		}
+		end := strings.Index(string(doc)[i:], "\n\n")
+		if end < 0 {
+			end = len(doc) - i
+		}
+		offPath = string(doc)[start : i+end]
+	}
+	for pkg := range layer {
+		if _, inTable := docPos[pkg]; inTable {
+			continue
+		}
+		if offPath != "" && strings.Contains(offPath, "`internal/"+pkg+"`") {
+			continue
+		}
+		t.Errorf("the layer table has %q, but docs/architecture.md neither lists it in the "+
+			"reading order nor explains why it is off that path", pkg)
+	}
+
 	// Every pair the document orders must be ordered the same way by the layer table, unless the
 	// document puts them on the same row.
 	for up, upPos := range docPos {

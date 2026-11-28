@@ -1263,3 +1263,21 @@ git clone . /tmp/ci && cd /tmp/ci && <the recipe>
 验不了的两个是 `docker`（这台机器没装 docker）和 `test-darwin`（需要 macOS）。
 
 这条记录的用途是「上一次真跑过是什么时候、当时绿不绿」，不是「它们永远不会坏」——没有守卫，换机器就要重跑。写之前算错过一次：先写了「十二个全部通过」，而 13 减去两个验不了是 11，多出来的那个是我把 `prek` 和 `commits` 也算进了「在干净 clone 里跑」的那一组。
+
+**守卫依赖三种外部命令：`go`、`just`、`git`。它们在命令不在时的行为，2026-11-29 逐个验过。**
+
+`internal/arch` 里**没有任何 `t.Skip`**，所以问题不是"静默跳过"，而是"依赖缺失时是红还是假绿"。三个都对：
+
+- `TestEveryRecipeIsDocumented` 用 `exec.Command("just", "--list")`，`just` 不在时是 `t.Fatalf`，消息开头
+  为 `just is not available`，末尾给出安装办法并说明「本仓每道门槛都是 just 配方」。把 `just` 从 PATH 里
+  摘掉实测：FAIL。这条正是 `test-darwin` job 里那两段注释的由来——它曾是 `t.Skip`，于是 macOS job 在
+  没有验证过 justfile 任何一条的情况下报绿。
+- `TestDocsExplainTheirVersionMarkers` 用 `git tag --list`。本仓有三个 tag，把 `docs/models.md` 里的一行
+  从 `v0.1.0` 改成 `v0.0.1` 后它报 `marks a row v0.0, which is at or below the newest tag (v0.3) but
+  has no tag of its own; either the marker is wrong or the release was never made`——把两种可能都说出来
+  了，而不是只报"数字不对"。
+- `docsymbols_test.go`、`flagdocs_test.go`、`longfuncs_test.go` 走 `go doc` / `go run`，`go` 在跑测试时必然
+  存在，这一条无从单独验。
+
+判据：**一条依赖外部命令的守卫，"命令不存在"和"检查通过"必须输出不同的东西。** 前者应该红并说清缺什么，
+后者才可以绿；`t.Skip` 把两者合并成同一个绿。

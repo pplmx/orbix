@@ -436,11 +436,12 @@ grep when quoting a figure.
 
 Measured 2026-11:
 
-| Gates set                                                                                                         | Skipped |
-| ----------------------------------------------------------------------------------------------------------------- | ------- |
-| none                                                                                                              | 27      |
-| the six that were on hand (`MODEL`, `QWEN2_MODEL`, `QWEN3_MODEL`, `GEMMA2_MODEL`, `GEMMA3_MODEL`, `MODEL_KQUANT`) | 10      |
-| all fourteen                                                                                                      | 0       |
+| Gates set                                                                                                      | Skipped |
+| -------------------------------------------------------------------------------------------------------------- | ------- |
+| none                                                                                                           | 27      |
+| six on hand 2026-11-25 (`MODEL`, `QWEN2_MODEL`, `QWEN3_MODEL`, `GEMMA2_MODEL`, `GEMMA3_MODEL`, `MODEL_KQUANT`) | 10      |
+| six on hand 2026-11-29 (`MODEL`, `QWEN2_MODEL`, `GEMMA2_MODEL`, `GEMMA3_MODEL`, `MODEL_KQUANT`, `MODEL_Q4_1`)  | 9       |
+| all fourteen                                                                                                   | 0       |
 
 The "none" figure was re-measured 2026-11-28 with `go test -v ./...` -- it moves every time a gated
 test is added or un-gated, and two were un-gated that day; the "all fourteen" figure was last measured
@@ -456,6 +457,16 @@ of the fourteen is therefore closer to covered than the ratio suggests.
 This row said nine, and the sentence beneath it listed three plus six -- an arithmetic that added
 up while the run it described did not. Measured with the six set here: ten skips, named above. The
 count is now what the command prints.
+
+**Which six matters, so the ladder carries both readings.** The 2026-11-25 row counted `QWEN3_MODEL`
+among its six and skipped 10. The 2026-11-29 row has no Qwen3 file -- the gate wants Qwen3 0.6B's
+vocabulary and layer count, and a substitute is skipped rather than failed -- but it does have
+`MODEL_Q4_1` pointing at a real Q4_1 file, and skips 9. `TestRealWeightMatrixStats/Q4_1` is the
+difference: with the gate set it runs for 1.71s instead of skipping.
+
+The command's count is the top-level `SKIP` lines, which is why it reads 9 where `go test -v` lists
+16 distinct names. The other 7 are subtests -- `TestRealWeightMatrixStats/Q5_0` and its siblings print
+an indented `SKIP` under a parent that passes, and the recipe does not count those.
 
 **Setting a variable is not the same as covering the gate**, and the difference is silent. Four
 gates check that the file they are given is the checkpoint their expected values came from, and

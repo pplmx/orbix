@@ -49,28 +49,12 @@ just docker  # 本地构建容器镜像并打印里面的版本号；发布镜�
              # 用途是确认 Dockerfile 还能建、且镜像里的 version 与当前 checkout 一致。
 just skips   # 数一次运行里实际跳过了多少个测试，CI 每轮打印的就是这个数。
              # 它先打一行 `gates set: N of 14`，再打 `skipped: M`：一个数字单独看没有意义，
-             # 只有配上当时设了几个检查点才知道它说的是什么。实测（2026-11-28）：
-             # 0 个 → 27；4 个（gemma2 Q3_K_L 充当 MODEL/GEMMA2_MODEL/MODEL_KQUANT、
-             # gemma3 270M 充当 GEMMA3_MODEL）→ 17（2026-11-28 复算，此前记的 20 已过期）。
-             # **27 是「没有任何真实权重」的数，不是仓库的常数**：它随 gated 测试增删而变。
-             # 本会话先涨到 34（加了两条 gemma 门禁测试），随后六条改用 fixture 兜底
-             # （`TestTCPResetStopsGeneration`、`TestTensorDecodesTheSameTwice`、
-             # `TestRoundTripEveryRune`、`TestRoundTripEveryRuneByteLevel`、
-             # `TestRoundTripText`、`TestRoundTripTextByteLevel`）掉到 28，再一条
-             # （`TestDocsExplainTheirVersionMarkers`）改成按 tag 列表核对后掉到 27。
-             # 5 个那档 2026-11-28 首次真正测到：**11**（此前记的 13 没人复算过）。
-             # **换一个 checkpoint 顶同一门禁会假红**：用 HF 现成的 Q4_0 当 QWEN2_MODEL，
-             # `TestMatchesNumPyReferenceOnRealWeights/qwen2` 报 layer 0 就分叉、relative
-             # 8.6e-02..2.3e-01，读起来像算子错了。真相是参考 JSON 由 `hf_to_gguf.py` 转出的
-             # 那个 F32 算的，换文件当然对不上；按 docs/models.md 转一遍就 PASS。这类假红不报
-             # 超时，比时间上限那一类更难分辨。
-             # 6 个那档 2026-11-29 首次测到：**9**（此前记的 10 已过期）。做法同上——用
-             # `hf_to_gguf.py` 转的 Qwen2 填 QWEN2_MODEL，另加 MODEL_Q4_1 指向一份真 Q4_1 文件，
-             # 套件不失败，配方才肯报数。剩下的 9 条顶层 skip 是三个 dump 开关、
-             # GEMMA/MISTRAL/MIXTRAL/CODER 四个门禁、`TestGenerateReferenceInputs`，以及
-             # QWEN3_MODEL——它的期望值是 Qwen3 0.6B 的，拿别的文件顶会被形状检查跳过。
-             # 这些数字都没有守卫，换机器就要重数。与 architecture-review.md 的「74 处 t.Skip」
-             # 不是一回事：那是代码里的跳过点，这里数的是运行时真正跳过的 9 条顶层测试行。
+             # 只有配上当时设了几个检查点才知道它说的是什么。各档实测值（0 个 → 27、4 个 → 17、
+             # 5 个 → 11、6 个 → 9/10 取决于哪六个）与每一步过期史在 docs/models.md 的阶梯表里，
+             # 那处有守卫；本文件只留指针。两条判据值得在这里重复：数字随 gated 测试增删而变，
+             # 不是常数；**换一个 checkpoint 顶同一门禁会假红**——HF 现成的 Q4_0 当 QWEN2_MODEL
+             # 会让 `TestMatchesNumPyReferenceOnRealWeights/qwen2` 报 layer 0 分叉，而参考 JSON
+             # 是由 `hf_to_gguf.py` 转出的 F32 算的，按 docs/models.md 转一遍就 PASS。
 just coverage # 按函数看覆盖率，每个包都被 instrumented——这是回答「这段代码没人用吗」的那条。
              # `go test -cover ./pkg` 只 instrument 自己，被别的包的测试调用的函数会显示 0%，
              # 本节「覆盖率按包看」那段讲的就是这个坑；这条配方给出另一个数。实测引擎各包
@@ -84,12 +68,15 @@ just mutate file pkg # 把一个文件里的 `return true`/`return false` 逐个
              # 错误信封后接一个完整 model 对象。存活不等于缺陷：拒绝路径的返回值常在写出响应
              # 之后才被读（变异等价），注释里写明不可达的分支是已记录的取舍。每个位点各跑一遍
              # 全套，二十个位点的文件就是二十遍，目标选小一点。
-             # 扫过的文件与存活数（2026-11-28，同一台机器）：`server/logprobs.go` 4/4 捕获、
-             # `server/server.go` 20 个位点 7 个存活、`engine/engine.go` 12 个里 5 个存活、
-             # `llama/prefix.go` 6 个里 1 个、`gguf/scalar.go` 4/4、`chat/parse.go` 4/4、
-             # `tokenize/pre.go` 14/14。全是 100% 的那四个不是偶然：`scalar.go` 是泛型 switch
-             # 的每种越界、`parse.go` 的 `isIdentifier` 每个字符类、`pre.go` 的 34 个预分词族，
-             # 每条都有一条用例盯着。存活的那些逐个读过，都在拒绝路径或不可达分支上。
+             # 扫过的文件与存活数（2026-11-29 复算）：`server/logprobs.go` 4/4、
+             # `server/server.go` 20 个位点 **2 个**存活（此前记 7，中途改动补上三条）、
+             # `engine/engine.go` 12 个里 5 个、`llama/prefix.go` 6 个里 1 个、
+             # `gguf/scalar.go` 4/4、`chat/parse.go` 4/4、`tokenize/pre.go` 14/14、
+             # `chat/expr.go` 3/3、`tokenize/tokenize.go` 3/3。100% 的那几个不是偶然：每条
+             # 都有用例盯着。存活的逐个读过，都在拒绝路径或不可达分支上——`server.go` 剩的
+             # 两个是 `streamOneChoice` 被忽略的返回值和 `send` 里 `json.Marshal` 失败。后者
+             # 可疑（payload 有 `any` 类型的 `logprobs`，JSON 编不了 NaN），查过 `-Inf` 只在
+             # `score()` 里排序、不进响应体，所以不可达成立。
              # **捕获率不是质量分**：`isIdentifier` 4/4 捕获，而我读它时两次以为 `default:
              # return true` 是 bug（它其实是「前面都合法，到此可以收尾了」），实测返回才对。
              # 变异只回答「改动会被发现吗」，不回答「当前值对不对」。

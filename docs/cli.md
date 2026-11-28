@@ -132,7 +132,15 @@ policy fifo      63      415ms    151.7  401ms  the same queue without reorderin
 ```
 
 Those are medians of nine interleaved runs: a single run moves by more than the difference
-between neighbouring rows. The `NOTE` column in a live run is longer -- it also reports the
+between neighbouring rows.
+
+**The absolute numbers are a snapshot from 2026-11-20 and have aged; the ratios are what the table
+is for.** Re-running the same command on 2026-11-29 (same checkpoint, Go 1.27.4 rather than the
+1.27.3 in the caption, three runs) put `single stream` at 180.0/189.7 tok/s and `batch x16` at
+310.9/324.6, so every row reads 50-140% faster than recorded. What did not move is the comparison
+each pair exists to make: `paged x16` over `batch x16` was 0.99 when written and 0.98 now, and
+`prefix reuse` over `prefix no reuse` was 1.38 and is 1.46. Read the pairs, not the columns; if you
+need a current absolute figure, run the command, which prints its own conditions. The `NOTE` column in a live run is longer -- it also reports the
 block pool's shape and the positions reused, trimmed here to fit.
 
 `FIRST` is a latency of a different request depending on the row: on a throughput row it is

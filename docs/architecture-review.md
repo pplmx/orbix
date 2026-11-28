@@ -1215,6 +1215,8 @@ go test -cover ./...
 golangci-lint run                                         # 需 v2
 just docs && just cross
 uv run --offline --with jinja2 python3 scripts/jinja_diff.py   # 1016 cases, 1003 agree, 4 diverge by design, 9 refused, exit 0
+# 注入验证：把 trim 从 TrimSpace 改成 TrimLeft 后 agreement 从 1003 掉到 981，exit 1，
+# 报告逐条给出用例名与两侧输出（`subset/expr_trim/quoted` 一侧 `[x  ]`、一侧 `[x]`）。
 
 # 跨实现对照：三个脚本各自从上游写期望值，不复述 Go 的读法
 ORBIX_PREDUMP=/tmp/pre.json go test ./internal/tokenize/ -run TestDumpPreSplit

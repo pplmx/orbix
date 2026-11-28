@@ -1185,6 +1185,22 @@ for tests——`OpenCount` 的文档第一句就是「It is exported for tests�
 quant 14 formats/14750 values、fixture 18 keys/21 tensors）都还准。值数随用例增长，比 case 数更容易
 过期，因为它也跟着每个 case 的 head_dim 变。
 
+**"0 differ" 本身不是证据，除非知道脚本会报出差异。** 2026-11-29 对 `quant_xcheck.py` 做了一次注入：
+把 dump 里 Q4_K 的**一个值的最低尾数位**翻掉（`bits[100] ^ 1`，能构造出的最小误差），脚本报
+`13 agree, 1 differ`；再把 Q2_K 前 50 个值整体改成同一个 float32 位模式，报
+`DIFFER Q2_K at index 0 of 2560: python -75.990234375 (0xc297fb00) go 0xfd17fb00 (50 of 2560 differ)`。
+两次都精确指出了格式、索引、两侧的值和差异个数。所以下面那行 "14 formats, 14 agree, 0 differ,
+14750 values" 是**比较过的 0**，不是没比较的 0。
+
+`rope_xcheck.py` 同样验过：把某个 case 的 `pos` 列表改一个值，它报
+`DIFFER normal-64-64-10000-1 at pos 1 dim 0: python np.float32(-1.0968063) (0xbf8c6426) go
+0.5910404324531555 (0x3f174e6d); 64 of 256 differ`，也是 case 名、位置、维度和两侧的值都点了名。
+（`pre_xcheck.py` 没有做这一步；它的输入是 `TestDumpPreSplit` 的切分结果，改一处就会让字符串本身
+不再对应，所以"改一个字节再看它报错"这条路不适用。）
+
+这不是多余的一步：同类的"0 差异"报告有三种失效方式——脚本没读到 dump、两个实现引了同一段代码、
+或者比较被跳过——而三种都会打印出同样的 0。翻一位是最便宜的分辨办法。
+
 ```bash
 go test -count=1 ./...                                    # 24s
 go test -cover ./...

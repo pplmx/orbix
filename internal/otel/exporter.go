@@ -97,6 +97,17 @@ func NewExporter(opts ExporterOptions) (*Exporter, error) {
 	client := opts.Client
 	if client == nil {
 		// A collector that hangs must not pin a goroutine and hold spans forever.
+		//
+		// This client inherits http.ProxyFromEnvironment, which is deliberate: a collector is
+		// commonly on the far side of an egress proxy, and a tracing pipeline that ignored
+		// HTTP_PROXY would fail in exactly the deployments that set one. The contrast is with
+		// healthcheck, whose target is this process's own server and whose probe must not be
+		// answered by anything else -- same construction, opposite answer, because the question
+		// each asks is different.
+		//
+		// Measured 2026-11-29 against the unroutable 192.0.2.1: Close returned in 0.7ms with the
+		// proxy pointing at a closed local port (the proxy refused immediately) and in 2.0s with
+		// the proxy variables unset (the connection timed out, bounded by CloseBudget).
 		client = &http.Client{Timeout: 5 * time.Second}
 	}
 

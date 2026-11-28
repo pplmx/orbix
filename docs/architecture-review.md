@@ -1381,3 +1381,25 @@ just check-guard AGENTS.md '8 组参数' '9 组参数' \
 ```
 
 这两条守的是"交叉验证覆盖了多少个值、多少组参数"，数字只在这两处与世界对账，写错不会有别的工具发现。
+
+**搜完整消息文本会得出"没有测试"，而测试断言的是片段。** 2026-11-29 认为 `run --ctx` 的
+拒绝消息在骗人：它说 "going beyond it needs rope scaling in the model file, and this one does
+not carry it"，而 rope 表由 `newRope(cfg, cfg.ContextLen)` 构建，与 `rope.scale_linear` 无关，
+所以带 scaling 的模型也该被同样拒绝。查过有没有测试守这条消息：
+
+```text
+grep -rn "does not carry it\|past this model's trained" --include=*_test.go .   -> 0 hits
+```
+
+零命中，于是按"没有测试"改了消息。`just check` 立刻红了两条已有测试
+（`TestRunRefusesContextPastTheTrainedWindow`、`TestRunRefusesContextAndPromptThatDoNotFit`），
+它们断言的是 `strings.Contains(err, "rope scaling")` —— 消息里的一个片段，不是整句。
+换成搜片段：`grep -rn "rope scaling" --include=*_test.go cmd/orbix` 有 **3** 处。
+
+改动已整体撤销。真正的问题是判断错了而不是消息错了：rope scaling 的模型文件本身声明更大的
+`context_length`，`cfg.ContextLen` 因此更大，rope 表也跟着大——`Options` 里根本没有 ctx 字段，
+这层关系不在消息里而在配置加载里。
+
+判据：**"这条消息没有测试"要先搜它的关键名词**，`rope scaling`、`--ctx`、`rotation table` 这类
+会出现在断言里的词。搜整句只在你记得写这一句的人怎么拼时才管用，而断言通常是别人后加的、
+按片段写的。

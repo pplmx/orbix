@@ -216,17 +216,40 @@ func TestPagedCacheRejectsBadArguments(t *testing.T) {
 	pool := pagedPool(t, cfg, 4)
 	c := pool.New()
 	dim := cfg.kvDim()
-	if _, _, err := c.appendKV(cfg.Layers, make([]float32, dim), make([]float32, dim), 0); err == nil {
-		t.Error("appendKV accepted an out-of-range layer")
+	// Four different arguments, four different messages, and three of them contain the
+	// words "outside the cache" -- so "it errored" cannot tell which check fired. Each case
+	// names the word that identifies its own check.
+	cases := []struct {
+		what string
+		want string
+		call func() error
+	}{
+		{"an out-of-range layer", "layer", func() error {
+			_, _, err := c.appendKV(cfg.Layers, make([]float32, dim), make([]float32, dim), 0)
+			return err
+		}},
+		{"a wrong-width vector", "kv width", func() error {
+			_, _, err := c.appendKV(0, make([]float32, 1), make([]float32, 1), 0)
+			return err
+		}},
+		{"a position past the context", "position", func() error {
+			_, _, err := c.appendKV(0, make([]float32, dim), make([]float32, dim), cfg.ContextLen)
+			return err
+		}},
+		{"an out-of-range kv head", "kv head", func() error {
+			_, _, err := c.spans(0, cfg.KVHeads, 1)
+			return err
+		}},
 	}
-	if _, _, err := c.appendKV(0, make([]float32, 1), make([]float32, 1), 0); err == nil {
-		t.Error("appendKV accepted a wrong-width vector")
-	}
-	if _, _, err := c.appendKV(0, make([]float32, dim), make([]float32, dim), cfg.ContextLen); err == nil {
-		t.Error("appendKV accepted a position past the context")
-	}
-	if _, _, err := c.spans(0, cfg.KVHeads, 1); err == nil {
-		t.Error("spans accepted an out-of-range kv head")
+	for _, tc := range cases {
+		err := tc.call()
+		if err == nil {
+			t.Errorf("accepted %s", tc.what)
+			continue
+		}
+		if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: error %q does not mention %q", tc.what, err, tc.want)
+		}
 	}
 }
 

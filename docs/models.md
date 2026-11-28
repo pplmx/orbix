@@ -457,6 +457,24 @@ This row said nine, and the sentence beneath it listed three plus six -- an arit
 up while the run it described did not. Measured with the six set here: ten skips, named above. The
 count is now what the command prints.
 
+**Setting a variable is not the same as covering the gate**, and the difference is silent. Four
+gates check that the file they are given is the checkpoint their expected values came from, and
+skip -- rather than fail -- when it is not:
+
+| Test                                 | Gate           | Also requires                        |
+| ------------------------------------ | -------------- | ------------------------------------ |
+| `TestRopeMatchesReferenceLogprobs`   | `MODEL`        | stories15M (vocab 32000, 6 layers)   |
+| `TestGemmaMatchesReferenceLogprobs`  | `GEMMA_MODEL`  | Gemma 2B (vocab 256000, 18 layers)   |
+| `TestGemma2MatchesReferenceLogprobs` | `GEMMA2_MODEL` | Gemma 2 2B (vocab 256000, 26 layers) |
+| `TestQwen3MatchesReferenceLogprobs`  | `QWEN3_MODEL`  | Qwen3 0.6B (vocab 151936, 28 layers) |
+
+Measured 2026-11-29: pointing `MODEL` at gemma-2-2b-it and `GEMMA2_MODEL` at the same file left
+`TestRopeMatchesReferenceLogprobs` skipping with `MODEL` set, because its expected values are
+stories15M's. The skip message names the requirement, so it is readable -- but a reader counting
+"how many gates are set" will count that one as covered. `just skips` prints the gate count and the
+skip count side by side for this reason; the two together are the report, and neither alone says
+whether a gate did anything.
+
 The table names three rows rather than a full ladder because a row per gate would mostly restate
 the same fact. What a reader needs is where the count starts, that it reaches zero, and -- from the
 middle row -- that most of the distance is covered by the small checkpoints rather than only by the

@@ -240,7 +240,8 @@ The three line numbers this section used to cite -- `server.go:1402`, `chat.go:5
 ## 六、并发模型：一处状态机，多处手写
 
 - **engine 的核心是正确的**：`Submit` 把队列检查与插入放在同一个临界区（注释记录了过去 TOCTOU 的实测：MaxActive 1 + MaxQueued 2 时 12 个并发提交全部被接受）；`Stats()` 在一个锁内取快照；`Pump` 用 `pumping` 标志而不是锁来保证排他。
-- **`server` 是并发原语最集中的文件**：`server.go` 里 9 处 `sync.Once`/`sync.WaitGroup`/`atomic.Uint64`，另有 3 个 `chan struct{}`，而整个 engine 只有 2 个 `sync.Mutex`（`engine.go:275` 的调度状态、`chat.go:109` 的渲染原因）。竞争点分散在"请求计数、拒绝计数、id 生成、模板告警一次性、pump 生命周期"五件事上，各用各的机制。engine 少而 server 多，方向是对的——调度器本身不启动 goroutine，计数与生命周期归网络边界——但五种机制没有共同的抽象，新增一个计数器就要重新选一次工具。
+- **`server` 是并发原语最集中的文件**：`server.go` 里 9 处 `sync.Once`/`sync.WaitGroup`/`atomic.Uint64`，另有 3 个 `chan struct{}`，而整个 engine 只有 2 个 `sync.Mutex`（`engine.go` 里守调度状态的那个、`chat.go` 里守渲染原因的那个；
+不写行号，本节上文刚说过坐标不值得读）。竞争点分散在"请求计数、拒绝计数、id 生成、模板告警一次性、pump 生命周期"五件事上，各用各的机制。engine 少而 server 多，方向是对的——调度器本身不启动 goroutine，计数与生命周期归网络边界——但五种机制没有共同的抽象，新增一个计数器就要重新选一次工具。
   这句话原本用 `grep "go func\|wg.Go" internal/engine` 为空来作证。那条命令现在会命中
   `drive.go:40` —— `Drive` 是给调用方用的辅助函数，它起 goroutine 消费事件通道，不在
   调度核心（`Submit`/`Pump`/`Stats`）里。论断仍然成立，作证的方式失效了，所以改成直接
@@ -249,14 +250,25 @@ The three line numbers this section used to cite -- `server.go:1402`, `chat.go:5
 
 ## 七、公共 API 面：宽、且有一部分只为测试存在
 
-`internal/llama` 导出 20 个类型/函数，其中这些在生产代码里**零调用**：
+`internal/llama` 的导出面（2026-11-29 复算，三种口径都给出，因为"20"这个数没写清它是哪种）：
+
+- 顶层导出名 **26** 个：8 个函数（`DefaultBlockSize`、`LoadConfig`、`LoadWeights`、`New`、
+  `NewBlockPool`、`NewKVCache`、`NewWithOptions`、`TokenLogprobs`）+ 18 个类型。
+- 加上导出方法，去重后 **50** 个名字。
+- 本节最初写的"20 个类型/函数"对不上任何一种；按现在的代码它偏小，而下面的表才是这一节的论点所在，
+  四个符号的计数已单独复算，所以这里只把口径写清楚。
+
+其中这些在生产代码里**零调用**：
 
 | 符号                      | 生产调用点 | 测试调用点 | 真实性质          |
 | ------------------------- | ---------- | ---------- | ----------------- |
 | `PagedKVCache.BlocksHeld` | 0          | 4          | 块核算的观察口    |
-| `BlockPool.RefCount`      | 0          | 15         | 引用计数的观察口  |
+| `BlockPool.RefCount`      | 0          | 16         | 引用计数的观察口  |
 | `BlockPool.Positions`     | 0          | 1          | 池容量的观察口    |
 | `Model.Logits`            | 0          | 2          | 前向结果的读取口  |
+
+（2026-11-29 复算：四个符号的生产调用仍是 0；`RefCount` 的测试调用从 15 增到 16，其余不变。
+`PrefixIndex.Key` 确已删除，`grep -rn "func (p \*PrefixIndex) Key"` 无输出。）
 
 **这一节最初把"零生产调用"当成了缺陷，这是错的，复查后保留全部四个。** 判断要分两步：
 `PrefixIndex.Key` 是**整个仓库零调用，连测试都没有**，注释还描述了一个不存在的行为，那是死代码；
@@ -272,7 +284,8 @@ VocabSize 个零而不是 nil"——那个陷阱只对测试有意义。注释�
 diagnostics"。
 
 真正被处理掉的是 `PrefixIndex.Key`：曾整个仓库零调用（包括测试），注释却说"so a caller can pass it
-as the next block's parent"，而实际实现是包内未导出的 `chainRoot`（`paged.go:439`）。它已删除，
+as the next block's parent"，而实际实现是包内未导出的 `chainRoot`（写这段时在 `paged.go:439`，2026-11-29 在 `paged.go:454`；
+按名字找，别按行号）。它已删除，
 `Remember` 那段依赖它的注释同时改成描述真实契约——parent 是链上前缀的 key，由 `rememberFullBlock`
 折叠得出。覆盖率里那条 `prefix.go:201 Key 0.0%` 随之消失，`internal/llama` 仍是 88.4%（分母小了，
 比例没动，说明删掉的正是从未执行的语句）。

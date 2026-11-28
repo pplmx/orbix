@@ -224,6 +224,27 @@ Three attempts during the investigation, all reverted, mark the edges of the pro
 Whoever picks this up should decide the unit for both fields first, then move the blocking and
 streamed paths together, and expect the stop-straddle case to be the last one standing.
 
+**The recipe was tried once more on 2026-11-29 and the first half of it works.** Rendering the
+blocking path's entries from `Seq` / `Token` per id plus one `Flush`, with the leading space taken
+off the first entry that has text, drops the worst overshoot from 8 bytes to 0 on the fixture --
+found by sweeping seven prompts across twelve seeds and taking the maximum of
+`max(offset + len(token)) - len(text)`. Before the change that sweep reported 8, on a reply of
+`",\ufffd"` whose four bytes described twelve.
+
+What it does not do is leave the suite green, and the failures are the ones this section already
+predicted. Two remained after the trim:
+
+- `TestStreamingLogprobsMatchBlocking` -- the two transports are compared against each other, so
+  changing the blocking path alone turns it red. That is the test doing its job.
+- `TestStreamedToolCallsSurviveRandomChunkings` -- the streamed path builds its entries from
+  `describeStreamedToken` with the text the decoder already produced, so the two now disagree
+  about a token whose text spans a character boundary.
+
+So the blocking half is not the vague part any more: the exact change is known and measured. The
+work left is moving the streamed path onto the same rendering, and then the stop-straddle case.
+That is one change across both transports, not two, which is why it was not landed here as a
+half-fix that leaves a red test behind.
+
 Two attempts after this was written went into the two obstacles above and came back out, and
 between them they pinned down the recipe the blocking path needs, which was the part still vague:
 

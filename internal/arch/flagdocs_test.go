@@ -43,7 +43,10 @@ func TestConfigurationListsEveryFlag(t *testing.T) {
 	// TestFlagDocCoversEveryCommand below rather than by a threshold.
 	var actual []string
 	for _, cmd := range guardedFlagCommands {
-		c := exec.Command("go", "run", "./cmd/orbix", cmd, "-h")
+		// A subcommand is written "model inspect" and split here, so flags one level down are
+		// reached -- --json lives on `model inspect`, not on `model`.
+		c := exec.Command("go", append([]string{"run", "./cmd/orbix"},
+			append(strings.Fields(cmd), "-h")...)...)
 		// The test runs in internal/arch; the module path is relative to the repository root.
 		c.Dir = root
 		help, err := c.CombinedOutput()
@@ -223,4 +226,4 @@ func TestFlagDocCoversEveryCommand(t *testing.T) {
 
 // guardedFlagCommands is the list TestConfigurationListsEveryFlag walks; this test exists to keep
 // it honest, so it is named once here rather than repeated as a literal in both.
-var guardedFlagCommands = []string{"run", "chat", "serve", "bench", "healthcheck"}
+var guardedFlagCommands = []string{"run", "chat", "serve", "bench", "healthcheck", "model inspect"}

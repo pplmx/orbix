@@ -52,6 +52,12 @@ Paged cache, on `serve`, `chat` and `bench`:
 | `--timeout` | How long the whole probe may take; 3s by default                                                    |
 | `--quiet`   | Print nothing on success, leaving the exit status as the answer -- what a `HEALTHCHECK` wants       |
 
+`model inspect` and `version`:
+
+| Flag     | What it controls                                                                                 |
+| -------- | ------------------------------------------------------------------------------------------------ |
+| `--json` | Machine-readable output instead of the tables. Non-finite floats become strings; see docs/cli.md |
+
 `run` and `chat` conversation options:
 
 | Flag       | What it controls                                                                 |

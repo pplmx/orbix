@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"testing"
 )
 
@@ -29,6 +30,10 @@ var flagDocuments = []documentedCommand{
 	// healthcheck was missing here too, and in the arch-side check: two lists, one omission, so
 	// its --quiet and --timeout were in no reference table and neither guard could see that.
 	{"healthcheck", "../../docs/configuration.md"},
+	{"model inspect", "../../docs/configuration.md"},
+	// version is not listed: it parses its arguments by hand rather than through the flag
+	// package, so `version -h` prints "Usage: orbix version [-json]" and the flag parser this
+	// test uses finds nothing. Its one flag is documented and covered by TestVersionJSONAndUnknownArgs.
 }
 
 // flagsOf runs the command with -h and returns the flags it advertises.
@@ -39,7 +44,9 @@ var flagDocuments = []documentedCommand{
 // cost about 2.7 seconds together.
 func flagsOf(t *testing.T, command string) []string {
 	t.Helper()
-	cmd := exec.Command("go", "run", "./", command, "-h")
+	// A command with a subcommand is written "model inspect" and split here, so the flag guard can
+	// reach flags that live one level down.
+	cmd := exec.Command("go", append([]string{"run", "./"}, append(strings.Fields(command), "-h")...)...)
 	out, _ := cmd.CombinedOutput()
 	// A -h exit status is non-zero on some paths, so the output is what matters, not the error.
 	matches := realFlag.FindAllStringSubmatch(string(out), -1)
@@ -142,13 +149,35 @@ func TestConfigurationDocNamesOnlyRealFlags(t *testing.T) {
 			"looking at the wrong thing", len(union))
 	}
 
-	raw, err := os.ReadFile(filepath.Clean(flagDocuments[0].doc))
-	if err != nil {
-		t.Fatalf("reading %s: %v", flagDocuments[0].doc, err)
+	// Every page in docs/, not just the reference table. The narrower version read
+	// flagDocuments[0].doc and so checked one file while four others cite --flags; the same
+	// hardcoded-range gap that left healthcheck's flags undocumented two rounds ago.
+	files, err := filepath.Glob(filepath.Join("..", "..", "docs", "*.md"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("globbing docs: %v (found %d)", err, len(files))
 	}
-	for _, m := range docFlag.FindAllStringSubmatch(string(raw), -1) {
-		if !union[m[1]] {
-			t.Errorf("%s names --%s, which no command accepts", flagDocuments[0].doc, m[1])
+	for _, file := range files {
+		raw, err := os.ReadFile(filepath.Clean(file))
+		if err != nil {
+			t.Fatalf("reading %s: %v", file, err)
+		}
+		for _, m := range docFlag.FindAllStringSubmatch(string(raw), -1) {
+			if union[m[1]] || notOurFlags[m[1]] {
+				continue
+			}
+			t.Errorf("%s names --%s, which no command accepts", filepath.Base(file), m[1])
 		}
 	}
+}
+
+// notOurFlags are backticked --flags in the documents that belong to another program. Each one is
+// a fact about a tool this repository only invokes, so orbix is not expected to accept it.
+var notOurFlags = map[string]bool{
+	// Docker's, in the image build example.
+	"build-arg": true,
+	// llama.cpp's convert script, in the walkthrough for producing a GGUF.
+	"template-file": true,
+	// Not a flag at all: architecture-review.md's row for this very test records that inventing
+	// `--drain-timeout` is how the check was shown to bite.
+	"drain-timeout": true,
 }

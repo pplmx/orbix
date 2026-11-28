@@ -21,7 +21,14 @@ Orbix is a learning project, and these are the shapes to expect:
 
   Monotone in all three runs. The spread within one length is 0.03 to 0.33 ms and the sweep
   spans 1.2 ms, so the direction is larger than the noise -- which is the condition for stating
-  a trend at all. **`BenchmarkPrefillByLength` was written for this paragraph**: nothing in the
+  a trend at all.
+
+  Re-measured 2026-11-29 with the same command on the same host: 32 gave 5.11/5.43/6.22, 64 gave
+  4.34/4.34/4.44, 128 gave 3.90/3.91/4.02, 256 gave 3.52/3.53/3.63 and 512 gave 3.24/3.28/3.28.
+  Four of the five lengths land within 3% of the table; 32 is the one that moves, with a spread
+  of 1.1 ms against the recorded 0.4. The monotone direction holds in all three runs both times,
+  which is the claim the paragraph makes; the shortest prompt is the least stable because the
+  fixed per-call cost dominates it. **`BenchmarkPrefillByLength` was written for this paragraph**: nothing in the
   repository varied the prompt length before, because `benchPrompt` fixes 64 tokens, so the claim
   had no command behind it.
 

@@ -397,8 +397,19 @@ Measured peak RSS, one request, `orbix run --max-tokens 1`:
 | Qwen2.5-0.5B Q8_0           | 644 MiB | 630 M      | 3.0 GiB  | 4.8    |
 
 The exact resident figure is four bytes times the parameter count, which is the column to
-read; the file-size column is there only to show how little it predicts. Do not try to derive
-one from the other by a single ratio. Radically compressed files grow more (TinyLlama 1.1B
+read; the file-size column is there only to show how little it predicts.
+
+**The `--max-tokens 1` in the caption is part of the measurement, not a throwaway.** The KV cache
+grows with what is generated, so a longer budget peaks higher: re-measured 2026-11-29 on the
+stories row, `--max-tokens 1` gave 134/137/138 MiB over three runs (the table's 136 MiB sits in
+that range) while `--max-tokens 200` gave 143 MiB. The second reading is not 200 tokens: this
+checkpoint's window is 128 positions, so the run says "200 exceeded the 126 positions left, so at
+most 126 tokens will be generated" and generates 126. The cache is therefore bounded by the window
+and not by the budget, which is what caps the difference at 5 MiB here -- a larger window would
+show a larger one. A reader planning resident memory for long generations should add the KV figure
+from the section above rather than reuse this column.
+
+Do not try to derive one from the other by a single ratio. Radically compressed files grow more (TinyLlama 1.1B
 Q2_K is 3.5 bits per weight over the whole file and expands 9.5x) and lightly compressed ones
 less (Qwen2.5-0.5B Q8_0 is 8.6 bits and expands 4.8x), but neither is
 `32 / bits_per_weight`, because every file also carries

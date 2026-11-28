@@ -245,6 +245,25 @@ work left is moving the streamed path onto the same rendering, and then the stop
 That is one change across both transports, not two, which is why it was not landed here as a
 half-fix that leaves a red test behind.
 
+**Tried a second time on 2026-11-29, and a third obstacle is now known.** The blocking path was
+moved onto a shared `renderTokenTexts(dec, ids, content)` helper -- `Seq`, one `Token` per id, one
+`Flush`, leading space off the first non-empty entry -- and on its own that is correct: the
+overshoot is 0, `TestTheBytesOfTheEntriesConcatenateToTheContent` passes, and the chat leading-space
+tests pass.
+
+What does not follow is that redirecting `describeStreamedToken` to the same helper aligns them.
+Pointing it at the chunk text the stream decoder produced made every streamed entry empty for the
+same request where the blocking path had content, and the mismatch survived. The reason is that the
+two paths do not consume the same sequence: the streamed one calls `dec.Token(id)` as ids arrive and
+hands `describeStreamedToken` the chunk's text, while the blocking one replays the whole id list
+through a fresh decoder. Making them agree means giving the streamed path the same whole-sequence
+view, which is a change to how that loop holds entries back (the `held` slice) rather than a change
+of renderer.
+
+That is the piece to start from: the renderer is settled, the offset unit is settled, and the
+remaining question is where the streamed path can see the whole sequence. Reverted again; the suite
+is green at this commit.
+
 Two attempts after this was written went into the two obstacles above and came back out, and
 between them they pinned down the recipe the blocking path needs, which was the part still vague:
 

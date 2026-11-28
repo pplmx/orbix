@@ -285,6 +285,29 @@ the renderer grows a variant that takes a `final bool` and only flushes on the l
 
 Reverted a third time; the suite is green at this commit.
 
+**The fifth attempt found the actual conflict, and it is not a rendering problem at all.** A
+no-flush prefix renderer does work as a prefix renderer: rendering `[A]`, then `[A B]`, then
+`[A B C]` gives byte tokens `["", "", "中"]` -- the character lands on the token that completes it,
+and the first two stay empty. That part is settled and reusable.
+
+What it exposes is that the two transports attribute text to tokens on different schedules, and
+they have to. Rendering the whole sequence, as the blocking path does, flushes once at the end and
+therefore parks the entire tail on the *last* token: a six-id reply came back as
+`["" "" "" "" "" "�M\x00�M\x00"]`. That is correct for a body that arrives all at once. The
+streamed path cannot do it, because when token k arrives nothing knows whether it is the last one
+-- that is the whole point of streaming -- so it has to attribute text as it goes, which is what
+`["" "" "中"]` does.
+
+So `TestStreamingLogprobsMatchBlocking` is asking the two paths to produce identical per-token
+attributions, and per-token attribution is a function of where you know the sequence ends. Either
+the streamed path withholds logprob entries until the reply completes (which changes what streaming
+means for this field), or the test's equality has to be relaxed to what a client can actually rely
+on -- that the entries concatenate to the text, and that the offsets index it. Those are different
+products, and picking one is a decision about the API rather than about the renderer.
+
+Nothing landed. The four attempts above and this one are kept because each ruled out a shape that
+looked right, and the last one says where the choice actually is.
+
 Two attempts after this was written went into the two obstacles above and came back out, and
 between them they pinned down the recipe the blocking path needs, which was the part still vague:
 

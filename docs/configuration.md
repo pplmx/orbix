@@ -392,9 +392,9 @@ Measured peak RSS, one request, `orbix run --max-tokens 1`:
 | Checkpoint                  | File    | Parameters | Peak RSS | File x |
 | --------------------------- | ------- | ---------- | -------- | ------ |
 | stories15M Q4_0             | 18 MiB  | 24.4 M     | 136 MiB  | 7.6    |
-| Llama 3.2 1B Q2_K/Q3_K/Q4_K | 553 MiB | 1.24 B     | 5.3 GiB  | 9.6    |
+| Llama 3.2 1B Q2_K/Q3_K/Q4_K | 553 MiB | 1.24 B     | 5.3 GiB  | 9.8    |
 | TinyLlama 1.1B Q2_K         | 461 MiB | 1.10 B     | 4.3 GiB  | 9.5    |
-| Qwen2.5-0.5B Q8_0           | 644 MiB | 630 M      | 3.0 GiB  | 4.8    |
+| Qwen2.5-0.5B Q8_0           | 644 MiB | 494 M      | 2.87 GiB | 4.6    |
 
 The exact resident figure is four bytes times the parameter count, which is the column to
 read; the file-size column is there only to show how little it predicts.
@@ -411,12 +411,14 @@ from the section above rather than reuse this column.
 
 Do not try to derive one from the other by a single ratio. Radically compressed files grow more (TinyLlama 1.1B
 Q2_K is 3.5 bits per weight over the whole file and expands 9.5x) and lightly compressed ones
-less (Qwen2.5-0.5B Q8_0 is 8.6 bits and expands 4.8x), but neither is
+less (Qwen2.5-0.5B Q8_0 is 10.9 bits and expands 4.6x), but neither is
 `32 / bits_per_weight`, because every file also carries
 tensors that were never quantized -- the per-layer norms and often the output projection are
 F32 already and do not grow at all. Applying `32 / bits_per_weight` to the four rows gives
-5.2x, 8.6x, 9.1x and 3.7x where 7.6x, 9.6x, 9.5x and 4.8x were observed. All four are
-under-predicted, by 32%, 11%, 4% and 22% respectively.
+5.2x, 8.6x, 9.1x and 2.9x where 7.6x, 9.8x, 9.5x and 4.6x were observed. All four are
+under-predicted, by 32%, 13%, 4% and 36% respectively. The Qwen row is the one that shows the
+effect most plainly: 10.9 bits per weight on disk but 494 M parameters, so roughly a tenth of
+its parameters are stored as F32 and widen from 32 bits instead of 8.5.
 
 Those four predicted figures are computed from the table by `32 / (size * 8 * 2^20 /
 parameters)`, not remembered: an earlier version of this sentence gave "7.1x, 12.3x and

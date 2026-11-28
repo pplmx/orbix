@@ -1447,3 +1447,33 @@ func TestRepeatScenarioKeepsTheFirstSampleWhenALaterRunFails(t *testing.T) {
 		t.Errorf("spread = %q, want empty: the median of one sample is not a median", got.spread)
 	}
 }
+
+// TestRunSequentialRejectsAnEmptyPrompt covers the loop that widens the prefix rows' prompt.
+//
+// It appends o.prompt to itself until the copy spans two blocks, which never terminates when
+// o.prompt is empty -- measured: runSequential with an empty prompt ran for the full five-second
+// timeout without returning. The CLI cannot reach it today, because Encode prepends BOS whenever
+// the model defines one, so a prompt of "" arrives as a single token; a model without a BOS would
+// encode "" to nothing. The guard turns that into an error rather than a hang.
+func TestRunSequentialRejectsAnEmptyPrompt(t *testing.T) {
+	o := testSuiteOptions(t)
+	o.prompt = nil
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := runSequential(o, 1, engine.Options{MaxActive: 1, BlockSize: 16, Blocks: 4096})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("an empty prompt was accepted; the widen loop would not terminate")
+		}
+		// The message has to say what is empty, not just that something was.
+		if !strings.Contains(err.Error(), "no tokens") {
+			t.Errorf("error = %q, want it to name the empty prompt", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("runSequential did not return; the widen loop is spinning")
+	}
+}

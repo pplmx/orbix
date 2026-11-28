@@ -589,6 +589,15 @@ func runSequential(o suiteOptions, n int, opts engine.Options) (result, error) {
 	if block <= 0 {
 		block = 16
 	}
+	// The loop below appends o.prompt to itself until the copy spans two blocks, so an empty
+	// o.prompt appends nothing and the condition never becomes true. It is unreachable through
+	// the CLI -- Encode adds BOS when the model has one, so a prompt of "" arrives here as one
+	// token -- but not unreachable in principle: a model with no BOS encodes "" to nothing, and
+	// then this hangs instead of reporting it. Guarded rather than left to the caller.
+	if len(o.prompt) == 0 {
+		return result{}, fmt.Errorf("bench: the prompt encoded to no tokens, so there is " +
+			"nothing to repeat into a prefix for this row")
+	}
 	prompt := o.prompt
 	for len(prompt) < 2*block {
 		prompt = append(prompt[:len(prompt):len(prompt)], o.prompt...)

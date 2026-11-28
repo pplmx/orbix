@@ -2330,3 +2330,34 @@ func TestUnknownArrayElementTypeIsRefused(t *testing.T) {
 		t.Errorf("error %q does not say which element", err)
 	}
 }
+
+// TestTensorDataRejectsAnOffsetAboveMaxInt64 covers the other half of the overflow guard.
+//
+// TensorData documents why the two checks are separate: casting an offset above MaxInt64 to
+// int64 makes it negative, so `start < 0 || start > size` catches it -- but only by accident of
+// the sign, and the comment records that before the explicit check an offset of 2^64-1 "read"
+// 16 bytes from before the data section. The test above covers the size check; this one makes
+// the offset check necessary on its own, by giving the tensor an offset that is negative once
+// cast and a size that fits the file.
+func TestTensorDataRejectsAnOffsetAboveMaxInt64(t *testing.T) {
+	data := buildFile(nil, []TensorInfo{
+		{Name: "wrapped", Dims: []uint64{4}, Type: F32, Offset: math.MaxUint64},
+	}, 32, make([]byte, 64))
+	path := filepath.Join(t.TempDir(), "offset.gguf")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	_, err = f.TensorData(path, "wrapped")
+	if err == nil {
+		t.Fatal("TensorData accepted an offset above MaxInt64")
+	}
+	// The specific check, not the fallthrough: the size check's message would mean this case is
+	// caught by the sign wrap rather than by the guard written for it.
+	if !strings.Contains(err.Error(), "too large") {
+		t.Errorf("error %q is not the offset guard; the case fell through to another check", err)
+	}
+}

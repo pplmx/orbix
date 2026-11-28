@@ -76,15 +76,24 @@ always, because chat enables reuse by default rather than on request.
 
 The same rule bites at the other end, and it is the one that surprises people: **a prompt shorter
 than one block is never reused**, however many times it is sent. Measured with `--block-size 16`,
-each prompt sent twice in a row, reading `orbix_prefix_positions_reused_total` before and after:
+each prompt sent twice in a row against its own fresh server, reading
+`orbix_prefix_positions_reused_total` before and after. The threshold is counted in **tokens**, not
+words, and both columns are given because a word count alone cannot be reproduced: how many tokens
+a word becomes depends on the tokenizer's merge list.
 
-| Prompt (words) | Reused positions added by the two requests |
-| -------------- | ------------------------------------------ |
-| 8              | 0                                          |
-| 20             | 16                                         |
-| 32             | 48                                         |
-| 48             | 64                                         |
-| 64             | 64                                         |
+| Prompt tokens | Prompt words | Reused positions added by the two requests |
+| ------------- | ------------ | ------------------------------------------ |
+| 3             | 2            | 0                                          |
+| 14            | 7            | 0                                          |
+| 16            | 8            | 16                                         |
+| 27            | 8            | 16                                         |
+| 68            | 20           | 64                                         |
+| 136           | 32           | 128                                        |
+
+This table replaces an earlier one that listed words only. Four of its five rows were right about
+the shape and none could be reproduced from what it printed -- including one that said 8 words
+reused 0, where `a b c d e f g h` is exactly 16 tokens and does reuse: `rememberFullBlock` publishes
+when `(pos+1)%block == 0`, so a prompt that fills the block exactly is the first that gets one.
 
 Nothing is published until a whole block of the prompt has been consumed, so a short system
 prompt costs a full prefill on every turn. `orbix_prefix_positions_reused_total` staying at 0 is

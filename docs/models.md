@@ -369,6 +369,13 @@ Two of those numbers are worth reading carefully, because both invite a wrong co
   fills the 271 undefined ids in between with `<unused{i}>` placeholders, so the file lists 151665
   pieces while the output projection stays 151936 wide. `model inspect` and `run --stats` both
   report 151936, which is the logits width.
+- **`cache 38/32768` and `prompt_tokens 44` are two different runs.** The first is `run --stats`:
+  that field is `cache.Len()` against `cache.Cap()`, the positions in use rather than the budget,
+  so 38 is its six-token prompt plus the 32 it generated. The second is the chat request below
+  it, which goes through the template and carries the role markers too. Read side by side they
+  look like one request measured twice with a contradiction; they are not the same request, and
+  the six is an inference from 38 minus the 32 generated rather than a recorded prompt length --
+  `run --stats` prints `prompt: N tokens` on the line above and this excerpt drops it.
 - **`params 494032768` matches the safetensors header**, summed per tensor. The converter writes
   F32 throughout, so `model inspect` reports `1.84 GiB` for the file and the measured peak RSS was
   2,787,124 kB (2.66 GiB). That is `docs/configuration.md`'s rule -- resident memory follows the

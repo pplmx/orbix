@@ -118,6 +118,34 @@ Orbix is a learning project, and these are the shapes to expect:
   is why throughput gains and per-request latency loses: the model is one shared resource, and
   more streams divide it.
 
+  **The sentence above does not say how the load was applied**, and that is the part a reader
+  needs to reproduce it. Re-run on 2026-11-29 over HTTP -- `orbix serve --blocks 512
+  --block-size 16` on the same checkpoint, `max_tokens: 30`, one `curl` per request launched
+  together, wall clock around the whole burst -- the shape holds and the numbers diverge at the
+  top:
+
+  | concurrent requests | tok/s (recorded) | tok/s (HTTP re-run) | latency (recorded) | latency (HTTP) |
+  | ------------------- | ---------------- | ------------------- | ------------------ | -------------- |
+  | 1                   | 30.7             | 32.2                | 975 ms             | 913 ms         |
+  | 2                   | 48.2             | 47.9                | 1244 ms            | 1233 ms        |
+  | 4                   | 69.8             | 58-61               | 1717 ms            | 1948-2044 ms   |
+  | 8                   | 82.4             | 68-71               | 2909 ms            | 3369-3493 ms   |
+
+  The first two rows agree to within 7%; from four streams up the re-run is 15% lower on
+  throughput and 18% higher on latency. Nothing was refused (`orbix_requests_refused_queue_full_total`
+  stayed 0) and `orbix_round_max_active` reached 8, so all eight really ran together -- the
+  difference is not a queueing artefact. It is either the HTTP path's per-request overhead being
+  visible at these sizes, or two different ways of applying the load. **That is why the method
+  sentence had to be added: a table with a load level but no load method can be reproduced only
+  by guessing, and a 15% gap is larger than the run-to-run spread.**
+
+  What does reproduce exactly is the mechanism claim above: the four latencies in one burst were
+  2086, 2086, 2086 and 2089 ms, which is the same shape as the 1724, 1724, 1724, 1725 recorded
+  here. Requests in a round finish within single-digit milliseconds of each other whatever the
+  absolute cost, because a round advances every active sequence together. A reader can check that
+  property without matching any number in the table -- and it is the property the paragraph is
+  actually about.
+
   **This section used to say the reverse**: "latency per request fell from 1493 ms to 496 ms
   across that range and then flattened between four and eight". A shared model cannot make each
   request faster by adding requests to it, so that sentence was not a stale measurement but a

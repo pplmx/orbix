@@ -1362,3 +1362,22 @@ cat /tmp/out.log
 
 判据：**一条依赖外部命令的守卫，"命令不存在"和"检查通过"必须输出不同的东西。** 前者应该红并说清缺什么，
 后者才可以绿；`t.Skip` 把两者合并成同一个绿。
+
+### `just check-guard` 做的是这件事，2026-11-29 复验了两条
+
+上面所有"改坏文档看守卫红不红"的实验，现在由
+`just check-guard <doc> <pattern> <replacement> <guard>` 一行完成：它先确认 pattern 在文档里真的
+命中（落空就退出码 2，因为改不动文档的"验证"什么都证明不了），再按函数声明找到测试所在的包并跑它，
+最后报 RED 还是 GREEN。找不到测试声明也退 2——`go test -run` 匹配不到任何测试时退出 0，不查这一条
+就会把"守卫不存在"读成"守卫通过"。
+
+2026-11-29 用它复验了 `AGENTS.md` 里两条计数守卫，都是 RED：
+
+```text
+just check-guard AGENTS.md '14 种格式、14750 个值' '14 种格式、14751 个值' \
+  TestAgentDocQuantCrossCheckCountMatchesTheCorpus      -> RED
+just check-guard AGENTS.md '8 组参数' '9 组参数' \
+  TestAgentDocRopeCrossCheckCountMatchesTheCorpus       -> RED
+```
+
+这两条守的是"交叉验证覆盖了多少个值、多少组参数"，数字只在这两处与世界对账，写错不会有别的工具发现。

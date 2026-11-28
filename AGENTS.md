@@ -64,14 +64,13 @@ just skips   # 数一次运行里实际跳过了多少个测试，CI 每轮打�
              # 8.6e-02..2.3e-01，读起来像算子错了。真相是参考 JSON 由 `hf_to_gguf.py` 转出的
              # 那个 F32 算的，换文件当然对不上；按 docs/models.md 转一遍就 PASS。这类假红不报
              # 超时，比时间上限那一类更难分辨。
-             # 6 个那档仍未复算：缺 QWEN3_MODEL 的真文件，用 qwen2 顶会让四条测试变红，
-             # `just skips` 就只肯说这一轮是坏的。2026-11-26 的读数 6 个 → 10。剩下的要的是
-             # 这台机器没有的东西：四种 32-weight 量化格式、gemma-1、mistral-v2、一个 MoE 文件、
-             # 三个 ORBIX_*DUMP dump 测试，以及四个需要别的真实文件的。
-             # 这些数字都没有守卫，换机器就要重数。4 个档一度不可测：gemma3 的两个 reference
-             # fixture 带门禁就报红，配方只肯说「这轮是坏的」——一份「已知失效但仍红」的测试
-             # 会让整条配方失去读数。它与 architecture-review.md 的「74 处 t.Skip」不是一回事：
-             # 那是代码里的跳过点，这里是运行时真正跳过的；后者更少，因为有的跳过点在子测试里。
+             # 6 个那档 2026-11-29 首次测到：**9**（此前记的 10 已过期）。做法同上——用
+             # `hf_to_gguf.py` 转的 Qwen2 填 QWEN2_MODEL，另加 MODEL_Q4_1 指向一份真 Q4_1 文件，
+             # 套件不失败，配方才肯报数。剩下的 9 条顶层 skip 是三个 dump 开关、
+             # GEMMA/MISTRAL/MIXTRAL/CODER 四个门禁、`TestGenerateReferenceInputs`，以及
+             # QWEN3_MODEL——它的期望值是 Qwen3 0.6B 的，拿别的文件顶会被形状检查跳过。
+             # 这些数字都没有守卫，换机器就要重数。与 architecture-review.md 的「74 处 t.Skip」
+             # 不是一回事：那是代码里的跳过点，这里数的是运行时真正跳过的 9 条顶层测试行。
 just coverage # 按函数看覆盖率，每个包都被 instrumented——这是回答「这段代码没人用吗」的那条。
              # `go test -cover ./pkg` 只 instrument 自己，被别的包的测试调用的函数会显示 0%，
              # 本节「覆盖率按包看」那段讲的就是这个坑；这条配方给出另一个数。实测引擎各包

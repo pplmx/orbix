@@ -160,10 +160,19 @@ wait "$holder"
 # leaked" on an engine that drained. The budget is 120s: two orders of magnitude above the fixture's
 # few rounds, and still a bound, since a real leak stays non-zero however long you watch.
 #
+# 120s is enough on an idle machine and not enough on a busy one, which is the same lesson the
+# holder's ceiling above records one level up. Measured 2026-11-28 on a 128-core host whose
+# load average was 80: this loop timed out at 120s and reported "settled at 4, want 0 -- a
+# sequence leaked", and polling the same gauge by hand afterwards showed 4 -> 0 in 12s. The
+# engine had drained both times; the second run of the same command on the same checkpoint
+# printed "ok -- 3 cancelled". A budget calibrated on an idle machine measures the machine
+# under load, so this one is 600s. It is still a ceiling rather than a deadline: a real leak
+# stays non-zero for as long as anyone watches.
+#
 # A sequence that never finishes would otherwise be waited for forever, so this is a ceiling on
 # patience, not a deadline the engine has to meet.
 active=1
-for _ in $(seq 1 1200); do
+for _ in $(seq 1 6000); do
     active=$(curl -s --max-time 5 "http://$addr/metrics" | awk '/^orbix_requests_active /{print $2}')
     [ "$active" = "0" ] && break
     sleep 0.1

@@ -42,19 +42,29 @@ Orbix is a learning project, and these are the shapes to expect:
   no better and gives it a negative coefficient (-0.034). Over this range the cost is linear in
   n to within 4.2 ms, which is the useful part -- attention's quadratic term is not what separates
   these rows.
-  At n=32 the constant is 0.90 ms/token of the 5.03 measured, so both the level and its spread
-  are a per-call cost divided by 32 instead of by 512.
+  At n=32 the whole constant is 0.90 ms/token of the 5.03 measured (29.3/32), so both the level
+  and its spread are a per-call cost divided by 32 instead of by 512.
 
-  Of that 29.3 ms, **12.8 ms is the last-token projection**: `finishBatch` runs one
-  `MatVec(logits, outputWeight, hidden, VocabSize, Hidden)` per call regardless of n, and
-  benchmarking that MatVec alone at vocab 262144 / hidden 640 gives 12.3, 12.8 and 13.3 ms. It
-  is 168M multiply-adds for a single token, so it outweighs the whole layer stack at n=1 (12.8 ms
-  against 4.2) and fades to 10% at n=32 and 1% at n=512. That ratio is the reason this table gets
-  flatter as it goes: the numerator is nearly constant while the denominator is what varies.
+  Much of that 29.3 ms is the last-token projection. `finishBatch` runs one
+  `MatVec(logits, outputWeight, hidden, VocabSize, Hidden)` per call regardless of n -- 168M
+  multiply-adds at vocab 262144 / hidden 640 -- and two measurements bracket its share:
+
+    - Calling that MatVec alone gives 12.3, 12.8 and 13.3 ms.
+    - Removing the call from `finishBatch` and re-running the prefill loop drops n=1 from 31.1
+      to 20.5 ms, so **in situ it is 10.6 ms**, not 12.8. The isolated benchmark starts with a
+      cold output weight; in the loop the preceding layers have already streamed it.
+
+  10.6 ms of a 29.3 ms constant is 36%. Divided by 32 that part alone is 0.33 ms/token, against
+  the 0.90 above for the constant as a whole.
+  The same ablation at n=32 came out too noisy to use (148.9-166.4 ms across three runs against
+  a 160.8 baseline, 12% spread), so only the n=1 figure is quoted.
+
+  A projection that costs the same whatever n is also why this table flattens: 10.6 ms outweighs
+  the entire layer stack at n=1 (4.2 ms) and is 8% of it at n=32.
 
   The constant is not `cache.Reset`: benchmarking only the reset gives 0.3 ns/op at both n=32 and
-  n=512, about 1e-8 of the effect. The remaining ~16 ms is spread over 18 layers, about 0.9 ms
-  each, and is not attributed further here.
+  n=512, about 1e-8 of the effect. The remaining 18.7 ms (29.3 minus the projection) is spread
+  over 18 layers, about 1.0 ms each, and is not attributed further here.
 
   That series ran at load average 9.12, the five-run table at 0.66, and n=32 landed at 5.03 and
   5.09 ms/token -- 1.2% apart. `Prefill` does fan out (`m.run.Parallel(n, ...)` splits the

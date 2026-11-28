@@ -64,6 +64,16 @@ var realFlag = regexp.MustCompile(`(?m)^  -([a-z][a-z-]*)`)
 // without a table row would leave it describing a smaller surface than the binary has; a flag
 // renamed would leave the document naming something nobody can pass. Neither breaks a build, and
 // neither is noticeable unless someone re-reads the table against -h -- which is what this does.
+//
+// What it does not prove, measured: deleting `--workers` from the table row and from nothing else
+// leaves this green, because the flag is also named in backticks five more times further down
+// (`--workers N` in a benchmark command, a results table, two prose sentences). docFlag scans the
+// whole file, so any one backticked mention documents the flag. That is the intended weakness --
+// requiring a table row would mean parsing the document's sections, and the sections are grouped
+// by feature rather than by command (the attempt is recorded on TestConfigurationDocNamesOnlyReal
+// Flags below) -- but a reader should know a rename is caught by the table being the *only* mention
+// rather than by the table existing. Renaming a flag in the code is caught either way, because the
+// old name no longer appears anywhere and the new one has to be added to the document.
 func TestConfigurationDocListsEveryFlag(t *testing.T) {
 	accepts := make(map[string][]string)
 	docs := make(map[string]string)

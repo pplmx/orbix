@@ -73,6 +73,21 @@ it unchanged never succeeds. The 503 is a race and retrying it does. Only the 50
 `orbix_requests_refused_pool_total`, which is the right shape for an alert: a gauge that moved on
 every impossible request would fire for a caller sending one bad prompt forever.
 
+Confirmed on one server, `--blocks 256 --block-size 16` (4096 positions), 2026-11-29:
+
+| request                            | answer    | `refused_pool_total` |
+| ---------------------------------- | --------- | -------------------- |
+| `max_tokens: 5000` on its own      | `400`     | unchanged, 0         |
+| six at `max_tokens: 1200` together | six `503` | 6                    |
+| one at `max_tokens: 1200` alone    | `200`     | unchanged            |
+
+The middle row is the one worth reading twice: those six requests were **accepted** and failed
+while running, because the engine discovers an exhausted pool when a sequence asks for a block,
+not when the request arrives. `orbix_requests_finished_by_reason_total{reason="error"}` moved by
+the same six, which is how the two counters relate. They are also a race rather than arithmetic:
+the same request alone answered `200`, so retrying after the others finish does succeed. The
+`400` row is the opposite on both counts -- one request alone, and no counter moves.
+
 Unsupported fields split by what a client does with the answer, and the split is not the one this
 section originally drew. `logit_bias`, `presence_penalty` and `frequency_penalty` were listed as
 ignorable sampling knobs and are now honoured: a caller who bans a token or asks for less repetition

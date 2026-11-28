@@ -2,6 +2,7 @@ package main
 
 import (
 	"flag"
+	"os"
 	"strings"
 	"testing"
 )
@@ -59,10 +60,49 @@ func TestValidateBenchFlagsAcceptsWhatTheSuiteUses(t *testing.T) {
 	v := benchFlags{
 		concurrency: 1, maxTokens: 8, suite: true,
 		cache: newCacheFlags(0, 0),
-		visit: flagsFor("suite", "model", "max-tokens", "prompt", "workers"),
+		visit: flagsFor("suite", "model", "max-tokens", "prompt", "workers", "repeat"),
 	}
 	if err := validateBenchFlags(v); err != nil {
 		t.Errorf("the suite's own flags were refused: %v", err)
+	}
+}
+
+// TestBenchSuiteFlagListsAgreeWithTheDocument keeps the two statements of "what --suite reads"
+// from drifting apart.
+//
+// Three places name that set: usedBySuite in bench.go, the list in this test, and the sentence in
+// docs/cli.md. Every one of them missed --repeat at some point -- the flag was added to the
+// implementation and to neither its test nor its documentation, so the doc told a reader that
+// --repeat would be refused while the binary accepted it. A list in three places with no guard is
+// the shape this repository already has one of these for (the justfile recipes), and the failure
+// is identical: nothing breaks, the copies just disagree.
+func TestBenchSuiteFlagListsAgreeWithTheDocument(t *testing.T) {
+	body, err := os.ReadFile("../../docs/cli.md")
+	if err != nil {
+		t.Fatalf("read docs/cli.md: %v", err)
+	}
+	text := string(body)
+	// The sentence that lists what survives --suite, and the flag literals in it.
+	start := strings.Index(text, "so those flags are refused when `--suite` is given")
+	if start < 0 {
+		t.Fatal("docs/cli.md no longer carries the sentence about --suite's flags")
+	}
+	end := strings.Index(text[start:], "\n\n")
+	if end < 0 {
+		t.Fatal("the --suite sentence has no end")
+	}
+	para := text[start : start+end]
+
+	// Sources of truth first: the implementation's set.
+	want := benchSuiteFlagSet()
+	if len(want) < 5 {
+		t.Fatalf("benchSuiteFlagSet returned %d flags; the map shrank or the reader broke", len(want))
+	}
+	for name := range want {
+		if !strings.Contains(para, "`--"+name+"`") {
+			t.Errorf("bench.go's usedBySuite contains %q but docs/cli.md does not list `--%s` "+
+				"among the flags --suite still reads", name, name)
+		}
 	}
 }
 

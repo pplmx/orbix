@@ -109,7 +109,11 @@ because reuse does not touch generation.
 
 The suite fixes the settings its rows compare -- concurrency, request count, admission policy,
 cache shape -- so those flags are refused when `--suite` is given. `--model`, `--max-tokens`,
-`--prompt` and `--workers` still apply: they describe the machine and the workload.
+`--prompt` and `--workers` still apply: they describe the machine and the workload. So does
+`--repeat`, which decides how many samples each row's median comes from and is the one flag that
+changes the table's precision rather than its content -- with `--repeat 2` every row's `NOTE` grows
+a `median of 2 runs, spread N%` clause, which is how a reader can tell whether a difference
+between neighbouring rows is larger than the run-to-run noise.
 
 One measurement, with everything needed to judge it -- stories15M q4_0, 41-token prompt, 8
 generated per request, 8 workers, 128-core EPYC 7742, Go 1.27.3. A live run prints its own

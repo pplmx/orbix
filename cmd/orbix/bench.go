@@ -327,12 +327,7 @@ func validateBenchFlags(v benchFlags) error {
 	// operator their flag did nothing.
 	if v.suite {
 		var ignored []string
-		usedBySuite := map[string]bool{
-			"model": true, "max-tokens": true, "prompt": true, "workers": true, "suite": true,
-			// --repeat is the one flag the suite does read: it decides how many samples each
-			// row's median comes from.
-			"repeat": true,
-		}
+		usedBySuite := benchSuiteFlagSet()
 		v.visit(func(f *flag.Flag) {
 			if !usedBySuite[f.Name] {
 				ignored = append(ignored, "--"+f.Name)
@@ -361,4 +356,20 @@ func validateBenchFlags(v benchFlags) error {
 	}
 
 	return nil
+}
+
+// benchSuiteFlagSet is the set of flags --suite honours, and the single definition the test and
+// the documentation are checked against.
+//
+// It is a function rather than a literal inside the check because three places name this set --
+// here, the test, and docs/cli.md -- and they drifted: --repeat was added to the flag and to
+// neither of the other two, so the documentation told a reader it would be refused. A fresh map
+// per call keeps a caller from mutating the one the check sees.
+func benchSuiteFlagSet() map[string]bool {
+	return map[string]bool{
+		"model": true, "max-tokens": true, "prompt": true, "workers": true, "suite": true,
+		// --repeat is the one flag the suite does read: it decides how many samples each
+		// row's median comes from.
+		"repeat": true,
+	}
 }

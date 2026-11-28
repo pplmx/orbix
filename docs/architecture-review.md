@@ -1004,18 +1004,29 @@ API 面也复核了：`engine` 的导出签名里只出现 `Sampler`（`Greedy()
 是同一个：把值改错或把守卫放松，跑整包，数失败的测试。目的是分清「有测试盯着」和「只是看起来
 合理」。
 
-| 改动                                 | 失败的测试 |
-| ------------------------------------ | ---------- |
-| `HeadDim = Hidden/Heads` → `Hidden`  | 130        |
-| `RopeScale = 1` → `2`                | 9          |
-| `RopeBase = 10000` → `1000`          | 8          |
-| `EmbedScale = sqrt(Hidden)` → `1`    | 6          |
-| `RopeDim = HeadDim` → `HeadDim/2`    | 3          |
-| `KVHeads = Heads` → `1`              | 1          |
-| `RMSNormEps = 1e-5` → `1e-9`         | **0**      |
-| `workers()` 的 `n <= 0` → `n == 0`   | **0**      |
-| `SoftcapValue` 的 `c <= 0` → `c < 0` | 13         |
-| `dataStart` 去掉 `nbytes < 0`        | 1          |
+| 改动                                 | 当时 | 2026-11-29 整仓 |
+| ------------------------------------ | ---- | --------------- |
+| `HeadDim = Hidden/Heads` → `Hidden`  | 130  | 710             |
+| `RopeScale = 1` → `2`                | 9    | 14              |
+| `RopeBase = 10000` → `1000`          | 8    | 21              |
+| `EmbedScale = sqrt(Hidden)` → `1`    | 6    | 6               |
+| `RopeDim = HeadDim` → `HeadDim/2`    | 3    | 3               |
+| `KVHeads = Heads` → `1`              | 1    | 1               |
+| `RMSNormEps = 1e-5` → `1e-9`         | **0**| 1               |
+| `workers()` 的 `n <= 0` → `n == 0`   | **0**| 1               |
+| `SoftcapValue` 的 `c <= 0` → `c < 0` | 13   | 33              |
+| `dataStart` 去掉 `nbytes < 0`        | 1    | 1               |
+
+两列的口径必须一起看，否则这些数字没有意义：**"当时"那一列没写清是哪个范围**，而范围决定数字。
+同一个 `HeadDim` 注入，`go test ./internal/llama` 是 152、`go test ./...` 是 710；`SoftcapValue`
+在 `internal/kernel` 里是 1，整仓是 33（因为别的包也在测它）。2026-11-29 把十项全部用
+`go test ./...` 重做了一遍，那一列才是可比的。
+
+两处从 0 变成 1，正是这一节说的"补了测试"：`RMSNormEps` 现在由
+`TestMissingEpsilonTakesTheDefault` 盯着，`workers()` 的负数由
+`TestNegativeWorkersFallsBackLikeZero` 盯着。把这两条注入重放一遍就会各红一个，测试名直接对应
+空白描述的那样。其余八项计数上升是测试变多，不是判别力变强——这一列回答的是"有多少条测试会红"，
+不是"这个默认值被锁得多紧"。
 
 两处 0 是真实的空白，都补了测试：
 

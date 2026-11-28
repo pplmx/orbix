@@ -356,7 +356,16 @@ tied 模型的投影矩阵该用 embedding 还是 Output、同长不同内容的
 
 后三条是 CI 的独立 job 或辅助配方，`just check` 不跑它们，所以容易被忘。**2026-11 末一次完整跑**的结果记在这里，因为此前没有任何地方写过它们跑过——一个"CI 会跑"的门禁和一个"实际跑过"的门禁不是一回事。
 
-fuzz 的 seed 语料只有两个文件，都在 `internal/gguf/testdata/fuzz/FuzzRead/`，其余八个 target 一个都没有。这不是缺口：`go test` 会重放已有的 seed（实测 `FuzzRead/seed#0` 到 `seed#4` 都执行），而当前 fuzz 没发现崩溃，所以没有新语料落盘。语料薄说明还没有崩溃被查出来过，不说明检查没跑。
+fuzz 的 seed 语料只有两个**文件**，都在 `internal/gguf/testdata/fuzz/FuzzRead/`，其余九个 target 一个都没有。
+这不是缺口：语料还有另一处来源——`f.Add` 调用。`go test` 会把两者都重放，实测 `FuzzRead` 在一次
+`go test` 里跑 9 个种子：7 个来自 `f.Add`（`seed#0`…`seed#6`），2 个来自文件（`60af3bf0617b7dbf`、
+`7174cbb272da981e`，都是 fuzz 自己发现的畸形 GGUF，不是手工写的）。其余 target 的种子同理，全部来自
+`f.Add`——`tokenize` 与 `chat` 的最多，分别是 23 和 35 条（读它们的 `seeds` 切片长度，别用 `grep -c 'f.Add'`，
+那数的是行数）。
+
+**数重放的种子时，模式要覆盖两种命名。** `grep -c "=== RUN   FuzzRead/seed"` 只数到 `seed#N`，把哈希命名的
+语料文件全漏掉，于是"移走文件后仍然是 7"看起来像文件没被重放。实际是 9 → 7。判据：断言"某个文件没被用到"
+之前，先把 `go test -v` 的完整 `=== RUN <Fuzz>/` 列表打出来看，而不是对着一个自己写窄了的模式数。
 
 初测时 `just check` 在这台干净的树上还是红的，两个原因都不是代码：
 

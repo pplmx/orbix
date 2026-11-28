@@ -40,10 +40,31 @@ func TestCheckGuardRecipeFindsThePackageOfEveryTest(t *testing.T) {
 		t.Errorf("the check-guard recipe no longer runs `go test $pkgs`; this guard reads the " +
 			"recipe body by that shape, so update both")
 	}
-	if !strings.Contains(body, `grep -cF "=== RUN   {{guard}}"`) {
+	// `${guard}` rather than `{{guard}}`: the recipe takes its arguments positionally, because
+	// just substitutes `{{...}}` into the script text and a pattern with backticks in it was
+	// being executed as a command substitution before bash ever saw it.
+	if !strings.Contains(body, `grep -cF "=== RUN   ${guard}"`) {
 		t.Errorf("the check-guard recipe no longer looks for the exact `=== RUN   <guard>` line: " +
 			"a package that fails to build then reads as RED, which is a verdict on a test that " +
 			"never ran. The exact form matters -- `=== RUN` alone also matches `=== RUNX`.")
+	}
+	// A `{{...}}` in this recipe means an argument went back to being pasted into the script.
+	// That is the defect, not a style preference, so it fails here rather than at the next probe.
+	for _, m := range regexp.MustCompile(`\{\{[a-z]+\}\}`).FindAllString(body, -1) {
+		t.Errorf("the check-guard recipe interpolates %s into the script text; just substitutes "+
+			"it before bash parses the line, so an argument containing a backtick is run as a "+
+			"command. Read arguments from $1..$4 with `set positional-arguments` instead", m)
+	}
+	// ...and the setting that makes `$1` mean the first argument. Without it bash reports
+	// `$1: unbound variable` and exits 1, which is loud but says nothing about the cause; with
+	// it the recipe works. Checked here so the message names the setting.
+	file, err := os.ReadFile(filepath.Join(root, "justfile"))
+	if err != nil {
+		t.Fatalf("reading justfile: %v", err)
+	}
+	if !regexp.MustCompile(`(?m)^set positional-arguments$`).Match(file) {
+		t.Error("the justfile no longer sets `positional-arguments`, which the check-guard recipe " +
+			"needs for `$1`..`$4`; without it bash exits with `$1: unbound variable`")
 	}
 
 	pattern := checkGuardDiscoveryPattern(t, body)
@@ -144,8 +165,11 @@ func checkGuardDiscoveryPattern(t *testing.T, body string) string {
 		t.Fatalf("no `grep -rlE \"…\"` in the check-guard recipe; it finds the guard's package some " +
 			"other way and this guard has to be rewritten with it")
 	}
-	if !strings.Contains(pattern, "{{guard}}") {
-		t.Fatalf("the recipe's discovery pattern %q has no {{guard}} placeholder, so every name "+
+	// `${guard}` is how the recipe refers to its fourth argument now that nothing is
+	// interpolated. Either spelling is accepted by the substitution below, so a recipe that goes
+	// back to `{{guard}}` is caught by the interpolation check rather than by this one.
+	if !strings.Contains(pattern, "${guard}") && !strings.Contains(pattern, "{{guard}}") {
+		t.Fatalf("the recipe's discovery pattern %q has no ${guard} placeholder, so every name "+
 			"would match the same lines", pattern)
 	}
 	return pattern
@@ -153,15 +177,17 @@ func checkGuardDiscoveryPattern(t *testing.T, body string) string {
 
 // expandGuardPattern substitutes a test name into the recipe's pattern.
 //
-// The recipe passes the name through just's `{{guard}}`; here it is substituted into the regexp
-// source directly. Test names are letters and digits, so no escaping is needed in either place.
+// Both spellings of the placeholder are replaced: `${guard}` is what the recipe uses, `{{guard}}`
+// is what it used before the arguments became positional, and this helper should not be the
+// reason a future edit to one of them fails for the wrong cause.
 //
 // `(?m)` is added because the two engines disagree about `^`: grep applies it per line, Go's regexp
 // applies it at the start of the text unless the flag says otherwise. Without it every declaration
 // looks missing -- measured, all 1413 of them -- and the guard would report the recipe broken when
 // it was the comparison that was.
 func expandGuardPattern(pattern, name string) string {
-	return "(?m)" + strings.Replace(pattern, "{{guard}}", name, 1)
+	pattern = strings.ReplaceAll(pattern, "{{guard}}", name)
+	return "(?m)" + strings.ReplaceAll(pattern, "${guard}", name)
 }
 
 // testDeclarationsByFile maps each top-level Test* function to the files that declare it.

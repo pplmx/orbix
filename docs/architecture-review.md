@@ -1262,6 +1262,16 @@ git clone . /tmp/ci && cd /tmp/ci && <the recipe>
 另两个在主仓跑：`prek`（`just hooks`，未改写任何文件）与 `commits`（`just commits`）。
 验不了的两个是 `docker`（这台机器没装 docker）和 `test-darwin`（需要 macOS）。
 
+2026-11-29 复跑了 `stress`，这是九个里唯一一个此前只有 11-28 一次读数的：
+`just MODEL=.cache/stress.gguf stress` 输出 `ok -- no races, no 5xx, active returned to 0, 3
+cancelled`，与上面记的那一行逐字相同。三条判据（无 DATA RACE、无 5xx、active 归零）都满足，
+且 `3 cancelled` 非零，所以它确实打断了请求而不是什么都没测到就报 ok。
+
+同一轮里在全新 `git clone` 中跑过 `go build ./...`、`go test ./... -count=1`、`just check`、
+`just docs`、`just hooks`、`just cross`（五个平台）、`just isolate`，以及四个免 checkpoint 的
+cross-check（`xcheck-pre` 1200 输入、`xcheck-quant` 14750 值、`xcheck-rope` 8 组、
+`xcheck-fixture` 18 键 21 张量），全部通过。
+
 这条记录的用途是「上一次真跑过是什么时候、当时绿不绿」，不是「它们永远不会坏」——没有守卫，换机器就要重跑。写之前算错过一次：先写了「十二个全部通过」，而 13 减去两个验不了是 11，多出来的那个是我把 `prek` 和 `commits` 也算进了「在干净 clone 里跑」的那一组。
 
 **"grep 找不到" 的三种不同原因，2026-11-29 一日之内各踩一次，每次都被误读成"这东西不存在"。**

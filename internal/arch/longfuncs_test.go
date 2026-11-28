@@ -279,9 +279,12 @@ func TestArchitectureReviewSizeTableMatchesTheCode(t *testing.T) {
 // it. It did -- the row for internal/server was corrected from 13913 to 13952 test lines while the
 // total went on saying 70562, which is the pre-edit sum. Measured: 70601.
 //
-// Two of the four totals are recomputed here. Code lines and function counts come from count.go and
-// are already compared per row, so their sums carry the same information; the test lines do not,
-// because count.go does not measure them and the per-row check is the only place they are read.
+// Every cell is recomputed here, not just the two that were once wrong. That distinction mattered:
+// this guard originally checked the code-line and test-line totals and left 顶层函数 and 测试/代码
+// unread, and both had drifted. Measured 2026-11-28 before the fix: the row said 448 top-level
+// functions against 451 in its own rows, and a ratio of 2.32 against 2.35 recomputed from the
+// numbers printed beside it. Neither cell had any test reading it, which is the same shape as the
+// two-cells-ago bug this test was written for.
 func TestArchitectureReviewSizeTableTotalsAreSummed(t *testing.T) {
 	root := repoRoot(t)
 	raw, err := os.ReadFile(filepath.Join(root, "docs", "architecture-review.md"))
@@ -297,28 +300,51 @@ func TestArchitectureReviewSizeTableTotalsAreSummed(t *testing.T) {
 			"restore that or update this pattern")
 	}
 
-	testSum := 0
-	for _, r := range rows {
-		testSum += r.testLines
-	}
-	if got := archAtoi(t, m[2]); got != testSum {
-		t.Errorf("the document's total row says %d test lines; its own %d rows add up to "+
-			"%d -- recompute the total when a row changes", got, len(rows), testSum)
-	}
-
-	linesSum := 0
+	var linesSum, funcsSum, topSum, testSum int
 	for _, r := range rows {
 		linesSum += r.lines
+		funcsSum += r.funcs
+		topSum += r.top
+		testSum += r.testLines
 	}
-	if got := archAtoi(t, m[1]); got != linesSum {
-		t.Errorf("the document's total row says %d code lines; its own rows add up to %d",
-			got, linesSum)
+
+	// The cells in the order the row prints them, so a document quoting the wrong column is
+	// named rather than reported as "the fourth number is wrong".
+	for _, c := range []struct {
+		name   string
+		cell   string
+		rowSum int
+	}{
+		{"code lines", m[1], linesSum},
+		{"functions", m[2], funcsSum},
+		{"top-level functions", m[3], topSum},
+		{"test lines", m[4], testSum},
+	} {
+		if got := archAtoi(t, c.cell); got != c.rowSum {
+			t.Errorf("the document's total row says %d %s; its own %d rows add up to %d -- "+
+				"recompute the total when a row changes", got, c.name, len(rows), c.rowSum)
+		}
+	}
+
+	// The ratio is the one cell that is not a sum: it is the two figures already checked, divided.
+	// Reading it from the same table rather than from the code means this catches a ratio cell that
+	// disagrees with the numbers printed beside it, which is how it went stale.
+	want := float64(testSum) / float64(linesSum)
+	if got := archAtof(t, m[5]); math.Abs(got-want) > 0.005 {
+		t.Errorf("the document's total row says the test/code ratio is %.2f; %d/%d is %.2f -- "+
+			"the last column is recomputed from the two beside it", got, testSum, linesSum, want)
 	}
 }
 
-// sizeTotalPattern captures the code-line and test-line cells of the bolded total row.
+// sizeTotalPattern captures every cell of the bolded total row, in the order the table prints
+// them: code lines, functions, top-level functions, test lines, and the test/code ratio.
+//
+// It used to capture only the first and fourth, skipping the two in between. That was the reason
+// the top-level count and the ratio could be wrong while this test stayed green -- a pattern that
+// does not capture a cell cannot check it. All five are captured now so that a document with the
+// right numbers in the wrong columns fails too.
 var sizeTotalPattern = regexp.MustCompile(
-	`\|\s*\*\*合计\*\*\s*\|\s*\*\*(\d+)\*\*\s*\|[^|]*\|[^|]*\|\s*\*\*(\d+)\*\*\s*\|`)
+	`\|\s*\*\*合计\*\*\s*\|\s*\*\*(\d+)\*\*\s*\|\s*\*\*(\d+)\*\*\s*\|\s*\*\*(\d+)\*\*\s*\|\s*\*\*(\d+)\*\*\s*\|\s*\*\*([\d.]+)\*\*\s*\|`)
 
 // sizeRow is one line of the document's table.
 type sizeRow struct {

@@ -236,6 +236,7 @@ README 承诺每层都有 `doc.go` 解释概念和设计取舍。新增包时必
 
 - **前提变了就自己跳过。** `TestDocsExplainTheirVersionMarkers` 原来在「仓库没有 tag」时检查文档里的版本号是计划，写完直接 `if len(tags) > 0 { t.Skip(...) }`。这个仓打了三个 tag，于是它从第一个 tag 起就不再检查，而两份文档一直写着「no release has been tagged yet」。跳过信息里甚至写着「the markers are now history and could be checked against the tag list」——它知道自己该改成什么，但选择了不做。**前提变化时应该改成新的检查，不是关掉旧的。**
 - **只守了行，没守合计。** 尺寸表逐行比对代码，`**合计**` 行因为不带包名被 `sizeTableRows` 跳过。改一行之后合计停在上一次的读数上，而所有行都是对的。`TestArchitectureReviewSizeTableTotalsAreSummed` 补上之后立刻又红了一次——那次是补它的这个测试让 `internal/arch` 自己的行变长。
+- **合计只守了两格，另外两格一样会过期。** 上一条的守卫只复算代码行与测试行，`顶层函数` 与 `测试/代码` 两格没有任何测试读。2026-11-28 复算发现它们早错了：顶层函数写 448，13 行加起来 451；比例写 2.32，同行两数相除是 2.35。两处都是没人算的，不是当天改坏的。现在五格全查，比例按同行两格重算，逐格注入五次都红。
 - **只守名字，不守参数。** `TestEveryRecipeIsDocumented` 只查配方是否被提到，`justMention` 只抓第一个词，把参数写成大写 `FILE`/`PKG` 也算「提到了 mutate」，而实际参数是位置参数 `file`/`pkg`，照抄得到 `no such file`。
 - **守卫里写了恒真的条件。** 上一条的守卫第一版用 `strings.CutSuffix(arg, "")` 判断参数是不是 `NAME=value`，而它永远返回 `(arg, true)`，于是所有比较都被 `continue` 跳过——守卫对刚写下的错误文本报绿。
 - **测量方法挡住了被测对象。** `go test -cover ./pkg` 只 instrument 自己，被别的包调用的函数显示 0%。`llama` 的 `DefaultBlockSize` 就是如此，而「`llama` 已无 0% 函数」这句话正是用这个测量得出的。`just coverage` 用 `-coverpkg=./...` 给出另一个数。

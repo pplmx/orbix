@@ -135,8 +135,16 @@ block pool's shape and the positions reused, trimmed here to fit.
 how long until *any* request produced a token, and on the two policy rows it is the **short**
 request's own first token. Three rows need a word because their numbers look flat or backwards:
 
-- **Paged vs contiguous** is a memory trade, not a throughput one: the same batch at the same
-  speed, with 16 sequences sharing one pool instead of each reserving a whole context.
+- **Paged vs contiguous** is a memory trade, and on this fixture it is not a throughput one: the
+  same batch at the same speed, with 16 sequences sharing one pool instead of each reserving a
+  whole context. **That is a property of the fixture, not of the layouts.** stories15M has a
+  256-position window, so a contiguous reservation costs 3.5 MB per sequence and sixteen of them
+  cost 57 MB -- nothing. On a model with a real window the same comparison measures both at once:
+  measured 2026-11-29 on gemma-3-270m (32768 positions, 1.21 GB reserved per sequence, 19.3 GB
+  for sixteen), `batch x16` reported 64.1 and 67.8 tok/s against `paged x16` at 91.9 and 91.5 --
+  1.35x to 1.43x, in two runs of the same command. At that size the reservation is being faulted
+  in and contended for, which is what the throughput is showing. Read the row as "the two layouts
+  cost the same when the window is small enough that reserving it is free".
 - **The policy rows do the same work and can exceed `--max-tokens`.** A policy reorders a fixed
   quantity of work, so `TOK/S` and `ELAPSED` there are machine load rather than a property of
   the scheduler. The round in `NOTE` is the property, and what it has to show is the ordering:

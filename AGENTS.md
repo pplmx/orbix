@@ -102,6 +102,9 @@ just check-guard doc pattern with guard # 把文档里的一处说法改错，�
              # 就会说「这条守卫没牙」而实际什么都没测。实测踩过：替换「14 个门禁」报 GREEN，
              # 因为文档里写的是「由 **14** 个环境变量控制」。所以 pattern 落空时配方以退出码 2
              # 拒绝继续，不改完就看结果。
+             # 守卫所在的包也靠自己找：原先写死 `./internal/arch ./internal/quant`，而 `go test
+             # -run` 匹配不到任何测试时退出 0，于是 `internal/llama` 里的守卫和根本不存在的名字
+             # 都报 GREEN。现在按函数声明定位文件、推 package，找不到或没跑起来也退出 2。
 just fixture # 生成一个够大的合成 checkpoint，让 `just stress` 有东西可打断（默认落 .cache/）
 just         # 不带配方等价于 just check
 ```

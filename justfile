@@ -610,6 +610,18 @@ mutate file pkg:
 # DOC is the file, PATTERN the text to replace, WITH what to replace it with, and GUARD the test to
 # run. A pattern that matches more than once is replaced only at its first occurrence, which is
 # what a reader changing one claim does too.
+#
+# GUARD's package is found by looking for the function, not by listing directories. The first
+# version named `./internal/arch ./internal/quant` -- the two packages the guards happened to live
+# in when it was written -- and `go test -run` on a name nothing matches exits 0. So a guard in
+# `internal/llama` and a name that does not exist at all both reported GREEN, which reads as "this
+# guard has no teeth" and is a conclusion about a test that never ran. Measured on both:
+# TestModelsDocListsEverySupportedArchitecture and TestNoSuchGuardNamedPromptly each printed
+# `GREEN after breaking it`. A run that cannot see the guard now exits 2 instead of answering.
+#
+# The `=== RUN` line is checked for the same reason one layer down: a package that does not compile
+# exits non-zero without running the test, and that failure would be reported as RED -- a guard
+# with teeth, when nothing was executed.
 check-guard doc pattern with guard:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -621,9 +633,22 @@ check-guard doc pattern with guard:
         echo "the substitution would be a no-op, so a green result would prove nothing" >&2
         exit 2
     fi
+    # Anchored at the start of the line and followed by the signature, so a name quoted in a
+    # comment does not send the search to a package that does not define it. Single-quoted so the
+    # backslashes reach grep unchanged; TestCheckGuardRecipeFindsThePackageOfEveryTest reads this
+    # very expression out of the justfile and applies it to every test declaration in the tree.
+    files=$(grep -rlE '^func {{guard}}\(t \*testing\.T\)' --include='*_test.go' . || true)
+    if [ -z "$files" ]; then
+        printf 'no _test.go file in this repository defines %s\n' "{{guard}}" >&2
+        echo "go test -run on a name nothing matches exits 0, so any verdict here would describe" >&2
+        echo "a test that never ran; check the name" >&2
+        exit 2
+    fi
+    pkgs=$(printf '%s\n' "$files" | while IFS= read -r f; do dirname "$f"; done | sort -u)
     backup=$(mktemp)
+    log=$(mktemp)
     cp "$doc" "$backup"
-    trap 'cp "$backup" "$doc"; rm -f "$backup"' EXIT
+    trap 'cp "$backup" "$doc"; rm -f "$backup" "$log"' EXIT
     # -c rather than a nested heredoc: just parses the recipe body for its own syntax, and a
     # second << inside a shebang recipe is parsed as justfile text. Same reason `mutate` uses awk.
     python3 -c 'import sys; p=sys.argv[1]; t=open(p).read(); open(p,"w").write(t.replace(sys.argv[2], sys.argv[3], 1))' \
@@ -632,11 +657,24 @@ check-guard doc pattern with guard:
         echo "the edit changed nothing; the pattern matched bytes the file does not have" >&2
         exit 2
     fi
-    if go test ./internal/arch ./internal/quant -run "^{{guard}}$" -count=1 >/dev/null 2>&1; then
-        printf 'GREEN after breaking it -- %s has no teeth\n' "{{guard}}"
+    wanted=$(printf '%s\n' "$pkgs" | wc -l)
+    status=0
+    # Unquoted on purpose: pkgs is a newline-separated list of package paths.
+    go test $pkgs -run "^{{guard}}$" -count=1 -v >"$log" 2>&1 || status=$?
+    ran=$(grep -cF "=== RUN   {{guard}}" "$log" || true)
+    if [ "$ran" -lt "$wanted" ]; then
+        printf 'the guard ran %d time(s) across %d package(s) (go test exited %d)\n' \
+            "$ran" "$wanted" "$status" >&2
+        head -20 "$log" >&2
+        echo "an edit was made and some package did not execute it -- a build failure there" >&2
+        echo "would otherwise read as RED, which is a verdict on a test that never ran" >&2
+        exit 2
+    fi
+    if [ "$status" -eq 0 ]; then
+        printf 'GREEN after breaking it -- %s has no teeth (looked in %s)\n' "{{guard}}" "$pkgs"
         exit 1
     fi
-    printf 'RED after breaking it -- %s notices\n' "{{guard}}"
+    printf 'RED after breaking it -- %s notices (looked in %s)\n' "{{guard}}" "$pkgs"
 
 # Prints the version cz would bump to and the changelog section it would write, then stops. The
 # real bump is a person's decision: it writes a tag, and a tag is what `git describe` turns into

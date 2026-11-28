@@ -149,6 +149,13 @@ const (
 	// (load average 131 on 128 cores), and under that load every parallel path in this package
 	// measured slower than the serial one -- the comparison is then about waiting for a core
 	// rather than about the fan-out. The number above is what an EPYC 7742 produced.
+	//
+	// 2026-11-29 re-measured on an idle 128-core host (load 4.5, 94.6% idle) with
+	// `go test -run '^$' -bench BenchmarkWorkPerWorker -benchtime=2s -count=3 ./internal/kernel/`:
+	// workers=1 was 33520, 33464, 33366 ns/op and workers=2 was 27455, 27934, 28719, so the
+	// speed-up is 1.16x to 1.22x with 1.20x at the median -- 1.7% from the 1.18x above. The
+	// direction and the magnitude both reproduce; the exact figure was never the constant's
+	// claim, which is why it stayed "1.18x" rather than being rewritten to the new median.
 	workPerWorker = 1 << 14
 )
 

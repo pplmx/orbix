@@ -568,6 +568,19 @@ func TestPartsPinsTheThresholds(t *testing.T) {
 		})
 	}
 
+	// 41472 is the shape BenchmarkWorkPerWorker uses and the row workPerWorker's comment names
+	// ("41k"). At that size the guard caps the split at 2 for every worker count from 2 upward,
+	// which is why the "sixteen workers lose" comparison the comment cites cannot be reproduced
+	// through the runner: sixteen is never asked for. The benchmark reports this as a metric;
+	// this is the assertion on it, so the claim cannot drift with the benchmark.
+	const proj41k = 288 * 144
+	for _, w := range []int{2, 4, 8, 16, 32, 128} {
+		if got := NewRunner(w).parts(proj41k); got != 2 {
+			t.Errorf("parts(%d) with %d workers = %d, want 2: workPerWorker should cap the split "+
+				"at 2 whatever the runner was configured for", proj41k, w, got)
+		}
+	}
+
 	// A projection can outgrow the worker cap and then stop: the piece count is
 	// min(workers, work/workPerWorker), so once work/workPerWorker falls below the worker count
 	// the split stays put while the worker count keeps rising. docs/performance.md reads the
@@ -622,10 +635,14 @@ func TestPartsPinsTheThresholds(t *testing.T) {
 // measured it: the benchmark above varies the shape at a fixed worker count, so the split the
 // comment is about never appears. Here the shape is fixed and the runner's worker count changes.
 //
-// The 1.18x does not reproduce on the machine this was run on, but the reason is the machine, not
-// the constant: it was saturated while the measurement ran -- load average 131 on 128 cores, 0.1%
-// idle -- so any comparison involving more than one goroutine measures contention for a core
-// rather than the fan-out. Every parallel figure in this file is suspect for the same reason.
+// The 1.18x did not reproduce on the saturated host this was first run on -- load average 131 on
+// 128 cores, 0.1% idle -- because any comparison involving more than one goroutine there measures
+// contention for a core rather than the fan-out.
+//
+// It does reproduce on an idle one. 2026-11-29 on a 128-core host at load 4.5 / 94.6% idle, three
+// runs of `-benchtime=2s -count=3`: workers=1 gave 33520, 33464, 33366 ns/op, workers=2 gave
+// 27455, 27934, 28719, so 1.16x to 1.22x with 1.20x at the median against the comment's 1.18x.
+// The lesson is the one in AGENTS.md: a parallel benchmark on a busy machine measures the machine.
 //
 // A measurement of this constant needs an idle machine. What can be said without one is the part
 // that does not depend on timing: every worker count from 2 upward reports 2 parts here.

@@ -751,12 +751,24 @@ func TestDecodeStepRejectsBadInput(t *testing.T) {
 	m := loadReal(t)
 	cfg := m.Config()
 
+	// Every refusal below names a different argument, and three of them begin "cache %d" --
+	// nil, full, and past the rope table. "It errored" cannot tell those three apart, so each
+	// case carries the phrase that identifies its own check.
 	if _, err := m.DecodeStep(nil, nil); err == nil {
 		t.Error("DecodeStep accepted an empty batch")
+	} else if !strings.Contains(err.Error(), "empty decode batch") {
+		t.Errorf("empty batch: error %q does not say the batch was empty", err)
 	}
 	cache, _ := NewKVCache(cfg, cfg.ContextLen)
-	if _, err := m.DecodeStep([]Cache{cache}, nil); err == nil {
-		t.Error("DecodeStep accepted mismatched token and cache counts")
+	// More caches than tokens. This case used to pass nil as the token slice, which the empty
+	// batch check above catches first -- so its label said "mismatched counts" while the
+	// branch under test was n == 0, a duplicate of the case above. The count check did have
+	// the other direction (nil caches with one token, below); this is the direction that
+	// reads caches[i] past the end of the token slice.
+	if _, err := m.DecodeStep([]Cache{cache, cache}, []int32{1}); err == nil {
+		t.Error("DecodeStep accepted more caches than tokens")
+	} else if !strings.Contains(err.Error(), "tokens but") {
+		t.Errorf("more caches than tokens: error %q does not name both counts", err)
 	}
 	// The other direction matters for the comparison: a count check written as len(caches) < n
 	// rejects only the more-caches case, and this is the one that reads caches[i] past the end.
@@ -768,6 +780,8 @@ func TestDecodeStepRejectsBadInput(t *testing.T) {
 	}
 	if _, err := m.DecodeStep([]Cache{nil}, []int32{1}); err == nil {
 		t.Error("DecodeStep accepted a nil cache")
+	} else if !strings.Contains(err.Error(), "is nil") {
+		t.Errorf("nil cache: error %q does not say the cache was nil", err)
 	}
 	// A full cache cannot take another position. The capacity is smaller than the rope table
 	// on purpose: a cache that also sits at the table's end would be caught by the next check
@@ -785,6 +799,8 @@ func TestDecodeStepRejectsBadInput(t *testing.T) {
 	}
 	if _, err := m.DecodeStep([]Cache{full}, []int32{3}); err == nil {
 		t.Error("DecodeStep accepted a full cache")
+	} else if !strings.Contains(err.Error(), "is full") {
+		t.Errorf("full cache: error %q does not say the cache was full", err)
 	}
 }
 

@@ -3,6 +3,7 @@ package arch
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -50,17 +51,20 @@ func TestAgentsDocFitsTheLoadBudget(t *testing.T) {
 	// The chain shares one budget, so what matters is the sum. The user-global file is read when
 	// it exists and is skipped otherwise, which is why this is conditional rather than a constant
 	// to add: a contributor without one gets the whole budget for this file.
+	// The peer's size is what matters, so Stat is the read: a directory at that path (a
+	// plausible accident) would otherwise be read as a file and fail with a confusing error.
 	total := len(body)
 	peer := filepath.Join(os.Getenv("HOME"), ".agents", "AGENTS.md")
-	if info, serr := os.Stat(peer); serr == nil {
+	peerBytes := 0
+	if info, serr := os.Stat(peer); serr == nil && info.Mode().IsRegular() {
 		shared, rerr := os.ReadFile(peer)
 		if rerr != nil {
 			t.Fatalf("read %s: %v", peer, rerr)
 		}
-		total += len(shared)
+		peerBytes = len(shared)
+		total += peerBytes
 		t.Logf("the instruction chain is this file (%d bytes) plus %s (%d bytes) = %d of %d",
-			len(body), peer, len(shared), total, agentDocBudget)
-		_ = info
+			len(body), peer, peerBytes, total, agentDocBudget)
 	}
 	if total > agentDocBudget {
 		t.Errorf("the instruction chain is %d bytes (%d here plus the user-global file), over "+
@@ -74,5 +78,23 @@ func TestAgentsDocFitsTheLoadBudget(t *testing.T) {
 	if len(body) < agentDocBudget/2 {
 		t.Errorf("AGENTS.md is %d bytes, less than half the budget; "+
 			"that is more likely a truncated file than a rewrite", len(body))
+	}
+
+	// The size check above is only a proxy. What a reader loses when the budget is exceeded is
+	// the *end* of the file -- renderInstructionContext keeps a prefix and drops the tail -- so
+	// the section that lands there is the one that silently stops having any effect. Checking
+	// that the last section is still present turns a byte count into a statement about content.
+	//
+	// This is not a second budget check: it fails if someone reorders the file so the important
+	// section moves to the back, which is a real risk the byte count cannot see.
+	const lastSection = "## 注入验证要确认打到了目标"
+	if !strings.Contains(string(body), lastSection) {
+		t.Errorf("AGENTS.md no longer contains %q; the budget check assumes the tail is the "+
+			"section a reader would notice losing, so if the order changed, say which section is "+
+			"last now", lastSection)
+	}
+	if idx := strings.Index(string(body), lastSection); idx >= 0 && idx < agentDocBudget/2 {
+		t.Errorf("%q starts at byte %d, in the first half of the file; a truncation would keep it "+
+			"and drop whatever now sits at the end instead", lastSection, idx)
 	}
 }

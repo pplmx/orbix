@@ -1264,6 +1264,25 @@ git clone . /tmp/ci && cd /tmp/ci && <the recipe>
 
 这条记录的用途是「上一次真跑过是什么时候、当时绿不绿」，不是「它们永远不会坏」——没有守卫，换机器就要重跑。写之前算错过一次：先写了「十二个全部通过」，而 13 减去两个验不了是 11，多出来的那个是我把 `prek` 和 `commits` 也算进了「在干净 clone 里跑」的那一组。
 
+**服务端的错误响应面探测过一遍，2026-11-29，没有发现缺陷。** 用 `serve` 打十五种输入：
+缺 `Content-Type`、空 body、未知路径、错误方法、坏 JSON、`max_tokens` 的 0/负数/超大、
+`n` 的 2/9、`stream` 配 `n=2`、`temperature` 的 -1/3、`top_p` 的 0/2/-0.5、`tools` 形状错误、
+`tool_choice` 无 `tools`、42 token 的 prompt。全部返回预期状态码，错误消息带具体数字与字段名
+（`max_tokens must not be negative, got -1`、`n must be at most 8, got 9`、
+`top_p must be between 0 and 1, got 2`、`this request needs 2048 KV cache blocks of 16 positions`）。
+
+两处看起来像问题、读过代码后确认是有意的：
+
+- **不带 `Content-Type` 也照常处理**（200）。`server.go` 有一段专门论证这个不对称：媒体类型只
+  声明字节是什么，不改变解析；拒绝它会让 `curl -d`（它设的是
+  `application/x-www-form-urlencoded`）这种最常见的示例写法失效。代价也写了——跨源页面发
+  `text/plain` 是不触发预检的"简单请求"，能让服务器生成但读不到回复，实测 `--max-active 2` 时
+  六个请求被接受、共生成 240 token——结论是"保留宽松是决定"，关闭方式是绑 loopback 或前置鉴权。
+- **`tool_choice` 没有 `tools` 时被忽略**（200），与 OpenAI 一致。
+
+`docs/usage.md` 那一节（`code`/`param` 的语义、415 与 400 的分工、503/400 的重试差异）已经把
+这些讲清了，所以这条只作为"探过、没坏"的记录，不下新结论。
+
 **守卫依赖三种外部命令：`go`、`just`、`git`。它们在命令不在时的行为，2026-11-29 逐个验过。**
 
 `internal/arch` 里**没有任何 `t.Skip`**，所以问题不是"静默跳过"，而是"依赖缺失时是红还是假绿"。三个都对：

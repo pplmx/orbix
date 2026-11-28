@@ -146,6 +146,21 @@ Orbix is a learning project, and these are the shapes to expect:
   property without matching any number in the table -- and it is the property the paragraph is
   actually about.
 
+  **The 15% gap is the HTTP path, not a different run.** Driving the same four load levels
+  through `engine.Submit` directly -- same checkpoint, same 4-token prompt, same 30 tokens,
+  `MaxActive` equal to the concurrency, and the pool the bench suite uses
+  (`Blocks: 4096, BlockSize: 16`) -- gives 32.1, 44.4, 67.4 and 77.6 tok/s over three runs
+  (32.3/50.1/66.4/77.9 and 33.1/42.6/64.7/80.8), against 32.2, 47.9, 58-61 and 68-71 over HTTP.
+  At eight streams the in-process path is 8-14% faster; at one and two they are the same.
+
+  So the recorded table is consistent with an in-process measurement, and the HTTP numbers in
+  the re-run above are what the same load costs over the wire. Two caveats keep this from being
+  a clean subtraction: the first attempt at the in-process run passed no pool size at all and
+  produced 33.2, 49.6, **44.0, 43.7** -- four and eight streams *slower* than two -- because the
+  default pool was too small and every round was waiting on blocks rather than on arithmetic.
+  Supplying the suite's pool fixed it. An under-sized pool does not fail loudly here; it just
+  makes concurrency look like it does not help.
+
   **This section used to say the reverse**: "latency per request fell from 1493 ms to 496 ms
   across that range and then flattened between four and eight". A shared model cannot make each
   request faster by adding requests to it, so that sentence was not a stale measurement but a

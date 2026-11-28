@@ -251,3 +251,9 @@ alone would not distinguish it from an empty one. A 4xx is logged at `INFO` and 
 at `WARN`, on the reasoning that a client's mistake is not a server failure and logging
 those as warnings teaches a reader to ignore the level. A `503` from a saturated queue
 *is* logged at `WARN`: capacity running out is the operator's problem.
+
+**The 5xx records also rename their message.** `msg` is `"request"` for a completed request
+and `"request failed"` for a 5xx, so counting traffic with `grep 'msg=request'` silently drops
+every failed request -- measured on one session, 7 matches against 21 requests actually served.
+Count with `grep 'msg="\?request'` or parse the JSON and read `status`; the rename is the one
+place where the record's shape depends on its level.

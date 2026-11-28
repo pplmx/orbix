@@ -262,7 +262,7 @@ The intended comparison is not "Orbix vs vLLM on an A100". It is "what does it t
 
 The roadmap is a learning path as much as a feature list. Each version adds one conceptual layer.
 
-**The labels below are the plan's, not the release list.** Three of them have tags -- `v0.1.0`,
+**The labels below are the plan's, not the release list.** Three of them are tagged -- `v0.1.0`,
 `v0.2.0`, `v0.3.0` -- and the rest name the layer that work belongs to. `v0.4`, `v0.5` and `v1.0`
 describe features that are in the tree -- the K-quants and the prefix index, `bench --suite`,
 `/metrics`, `--otlp-endpoint` -- but no release was cut for them, which is why `git tag` does not

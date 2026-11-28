@@ -34,7 +34,7 @@ func TestDocsExplainTheirVersionMarkers(t *testing.T) {
 	newest := newestTagMinor(t, allTags)
 
 	checked := 0
-	for _, name := range []string{"models.md", "cli.md"} {
+	for _, name := range []string{"models.md", "cli.md", "performance.md"} {
 		path := filepath.Join(root, "docs", name)
 		raw, err := os.ReadFile(path)
 		if err != nil {

@@ -341,25 +341,36 @@ func TestRenderToJSONShape(t *testing.T) {
 // carries an identifier, so without the negation the whole template was refused. Its test lives
 // beside TestIsDefinedIsSupported now.
 func TestParseRejectsUnsupportedJinja2(t *testing.T) {
-	cases := []string{
+	cases := []struct {
+		src  string
+		want string // a word the refusal has to contain
+	}{
 		// selectattr was here until Mistral's published templates needed it; see
 		// TestSelectAttrPicksTheTurnsATemplateRenders.
-		`{{ x | map(attribute='role') }}`,
-		`{{ x ** 2 }}`,
-		`{% raw %}{{ x }}{% endraw %}`,
-		`{% filter upper %}x{% endfilter %}`,
-		`{% with a = 1 %}{{ a }}{% endwith %}`,
+		{`{{ x | map(attribute='role') }}`, `"map"`},
+		{`{{ x ** 2 }}`, `"*"`},
+		{`{% raw %}{{ x }}{% endraw %}`, `"raw"`},
+		{`{% filter upper %}x{% endfilter %}`, `"filter"`},
+		{`{% with a = 1 %}{{ a }}{% endwith %}`, `"with"`},
 		// A tuple unpacking over three names stays refused: a mapping's items are pairs, and
 		// nothing in the corpus unpacks more.
-		`{% for a, b, c in pairs %}{% endfor %}`,
-		`{% for x in y %}{% else %}none{% endfor %}`,
-		`{{ 'a' ~ 'b' }}`,
+		{`{% for a, b, c in pairs %}{% endfor %}`, "3 names"},
+		{`{% for x in y %}{% else %}none{% endfor %}`, "{% else %}"},
+		{`{{ 'a' ~ 'b' }}`, `"~"`},
 		// "is not defined" used to be here and moved to the supported side when DeepSeek-R1's
 		// template needed it; see TestIsDefinedIsSupported.
 	}
-	for _, src := range cases {
-		if _, err := Parse(src); err == nil {
-			t.Errorf("Parse accepted unsupported Jinja2: %q", src)
+	for _, c := range cases {
+		_, err := Parse(c.src)
+		if err == nil {
+			t.Errorf("Parse accepted unsupported Jinja2: %q", c.src)
+			continue
+		}
+		// Each of these eight is refused by a different branch, and each message names the
+		// construct. "unsupported syntax" would satisfy "it failed" while telling a template
+		// author nothing about which part of their file to change.
+		if !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%q: error %q does not mention %s", c.src, err, c.want)
 		}
 	}
 }

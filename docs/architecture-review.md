@@ -1287,6 +1287,17 @@ cross-check（`xcheck-pre` 1200 输入、`xcheck-quant` 14750 值、`xcheck-rope
 打开了几个文件。AGENTS.md 里有同一类的一条（`2>/dev/null` 吞掉整个循环的输出），这次的三个变体是
 它的近亲。
 
+**只读半句也会造成同样形态的误判，2026-11-29 踩了一次。** `docs/usage.md` 的 Docker 一节里有
+"`scratch` has no certificate store" 这个短语，我据此认为文档在说镜像没有 CA 证书，去查
+`Dockerfile` 发现第 65 行确实复制了 `ca-certificates.crt`，几乎要报「文档与实现不一致」。实际
+整句是 "`scratch` has no certificate store -- **so without it** every span fails with
+`x509: certificate signed by unknown authority`"，讲的是一个容易忽略的坑，而 Dockerfile 正是
+按它做的。
+
+漏读的部分就在同一个句子内：我看到的是关键词命中的那一截，不是那句话。判据：**结论落笔前，把那句
+话从主语读到句号**，尤其注意 "so"、"because"、"without" —— 这些词之后才是方向。"没有 X" 和
+"因为没有 X，所以要 Y" 在 cut 掉后半句之后长得完全一样。
+
 **管道吃退出码：2026-11-29 之内踩了三次，三次都差点写成缺陷。** 第一次是
 `... | grep -E "..." ; echo exit=$?`，读到的是 `grep` 的状态；第二次是
 `orbix serve ... 2>&1 | tail -3; echo exit=$?`，读到的是 `tail` 的状态；第三次是

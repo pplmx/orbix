@@ -104,6 +104,40 @@ func TestArchitectureReviewLongFunctionCountsMatchTheCode(t *testing.T) {
 			t.Errorf("the document's list names %s, which count.go does not report as long", name)
 		}
 	}
+
+	// The sizes the list prints after each name were never checked, and they drifted: eight of
+	// twenty-three disagreed when this was added, one by 128 lines. A name set that matches
+	// while every number beside it is stale is the shape this whole file exists to catch, so the
+	// counts are compared too.
+	//
+	// Only pairs the list actually carries are compared, and a name with no size beside it is
+	// reported rather than skipped -- otherwise dropping the numbers from the list would make
+	// this check pass by having nothing to read.
+	sizes := map[string]int{}
+	for _, m := range docFuncSize.FindAllStringSubmatch(list, -1) {
+		name := m[1]
+		if i := strings.LastIndex(name, "."); i >= 0 {
+			name = name[i+1:]
+		}
+		n, err := strconv.Atoi(m[2])
+		if err != nil {
+			t.Errorf("the list prints %q after %s, which is not a line count", m[2], name)
+			continue
+		}
+		sizes[name] = n
+	}
+	for _, f := range got {
+		documented, ok := sizes[f.name]
+		if !ok {
+			t.Errorf("the document's list gives no line count for %s, which count.go reports as %d lines",
+				f.name, f.lines)
+			continue
+		}
+		if documented != f.lines {
+			t.Errorf("the document says %s is %d lines; count.go reports %d",
+				f.name, documented, f.lines)
+		}
+	}
 }
 
 // lenLong mirrors the threshold printLong uses. It is a literal rather than a reference to
@@ -168,6 +202,9 @@ var (
 
 	// A function the document names in its list, as `pkg.name` in backticks.
 	docFuncName = regexp.MustCompile("`(\\w+\\.\\w+)`")
+
+	// The same name with the line count the document prints after it: `pkg.name` 316.
+	docFuncSize = regexp.MustCompile("`(\\w+\\.\\w+)`\\s*(\\d+)")
 )
 
 // longCountClaims extracts the two figures from each of the two places the document states

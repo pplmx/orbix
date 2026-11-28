@@ -20,8 +20,8 @@
 | `internal/otel`     | 807       | 35             | 14       | 1817      | 2.25      |
 | `internal/kernel`   | 711       | 28             | 20       | 2182      | 3.07      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 2605      | 186.07    |
-| **合计**            | **30492** | **792**        | **451**  | **72056** | **2.36**  |
+| `internal/arch`     | 14        | 0              | 0        | 2642      | 188.71    |
+| **合计**            | **30492** | **792**        | **451**  | **72093** | **2.36**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -586,12 +586,12 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 把一步拆成两半而不减少读者要在脑中持有的东西。
 
 **现存 23 个 >=100 行函数**（`go run ./scripts/count.go -long` 实测，792 个函数）：`chat.evalExpr`
-316、`cli.cmdServe` 275、`tokenize.preFamilyOf` 271、`cli.cmdBench` 246、`server.streamOneChoice`
-205、`server.generate` 208、`cli.runTo` 177、`tokenize.loadPreTokenization` 157、`server.blockingResponse`
-141、`cli.chatSession` 135、`llama.attentionBatch` 126、`tokenize.splitKimiK2` 123、`engine.Submit`
-122、`server.handleChat` 122、`gguftest.kvs` 119、`server.resolvePrompt` 108、`gguf.Read` 107、
-`chat.lex` 103、`cli.validateServeFlags` 101、`chat.parseCompare` 100、
-`chat.evalStringMethod` 108、`chat.evalFilter` 103、`chat.collectReads` 100。
+316、`cli.cmdServe` 275、`tokenize.preFamilyOf` 277、`cli.cmdBench` 246、`server.streamOneChoice`
+333、`server.generate` 208、`cli.runTo` 182、`tokenize.loadPreTokenization` 157、`server.blockingResponse`
+141、`cli.chatSession` 135、`llama.attentionBatch` 127、`tokenize.splitKimiK2` 123、`engine.Submit`
+127、`server.handleChat` 122、`gguftest.kvs` 123、`server.resolvePrompt` 108、`gguf.Read` 107、
+`chat.lex` 103、`cli.validateServeFlags` 101、`chat.parseCompare` 105、
+`chat.evalStringMethod` 108、`chat.evalFilter` 103、`chat.collectReads` 102。
 
 这一份上一版写的是「十九个」，逐项复算后变的不只是总数：
 

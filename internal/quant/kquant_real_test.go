@@ -18,7 +18,7 @@ import (
 //
 // The expected values come from an independent numpy decoder run over the same bytes;
 // they are compared in TestKQuantRealTensor below when the reference file is present.
-func kQuantTensor(t *testing.T) (*gguf.File, string, gguf.QuantType, []byte) {
+func kQuantTensor(t *testing.T, want gguf.QuantType) (*gguf.File, string, gguf.QuantType, []byte) {
 	t.Helper()
 	path := os.Getenv("MODEL_KQUANT")
 	if path == "" {
@@ -28,10 +28,10 @@ func kQuantTensor(t *testing.T) (*gguf.File, string, gguf.QuantType, []byte) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	// Pick the first tensor of a K-quant type, so the test does not depend on a
+	// Pick the first tensor of the requested K-quant type, so the test does not depend on a
 	// particular tensor name being present in a particular checkpoint.
 	for ti := range f.Tensors() {
-		if ti.Type == gguf.Q4_K || ti.Type == gguf.Q6_K {
+		if ti.Type == want {
 			rc, err := f.TensorData(path, ti.Name)
 			if err != nil {
 				t.Fatalf("TensorData(%s): %v", ti.Name, err)
@@ -49,7 +49,7 @@ func kQuantTensor(t *testing.T) (*gguf.File, string, gguf.QuantType, []byte) {
 			return f, ti.Name, ti.Type, buf
 		}
 	}
-	t.Skip("no K-quant tensor found in the model")
+	t.Skipf("the model carries no %s tensor", want)
 	return nil, "", 0, nil
 }
 
@@ -60,7 +60,24 @@ func kQuantTensor(t *testing.T) (*gguf.File, string, gguf.QuantType, []byte) {
 // development -- but that the decoder produces a plausible matrix rather than garbage. A
 // wrong sub-block scale shows up here as a standard deviation off by orders of magnitude.
 func TestKQuantRealTensor(t *testing.T) {
-	f, name, typ, raw := kQuantTensor(t)
+	// Every K-quant the package decodes gets its own subtest. The single-tensor version of this
+	// test walked the file and took the *first* K-quant it met, which on a real checkpoint is
+	// whichever type happens to be laid out first -- on the Gemma 2 file that is Q6_K, so a
+	// Q3_K/Q5_K decoder bug would have passed. A file that carries no tensor of a given type
+	// skips just that subtest.
+	for _, want := range []gguf.QuantType{
+		gguf.Q2_K, gguf.Q3_K, gguf.Q4_K, gguf.Q5_K, gguf.Q6_K,
+	} {
+		t.Run(want.String(), func(t *testing.T) {
+			testKQuantRealTensor(t, want)
+		})
+	}
+}
+
+// testKQuantRealTensor decodes one real tensor of type want and checks it looks like weights.
+func testKQuantRealTensor(t *testing.T, want gguf.QuantType) {
+	t.Helper()
+	f, name, typ, raw := kQuantTensor(t, want)
 	ti, ok := f.Tensor(name)
 	if !ok {
 		t.Fatalf("tensor %q vanished", name)

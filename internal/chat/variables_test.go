@@ -169,6 +169,12 @@ func TestVariableRefusalIsStableAcrossRequests(t *testing.T) {
 		}
 		if first == "" {
 			first = err.Error()
+			// Stability is not the whole claim: a message that named no variable would be
+			// equally stable and would leave the caller to work out which of the three keys
+			// they passed is the reserved one. Measured: it names add_generation_prompt.
+			if !strings.Contains(first, "add_generation_prompt") {
+				t.Errorf("the refusal %q does not name the reserved variable", first)
+			}
 			continue
 		}
 		if err.Error() != first {

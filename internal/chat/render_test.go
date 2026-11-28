@@ -17,11 +17,13 @@ import (
 // would see it: parse and render of a few broken templates, counting prefixes rather than
 // matching whole strings, so the wording can change without the test having to.
 func TestErrorMessagesCarryOneChatPrefix(t *testing.T) {
-	cases := []struct{ name, src string }{
-		{"undefined variable", "{{ x.y.z }}"},
-		{"parse: early end", "{{ 1 + }}"},
-		{"parse: for without in", "{% for %}"},
-		{"unknown filter", "{{ x | nosuchfilter }}"},
+	// `want` is what separates the four: counting "chat:" catches a doubled prefix and nothing
+	// else, so four identical "chat: template failed" messages would satisfy the check below.
+	cases := []struct{ name, src, want string }{
+		{"undefined variable", "{{ x.y.z }}", `undefined variable "x"`},
+		{"parse: early end", "{{ 1 + }}", "expression ends early"},
+		{"parse: for without in", "{% for %}", "no 'in' clause"},
+		{"unknown filter", "{{ x | nosuchfilter }}", `unsupported template filter "nosuchfilter"`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -35,6 +37,9 @@ func TestErrorMessagesCarryOneChatPrefix(t *testing.T) {
 			if n := strings.Count(err.Error(), "chat:"); n != 1 {
 				t.Errorf("%q gives %q, which names the package %d times; the wrapper should add "+
 					"context, not a second prefix", c.src, err, n)
+			}
+			if !strings.Contains(err.Error(), c.want) {
+				t.Errorf("%q: error %q does not mention %q", c.src, err, c.want)
 			}
 		})
 	}

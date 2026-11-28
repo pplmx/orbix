@@ -56,41 +56,36 @@ just skips   # 数一次运行里实际跳过了多少个测试，CI 每轮打�
              # 会让 `TestMatchesNumPyReferenceOnRealWeights/qwen2` 报 layer 0 分叉，而参考 JSON
              # 是由 `hf_to_gguf.py` 转出的 F32 算的，按 docs/models.md 转一遍就 PASS。
 just coverage # 按函数看覆盖率，每个包都被 instrumented——这是回答「这段代码没人用吗」的那条。
-             # `go test -cover ./pkg` 只 instrument 自己，被别的包的测试调用的函数会显示 0%，
-             # 本节「覆盖率按包看」那段讲的就是这个坑；这条配方给出另一个数。实测引擎各包
-             # 已无 0% 函数；剩下的六个是三个 `main`（测试调不到）和 scripts/count.go 的四个
-             # 辅助函数（那个包没有测试文件，它是开发工具不是引擎的一层）。
+             # `go test -cover ./pkg` 只 instrument 自己，被别的包的测试调用的函数会显示 0%；
+             # 这条配方给出另一个数。实测引擎各包已无 0% 函数，剩的六个是三个 `main`（测试
+             # 调不到）和 scripts/count.go 的四个辅助函数（开发工具，不是引擎的一层）。
              # 比裸的 -cover 慢（约 50s vs 35s），所以不进 check。
 just mutate file pkg # 把一个文件里的 `return true`/`return false` 逐个翻过来、重编、重跑，
              # 报出哪些翻转测试察觉不到。与 `just coverage` 回答的是两个问题：那条只说明某行
              # 没跑到，这条说明跑到的时候测试能不能分辨对错。本会话用它找到过一个真缺陷——
              # checkModel 的 `return false` 有覆盖，翻成 true 之后套件仍全绿，而响应体变成了
              # 错误信封后接一个完整 model 对象。存活不等于缺陷：拒绝路径的返回值常在写出响应
-             # 之后才被读（变异等价），注释里写明不可达的分支是已记录的取舍。每个位点各跑一遍
-             # 全套，二十个位点的文件就是二十遍，目标选小一点。
-             # 扫过的文件与存活数（2026-11-29 复算）：`server/logprobs.go` 4/4、
-             # `server/server.go` 20 个位点 **2 个**存活（此前记 7，中途改动补上三条）、
-             # `engine/engine.go` 12 个里 5 个、`llama/prefix.go` 6 个里 1 个、
-             # `gguf/scalar.go` 4/4、`chat/parse.go` 4/4、`tokenize/pre.go` 14/14、
-             # `chat/expr.go` 3/3、`tokenize/tokenize.go` 3/3。100% 的那几个不是偶然：每条
-             # 都有用例盯着。存活的逐个读过，都在拒绝路径或不可达分支上——`server.go` 剩的
-             # 两个是 `streamOneChoice` 被忽略的返回值和 `send` 里 `json.Marshal` 失败。后者
-             # 可疑（payload 有 `any` 类型的 `logprobs`，JSON 编不了 NaN），查过 `-Inf` 只在
-             # `score()` 里排序、不进响应体，所以不可达成立。
+             # 之后才被读（变异等价），注释里写明不可达的分支是已记录的取舍。
+             # 扫过的文件与存活数（2026-11-29 复算）：`server.go` 20 个位点 **2 个**存活
+             # （此前记 7，中途改动补上三条），`engine/engine.go` 12 个里 5 个，
+             # `llama/prefix.go` 6 个里 1 个；`server/logprobs.go`、`gguf/scalar.go`、
+             # `chat/parse.go`、`chat/expr.go`、`tokenize/tokenize.go` 全捕获，
+             # `tokenize/pre.go` 14/14。存活的逐个读过，都在拒绝路径或不可达分支上：
+             # `server.go` 剩的两个是 `streamOneChoice` 被忽略的返回值和 `send` 里
+             # `json.Marshal` 失败；后者可疑（payload 有 `any` 的 `logprobs`，JSON 编不了
+             # NaN），查过 `-Inf` 只在 `score()` 里排序、不进响应体，所以不可达成立。
              # **捕获率不是质量分**：`isIdentifier` 4/4 捕获，而我读它时两次以为 `default:
              # return true` 是 bug（它其实是「前面都合法，到此可以收尾了」），实测返回才对。
              # 变异只回答「改动会被发现吗」，不回答「当前值对不对」。
 just check-guard doc pattern with guard # 把文档里的一处说法改错，报出守护它的测试红不红。
              # 与 `just mutate` 是一对：那条问测试能不能分辨代码改动，这条问守卫能不能分辨
-             # 文档写错。两者都需要，因为守卫可以还在、还绿、却已经不看原来那件事了——本会话
-             # 出现六次，而每次都是手工改坏文档再看，所以二十多条文档守卫里只有三条被这样验过。
-             # **最危险的是静默空操作**：pattern 匹配不到时改动等于没做，守卫当然还是绿，报告
-             # 就会说「这条守卫没牙」而实际什么都没测。实测踩过：替换「14 个门禁」报 GREEN，
-             # 因为文档里写的是「由 **14** 个环境变量控制」。所以 pattern 落空时配方以退出码 2
-             # 拒绝继续，不改完就看结果。
-             # 守卫所在的包也靠自己找：原先写死 `./internal/arch ./internal/quant`，而 `go test
-             # -run` 匹配不到任何测试时退出 0，于是 `internal/llama` 里的守卫和根本不存在的名字
-             # 都报 GREEN。现在按函数声明定位文件、推 package，找不到或没跑起来也退出 2。
+             # 文档写错。守卫可以还在、还绿、却已不看原来那件事——本会话出现六次，全是靠手工
+             # 改坏文档再看发现的。**最危险的是静默空操作**：pattern 匹配不到时改动等于没做，
+             # 守卫当然还是绿。实测踩过：替换「14 个门禁」报 GREEN，因为文档写的是「由 **14**
+             # 个环境变量控制」。所以 pattern 落空时配方以退出码 2 拒绝继续。
+             # 守卫所在的包也靠自己找：原先写死两个包路径，而 `go test -run` 匹配不到测试时
+             # 退出 0，于是 `internal/llama` 里的守卫和根本不存在的名字都报 GREEN。现在按函数
+             # 声明定位文件、推 package，找不到或没跑起来也退出 2。
 just fixture # 生成一个够大的合成 checkpoint，让 `just stress` 有东西可打断（默认落 .cache/）
 just         # 不带配方等价于 just check
 ```
@@ -168,19 +163,13 @@ README 承诺每层都有 `doc.go` 解释概念和设计取舍。新增包时必
 - 判定「不可达」之前先看**函数的参数**，而不是凭调用链推断。2026-11 有两处被判死、后来又测通了：`PagedKVCache.rememberFullBlock` 的 token 切片和 `sequence.remaining()` 的预算都是从参数算的，同包测试直接构造就能触发。真正够不到的是**只从内部状态派生**的条件（`cache.Reset()` 的失败、`paramError.Error()` 这种没有调用方的接口方法），不是「正常路径不会传这种值」。
 - 验证一条回归测试有没有判别力，要靠改动被测代码后重跑，不是靠读代码推断。改动时注意**同文本多处出现**：`moeRowsFromBatch` 和 `moeRowsFromDecode` 的构造体逐字相同，用 Python `str.replace` 不加限定会打到第一个，于是测出来「注入不生效」而实际是没打到目标。改完用 `git diff` 确认命中位置。
 - **注入之后先 `go build`，再跑测试。** 2026-11 两次给 `validateBenchFlags` 注入 `if false`，都得出「测试没抓住」的结论，实际上那次编辑让 `ignored` 成了未使用变量，**包没有编译过**，`go test` 跑的是上一次的二进制，报的是旧结果。改成能编译的 `if !usedBySuite[f.Name] && false` 后测试立刻变红。一次注入的可信度不超过它的构建结果。
-- **把注入写成脚本批量跑时，脚本自己判读输出也要验证。** 2026-11 想一次审完 `generateParams` 的 24 个字段，三轮脚本都是错的：(1) 用 `grep -c "^--- FAIL"` 计数，子测试的 FAIL 行是缩进的，只有子测试失败时数出 0；(2) 把 `timeout` 的退出码当成「零失败」，因为超时的那次跑没有任何输出可数——`maxTokens: 0` 会让一条 pool-refusal 测试永久阻塞（那是注入造出的非法状态，真实请求里 `max_tokens: 0` 让 `maxTokensGiven` 为 false 而走默认值）；(3) 从正则里取类型判空值，取到带空格和逗号的一段，查表失败就静默跳过，报出一个不存在的字段。三条都是手工重跑同一个注入、读输出才发现的。判据：脚本报「某字段零覆盖」时，先手跑一次确认那个注入真的让包变红了。
 - **有些改动在测试层面根本不可观测，这时不要写一条「通过但无判别力」的测试。** `server.generate` 里把预算截到窗口那行（`ContextLen - len(promptTokens)`）就是：改成 `ContextLen` 后响应完全不变，实测两种实现都返回 `completion=253`、`finish_reason="length"`，因为 `engine.decode` 自己也在窗口处停——这行改变的是 `usage` 报告的数字，不是模型生成的东西。先写了 `completion_tokens == 253` 的断言，注入后照样通过，于是删掉它，改为在代码注释里写清这行为什么存在、为什么没有测试。留一条为错的理由通过的测试比没有更糟。
 - 统计结构体字段的使用率时，`Field:` 和 `x.Field =` 是两种写法，只 grep 前一种会漏掉用赋值写入的地方。2026-11 查 `tinyConfig` 的死字段时，`ropeFreqs` 和 `tied` 都显示 0，实际各有 4 处和 1 处赋值。同理，字段也可能通过位置初始化写入（`T{1, 2, 3}`），那时连名字都不出现。
-- **注入执行了、也改变了代码，但改变的量本身不可观测，是第三种「绿」。** 2026-11 给 `RMSNorm` 的八处调用点做注入，两轮下来三处一直是绿的，追下去发现是两个不同的原因，都不是测试弱：
-  (1) 把 `eps` 改成 0——`eps` 是 1e-5 而 `mean` 在 1 附近，差三个数量级，改完结果一模一样；
-  (2) 把 `layer.ffnNorm` 换成 `layer.attnNorm`——`gguftest` 把所有 norm 权重都填成 1（有意为之，注释说明了随机 norm 会让残差流饱和或衰减），于是两个不同的 norm 在 fixture 里是同一个数。
-  判据：一条注入在**断言层面**没有变化时，先问「这两个值在这个输入下会不同吗」，再问「测试有没有看见它」。验证方式是把注入后的中间量打出来看一眼，而不是只看测试的红绿。为此改 `gguftest` 让 norm 接近 1 但各不相同，验证过要付代价：`output_norm[0] = 1.06, want 1` 这类断言和 NumPy 参考数值都会跟着变，三个包变红——所以这是取舍，不是缺陷。
 - **注入的分配可能被编译器优化掉，于是「注入没生效」和「测试没抓住」看起来一样。** 2026-11 想验证一条分配次数的断言，往 `MatVec` 里加 `_ = make([]byte, 64)`，测试照常通过，我据此认为断言没有判别力。实际上那行被完全消除了——没有被使用的 `make` 不产生任何效果。换成写入包级变量 `sink = make(...)` 之后，分配数从 23 变成 38，测试立刻变红。判据：注入的东西必须能被观测到才算注入成功，`_ = ...` 不是。
-- **覆盖率看不到配置面：一个字段绑死在另一个字段上，行跑到了，但造不出有意义的输入。** 2026-11-28 连续两轮各找到一个，都出在 `internal/gguftest` 这个 fixture builder 上：(1) `Model.HeadDim` 写入了 `<arch>.attention.key_length`，但 `attn_q.weight` 和 `attn_output.weight` 的形状仍硬编码成 `{h, h}`，于是设了 `HeadDim=16` 的文件自相矛盾，加载器拒绝「attn_q.weight has shape [64 64], want [64 128]」——这个字段在整棵树里零处设置，所以从没被发现；(2) `rope.dimension_count` 被无条件写成 `m.headDim()`，而 `llama.Config.RopeDim` 的注释写着「usually but not always equal to HeadDim」，于是「只旋转一部分维度」这条加载器路径永远造不出来。两处的行都在覆盖率里执行过，`headDim()` 还显示 66.7%，那个 66.7% 只说明有个分支没跑，不说明这个字段没人用。判据：**问「builder 能不能表达真实文件的这种配置」，不要只问「这行走过没有」**。具体的两个查法：列出资深字段逐个 grep 测试里有没有设置过；把 builder 写入的元数据 key 与加载器读取的 key 求差集。第二问在这棵树上结果是 5 个 key（`sliding_window_pattern`、`rope.freq_base`、`rope.freq_base_swa`、`rope.scale_linear`、`rope.scaling.type`）builder 写不了——但这 5 个都由 `config_test.go` 和 `gemma2_test.go` 直接构造 kv 列表覆盖了，所以是「builder 表达不了、测试仍覆盖到」的情形，不是缺口。区分这两者要看测试，不能只看差集。
 - **「这个测试没有断言」要先查三种写法，AST 只看函数体会漏掉全部三种。** 2026-11-28 写了个脚本扫 `Test*` 函数的函数体，找 `t.Error`/`t.Fatal` 调用，报出五个「零断言」的测试。五个都有断言，分布在三个脚本看不到的地方：(1) **helper 里** —— `TestNonASCIILatinSurvivesDecode` 的整个函数体只有一行 `latin1SurvivesDecode(t, realTokenizer(t))`；(2) **子测试里** —— `TestMatchesNumPyReferenceOnRealWeights` 在 `t.Run` 循环中断言，父函数体里一个都没有；(3) **隐式断言** —— `TestStartPumpIsIdempotent` 没有 `t.Error`，它的断言是「在 `-race` 下跑并发请求而不报 DATA RACE」，注释写明了去掉守卫会产生四份竞态报告；`TestSoftmaxEmpty` 只调用两次 `Softmax`，断言是「不 panic」。所以「无断言」这个结论要么跟进 helper 与子测试，要么改写判据为「这个测试在实现被改坏时会红吗」——后者只能靠注入回答，不能靠静态扫描。
 - **用模型输出验证功能之前，先确认那个模型有能力展示它。** 2026-11-28 手工验 `orbix chat` 的多轮记忆，用 gemma-3-270m 问「记住 BANANA」再问「我刚才让你记什么」，它答「我不记得你要我记的词」。读起来像历史没传过去。读代码是相反的：`chat.go:373` 每轮都用 `chatTurns(system, history, user)` 从整个历史重建 prompt，`chatTurns` 的顺序也是 system → history → 新 user，全对。换成 gemma-2-2b 问同样的问题，它答「4271」。所以缺陷在模型不在代码，而 270M 那种规模记不住一个词是它该有的表现。判据：一个「功能没生效」的结论要落笔时，先问这个探针需不需要被测对象**本身**有某种能力；需要的话换一个能展示它的模型重做一次，或者换一个不依赖模型能力的探针（`/history` 打印的轮次、`/stats` 的数字、`engine.Turn` 切片的内容）。同一条也适用于反向：270m 能正确执行 `--system`（答出了 ZORBLAX），说明模板和系统消息链路是通的，而这一条不依赖它记住任何东西。
 - **`grep -c "<调用>"` 数的是行数，不是执行次数，循环里的调用会被数成 1。** 2026-11-28 想估一下 fuzz 的 seed 覆盖，跑了 `for f in internal/*/fuzz_test.go; do grep -c 'f.Add' "$f"; done`，得到 `tokenize` 和 `chat` 各 1 个，据此写下「各只有 1 个 seed，很少」。实际两个都是 `for _, s := range seeds { f.Add(s) }`，切片长度分别是 **23** 和 **35**，覆盖相当充分——是全仓最充分的两个之一。`grep -c` 数的是匹配行数，`f.Add` 在循环体里只出现一次，与迭代多少次无关。判据：数调用**次数**要看代码结构，不是数行；这类数字（seed 个数、子测试个数、参数组合数）通常等于某个切片或表的长度，去读那个表比 grep 可靠。这条与上面「`Field:` 和 `x.Field =` 是两种写法」同类：都是把「文本出现的次数」当成「事件的次数」。
-- **「零生产调用」是问题而不是结论，先查三种正常解释。** 2026-11-28 用 AST 扫出五个没有非测试调用点的导出函数（`kernel.MatMul`、`kernel.Dot`、`f16.FromFloat32`、`gguf.OpenCount`、`gguftest.Path`），五个都正常，没有一个是死代码：(1) **测试对拍基准** —— `MatMul`/`MatVec`/`Dot` 是生产并行版的串行参照，`docs/architecture-review.md` 的审计表已经逐条记过；(2) **注释写明 for tests** —— `OpenCount` 的文档第一句就是「It is exported for tests」；(3) **被测试辅助调用** —— `FromFloat32` 的零调用是**扫描方式造成的**：我的 AST 统计把 `_test.go` 排除在「生产」之外，而 `internal/quant/dequant_test.go` 的 `encodeF16` 正调着它。第三种最容易误判，因为它读起来和死代码一模一样。判据：删任何导出 API 之前，先 `grep -rn "<name>(" --include=*.go`（**不带**路径过滤、**包括**测试文件），三种解释都排除掉才算孤儿。
+- **「零生产调用」是问题而不是结论，先查三种正常解释**：测试对拍基准（`kernel.MatMul`/`MatVec`/`Dot` 是并行版的串行参照）、注释写明 for tests（`gguf.OpenCount`）、以及被测试辅助调用（`f16.FromFloat32` 只被 `dequant_test.go` 的 `encodeF16` 调）。判据：删任何导出 API 之前，先 `grep -rn "<name>(" --include=*.go`（**不带**路径过滤、**包括**测试文件），三种解释都排除掉才算孤儿。
 - **下结论之前先确认搜索范围覆盖了被测对象。** 2026-11-28 同一轮里犯了两次，两次的结论都是「不存在」，两次都错：(1) 在 `for c in ...; do go run ./cmd/orbix $c -h; done 2>/dev/null | grep ...` 里，`2>/dev/null` 把整个循环的输出一起丢掉了，管道收到零行，于是十四个 flag 全部判成「不是 flag」；(2) 用 `grep -rn "func TestX" --include=*_test.go internal/` 说某个测试不存在，而它定义在 `cmd/orbix/flagsdocs_test.go`——`internal/` 这个范围本来就不包含它。两次都不是解析错误，是范围错误，而范围错误的输出和「确实没有」长得一模一样。判据：一条「不存在」的结论落笔前，说得出这条命令看过哪些路径、多少个文件；说不出来就换一条不带 `2>/dev/null`、不带窄目录的重新跑。
 - **按文件名推断实现位置会漏掉东西，`model inspect` 的实现就不在 `model*.go` 里。** 2026-11-28 想确认 `model inspect --json` 有没有处理 NaN —— `docs/cli.md` 明确写着非有限浮点会变成 `"NaN"` / `"+Inf"` 字符串 —— 于是 `grep -n 'NaN\|+Inf' cmd/orbix/model.go cmd/orbix/model_files.go`，两个文件都没有，据此几乎要判「文档在说一件没实现的事」。实际代码在 `cmd/orbix/inspect.go:316-328`，测试在 `inspect_test.go:129-143`，两边都写得很细，测试还逐字断言了三种字符串。**子命令名与文件名不同名**：`model inspect` 的入口在 `model.go`，实现搬到 `inspect.go` 了。判据：用文件名收窄搜索等于假设命名是系统性的，而这个仓里它不是；找一个子命令的实现要 `grep -rn "<命令名>" cmd/orbix/*.go` 后跟进去，或者干脆 `grep -rn` 整个 `cmd/orbix/`。这与上面「搜索范围太窄」是同一类错误的另一个形态：那次是范围里根本不含目标目录，这次是范围看起来对、但目标文件不叫那个名字。
 - **先怀疑检查工具本身，再怀疑被测代码。** 2026-11 两处：`just skips` 以 `|| true` 结尾，测试失败时仍 exit 0；`cmd | head` 之后 `$?` 读的是 `head` 的状态，于是 `orbix run` 少 prompt 的退出码被读成 0 而实际是 1。两次都差点被当成产品缺陷去修。一个返回 0 的命令不等于它检查的东西通过了，尤其是当它被 `||`、管道或 `2>/dev/null` 包过的时候。
@@ -365,6 +354,6 @@ HF 的 `models/` 路径会 302 到 `models-moved/` 再到 CDN，`dl` 的重定�
 
 验证一条测试有没有判别力，靠改动被测代码后重跑，不靠读代码推断。改的时候注意**同一段文本可能出现多处**：`str.replace` 不加限定会命中第一个，于是测出「注入不生效」，实际是没打到目标。改完先 `git diff` 看命中位置再跑测试。
 
-反过来的情况也发生过：测试和被测代码引**同一个常量**，把常量改成错误值两边一起变，测试照常通过。断言要写字面值（`want 2048`），不写 `want defaultBlockContext`。
+反过来的情况也发生过：测试和被测代码引**同一个常量**，把常量改成错误值两边一起变，测试照常通过。断言写字面值。
 
 CI 十三个 job 的逐个核对记录（哪个在干净 clone 里真跑了、打印了什么、哪两个这台机器验不了）放在 `docs/architecture-review.md` 的「复算清单」一节——那是审计记录该待的地方，本文件只留指针。

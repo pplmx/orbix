@@ -20,8 +20,8 @@
 | `internal/otel`     | 807       | 35             | 14       | 1817      | 2.25      |
 | `internal/kernel`   | 711       | 28             | 20       | 2182      | 3.07      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 2561      | 182.93    |
-| **合计**            | **30492** | **792**        | **451**  | **72012** | **2.36**  |
+| `internal/arch`     | 14        | 0              | 0        | 2583      | 184.50    |
+| **合计**            | **30492** | **792**        | **451**  | **72034** | **2.36**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -1003,6 +1003,47 @@ API 面也复核了：`engine` 的导出签名里只出现 `Sampler`（`Greedy()
   之后，`llama.Generate` 只剩测试在用，那等于把一个有生产调用方的接口变成测试专用接口。
 
 要做的话，先得回答"`run --stats` 应该报什么"，那是产品决定，不是重构决定。
+
+## 注入与变异：几处细案（从 AGENTS.md 移来）
+
+AGENTS.md 有加载字节预算，细节留在这里，那边只留判据。
+
+**把注入写成脚本批量跑时，脚本自己判读输出也要验证。** 2026-11 想一次审完 `generateParams` 的
+24 个字段，三轮脚本都是错的：(1) `grep -c "^--- FAIL"` 只数顶格行，子测试的 FAIL 是缩进的，
+只有子测试失败时数出 0；(2) 把 `timeout` 的退出码当成「零失败」，而超时那次根本没有输出可数——
+`maxTokens: 0` 会让一条 pool-refusal 测试永久阻塞（那是注入造出的非法状态，真实请求里
+`max_tokens: 0` 让 `maxTokensGiven` 为 false 而走默认值）；(3) 从正则里取类型判空值，取到带空格
+和逗号的一段，查表失败就静默跳过，报出一个不存在的字段。三条都是手工重跑同一个注入、读输出才发现。
+判据：脚本报「某字段零覆盖」时，先手跑一次确认那个注入真的让包变红了。
+
+**注入执行了、也改了代码，但改变的量本身不可观测，是第三种「绿」。** 2026-11 给 `RMSNorm` 的八处
+调用点做注入，两轮下来三处一直是绿的，追下去是两个不同原因，都不是测试弱：(1) 把 `eps` 改成 0——
+`eps` 是 1e-5 而 `mean` 在 1 附近，差三个数量级，改完结果一模一样；(2) 把 `layer.ffnNorm` 换成
+`layer.attnNorm`——`gguftest` 把所有 norm 权重都填成 1（有意为之，注释说明随机 norm 会让残差流
+饱和或衰减），于是两个不同的 norm 在 fixture 里是同一个数。验证方式是把注入后的中间量打出来看一眼，
+而不是只看测试的红绿。为此改 `gguftest` 让 norm 接近 1 但各不相同，回头看代价：`output_norm[0] = 1.06,
+want 1` 这类断言和 NumPy 参考值都会跟着变，三个包变红——取舍，不是缺陷。
+
+**覆盖率看不到配置面：一个字段绑死在另一个字段上，行跑到了，但造不出有意义的输入。** 2026-11-28
+连续两轮各找到一个，都在 `internal/gguftest` 这个 fixture builder 上：(1) `Model.HeadDim` 写入了
+`<arch>.attention.key_length`，但 `attn_q.weight` 和 `attn_output.weight` 的形状仍硬编码成 `{h, h}`，
+于是设了 `HeadDim=16` 的文件自相矛盾，加载器拒绝「attn_q.weight has shape [64 64], want [64 128]」——
+这个字段整棵树里零处设置，所以从没被发现；(2) `rope.dimension_count` 被无条件写成 `m.headDim()`，
+而 `llama.Config.RopeDim` 的注释写着「usually but not always equal to HeadDim」，于是「只旋转一部分
+维度」这条加载器路径永远造不出来。两处的行都在覆盖率里执行过，`headDim()` 还显示 66.7%，那个
+66.7% 只说明有个分支没跑，不说明这个字段没人用。具体查法有两个：列出资深字段逐个 grep 测试里有没有
+设置过；把 builder 写入的元数据 key 与加载器读取的 key 求差集。第二问的结果是 5 个 key
+（`sliding_window_pattern`、`rope.freq_base`、`rope.freq_base_swa`、`rope.scale_linear`、
+`rope.scaling.type`）builder 写不了——但这 5 个都由 `config_test.go` 和 `gemma2_test.go` 直接构造
+kv 列表覆盖了，是「builder 表达不了、测试仍覆盖到」，不是缺口。区分这两者要看测试，不能只看差集。
+
+**「零生产调用」是问题而不是结论，先查三种正常解释。** 2026-11-28 用 AST 扫出五个没有非测试调用点
+的导出函数（`kernel.MatMul`、`kernel.Dot`、`f16.FromFloat32`、`gguf.OpenCount`、`gguftest.Path`），
+五个都正常：(1) 测试对拍基准——`MatMul`/`MatVec`/`Dot` 是生产并行版的串行参照；(2) 注释写明
+for tests——`OpenCount` 的文档第一句就是「It is exported for tests」；(3) 被测试辅助调用——
+`FromFloat32` 的零调用是扫描方式造成的，我的 AST 统计把 `_test.go` 排除在「生产」之外，而
+`internal/quant/dequant_test.go` 的 `encodeF16` 正调着它。第三种最容易误判，因为它读起来和死代码
+一模一样。
 
 ## 复算清单
 

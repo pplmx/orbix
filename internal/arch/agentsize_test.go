@@ -22,6 +22,13 @@ import (
 // 65536 is not a number this repository controls, so it is written here rather than derived. If a
 // loader's cap changes, this constant changes with it; the point is that exceeding the current one
 // fails a test instead of quietly shortening the file for its readers.
+//
+// **The budget covers every workspace instruction file together, not this one alone.** Measured
+// 2026-11-29 against @deepseek-ai/dsh-agent-instructions: renderInstructionChains takes one
+// maxBytes for the whole chain, and the chains are the user-global file (~/.agents/AGENTS.md) and
+// the project file. So a repository file inside 65536 can still be truncated -- 65345 was, because
+// the user-global file is 6453 and the two summed to 69798. Checking this file alone would have
+// reported it safe.
 const agentDocBudget = 65536
 
 // TestAgentsDocFitsTheLoadBudget refuses an AGENTS.md that would be read in part.
@@ -40,11 +47,26 @@ func TestAgentsDocFitsTheLoadBudget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)
 	}
-	if len(body) > agentDocBudget {
-		t.Errorf("AGENTS.md is %d bytes, over the %d-byte budget by %d; "+
-			"a loader will drop the last %d bytes, which is roughly the final section. "+
-			"Move a record to docs/ instead of compressing an argument.",
-			len(body), agentDocBudget, len(body)-agentDocBudget, len(body)-agentDocBudget)
+	// The chain shares one budget, so what matters is the sum. The user-global file is read when
+	// it exists and is skipped otherwise, which is why this is conditional rather than a constant
+	// to add: a contributor without one gets the whole budget for this file.
+	total := len(body)
+	peer := filepath.Join(os.Getenv("HOME"), ".agents", "AGENTS.md")
+	if info, serr := os.Stat(peer); serr == nil {
+		shared, rerr := os.ReadFile(peer)
+		if rerr != nil {
+			t.Fatalf("read %s: %v", peer, rerr)
+		}
+		total += len(shared)
+		t.Logf("the instruction chain is this file (%d bytes) plus %s (%d bytes) = %d of %d",
+			len(body), peer, len(shared), total, agentDocBudget)
+		_ = info
+	}
+	if total > agentDocBudget {
+		t.Errorf("the instruction chain is %d bytes (%d here plus the user-global file), over "+
+			"the %d-byte budget by %d; the loader drops the tail, which for this file is roughly "+
+			"its final section. Move a record to docs/ instead of compressing an argument.",
+			total, len(body), agentDocBudget, total-agentDocBudget)
 	}
 
 	// A budget test that passes on an empty file is not checking anything, and the file being

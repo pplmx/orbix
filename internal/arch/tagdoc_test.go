@@ -75,11 +75,33 @@ func TestDocsExplainTheirVersionMarkers(t *testing.T) {
 				"which of them have been tagged, so a reader cannot tell history from a plan",
 				name)
 		}
+
+		// The threshold the paragraph states, checked against the tags rather than against
+		// the word "tagged". Both documents say a marker "at or below `v0.N`" names a release
+		// that exists; that N is a claim about the tag list, and a guard that only asks whether
+		// the word appears accepts any N at all. Measured: rewriting models.md's `v0.3` to
+		// `v0.1` -- which makes the sentence claim that a v0.2 or v0.3 marker is history --
+		// left this test green.
+		if m := statedThreshold.FindStringSubmatch(text); m != nil {
+			if got := markerMinor(t, m[1]); got != newest {
+				t.Errorf("docs/%s says a marker at or below %s names a release that exists, but "+
+					"the newest tag is v0.%d.0; lower markers would be promised releases with "+
+					"no tag", name, m[1], newest)
+			}
+		}
 	}
 	if checked < 2 {
 		t.Fatalf("only %d documents were checked, so the list above is out of date", checked)
 	}
 }
+
+// statedThreshold captures the version a document claims is the newest tagged release.
+//
+// Both spellings in use: models.md says "a marker at or below `v0.3` names a release that exists",
+// and a rewrite that keeps the meaning will keep some phrase of this shape. A document that stops
+// stating a threshold at all is not failed here -- markerRows above already requires the word
+// "tagged" -- but a document that states one is held to it.
+var statedThreshold = regexp.MustCompile("at or below `?(v0\\.\\d+)`?")
 
 // newestTagMinor returns the minor number of the highest v0.N.0 tag, and fails when there is none.
 //

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -82,7 +83,14 @@ func TestDocsCiteRealFiles(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", doc, err)
 		}
-		for _, m := range repoPath.FindAllString(string(body), -1) {
+		// Wrapped first, because prose in these files is capped at 88 columns and a path that
+		// straddles the break is written as `internal/llama/` + newline + `reference_real_test.go`.
+		// repoPath cannot match that: the newline is not in its character class, so the citation
+		// was invisible. Measured: rewriting docs/models.md's one wrapped citation to a file that
+		// does not exist left this test green, with the unwrapped citation of the same file
+		// elsewhere in the corpus still checked -- so the gap survived on a path that happened to
+		// be cited twice. A path cited only once in wrapped form had nothing checking it at all.
+		for _, m := range repoPath.FindAllString(joinWrappedPaths(string(body)), -1) {
 			cited[m] = true
 		}
 	}
@@ -100,6 +108,24 @@ func TestDocsCiteRealFiles(t *testing.T) {
 // repoPath matches a path under one of the directories this repository owns. The trailing
 // extension is required so a directory reference does not match a file that does not exist yet.
 var repoPath = regexp.MustCompile(`\b(?:internal|cmd|scripts|docs)/[a-zA-Z0-9_/.]+\.(?:go|py|sh|md)\b`)
+
+// joinWrappedPaths removes a newline that splits a path, so repoPath can see the whole citation.
+//
+// The files here are wrapped at 88 columns, and a long path takes the break in the middle:
+//
+//	`internal/llama/
+//	reference_real_test.go`
+//
+// Joining every newline would be wrong -- it would glue unrelated lines together and could invent
+// a path out of a sentence ending in "docs/" and a following word. So only a break directly after
+// a slash is removed, which is the only place a path can legally continue across a line.
+//
+// Deliberately not Unwrap-ing the whole file: a `docs/` that ends a sentence with no continuation
+// keeps its newline, and repoPath then reports only the shorter citation, which is the behaviour
+// before this function existed.
+func joinWrappedPaths(text string) string {
+	return strings.ReplaceAll(text, "/\n", "/")
+}
 
 // TestDocLinksResolve checks that a relative Markdown link points at a file.
 //

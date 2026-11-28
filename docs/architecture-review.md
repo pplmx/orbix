@@ -1043,6 +1043,39 @@ API 面也复核了：`engine` 的导出签名里只出现 `Sampler`（`Greedy()
 四件事里最有价值的是第一条：**"每个 X 起一个 goroutine"看起来像无界，但上界由请求校验决定，
 而不是由循环本身决定。** 判断并发是否安全，要看的是那个校验，不是循环的形状。
 
+### 第十一轮之二：`serve` 默认连续缓存的三个怀疑，三次证伪
+
+2026-11-29 复算连续缓存的代价时（见 `docs/performance.md`：每序列 1.21 GiB），产生过三个怀疑，
+逐个查完都不成立。记在这里是因为每一个都会让下一个人重查一遍。
+
+**「`serve` 不传 `--blocks` 时走连续缓存，不善。」** 事实成立，判断不成立。`serve` 确实传
+`planCache(..., false, ...)` 而 `chat` 传 `true`，所以 `serve` 不自动开池。但启动横幅把代价算给
+操作员看，实测输出：
+
+```text
+kv cache:   contiguous, about 1.1 GiB per request, 81.0 GiB for 8 active + 64 queued
+warning:    this reservation is virtual, and Linux only commits a page when it is written, ...
+```
+
+`reservationWarning` 的阈值是 `1 << 30`，判的是 `perRequest * (maxActive + queued)` 而不是单个
+请求——所以 81 GiB 必然触发。`docs/configuration.md` 也写了「prints the figure it computed at
+startup and warns past a gibibyte」。默认值的代价是**可见的**，这才是这条该不该改的判断依据。
+
+**「81 GiB 这个数字算错了：排队中的 64 个请求还没有缓存。」** 不是算错。`contiguousMemoryNote`
+的注释写明「A sequence reserves its whole context **the moment it is accepted**」，而排队中的请求
+正是已接受的，所以它报的是上界而不是当时占用。同一段注释还提醒这个数是**虚拟内存**：Linux 只在
+第一次写入时提交页，所以进程可以看起来健康而持有一个永远换不进来的预留。这个区分写进了警告文本
+本身。
+
+**「`--blocks` 没有默认值说明它被忽略了。」** 没有默认值是因为零值有语义：`Blocks == 0` 是连续
+布局，不是"没配置所以挑一个合理值"。`engine.Options` 的注释把两种布局的取舍写在那里，而
+`planCache` 的 `autoBlocks` 参数决定命令要不要替用户挑一个——`chat` 替（一个 REPL 一次只有一个
+请求，池要装一整个对话），`serve` 不替（并发数由 `--max-active` 和 `--max-queued` 决定，
+自动的池大小会随这两个值变得难以解释）。
+
+判据：**"默认值不安全"和"默认值的代价没被说出来"是两个问题，只有第二个是缺陷。** 上一个"旗标没有
+默认值"时，先看零值有没有语义，再看启动横幅有没有把代价打印出来。
+
 ### 第十二轮：默认值与守卫，用注入量了一遍
 
 `LoadConfig` 给六个键提供默认值，`workers()`、`SoftcapValue`、`dataStart` 各有一处守卫。方法

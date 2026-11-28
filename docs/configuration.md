@@ -44,6 +44,14 @@ Paged cache, on `serve`, `chat` and `bench`:
 | `--otlp-endpoint`  | OTLP/HTTP collector for traces; unset means no tracing                                                               |
 | `--shutdown-grace` | SIGTERM/SIGINT drain time for in-flight replies; 5s, 0 means none                                                    |
 
+`healthcheck`:
+
+| Flag        | What it controls                                                                                    |
+| ----------- | --------------------------------------------------------------------------------------------------- |
+| `--addr`    | Base URL of the server to probe. Takes a URL, not the bare host:port `serve` listens on             |
+| `--timeout` | How long the whole probe may take; 3s by default                                                    |
+| `--quiet`   | Print nothing on success, leaving the exit status as the answer -- what a `HEALTHCHECK` wants       |
+
 `run` and `chat` conversation options:
 
 | Flag       | What it controls                                                                 |

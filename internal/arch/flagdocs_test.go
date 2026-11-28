@@ -36,10 +36,13 @@ func TestConfigurationListsEveryFlag(t *testing.T) {
 		t.Fatalf("found %d flags in configuration.md, too few to be checking anything", len(documented))
 	}
 
-	// Every command that registers flags. A command missing here is a command whose flags are not
-	// checked; the count assertion below notices if this list stops matching reality.
+	// Every command that registers flags. healthcheck was missing from this list, and the count
+	// assertion below did not notice, because the four commands it did cover define well over
+	// twenty flags between them -- so `healthcheck --quiet` and `--timeout` were documented
+	// nowhere and nothing said so. The list is now checked against the CLI's own command list by
+	// TestFlagDocCoversEveryCommand below rather than by a threshold.
 	var actual []string
-	for _, cmd := range []string{"run", "chat", "serve", "bench"} {
+	for _, cmd := range guardedFlagCommands {
 		c := exec.Command("go", "run", "./cmd/orbix", cmd, "-h")
 		// The test runs in internal/arch; the module path is relative to the repository root.
 		c.Dir = root
@@ -156,3 +159,68 @@ var cliDocFlag = regexp.MustCompile("`(--[a-z][a-z-]+)`")
 
 // usageFlag matches a flag inside a hand-written usage line, as in "orbix version [-json]".
 var usageFlag = regexp.MustCompile(`\[(-{1,2}[a-z][a-z-]*)`)
+
+// TestFlagDocCoversEveryCommand keeps the hardcoded command list above from silently shrinking
+// what the flag guard looks at.
+//
+// The list was {"run", "chat", "serve", "bench"} while the CLI had six commands that take flags,
+// so healthcheck's --quiet and --timeout were undocumented and no test could say so: the sum of
+// the four covered commands clears the "at least 20 flags" threshold on its own. A threshold
+// catches a broken parser; it cannot catch a missing subject.
+//
+// version and help are exempt -- neither registers a flag. model is checked through its
+// subcommand, whose flags the "model inspect" help prints.
+func TestFlagDocCoversEveryCommand(t *testing.T) {
+	root := filepath.Join("..", "..")
+	c := exec.Command("go", "run", "./cmd/orbix", "help")
+	c.Dir = root
+	out, err := c.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go run ./cmd/orbix help: %v", err)
+	}
+	// The banner lists each command as "  <name>   <description>", under a "Commands:" line.
+	var commands []string
+	inBlock := false
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.HasPrefix(line, "Commands:") {
+			inBlock = true
+			continue
+		}
+		if !inBlock {
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		if f[0] == "orbix" || strings.HasSuffix(f[0], ":") {
+			break
+		}
+		commands = append(commands, f[0])
+	}
+	if len(commands) < 6 {
+		t.Fatalf("found %d commands in `orbix help`, too few to be reading it: %v", len(commands), commands)
+	}
+
+	exempt := map[string]bool{"version": true, "help": true, "model": true}
+	for _, cmd := range commands {
+		if exempt[cmd] {
+			continue
+		}
+		c := exec.Command("go", "run", "./cmd/orbix", cmd, "-h")
+		c.Dir = root
+		help, _ := c.CombinedOutput()
+		if len(helpFlag.FindAllStringSubmatch(string(help), -1)) == 0 {
+			continue // no flags: nothing for the flag table to list
+		}
+		if !slices.Contains(guardedFlagCommands, cmd) {
+			t.Errorf("`orbix %s -h` defines flags, but the flag-documentation check's command "+
+				"list does not include %q -- its flags are documented nowhere and nothing says so",
+				cmd, cmd)
+		}
+	}
+}
+
+// guardedFlagCommands is the list TestConfigurationListsEveryFlag walks; this test exists to keep
+// it honest, so it is named once here rather than repeated as a literal in both.
+var guardedFlagCommands = []string{"run", "chat", "serve", "bench", "healthcheck"}

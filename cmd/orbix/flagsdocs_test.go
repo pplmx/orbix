@@ -26,6 +26,9 @@ var flagDocuments = []documentedCommand{
 	{"bench", "../../docs/configuration.md"},
 	{"chat", "../../docs/configuration.md"},
 	{"serve", "../../docs/configuration.md"},
+	// healthcheck was missing here too, and in the arch-side check: two lists, one omission, so
+	// its --quiet and --timeout were in no reference table and neither guard could see that.
+	{"healthcheck", "../../docs/configuration.md"},
 }
 
 // flagsOf runs the command with -h and returns the flags it advertises.
@@ -135,7 +138,7 @@ func TestConfigurationDocNamesOnlyRealFlags(t *testing.T) {
 		}
 	}
 	if len(union) < 25 { // measured: 26
-		t.Fatalf("only %d distinct flags were found across four commands, so this check is "+
+		t.Fatalf("only %d distinct flags were found across the listed commands, so this check is "+
 			"looking at the wrong thing", len(union))
 	}
 

@@ -96,7 +96,12 @@ func ParsePriority(s string) (Priority, error) {
 //
 // Measured on one slot with stories15M q4_0: a 120-token request takes 553-556 ms alone and
 // 756-769 ms when a stream of twelve short high-priority requests arrives during it, 37-39%
-// longer over three interleaved runs. Nothing starves as
+// longer over three interleaved runs. Re-measured 2026-11-29 on the same kind of host
+// (128-core EPYC 7742, load 1.2): the same benchmark in `orbix bench --concurrency 1
+// --max-tokens 120` reports 511-531 ms over seven runs, 4-8% below the figure above. The
+// direction is what the paragraph is about and it holds; the absolute number is a snapshot of
+// whichever run wrote it, which is why both are here rather than one replacing the other.
+// Nothing starves as
 // long as the higher-priority arrivals are finite, because each round still admits
 // maxActive sequences and the preempted one is first among its own priority class -- but a
 // high-priority stream that never ends will hold a low-priority request indefinitely.

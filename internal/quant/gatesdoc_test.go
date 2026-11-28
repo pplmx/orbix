@@ -626,3 +626,29 @@ func countMarkdownFiles(t *testing.T) int {
 	}
 	return n
 }
+
+// TestModelsDocStatesTheSameGateCount covers the other copy of the same fact.
+//
+// The comment above records that docs/models.md's gate table got a go-here when the count
+// drifted, and that the review page was the unguarded copy. The sentence `just skips` quotes --
+// "gates set: N of 14" -- is a third copy, and it is the one a reader sees first because it is
+// what the recipe prints. Breaking it from 14 to 15 left every test green, which is the same
+// silent pass this file exists to prevent.
+func TestModelsDocStatesTheSameGateCount(t *testing.T) {
+	models, err := os.ReadFile(filepath.Clean(filepath.Join("..", "..", "docs", "models.md")))
+	if err != nil {
+		t.Fatalf("read models.md: %v", err)
+	}
+	gateCount := len(modelGateEnvVars(t))
+
+	claim := regexp.MustCompile(`gates set: N of (\d+)`)
+	m := claim.FindStringSubmatch(string(models))
+	if m == nil {
+		t.Fatalf("models.md no longer states the gate count as " +
+			`"gates set: N of <n>"; restore that phrasing or update this pattern`)
+	}
+	if got := m[1]; got != strconv.Itoa(gateCount) {
+		t.Errorf("models.md quotes `just skips` as printing \"gates set: N of %s\"; the module "+
+			"reads %d gate variables", got, gateCount)
+	}
+}

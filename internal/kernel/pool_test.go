@@ -568,6 +568,26 @@ func TestPartsPinsTheThresholds(t *testing.T) {
 		})
 	}
 
+	// A projection can outgrow the worker cap and then stop: the piece count is
+	// min(workers, work/workPerWorker), so once work/workPerWorker falls below the worker count
+	// the split stays put while the worker count keeps rising. docs/performance.md reads the
+	// non-monotone rows of its --workers table off this, so the arithmetic is pinned rather
+	// than left to whoever recomputes it there.
+	//
+	// 640x640 is one of gemma-3-270m's projections and the shape that paragraph uses.
+	const proj = 640 * 640
+	for _, c := range []struct{ workers, want int }{
+		{16, 16}, // below the crossover: one piece per worker
+		{25, 25}, // exactly at it
+		{32, 25}, // above it: more goroutines, same pieces
+		{64, 25},
+		{128, 25},
+	} {
+		if got := NewRunner(c.workers).parts(proj); got != c.want {
+			t.Errorf("parts(%d) with %d workers = %d, want %d", proj, c.workers, got, c.want)
+		}
+	}
+
 	// A nil Runner and a one-worker Runner both mean serial, and neither may divide by a
 	// worker count it does not have.
 	var nilRunner *Runner

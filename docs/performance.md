@@ -63,7 +63,22 @@ Orbix is a learning project, and these are the shapes to expect:
   per piece would fall below 16384 multiply-adds, and a plausible reading is that the middle rows
   sit where more goroutines share a fixed total rather than each getting a full slice. That is an
   inference from reading the split rule, not a measurement -- the numbers above are what was
-  measured. What the last row rests on is firmer: the kernels are bound by reading weights, so
+  measured.
+
+  The arithmetic behind that reading is checkable without a benchmark. With
+  `workPerWorker = 1<<14` and `minParallelWork = 1<<15` (`kernel/pool.go`), a projection of
+  409600 multiply-adds -- 640x640, one of gemma-3-270m's -- gives:
+
+  ```text
+  workers   1   2   4   8  16  32  64 128
+  parts     1   2   4   8  16  25  25  25
+  ```
+
+  So above 16 workers the piece count is pinned at 25 while the goroutine count keeps rising:
+  rows 32, 64 and 128 all run the same 25-way split. A larger projection of 1310720 gives 80
+  parts at 128 workers instead, which is why the plateau shows up on some shapes and not others.
+  This still does not explain why 32 measured *slower* than 16 -- equal work over more goroutines
+  should cost, not save -- but it does say the two rows are not comparing 16-way against 32-way. What the last row rests on is firmer: the kernels are bound by reading weights, so
   once the bus is saturated more workers cannot read the same bytes faster, and 12.3x is that
   ceiling rather than a scheduling choice.
 

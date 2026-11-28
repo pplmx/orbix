@@ -154,12 +154,34 @@ Orbix is a learning project, and these are the shapes to expect:
   At eight streams the in-process path is 8-14% faster; at one and two they are the same.
 
   So the recorded table is consistent with an in-process measurement, and the HTTP numbers in
-  the re-run above are what the same load costs over the wire. Two caveats keep this from being
-  a clean subtraction: the first attempt at the in-process run passed no pool size at all and
-  produced 33.2, 49.6, **44.0, 43.7** -- four and eight streams *slower* than two -- because the
-  default pool was too small and every round was waiting on blocks rather than on arithmetic.
-  Supplying the suite's pool fixed it. An under-sized pool does not fail loudly here; it just
-  makes concurrency look like it does not help.
+  the re-run above are what the same load costs over the wire.
+
+  The first attempt at those in-process numbers is worth keeping because of what it got wrong.
+  It passed no `Blocks` at all and produced 33.2, 49.6, **44.0, 43.7** -- four and eight streams
+  *slower* than two. My first reading of that was "the default pool is too small". There is no
+  such default: `Blocks == 0` does not mean a small pool, it means **no pool** -- the engine
+  keeps the contiguous layout, where every sequence reserves its whole context as soon as it is
+  submitted (`engine.Options` says so). Four streams were not waiting for blocks; they were each
+  holding a full-window cache. Supplying `Blocks: 4096, BlockSize: 16` switched on paging and
+  the curve straightened out.
+
+  That distinction is easy to lose: both failures look like "concurrency does not help", and
+  neither reports anything. The way to tell them apart is to look at which layout ran, which
+  `Options` documents and nothing logs.
+
+  The cost is not subtle once it is counted. This checkpoint has 18 layers, 1 KV head, head dim
+  256 and a 32768-token window, and `NewKVCache(cfg, cfg.ContextLen)` allocates for all of it:
+
+  ```text
+  contiguous, per sequence      1.21 GB     (18 x 1 x 256 x 2 x 32768 x 4 bytes)
+  contiguous, 8 concurrent      9.7 GB
+  paged, per sequence at 34 positions   1.3 MB
+  ```
+
+  Three orders of magnitude, for a request that uses 34 positions. That is why four contiguous
+  streams measured slower than two: each held a full window. The paged pool the suite configures
+  (4096 blocks of 16) is 65536 positions in total, shared by every sequence, which is what makes
+  the 4- and 8-stream rows exist at all.
 
   **This section used to say the reverse**: "latency per request fell from 1493 ms to 496 ms
   across that range and then flattened between four and eight". A shared model cannot make each

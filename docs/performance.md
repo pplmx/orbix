@@ -58,6 +58,14 @@ Orbix is a learning project, and these are the shapes to expect:
   The curve is not monotone: 32 workers measured slower than 16, and 64 only just beat 16. The
   end of the table is the figure for a machine like this one, 12.3x on 128 cores.
 
+  Why 32 sat above 16 in that run is not established, and a later one did not reproduce the
+  ordering at all: re-running the same checkpoint on 2026-11-29 (`orbix bench --concurrency 1
+  --max-tokens 20 --workers 16|32`, prompt left at the bench default of 5 tokens rather than the
+  10 above, so the conditions are close but not identical) gave 30.0/28.5/28.1 tok/s at 16
+  against 32.1/32.0/33.5 at 32 -- 32 ahead in all three pairs, the opposite way round. Two runs
+  disagreeing on the direction is evidence that this part of the curve is host noise rather than
+  a property of the split rule, which is worth knowing before anyone tunes anything against it.
+
   Why 32 sits above 16 is not established. `parts()` splits a projection into
   `min(workers, work/workPerWorker)` pieces, so the number of pieces stops growing once the work
   per piece would fall below 16384 multiply-adds, and a plausible reading is that the middle rows

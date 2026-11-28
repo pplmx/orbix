@@ -438,7 +438,7 @@ Measured 2026-11:
 
 | Gates set                                                                                                      | Skipped |
 | -------------------------------------------------------------------------------------------------------------- | ------- |
-| none                                                                                                           | 27      |
+| none                                                                                                           | 26      |
 | six on hand 2026-11-25 (`MODEL`, `QWEN2_MODEL`, `QWEN3_MODEL`, `GEMMA2_MODEL`, `GEMMA3_MODEL`, `MODEL_KQUANT`) | 10      |
 | six on hand 2026-11-29 (`MODEL`, `QWEN2_MODEL`, `GEMMA2_MODEL`, `GEMMA3_MODEL`, `MODEL_KQUANT`, `MODEL_Q4_1`)  | 9       |
 | all fourteen                                                                                                   | 0       |

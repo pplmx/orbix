@@ -2502,3 +2502,35 @@ scripts/genfixture/main.go:22  main
 代码侧也注了一次：往 builder 里加一个族，守卫立刻报 scrape 给出的族数不对。
 
 这条与本会话早先那条「注入变红只证明测试能分辨变化，不证明它拦的是缺陷」是同一件事的延伸：**还要看红在哪一行**。
+
+### 一轮没有找到缺口的核对，2026-11-29
+
+这一轮按上一轮的方法（先注入、看红在哪一行）扫了七处，全部**当前正确且已有守卫或不需要守卫**。记下来是因为「查过、没问题」与「没查」在事后看不出区别。
+
+| 核对对象                                                                      | 结论                                                                                                     |
+| ----------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `doc.go` 的「param 在一个字段出错时存在、body 级错误时缺席」                  | 成立。`server.go:3000` 传空 param，`errorBody.Error.Param` 带 `omitempty`，实测响应体里确实没有这个字段  |
+| body 级错误的三个码（`invalid_json`/`body_too_large`/`unsupported_encoding`） | 与 `doc.go` 列的八个码一致，`TestEveryErrorCodeIsDocumented` 已守                                        |
+| `internal/chat/doc.go` 的「eight filters」                                    | 七个 `case` 覆盖八个名字（`first`/`last` 共用一个分支），且 `TestDocumentedFiltersMatchTheParser` 双向守 |
+| `supportedFilters` 与 `evalFilter` 两份清单                                   | 一一对应。从 `supportedFilters` 删掉 `selectattr` 后 5 个测试变红                                        |
+| `internal/chat/doc.go` 的七个 is-tests 枚举                                   | 准确：`defined`/`none`/`mapping`/`iterable`/`string`/`true`/`false` 全部在 `expr.go` 与 `eval.go` 里     |
+| 12 个 internal 包是否都有 `doc.go`                                            | 全部都有                                                                                                 |
+| 生产代码与文档里引用的 138 个测试名                                           | 全部存在，0 个失效                                                                                       |
+
+最后一项值得展开：`TestDocsCiteRealTestNames` 的注释写明它只读 `docs/*.md` 与
+`internal/*/doc.go`，并说「if you find a stale name outside these documents, the check to
+extend is this one」。按这个提示把范围扩到**所有非测试 .go 文件**再跑一遍，138 个引用
+全部有效。
+
+全仓扫描（含测试文件）曾有六个名字找不到定义。逐个看过去，五个是测试**故意引用**的
+反例：`internal/arch/testnames_test.go` 用两个不存在或写错的名字说明 `go test -run` 匹配
+不到时仍打印 ok；`checkguard_test.go` 用它自己的演示名字；另有 `TestMain` 与被截断的
+半截前缀各一。第六个在 `engine_test.go:3517`，那条注释自己就写着「no such test exists,
+and searching the package for what it described turned up none」——是已记录的更正，不是
+失效引用。
+
+这一节一开始把这些名字照抄了过来，`TestDocsCiteRealTestNames` 立刻报红：它读
+`docs/*.md`，而文档里出现一个不存在的 `Test...` 就是它要防的那件事。**举反例不能把反例
+写成正文里的引用**——改成描述而不点名之后才通过。
+
+所以「注释里的测试名会失效」这个担心，在产品代码与文档这一半**已经守住了**，不需要扩范围。真要扩到测试文件，得先处理那 5 处故意引用，而那正是 `TestDocsCiteRealTestNames` 的注释里说的「an exclusion list that would itself go stale」。

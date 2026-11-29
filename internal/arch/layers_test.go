@@ -303,3 +303,92 @@ func imports(t *testing.T, root, up, down string) bool {
 	}
 	return false
 }
+
+// TestArchitectureDocAbsencesAreStillAbsent checks the two components the diagram says are
+// deliberately not there.
+//
+// docs/architecture.md opens with a diagram and then names what is *not* drawn: no Backend
+// abstraction, no KVCacheManager interface and no radix tree. Those are the kind of claim that
+// rots silently in the other direction -- adding a `Backend` interface is an ordinary-looking
+// refactor, and the document would go on asserting its absence. Nothing read either sentence.
+//
+// The check is on the absence itself rather than on the prose, because the prose explains why and
+// could be reworded; what must stay true is that these types do not exist in the tree.
+func TestArchitectureDocAbsencesAreStillAbsent(t *testing.T) {
+	root := repoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(root, "docs", "architecture.md"))
+	if err != nil {
+		t.Fatalf("reading architecture.md: %v", err)
+	}
+	doc := string(raw)
+
+	for _, c := range []struct {
+		phrase string
+		decl   *regexp.Regexp
+		what   string
+	}{
+		{
+			phrase: "No `Backend` abstraction",
+			decl:   regexp.MustCompile(`(?m)^type\s+Backend\b`),
+			what:   "a Backend type",
+		},
+		{
+			phrase: "No `KVCacheManager` interface",
+			decl:   regexp.MustCompile(`(?m)^type\s+KVCacheManager\b`),
+			what:   "a KVCacheManager type",
+		},
+	} {
+		if !strings.Contains(doc, c.phrase) {
+			t.Errorf("docs/architecture.md no longer states %q; if the component was added, "+
+				"the paragraph has to go with it", c.phrase)
+		}
+		if path, found := findTypeDecl(t, root, c.decl); found {
+			t.Errorf("docs/architecture.md says %q and %s is declared in %s: the paragraph "+
+				"explains why it is absent, so adding it has to update the paragraph",
+				c.phrase, c.what, path)
+		}
+	}
+
+	// And the radix tree, which would be a type whose name says so. Not an exact match: the
+	// absence claim is about the structure, and a type named RadixNode would falsify it too.
+	if path, found := findTypeDecl(t, root, radixTreeDecl); found {
+		t.Errorf("docs/architecture.md says matching is whole-block so a radix tree buys "+
+			"nothing, and %s declares one", path)
+	}
+}
+
+// findTypeDecl reports the file where a declaration matching re appears, scanning the engine's
+// packages (not tests: a test type is not part of the API the paragraph is about).
+func findTypeDecl(t *testing.T, root string, re *regexp.Regexp) (string, bool) {
+	t.Helper()
+	var files []string
+	for _, pat := range []string{
+		filepath.Join(root, "internal", "*", "*.go"),
+		filepath.Join(root, "cmd", "*", "*.go"),
+	} {
+		got, err := filepath.Glob(pat)
+		if err != nil {
+			t.Fatalf("globbing %s: %v", pat, err)
+		}
+		files = append(files, got...)
+	}
+	if len(files) < 20 {
+		t.Fatalf("found only %d Go files, too few to be scanning the tree", len(files))
+	}
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Clean(f))
+		if err != nil {
+			t.Fatalf("reading %s: %v", f, err)
+		}
+		if re.Match(raw) {
+			rel, _ := filepath.Rel(root, f)
+			return rel, true
+		}
+	}
+	return "", false
+}
+
+var radixTreeDecl = regexp.MustCompile(`(?m)^type\s+\w*Radix\w*\b`)

@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 6128      | 437.71    |
-| **合计**            | **30745** | **798**        | **455**  | **78436** | **2.55**  |
+| `internal/arch`     | 14        | 0              | 0        | 6217      | 444.07    |
+| **合计**            | **30745** | **798**        | **455**  | **78525** | **2.55**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -4352,3 +4352,26 @@ docs/cli.md                   8
 五份文档各注入一次，全部 RED（英文四份改 `are snapshots, not thresholds`，中文那份改「都是快照，不是门槛」）。
 
 `internal/arch` 测试行 6064 → 6128，比例 433.14 → 437.71，合计 78436。
+
+### `architecture.md` 的两个「故意不画」，没人查，2026-11-29
+
+`docs/architecture.md` 开篇一张图，然后点名两个**故意不存在**的组件：
+
+> - **No `Backend` abstraction.** …
+> - **No `KVCacheManager` interface and no radix tree.** …
+
+这两句是**否定性断言**，比肯定性的更容易烂：加一个 `Backend` 接口是个看起来很正常的重构，而文档会继续断言它不存在。此前没有任何测试读过这两句。
+
+`TestArchitectureDocAbsencesAreStillAbsent` 守的不是措辞而是**缺席本身**：
+
+| 断言                | 检查                                                                             |
+| ------------------- | -------------------------------------------------------------------------------- |
+| 无 `Backend`        | 全仓非测试 Go 文件里没有 `^type Backend`                                         |
+| 无 `KVCacheManager` | 同上                                                                             |
+| 无 radix tree       | 没有 `^type \w*Radix\w*`——匹配名字而不是精确名，因为「有 RadixNode」同样证伪那句 |
+
+扫的是**源码文本而非编译产物**：注入一个 `type Backend interface{...}` 到包顶部（包本身因此编译不过），守卫照样报红并指出是哪个文件。这一点值得记——`AGENTS.md` 强调「注入之后先 go build 再跑测试」，因为有些守卫跑的是二进制；**这条不是**，它读文件，所以编译失败不影响它的判断。
+
+两条注入都 RED，分别报 `a Backend type is declared in internal/engine/policy.go` 与 `internal/engine/policy.go declares one`。
+
+`internal/arch` 测试行 6128 → 6217，比例 437.71 → 444.07，合计 78525。

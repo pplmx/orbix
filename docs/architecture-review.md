@@ -2176,3 +2176,27 @@ NaN    -> rejected
 **值得注意的是这次要改两个文件才覆盖全。** 只改 `server.go` 时那 10 处已经变红一片，看起来就够了；`tools.go` 那 2 处如果换成别的值、且无人断言，是查不出来的。判据：***同一个契约值分布在几个文件里，就得把几个文件都算进去***——按文件切分的搜索会漏，这与 AGENTS.md 里「范围太窄」那几条同类。
 
 三个错误码至此全部验证：`invalid_value` 15 处、`unsupported_parameter` 12 处、`tool_calls` 9 处，批量注入都变红。
+
+### 服务端错误码的断言到此全部验完，2026-11-29
+
+前三轮分批验了 `invalid_value`（15）、`unsupported_parameter`（12）、`tool_calls`（9）。这轮把剩下九个码一次注入完，仍然是 `server.go` + `tools.go` 两个文件一起改：
+
+```text
+missing_required_parameter   server.go x3, tools.go x4
+model_not_found              server.go x1
+unknown_endpoint             server.go x1
+invalid_json                 server.go x1
+context_length_exceeded      server.go x2
+invalid_type                 server.go x1
+unsupported_encoding         server.go x1
+body_too_large               server.go x1
+method_not_allowed           server.go x1
+                             ------------------
+                             16 处
+```
+
+**42 个测试变红。**
+
+合计：`invalid_value` 15 + `unsupported_parameter` 12 + `tool_calls` 9 + 这批 16 = **52 处，全部有断言**。服务端能发出的每个错误码与协议值都验过了，没有一处改错能悄悄溜过测试。
+
+这一系列到此结束。前面几轮每次只管一个值，看不出「整体是否有遗漏」；把它们合起来看才成立：**单点绿（`server.go:532` 那处不可达）+ 各样批量红**，两个方向合起来才说明「断言是完整的，且唯一的缺口是不可达代码」。

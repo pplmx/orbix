@@ -13,7 +13,7 @@
 | `internal/llama`    | 5118      | 139            | 42       | 14850     | 2.90      |
 | `cmd/orbix`         | 4102      | 91             | 86       | 9549      | 2.33      |
 | `internal/chat`     | 3747      | 90             | 49       | 5904      | 1.58      |
-| `internal/engine`   | 2132      | 48             | 21       | 6382      | 2.99      |
+| `internal/engine`   | 2132      | 48             | 21       | 6466      | 3.03      |
 | `internal/gguf`     | 1505      | 51             | 14       | 3259      | 2.17      |
 | `internal/quant`    | 990       | 28             | 21       | 4514      | 4.56      |
 | `internal/gguftest` | 864       | 24             | 14       | 469       | 0.54      |
@@ -21,7 +21,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 5435      | 388.21    |
-| **合计**            | **30733** | **798**        | **455**  | **76934** | **2.50**  |
+| **合计**            | **30733** | **798**        | **455**  | **77018** | **2.51**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -38,7 +38,7 @@
 三个观察：
 
 1. **仓库的重心在 token 与提示词，不在算子。** `tokenize` + `chat` 合计 8647 行，是 `kernel`（737 行）的 11.7 倍；`llama` 里真正属于"数学生成"的部分（attention、feedForward、rope、logprob）约 900 行。这与 README 的自述一致——这是学习工程，难点被有意放在"文件格式与模型格式"上。
-2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（4.56）、`kernel`（3.02）、`engine`（2.99）最高，因为它们和外部参考逐值比对；`tokenize`（1.50）与 `chat`（1.58）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
+2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（4.56）、`kernel`（3.02）、`engine`（3.03）最高，因为它们和外部参考逐值比对；`tokenize`（1.50）与 `chat`（1.58）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
 3. **`cmd/orbix` 的 86 个顶层函数里只有 8 个是命令入口**，其余是渲染、校验与错误解释。CLI 不是薄壳，它持有真实的业务规则（见第五节）。
 
 复算命令：
@@ -3814,3 +3814,22 @@ README 的层表每层一行，其中两行的右列在**列举代码里有什�
 两条注入 RED：`16 workers` 的 10.31x → 10.99x，`2 workers` 的 2.23x → 3.23x。
 
 `internal/arch` 测试行 5309 → 5435，比例 388.21，合计 76934。
+
+### 两条测试的注释说「doc.go 和 docs/usage.md 都这么说」，而它们谁都没读，2026-11-29
+
+`TestEventBufferMatchesTheDocumentedSize` 断言 `cap(ch) == 64`，报错消息里写着「but doc.go and docs/usage.md both say 64」；`TestAbandonGraceIsTwoSeconds` 断言 `abandonGrace == 2*time.Second`，注释写着「the value appears in two documents as "two seconds"」。**两条都没有打开过任何一份文档。** 用 `just check-guard` 把 usage.md 的 `64 events buffer per sequence` 改成 99、把 `two seconds of grace` 改成 nine seconds，套件全绿。
+
+这是「守卫描述的范围比它实际检查的宽」的一种形态：报错消息替它做了声明，而消息不是检查。`AGENTS.md` 里记的六次「守卫还在、还绿、却不看原来那件事」大多是这个形状。
+
+现在两条都读两份文件。四条注入全红：
+
+| 文件                       | 改动                                    | 结果    |
+| -------------------------- | --------------------------------------- | ------- |
+| `docs/usage.md`            | `64 events buffer` → `99`               | **RED** |
+| `internal/engine/doc.go`   | `64-event buffer` → `99`                | **RED** |
+| `docs/usage.md`            | `two seconds of grace` → `nine seconds` | **RED** |
+| `internal/engine/doc.go`   | `waits two seconds` → `waits nine`      | **RED** |
+
+两个文件用不同的措辞说同一件事（`64-event buffer` 与 `64 events buffer per sequence`；`waits two seconds for it to drain` 与 `two seconds of grace`），所以 pattern 是一个带两个分支的组，取非空的那个捕获组——一条只认一种措辞的正则会在另一份文件上静默落空。
+
+`internal/engine` 测试行 6382 → 6466，比例 2.99 → 3.03，观察 2 里 `engine` 那个数也跟着改，合计 77018，总比例 2.51。

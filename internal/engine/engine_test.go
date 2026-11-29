@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -3519,6 +3522,59 @@ func TestEventBufferMatchesTheDocumentedSize(t *testing.T) {
 		t.Errorf("the event buffer holds %d events, but doc.go and docs/usage.md both say 64; "+
 			"either the size changed or the documents need updating", got)
 	}
+
+	// And the documents themselves, which this test named but never read. `just check-guard`
+	// turned usage.md's "64 events buffer per sequence" into 99 and this test stayed green --
+	// the assertion above compares the channel to a literal, which says nothing about what the
+	// prose says. Both files are checked because the comment claims both.
+	for _, f := range []string{
+		filepath.Join("..", "..", "docs", "usage.md"),
+		"doc.go",
+	} {
+		raw, err := os.ReadFile(filepath.Clean(f))
+		if err != nil {
+			t.Fatalf("reading %s: %v", f, err)
+		}
+		m := bufferSizeClaim.FindStringSubmatch(string(raw))
+		if m == nil {
+			t.Errorf("%s no longer states the buffer size in the form %q reads; update this "+
+				"pattern or restore the sentence", f, bufferSizeClaim)
+			continue
+		}
+		got, err := strconv.Atoi(m[1])
+		if err != nil {
+			t.Fatalf("%s states the buffer size as %q, which is not a number: %v", f, m[1], err)
+		}
+		if got != 64 {
+			t.Errorf("%s says the event buffer holds %d events; cap(ch) is %d", f, got, cap(ch))
+		}
+	}
+}
+
+// bufferSizeClaim captures the buffer size as the two documents state it: "64-event buffer" in
+// doc.go and "64 events buffer per sequence" in docs/usage.md.
+var bufferSizeClaim = regexp.MustCompile(`(\d+)(?:-event buffer| events buffer per sequence)`)
+
+// graceClaim captures the grace as the two documents state it: "two seconds of grace" in
+// docs/usage.md and "waits two seconds for it to drain" in doc.go.
+var graceClaim = regexp.MustCompile(`(?:([a-z]+) seconds of grace|waits ([a-z]+) seconds for it to drain)`)
+
+// graceWords is the small set of English number words these documents use for a duration.
+var graceWords = map[string]time.Duration{
+	"one": time.Second, "two": 2 * time.Second, "three": 3 * time.Second,
+	"four": 4 * time.Second, "five": 5 * time.Second, "six": 6 * time.Second,
+	"seven": 7 * time.Second, "eight": 8 * time.Second, "nine": 9 * time.Second,
+	"ten": 10 * time.Second,
+}
+
+// clockSeconds turns whichever of the two spellings a document used into a duration.
+func clockSeconds(t *testing.T, word string) time.Duration {
+	t.Helper()
+	if d, ok := graceWords[strings.ToLower(strings.TrimSpace(word))]; ok {
+		return d
+	}
+	t.Fatalf("%q is not a duration this test can read; extend graceWords or fix the document", word)
+	return 0
 }
 
 // TestAbandonGraceIsTwoSeconds pins the other number the same sentence states.
@@ -3536,6 +3592,34 @@ func TestAbandonGraceIsTwoSeconds(t *testing.T) {
 	if abandonGrace != 2*time.Second {
 		t.Errorf("abandonGrace is %v, but doc.go and docs/usage.md both say two seconds",
 			abandonGrace)
+	}
+
+	// The documents this test's comment names, read rather than assumed. Neither was checked
+	// before: the sentence above compares a constant to a literal and the prose was free to say
+	// anything. `just check-guard` turning usage.md's "two seconds of grace" into "nine seconds
+	// of grace" left the whole suite green.
+	for _, f := range []string{
+		filepath.Join("..", "..", "docs", "usage.md"),
+		"doc.go",
+	} {
+		raw, err := os.ReadFile(filepath.Clean(f))
+		if err != nil {
+			t.Fatalf("reading %s: %v", f, err)
+		}
+		m := graceClaim.FindStringSubmatch(string(raw))
+		if m == nil {
+			t.Errorf("%s no longer states the grace as %q reads; update this pattern or restore "+
+				"the sentence", f, graceClaim)
+			continue
+		}
+		word := m[1]
+		if word == "" {
+			word = m[2]
+		}
+		if want := clockSeconds(t, word); want != abandonGrace {
+			t.Errorf("%s says the send waits %s seconds for the buffer to drain; abandonGrace is %v",
+				f, word, abandonGrace)
+		}
 	}
 }
 

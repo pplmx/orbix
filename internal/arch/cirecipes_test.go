@@ -160,3 +160,55 @@ func runLines(workflow string) string {
 // `-` simply cannot match `[a-z]`, so `just --list` yields nothing.
 var ciJustCall = regexp.MustCompile(
 	`\bjust (?:[A-Z_]+=(?:"[^"]*"|'[^']*'|\S+) )*([a-z][a-z-]*)`)
+
+// TestCIOnlyCallsRecipesThatExist checks that every `just <recipe>` in the workflows names a real
+// recipe.
+//
+// AGENTS.md states the arrangement: CI's Go jobs call just recipes rather than writing their own
+// go build commands, with three named exceptions (docs uses the rumdl action, test-darwin runs go
+// test directly, docker writes its own build). A typo in a job's `just` line would fail on a
+// runner rather than here, which is the failure mode the two-gate split exists to avoid.
+//
+// Only command positions are read. The workflows use the word "just" in prose too -- "just is the
+// entry point for every command" -- and matching every occurrence found that one as a recipe
+// named "is". A `just` call in a run block or a step name is what this looks for.
+func TestCIOnlyCallsRecipesThatExist(t *testing.T) {
+	root := repoRoot(t)
+	out, err := exec.Command("just", "--summary").Output()
+	if err != nil {
+		t.Fatalf("just --summary: %v", err)
+	}
+	recipes := map[string]bool{}
+	for _, r := range strings.Fields(string(out)) {
+		recipes[r] = true
+	}
+	if len(recipes) < 20 {
+		t.Fatalf("just --summary reported %d recipes, too few to be the real justfile", len(recipes))
+	}
+
+	for _, name := range []string{"ci.yml", "release.yml"} {
+		raw, err := os.ReadFile(filepath.Join(root, ".github", "workflows", name))
+		if err != nil {
+			t.Fatalf("reading %s: %v", name, err)
+		}
+		seen := 0
+		for _, m := range workflowRecipeCall.FindAllStringSubmatch(string(raw), -1) {
+			seen++
+			if !recipes[m[1]] {
+				t.Errorf("%s calls `just %s`, which is not a recipe; the job would fail on a "+
+					"runner rather than here", name, m[1])
+			}
+		}
+		if seen < 5 {
+			t.Fatalf("%s has %d recipe calls, too few to be the real workflow; the pattern may be "+
+				"looking at comment lines only", name, seen)
+		}
+	}
+}
+
+// workflowRecipeCall matches a `just <recipe>` that is being run: at the start of a run line, in a
+// `- name:` step label, or after a shell operator. A mention in prose is not followed by a flag or
+// by end of line in the same way, so the trailing boundary does the work -- "just is the entry"
+// is followed by more words before any punctuation a recipe name allows.
+var workflowRecipeCall = regexp.MustCompile(
+	`(?m)(?:^\s*(?:-\s*name:\s*(?:just\s+)?|run:\s*|-?\s*run:\s*)?)(?:[A-Z_]+=\S+\s+)*just\s+([a-z][a-z0-9-]*)(?:\s|$)`)

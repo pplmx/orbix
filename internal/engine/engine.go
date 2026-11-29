@@ -908,12 +908,19 @@ func (s *sequence) emit(ev Event) bool {
 	// client takes. Both paths now share the same deadline, and the cancel is an early exit
 	// rather than the only exit.
 	//
-	// The cancel arm of that select is the one branch here without a test. Measured at four delay
-	// lengths against the full-buffer fixture: at 200ms and 500ms the buffer never fills, and at 3s
-	// the grace deadline fires first; at 1s the select is entered but the arm that wins is the
-	// deadline, because a cancel closed between two sends is only seen by the next one. Getting the
-	// two to coincide reliably means racing a scheduler, and a test that sometimes covers a branch is
-	// worse than one that says it does not.
+	// The cancel arm now has a test, and the way it became testable is worth keeping: four
+	// wall-clock attempts failed -- at 200ms and 500ms the buffer never fills, at 3s the grace
+	// deadline fires first, and at 1s the select is entered but the deadline still wins, because
+	// a cancel closed between two sends is only seen by the next one. Those attempts were racing
+	// a scheduler, and a test that sometimes covers a branch is worse than one that says it does
+	// not.
+	//
+	// testing/synctest removes the race instead of winning it. Inside a bubble the clock only
+	// advances once every goroutine is durably blocked, so a cancel that is already closed wins
+	// the select with no timer competition, and the elapsed fake time then says which arm ran:
+	// 0 for the cancel, exactly abandonGrace for the deadline. Both arms return the same
+	// (false, abandoned=true), so without the clock the two are indistinguishable -- see
+	// TestEmitTakesTheCancelArmBeforeTheDeadline, which asserts both.
 	timer := time.NewTimer(abandonGrace)
 	defer timer.Stop()
 	if s.req.Cancel != nil {

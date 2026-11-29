@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 8116      | 579.71    |
-| **合计**            | **30748** | **798**        | **455**  | **80692** | **2.62**  |
+| `internal/arch`     | 14        | 0              | 0        | 8147      | 581.93    |
+| **合计**            | **30748** | **798**        | **455**  | **80723** | **2.63**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -5287,3 +5287,39 @@ README 删掉 /healthz                       → 绿
 这两条「应当绿」的注入都写进了测试注释，因为一条对着错误值仍绿的判据必须说明原因。
 
 `internal/arch` 测试行 8017 → 8116，比例 572.64 → 579.71，合计 80692。
+
+### README 说「两个架构」，守卫只数了有几个，没看是哪两个，2026-11-29
+
+`TestReleaseWorkflowProducesTheTagsReadmePromises` 本来就在查架构，但判据是**计数**：
+
+```go
+archs := 0
+for _, p := range strings.Split(platforms[1], ",") {
+    if strings.Contains(p, "/amd64") || strings.Contains(p, "/arm64") { archs++ }
+}
+if archs != 2 { ... }
+```
+
+`arm64` 换成 `riscv64` 之后 `archs` 是 1，会红——**但换成 `riscv64` + `amd64` 就是 2，绿**，而 README 仍然告诉 arm64 读者可以拉取原生镜像。
+
+这正是 AGENTS.md 记的「只守数字时，删掉一个名字数字不变」。补上按集合比对名字。
+
+## 旧判据和新判据报的不是同一件事
+
+同一个注入（`arm64` → `riscv64`），两条断言各自的话：
+
+```text
+release.yml builds 1 of the two architectures README names (linux/amd64,linux/riscv64)   ← 旧
+README says linux/arm64 is in the manifest; release.yml builds map[linux/amd64:true linux/riscv64:true]  ← 新
+release.yml builds linux/riscv64, but README does not say so                            ← 新
+```
+
+旧的那条说「有问题」，新的两条说「**哪个方向**有问题」——一个名字多出来、一个名字少了。双向比对的价值就在这里，单向只会报一半。
+
+## 调试时测错了函数
+
+新判据写进了 `TestReleaseWorkflowProducesTheTagsReadmePromises`，而我最初对着 `TestReadmeContainerTagIsARelease` 注入——那是另一个测试，自然一直绿。**「注入不生效」的第二次误判**（第一次是变量遮蔽，前几轮记过）。
+
+判据：注入不生效时，先确认 `-run` 的名字指向的是不是刚改的那个函数。`go test -run` 匹配不到时退出 0，和「测试通过」长得一样。
+
+`internal/arch` 测试行 8116 → 8147，比例 579.71 → 581.93，合计 80723。

@@ -1257,12 +1257,43 @@ func TestReleaseWorkflowProducesTheTagsReadmePromises(t *testing.T) {
 		t.Errorf("release.yml sets platforms to %q (%d entries); README says the manifest holds "+
 			"two architectures", platforms[1], n)
 	}
+
+	// Which two, not just how many. The count above passes for any pair of architectures, so
+	// swapping linux/arm64 for linux/riscv64 would leave it green while README told an arm64
+	// reader they can pull a native image. The names are compared as a set against the
+	// architectures README actually names, because the workflow writes them comma-separated in
+	// one order and the prose lists them in another.
+	built := map[string]bool{}
+	for _, p := range strings.Split(platforms[1], ",") {
+		built[strings.TrimSpace(p)] = true
+	}
+	claimed := map[string]bool{}
+	for _, p := range readmePlatform.FindAllString(string(readme), -1) {
+		claimed[p] = true
+	}
+	if len(claimed) == 0 {
+		t.Fatalf("README.md no longer names any platform in the container paragraph; update " +
+			"readmePlatform or restore the sentence")
+	}
+	for p := range claimed {
+		if !built[p] {
+			t.Errorf("README says %s is in the manifest; release.yml builds %v", p, built)
+		}
+	}
+	for p := range built {
+		if !claimed[p] {
+			t.Errorf("release.yml builds %s, but README does not say so; a reader on that "+
+				"architecture is not told they can pull it", p)
+		}
+	}
 }
 
 var (
 	readmeTagClaim      = regexp.MustCompile("Tags are ([^;]+);")
 	readmeBacktickedTag = regexp.MustCompile("`([0-9][0-9.]*|latest)`")
 	releasePlatforms    = regexp.MustCompile(`platforms:\s*(\S+)`)
+	// readmePlatform matches a platform triple named in README's container paragraph.
+	readmePlatform = regexp.MustCompile(`\blinux/(?:amd64|arm64|386|arm|ppc64le|s390x|riscv64)\b`)
 	// bareMajorPattern matches a major-only semver pattern, which the workflow avoids on
 	// purpose: a 0.y.z line may change incompatibly.
 	bareMajorPattern = regexp.MustCompile(`pattern=\{\{major\}\}\s*$`)

@@ -436,6 +436,18 @@ Every gate taken together leaves no test skipped, so a machine holding the check
 check every claim the project makes. `go test ./... -v | grep -c '^--- SKIP'` is the count, and
 it is worth re-measuring rather than trusting these figures -- adding a gated test raises it.
 
+**The exact figures have no guard, deliberately; the shape does.** The numbers move whenever a
+gated test is added or un-gated, so pinning one would redden on unrelated commits and then be
+skipped out of habit. What is checked is the invariant: `TestModelsDocSkipTableRowsAreConsistent`
+requires at least three rows, `all fourteen` to be 0, and no row to skip more than the six-gate
+rows do. `TestModelsDocStatesTheSameGateCount` checks the `gates set: N of 14` quotation against
+the module, and `TestSkipsRecipeScansEveryGateVariable` checks the recipe's variable list against
+the gates the tests actually read. None of the three reads a skip total.
+
+Measured 2026-11-29: changing the `none` row from 26 to 99 leaves the whole suite green, because
+99 is still above the six-gate rows -- the invariant holds and the figure is free. That is the
+intended split, not an oversight.
+
 `just skips` runs the same count and prints the gate count beside it (`gates set: N of 14` before
 `skipped: M`), because a skip total without the gate total cannot be read: 13 means one thing on a
 machine with five checkpoints and another on a machine that used to have six. Prefer it to the raw

@@ -51,10 +51,10 @@ just skips   # 数一次运行里实际跳过了多少个测试，CI 每轮打�
              # 它先打一行 `gates set: N of 14`，再打 `skipped: M`：一个数字单独看没有意义，
              # 只有配上当时设了几个检查点才知道它说的是什么。各档实测值（0 个 → 26、4 个 → 17、
              # 5 个 → 11、6 个 → 9/10 取决于哪六个）与每一步过期史在 docs/models.md 的阶梯表里，
-             # 那处有守卫；本文件只留指针。两条判据值得在这里重复：数字随 gated 测试增删而变，
-             # 不是常数；**换一个 checkpoint 顶同一门禁会假红**——HF 现成的 Q4_0 当 QWEN2_MODEL
-             # 会让 `TestMatchesNumPyReferenceOnRealWeights/qwen2` 报 layer 0 分叉，而参考 JSON
-             # 是由 `hf_to_gguf.py` 转出的 F32 算的，按 docs/models.md 转一遍就 PASS。
+             # 本文件只留指针。那张表**没有守卫**（改成 99 套件全绿），有守卫的是旁边那句
+             # `gates set: N of 14` 与 `t.Skip` 计数。
+             # 判据：数字随 gated 测试增删而变，不是常数；**换一个 checkpoint 顶同一门禁会假红**
+             # （Q4_0 当 QWEN2_MODEL 报 layer 0 分叉，因为参考 JSON 由 F32 算出）。
 just coverage # 按函数看覆盖率，每个包都被 instrumented——这是回答「这段代码没人用吗」的那条。
              # `go test -cover ./pkg` 只 instrument 自己，被别的包的测试调用的函数会显示 0%；
              # 这条配方给出另一个数。实测引擎各包已无 0% 函数，剩的六个是三个 `main`（测试

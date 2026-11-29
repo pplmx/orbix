@@ -7005,6 +7005,7 @@ func TestEveryErrorCarriesACode(t *testing.T) {
 			name: "unsupported encoding", method: http.MethodPost, path: "/v1/completions",
 			header: map[string]string{"Content-Encoding": "br"},
 			body:   "x", status: http.StatusUnsupportedMediaType, code: "unsupported_encoding",
+			message: "unsupported content encoding",
 		},
 		{
 			name: "oversized body", method: http.MethodPost, path: "/v1/completions",
@@ -7037,11 +7038,11 @@ func TestEveryErrorCarriesACode(t *testing.T) {
 		},
 		{
 			name: "unknown endpoint", method: http.MethodGet, path: "/v1/nope",
-			status: http.StatusNotFound, code: "unknown_endpoint",
+			status: http.StatusNotFound, code: "unknown_endpoint", message: "/v1/nope",
 		},
 		{
 			name: "wrong method", method: http.MethodPut, path: "/v1/completions",
-			status: http.StatusMethodNotAllowed, code: "method_not_allowed",
+			status: http.StatusMethodNotAllowed, code: "method_not_allowed", message: "PUT is not allowed on /v1/completions; it takes POST",
 		},
 	}
 	for _, c := range cases {

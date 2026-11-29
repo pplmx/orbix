@@ -207,9 +207,8 @@ func New(eng *engine.Engine, tok *tokenize.Tokenizer, cfg Config) (*Server, erro
 	return s, nil
 }
 
-// Handler returns the server's HTTP handler, for serving or for tests.
-// Handler returns the server's routes, wrapped so each request produces one record when
-// a logger is configured.
+// Handler returns the server's routes, wrapped so each request produces one record when a
+// logger is configured. It is the entry point for serving and for tests.
 func (s *Server) Handler() http.Handler { return s.logRequest(s.mux) }
 
 // run pumps the engine until the context is cancelled or Shutdown is called. It is
@@ -269,9 +268,9 @@ func (s *Server) run(ctx context.Context) {
 // where Shutdown's Wait sees a zero counter, returns, and reports a clean stop while the
 // pump is still starting. Run itself cannot close that window because by the time it runs
 // the caller has already been given a goroutine handle.
-// StartPump starts the goroutine that advances the engine. Calling it twice is a no-op
-// rather than a second pump: the engine may have only one goroutine inside Pump, and two
-// would race on the sequence fields it writes there.
+//
+// Calling it twice is a no-op rather than a second pump: the engine may have only one
+// goroutine inside Pump, and two would race on the sequence fields it writes there.
 //
 // The once also means StartPump after Shutdown does nothing. That is not a restart API and
 // cannot become one without recreating the stop channel: the pump exits when stop closes,

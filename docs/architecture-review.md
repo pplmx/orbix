@@ -1893,3 +1893,23 @@ paged.go:180   if budget := availableMemoryHook(); budget > 0 && total > budget 
 两处都把 0 当作「预算未知，跳过检查」，与 `mem_other.go` 的注释一致——「a wrong estimate would turn a legitimate model into a refusal, which is the worse failure」。两处都有测试（`cache_test.go` 与 `paged_test.go` 都设 `availableMemoryHook`）。
 
 `just cross` 已经覆盖了构建这一半，所以这条没有做成守卫：新增一条只为 `mem_other.go` 的构建测试，与 cross-build job 重复。值得记的是**为什么本地看不见它**，而不是再加一条会重复现有门槛的检查。
+
+### 三个新判据扫过，都没找到东西，2026-11-29
+
+前二十轮把「文档↔代码的同一事实」和「skip 静默失效」两条线扫得差不多了。这轮换了三个判据，都是第一次用：
+
+**1. 吞错模式。** 搜 `if err != nil { return nil, nil }` 这类把错误扔掉再返回零值的写法。命中 10 处 `return nil, nil` / `return "", nil` / `return 0, nil`，逐个读过，全部是「空输入 → 零值，无错误」的正常语义，注释也都写了理由：
+
+```text
+server.go:1286  chatTemplateVars   len(raw)==0  -> 没有可设置的变量
+server.go:3153  logitBias          len(raw)==0  -> 没有 bias
+server.go:3189  checkPenalty       v==nil      -> 用默认值
+```
+
+**2. 布尔返回的 mutate 扫描。** 非测试文件里带 `return true`/`return false` 的只有 9 个文件，前几轮已经扫过 8 个。剩下的 `kernel/pool.go`（2 位点）、`gguftest`（2）、`engine/chat.go`（1）、`chat/render.go`（1）、`chat/eval.go`（2）也各自跑过，全部被捕获或已记录为不可达。
+
+**3. 守卫文件里的条件跳过。** AGENTS.md 记过 `TestDocsExplainTheirVersionMarkers` 因为「仓库没有 tag 就 skip」而长期失效。查 `internal/arch/` 与 `internal/quant/gatesdoc_test.go`：**没有一处真实的 `t.Skip` 调用**，`grep` 命中的全是注释里提到 `t.Skip` 这个词。
+
+另外核了一处：`errorTypeFor` 的注释说「No request path does this today: every writeRequestError call site passes 400」。实测 `writeRequestError` 的调用确实全部传 `http.StatusBadRequest`，且 `server_test.go:10106` 有测试直接断言三个 `type` 字符串，所以这个函数被改坏会被发现。
+
+三个判据都没有产出。**这一轮的价值是把它们排除掉**——下一个读这份记录的人不必再试同三条。顺带说明这轮没做任何计时测量：`uptime` 显示 load average 16.96（前一分钟 60.13），任何计时读数都不可信。

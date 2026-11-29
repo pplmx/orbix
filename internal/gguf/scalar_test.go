@@ -87,25 +87,69 @@ func TestUint64ValuesSurviveAReadAtTheirOwnType(t *testing.T) {
 	})
 
 	t.Run("narrow unsigned destinations", func(t *testing.T) {
-		for _, c := range []struct {
-			v    uint64
-			fits bool
-		}{
-			// uint16 holds up to 65535, so 256 is not a boundary for it -- an earlier
-			// version of this table said it was, confusing the uint8 edge with this one.
-			{255, true},
-			{256, true},
-			{math.MaxUint16, true},
-			{math.MaxUint16 + 1, false},
-		} {
-			f := store(Value{Type: TypeUint64, Uint: c.v})
-			got, ok := f.Get[uint16]("k")
-			if ok != c.fits {
-				t.Errorf("Get[uint16] on %d: ok=%v, want %v", c.v, ok, c.fits)
+		// All three narrow destinations, each with a value on both sides of its own limit.
+		// Only uint16 was here, and it carried the note about an earlier version confusing
+		// the uint8 edge with this one -- so the uint8 case had been added once and then
+		// dropped rather than fixed. uint8 and uint32 had no case at all: flipping either
+		// guard from `>` to `>=` left the package green, which would have refused exactly
+		// 255 or exactly 4294967295.
+		t.Run("uint8", func(t *testing.T) {
+			for _, c := range []struct {
+				v    uint64
+				fits bool
+			}{
+				{254, true}, {255, true}, {256, false},
+			} {
+				f := store(Value{Type: TypeUint64, Uint: c.v})
+				got, ok := f.Get[uint8]("k")
+				if ok != c.fits {
+					t.Errorf("Get[uint8] on %d: ok=%v, want %v", c.v, ok, c.fits)
+				}
+				if c.fits && got != uint8(c.v) {
+					t.Errorf("Get[uint8] on %d = %d", c.v, got)
+				}
 			}
-			if c.fits && got != uint16(c.v) {
-				t.Errorf("Get[uint16] on %d = %d", c.v, got)
+		})
+
+		t.Run("uint16", func(t *testing.T) {
+			for _, c := range []struct {
+				v    uint64
+				fits bool
+			}{
+				// uint16 holds up to 65535, so 256 is not a boundary for it -- an earlier
+				// version of this table said it was, confusing the uint8 edge with this one.
+				{255, true},
+				{256, true},
+				{math.MaxUint16, true},
+				{math.MaxUint16 + 1, false},
+			} {
+				f := store(Value{Type: TypeUint64, Uint: c.v})
+				got, ok := f.Get[uint16]("k")
+				if ok != c.fits {
+					t.Errorf("Get[uint16] on %d: ok=%v, want %v", c.v, ok, c.fits)
+				}
+				if c.fits && got != uint16(c.v) {
+					t.Errorf("Get[uint16] on %d = %d", c.v, got)
+				}
 			}
-		}
+		})
+
+		t.Run("uint32", func(t *testing.T) {
+			for _, c := range []struct {
+				v    uint64
+				fits bool
+			}{
+				{math.MaxUint32 - 1, true}, {math.MaxUint32, true}, {math.MaxUint32 + 1, false},
+			} {
+				f := store(Value{Type: TypeUint64, Uint: c.v})
+				got, ok := f.Get[uint32]("k")
+				if ok != c.fits {
+					t.Errorf("Get[uint32] on %d: ok=%v, want %v", c.v, ok, c.fits)
+				}
+				if c.fits && got != uint32(c.v) {
+					t.Errorf("Get[uint32] on %d = %d", c.v, got)
+				}
+			}
+		})
 	})
 }

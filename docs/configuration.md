@@ -455,7 +455,9 @@ of this design, not a misconfiguration, and it is why the project runs small che
 
 The weights-only figure is the round number `parameters x 4 bytes`: 7.6 B parameters (what the
 Qwen2.5-7B family actually carries) comes to 28.3 GiB, and a checkpoint advertised as 7B ranges
-from about 6.7 to 7.7 B, so 26-29 GiB is the band. Measured calibration on this host: the
+from about 6.7 to 7.7 B, so 26-29 GiB is the band. The floor is rounded up: 6.7 B multiplies out
+to 25.0 GiB, and a sizing figure that understates the need by a gibibyte is worse than one that
+overstates it by that much. Measured calibration on this host: the
 Qwen2.5-0.5B above is 494 M parameters, so 1.84 GiB of weights, and a single short request
 peaks at 2.87 GiB -- the extra gibibyte is the contiguous KV cache reserving the whole context,
 which is the second number to add rather than a rounding error.

@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1705,3 +1706,98 @@ func TestServerTestCitesTheEnvelopeConstructionLine(t *testing.T) {
 
 // serverLineRef captures the server.go line number the test comment quotes.
 var serverLineRef = regexp.MustCompile(`server\.go:(\d+)`)
+
+// TestMemoryBandArithmeticRecomputes checks the parameters-to-gibibytes chain in
+// docs/configuration.md and the copy of its conclusion in README.
+//
+// The page explains why a quantized checkpoint needs four bytes per parameter: "7.6 B parameters
+// (what the Qwen2.5-7B family actually carries) comes to 28.3 GiB, and a checkpoint advertised as
+// 7B ranges from about 6.7 to 7.7 B, so 26-29 GiB is the band". Those figures are pure arithmetic
+// -- parameters x 4 / 2^30 -- and nothing recomputed them, while README quotes the band as the
+// figure to size a deployment by.
+//
+// The lower bound is the interesting cell: 6.7 B is 25.0 GiB, and the page rounds up to 26. That
+// is the safe direction for a memory budget, but it is not what the multiplication gives, so the
+// page has to say so -- otherwise a reader who recomputes finds a discrepancy and cannot tell
+// which number to trust. The test asserts the arithmetic *and* the presence of that explanation.
+func TestMemoryBandArithmeticRecomputes(t *testing.T) {
+	root := repoRoot(t)
+	cfg, err := os.ReadFile(filepath.Join(root, "docs", "configuration.md"))
+	if err != nil {
+		t.Fatalf("reading configuration.md: %v", err)
+	}
+	doc := string(cfg)
+
+	m := memoryBandClaim.FindStringSubmatch(doc)
+	if m == nil {
+		t.Fatalf("configuration.md no longer states the parameter range and the GiB band in the " +
+			"form this test reads; update the pattern or restore the sentence")
+	}
+	loP, _ := strconv.ParseFloat(m[1], 64)
+	hiP, _ := strconv.ParseFloat(m[2], 64)
+	loG, _ := strconv.Atoi(m[3])
+	hiG, _ := strconv.Atoi(m[4])
+
+	const gib = 1 << 30
+	loExact := loP * 1e9 * 4 / gib
+	hiExact := hiP * 1e9 * 4 / gib
+
+	// The upper bound is the plain rounded value.
+	if want := math.Round(hiExact); float64(hiG) != want {
+		t.Errorf("configuration.md says the band reaches %d GiB; %.1f B x 4 bytes is %.1f GiB",
+			hiG, hiP, hiExact)
+	}
+	// The lower bound may be rounded up, but only up -- rounding down would understate the
+	// memory a deployment needs, which is the error this paragraph exists to prevent.
+	if float64(loG) < loExact {
+		t.Errorf("configuration.md says the band starts at %d GiB; %.1f B x 4 bytes is %.1f GiB, "+
+			"so the stated floor understates the need", loG, loP, loExact)
+	}
+	// Rounding up by up to a gibibyte is the safe direction and the page says so; more than that
+	// would be a figure the paragraph does not explain.
+	if float64(loG) > math.Ceil(loExact)+1 {
+		t.Errorf("configuration.md says the band starts at %d GiB, more than 1 GiB above the "+
+			"%.1f GiB that %.1f B implies", loG, loExact, loP)
+	}
+
+	// The page has to explain why the floor is not the plain product, or a reader recomputing it
+	// finds 25 and concludes the page is wrong.
+	if !strings.Contains(doc, "rounded up") && !strings.Contains(doc, "rounds up") {
+		t.Errorf("the band's floor is above the product of parameters and four bytes, and the " +
+			"paragraph does not say the floor is rounded up; a reader who recomputes it has no way " +
+			"to tell which figure to trust")
+	}
+
+	// And the one figure the page states outright: 7.6 B is 28.3 GiB.
+	if m := sevenBTargetClaim.FindStringSubmatch(doc); m == nil {
+		t.Errorf("configuration.md no longer states what 7.6 B comes to")
+	} else {
+		got, _ := strconv.ParseFloat(m[2], 64)
+		want := math.Round(7.6e9*4/gib*10) / 10
+		if math.Abs(got-want) > 0.05 {
+			t.Errorf("configuration.md says %s B comes to %s GiB; the arithmetic gives %.1f",
+				m[1], m[2], want)
+		}
+	}
+
+	// README quotes the band as the sizing figure, so the two have to agree.
+	readme, err := os.ReadFile(filepath.Join(root, "README.md"))
+	if err != nil {
+		t.Fatalf("reading README.md: %v", err)
+	}
+	rm := readmeBandClaim.FindStringSubmatch(string(readme))
+	if rm == nil {
+		t.Fatalf("README.md no longer states the resident-memory band; update this pattern or " +
+			"restore the sentence")
+	}
+	if rm[1] != m[3] || rm[2] != m[4] {
+		t.Errorf("README says %s-%s GiB and configuration.md says %s-%s; the two are the same "+
+			"claim", rm[1], rm[2], m[3], m[4])
+	}
+}
+
+var (
+	memoryBandClaim   = regexp.MustCompile(`from about ([\d.]+) to ([\d.]+) B, so (\d+)-(\d+) GiB`)
+	sevenBTargetClaim = regexp.MustCompile(`(?s)([\d.]+) B parameters.{0,80}?comes to ([\d.]+) GiB`)
+	readmeBandClaim   = regexp.MustCompile(`needs (?:about )?(\d+)-(\d+) GiB resident`)
+)

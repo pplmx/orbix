@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 7492      | 535.14    |
-| **合计**            | **30748** | **798**        | **455**  | **80068** | **2.60**  |
+| `internal/arch`     | 14        | 0              | 0        | 7588      | 542.00    |
+| **合计**            | **30748** | **798**        | **455**  | **80164** | **2.61**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -5018,3 +5018,35 @@ architecture-review.md cites <package>.<Symbol> without backticks, and internal/
 顺带把两条校验共用的符号收集逻辑从 `TestDocSymbolsExist` 里提成 `exportedSymbolsByPackage`，否则两处各写一份 `go doc` 解析，迟早对同一个包给出不同的符号表。
 
 `internal/arch` 测试行 7428 → 7492，比例 530.57 → 535.14，合计 80068。
+
+### 内存带的算术链，两处文档各写一遍，都没守卫，2026-11-29
+
+`docs/configuration.md` 与 README 都给出同一个结论：
+
+> 7.6 B parameters ... comes to 28.3 GiB, and a checkpoint advertised as 7B ranges from about 6.7 to 7.7 B, so **26-29 GiB is the band**.
+
+README 把它当作「按参数量而非文件大小估算」的**唯一依据**。这是纯算术：`参数 × 4 字节 / 2^30`。没人复算过。
+
+`TestMemoryBandArithmeticRecomputes` 复算并核对两处文档一致。**它一跑就发现一个真问题**：
+
+```text
+configuration.md says the band starts at 26 GiB, more than 1 GiB above the 25.0 GiB that 6.7 B implies
+the band's floor is above the product of parameters and four bytes, and the paragraph does not say
+the floor is rounded up; a reader who recomputes it has no way to tell which figure to trust
+```
+
+`6.7 B × 4 = 25.0 GiB`，而文档写 26。**向上取整是对的方向**（低估内存需求比高估危险），但文档没说这件事——重新算一遍的读者会得到 25，然后不知道该信哪个。
+
+补上那句解释后守卫才绿。判据允许**最多 1 GiB 的向上取整**，因为那是安全方向；再多就是文档没解释的数。
+
+## 三次正则调试，每次的错法不同
+
+1. `([\d.]+) B parameters[^.]*comes to` —— 括号里 `Qwen2.5-7B` 有个点，`[^.]*` 走不过去；
+2. 改成 `.{0,80}?` 不够，因为那段跨了换行，需要 `(?s)`；
+3. README 那侧我按 `needs about` 写，实际是 `needs` 直接跟数字（`about` 在别的句子里）。
+
+三次都是**守卫读不到文本**，不是数字错。区分方法：报错消息里如果出现 `no longer states` 就是解析问题，出现具体数字不符才是内容问题。这一轮两条消息混在一起，所以前两次我按内容问题去想。
+
+三条注入 RED：改 band 下界、删掉取整解释、改 README 的同一格数字。
+
+`internal/arch` 测试行 7492 → 7588，比例 535.14 → 542.00，合计 80164，总比例 2.60 → 2.61。

@@ -5923,3 +5923,41 @@ docstring 改回 Four        → RED「says 4; the tables hold 10 (6 single, 4 t
 这轮 `cat > internal/arch/prexcheck_test.go <<'EOF'` 写了两遍都没落盘（`git status` 里没有未跟踪文件），改用 write 工具一次成功。**heredoc 在本会话里已经失败过四次**，判据是写完立刻 `test -f`。
 
 `internal/arch` 测试行 8609 → 8693，比例 620.93，合计 81379。
+
+### 五个交叉检查全部实跑，2026-11-29
+
+上一轮跑了三个，这轮补齐剩下两个，并把五个的结果放在一起：
+
+```text
+just xcheck-quant     14 formats, 0 differ, 14750 values
+just xcheck-rope      8 cases, 8 agree, 0 differ
+just xcheck-pre       10 families, 1200 inputs, 0 differ
+just jinja-diff       1016 cases, 1003 agree, 4 diverge by design, 9 refused, 1 skipped
+just xcheck-fixture   18 metadata keys, 21 tensors, 0 differences
+```
+
+**五个的数都与文档记录一致，没有过期。** `jinja-diff` 那四个数在审计页里出现过四次（1185、1220、1682、2720 行），这次实跑逐字相同。
+
+## `xcheck-fixture` 的两个坑
+
+**一、它要 `bin/orbix` 先存在，而且守卫是硬退出。**
+
+```text
+xcheck-fixture: bin/orbix not found; run `just build` first
+error: recipe `xcheck-fixture` failed on line 256 with exit code 1
+```
+
+这是**守卫正确**的例子：它没有在缺依赖时静默跑出一个「0 差异」——那正是本会话反复记的「什么都没测到时报 ok」。`xcheck-pre`、`xcheck-quant`、`xcheck-rope`、`jinja-diff` 四个都不需要二进制。
+
+**二、两个 fixture 不是同一个东西。**
+
+| 配方                           | 用的是                      | 规模                         |
+| ------------------------------ | --------------------------- | ---------------------------- |
+| `just xcheck-fixture`          | `gguftest` 的内建小 fixture | 18 个元数据键、**21** 个张量 |
+| `just fixture` + `just xcheck` | 生成的合成 checkpoint       | 几 MB、**39** 个张量         |
+
+AGENTS.md 里「39 个张量全对」说的是后者（`just xcheck`），而 `xcheck-fixture` 验的是前者。两个数都对，但读者容易把它们当成同一个文件的两种说法。
+
+## 一次 `just build` 看起来没生效
+
+第一次 `just build` 之后 `bin/orbix` 不存在，再跑一次就有了。那是 `&&` 链前半段的输出被 `tail -1` 吃掉、没有检查退出码。**这类「命令跑了但结果不在」在本会话里已出现多次**，判据统一：跑完 `ls` 一下产物，不看命令是否打印了成功字样。

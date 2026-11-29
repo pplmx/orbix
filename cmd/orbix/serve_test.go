@@ -1149,3 +1149,97 @@ func TestAccessLogger(t *testing.T) {
 		})
 	}
 }
+
+// TestValidateServeFlagsRefusesEachBadValue covers the eight refusals in validateServeFlags.
+//
+// The function is a hundred lines of pure predicate -- it takes the assembled flags and returns
+// the first thing wrong -- and it had no test. cmdServe's own coverage is 39%, because reaching
+// it runs a full model load and then blocks on a listener, so the refusals were reachable only
+// by hand: `orbix serve --max-tokens 0` and seven others.
+//
+// Two of these are worth more than the rest. The --addr check runs twice for a reason that is
+// not obvious from the code: net.ResolveTCPAddr accepts ":http" (it resolves the service name),
+// so the SplitHostPort/Atoi pair is what actually refuses a non-numeric port. Measured on this
+// machine: ResolveTCPAddr(":http") returns nil, and Atoi("http") is the error that stops it.
+// Removing either half lets a service name through to net.Listen, which is the behaviour the
+// second message exists to prevent.
+//
+// And --prefix-cache with no --blocks is the flag that silently did nothing: the server ran
+// contiguous and printed "kv cache: contiguous" without mentioning the flag, so an operator who
+// passed it believed reuse was on.
+//
+// Each case asserts the message's own data -- the flag name and, where the message carries it,
+// the offending value -- rather than that some error occurred.
+func TestValidateServeFlagsRefusesEachBadValue(t *testing.T) {
+	// base returns flags that validateServeFlags accepts, so each case changes exactly one thing.
+	base := func() serveFlags {
+		blocks, blockSize, workers := 0, 0, 0
+		return serveFlags{
+			addr:      "127.0.0.1:8080",
+			maxTokens: 256,
+			maxActive: 8,
+			maxQueued: 0,
+			cache:     cacheFlags{blocks: &blocks, blockSize: &blockSize, workers: &workers},
+			policy:    engine.PriorityFIFO,
+		}
+	}
+	if err := validateServeFlags(base()); err != nil {
+		t.Fatalf("the baseline is rejected, so every case below would be measuring it: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		edit func(*serveFlags)
+		want []string
+		why  string
+	}{
+		{name: "--max-active below one", edit: func(f *serveFlags) { f.maxActive = 0 },
+			want: []string{"--max-active", "at least 1"}, why: "a round has to advance something"},
+		{name: "--otlp-endpoint without a scheme",
+			edit: func(f *serveFlags) { f.otlpEndpoint = "localhost:4318" },
+			want: []string{"--otlp-endpoint", "localhost:4318"},
+			why:  "a typo would disable the tracing the operator just asked for"},
+		{name: "--otlp-endpoint with a bad scheme",
+			edit: func(f *serveFlags) { f.otlpEndpoint = "ftp://collector:4318" },
+			want: []string{"--otlp-endpoint", "ftp://collector:4318"},
+			why:  "only http and https reach an OTLP/HTTP collector"},
+		{name: "negative --shutdown-grace",
+			edit: func(f *serveFlags) { f.shutdownGrace = -time.Second },
+			want: []string{"--shutdown-grace", "must not be negative", "0 means do not wait"},
+			why:  "context.WithTimeout with a negative duration is already expired"},
+		{name: "--addr that is not a host:port",
+			edit: func(f *serveFlags) { f.addr = "not-an-addr" },
+			want: []string{"--addr", "not-an-addr"},
+			why:  "net.Listen would fail only after a full model load"},
+		{name: "--addr with a service name as its port",
+			edit: func(f *serveFlags) { f.addr = "127.0.0.1:http" },
+			want: []string{"--addr", "127.0.0.1:http", `not a number`, `"http"`},
+			why:  "ResolveTCPAddr resolves service names, so Atoi is what refuses this"},
+		{name: "negative --max-queued", edit: func(f *serveFlags) { f.maxQueued = -1 },
+			want: []string{"--max-queued", "must not be negative", "8x --max-active"},
+			why:  "a negative backlog silently became the 8x default"},
+		{name: "--max-tokens below one", edit: func(f *serveFlags) { f.maxTokens = 0 },
+			want: []string{"--max-tokens", "at least 1", "256-token"},
+			why:  "server.Config reads anything below 1 as 256, so 0 would not mean zero"},
+		{name: "--prefix-cache without --blocks",
+			edit: func(f *serveFlags) { f.prefixCache = true },
+			want: []string{"--prefix-cache", "--blocks"},
+			why:  "a contiguous cache has no block index to attach a prefix to"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := base()
+			c.edit(&f)
+			err := validateServeFlags(f)
+			if err == nil {
+				t.Fatalf("%s: accepted; %s", c.name, c.why)
+			}
+			for _, want := range c.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("message %q does not contain %q (%s)", err.Error(), want, c.why)
+				}
+			}
+		})
+	}
+}

@@ -11,7 +11,7 @@
 | `internal/server`   | 5640      | 121            | 60       | 14412     | 2.56      |
 | `internal/tokenize` | 4900      | 139            | 110      | 7366      | 1.50      |
 | `internal/llama`    | 5105      | 139            | 42       | 14850     | 2.91      |
-| `cmd/orbix`         | 4078      | 89             | 84       | 9371      | 2.30      |
+| `cmd/orbix`         | 4078      | 89             | 84       | 9465      | 2.32      |
 | `internal/chat`     | 3706      | 89             | 48       | 5849      | 1.58      |
 | `internal/engine`   | 2125      | 48             | 21       | 6284      | 2.96      |
 | `internal/gguf`     | 1499      | 51             | 14       | 3099      | 2.07      |
@@ -21,7 +21,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2219      | 3.01      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 4888      | 349.14    |
-| **合计**            | **30642** | **795**        | **452**  | **75503** | **2.46**  |
+| **合计**            | **30642** | **795**        | **452**  | **75597** | **2.47**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -2593,3 +2593,39 @@ case "model":
 `help model` 那半有判别力：把 `model` 从 case 列表里整个去掉，测试报 `help model: unknown command "model"`。
 
 四处守卫读数随之复算：`cmd/orbix` 代码行 4074 → 4078（合并净减 4 行，测试注释净增 8 行）、测试行 9337 → 9371、比例 2.29 → 2.30、合计 30638 → 30642，以及 `AGENTS.md` 的 CLI 非测试行数 4068 → 4072。
+
+### 一百行的纯校验函数，零测试，2026-11-29
+
+`validateServeFlags` 从 `cmdServe` 里拆出来后有一百行、八条拒绝条件，而它**没有任何测试**。`cmdServe` 自己的覆盖率是 39.4%，注释里写明原因是「要跑完整模型加载再阻塞在 listener 上」，所以那八条拒绝只能靠手工触发。
+
+补 `TestValidateServeFlagsRefusesEachBadValue`，九个子测试（`--otlp-endpoint` 两种坏法各一条），每条断言**消息里的数据**：flag 名，以及消息里带的值。
+
+**写测试时核出一处不直观的设计。** `--addr` 会检查两次：
+
+```go
+if _, err := net.ResolveTCPAddr("tcp", v.addr); err != nil { ... }
+if _, port, err := net.SplitHostPort(v.addr); err == nil {
+    if _, perr := strconv.Atoi(port); perr != nil { ... }
+}
+```
+
+读起来像第二条是第一条的兜底，实测不是：
+
+```text
+127.0.0.1:http         ResolveTCPAddr=<nil>  | Atoi("http") = invalid syntax
+127.0.0.1:notaport     ResolveTCPAddr=lookup tcp/notaport: unknown port | Atoi 也会失败
+:http                  ResolveTCPAddr=<nil>  | Atoi("http") = invalid syntax
+```
+
+`ResolveTCPAddr` 会把**已知服务名**（`http`、`ssh`）解析成端口号，所以它对 `:http` 返回 nil；拦住它的是 `Atoi`。反过来 `notaport` 这种未知名字两条都会拒。**只留第一条会让 `:http` 一路走到 `net.Listen`**，而那正是第二条消息写着要防的事。
+
+九次注入逐条验证判别力。两次注入本身有问题，都记下来：
+
+| 注入                               | 结果                                                                        |
+| ---------------------------------- | --------------------------------------------------------------------------- |
+| 删掉 `SplitHostPort`/`Atoi` 那整段 | **编译失败**——`strconv` 成了未使用 import。改成 `&& false` 才编译通过并变红 |
+| `shutdownGrace < 0` → `< -1000`    | **没红**——`-1000` 是纳秒，`-1 * time.Second` 仍然小于它。用 `&& false` 才红 |
+
+第一条正是 `AGENTS.md` 里那条「注入之后先 `go build`」：删掉一个有副作用的 import 会让包编不过，而 `go test` 会跑上一次的二进制报告旧结果。第二条更隐蔽——**注入得太弱**，改了条件但没改到能落进测试覆盖的那一段。
+
+八条拒绝条件全部有判别力：`--max-active`、两种 `--otlp-endpoint`、`--shutdown-grace`、两种 `--addr`、`--max-queued`、`--max-tokens`、`--prefix-cache`。

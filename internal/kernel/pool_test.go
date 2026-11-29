@@ -359,6 +359,15 @@ func TestMatMulTransposedSplitsTheAxisThatHasWork(t *testing.T) {
 			name: "serial product", m: 1, n: 8, wantRows: false,
 			why: "below the parallel threshold, so the axis does not arise",
 		},
+		{
+			// The `m <= 1` guard was untested: both m=1 cases above have n > 0, where `m > n`
+			// is already false, so flipping the guard to `m < 1` left the package green. With
+			// n = 0 the fall-through returns `m > n` = true and claims a row split over zero
+			// columns. Measured with a standalone copy: m=1 n=0 gives false from the real
+			// function and true from the `m < 1` version.
+			name: "one row and no columns", m: 1, n: 0, wantRows: false,
+			why: "a single row cannot be split at all, whatever the column count is",
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

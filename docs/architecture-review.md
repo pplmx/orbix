@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 8306      | 593.29    |
-| **合计**            | **30748** | **798**        | **455**  | **80882** | **2.63**  |
+| `internal/arch`     | 14        | 0              | 0        | 8373      | 598.07    |
+| **合计**            | **30748** | **798**        | **455**  | **80949** | **2.63**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -5458,3 +5458,51 @@ genfixture 默认层数 4 → 5    → RED，"3 global + 9 per layer x 5 layers 
 每层 9 个是单独写的常量而不是从层数推的，因为**布局变化和层数变化是两件事**：前者改每层的数量，后者只改倍数。
 
 `internal/arch` 测试行 8239 → 8306，比例 588.50 → 593.29，合计 80882。
+
+### 这一轮把剩下的独立门槛也跑完了，`just cross` 的 5 个平台没有守卫，2026-11-29
+
+上一轮跑了 isolate、jinja-diff 和四个 xcheck。这轮补齐剩下的：
+
+```text
+just test-race   全部 ok（-race -tags race）
+just fuzz        六个 target 各 30 s，全部 PASS
+just cross       5 个平台全部构建成功
+```
+
+对 `just cross` 的产物做了 AGENTS.md 描述的那件事——读回标记：
+
+```text
+orbix-linux-amd64       CGO_ENABLED=0  命中 2 次
+orbix-darwin-arm64      CGO_ENABLED=0  命中 2 次
+orbix-windows-amd64.exe CGO_ENABLED=0  命中 2 次
+```
+
+**「没带上 cgo」这个结论在不能运行的目标上也能验证，因为标记在文件里。** 这句是 AGENTS.md 的原话，实测成立。
+
+跑完 `just clean` 清掉 `bin/`，工作区干净。
+
+## 5 这个数没有守卫
+
+`justfile` 第 26 行：
+
+```make
+CROSS_TARGETS := "linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64"
+```
+
+AGENTS.md 说「cross-build（**5 个平台**的 CGO_ENABLED=0 构建）」，两者没比对过。
+
+加一个平台而不改文档，会让那句话描述的比实际跑的**窄**；删一个而不改，会让它声称 Recipe 已经不做的覆盖——**后者才危险**，读者正是靠这句话判断某平台是否支持。
+
+`TestAgentsDocCrossTargetCountMatchesTheJustfile` 从列表本身重算。顺带查每项**恰好一个斜杠**，因为配方的循环靠 `split` 一次得到 GOOS/GOARCH。
+
+三条注入 RED：
+
+```text
+文档改 6                    → RED
+列表加 freebsd/amd64        → RED，"holds 6"
+列表加一个畸形项 linux      → RED，"\"linux\", which has 0 slashes"
+```
+
+第三条是顺带检查的价值：**计数对不上只是症状，畸形项才是病因**，两条都报了。
+
+`internal/arch` 测试行 8306 → 8373，比例 593.29 → 598.07，合计 80949。

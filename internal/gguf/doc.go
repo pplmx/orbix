@@ -75,10 +75,17 @@
 //
 // A GGUF file is usually downloaded, so its length fields cannot be believed. Every count
 // that a naive parser would turn into an allocation is bounded here: one string or byte run
-// at 64 MiB, one metadata array at 64 Mi elements, array elements at 64 Mi too. Without
-// those bounds a sixteen-byte header claims a gibibyte and the parser allocates it before
-// discovering there is no such data -- measured at 1024 MiB for one string claim and 6144
-// MiB for an array claim, both from a file under a kilobyte.
+// at 64 MiB, one metadata array at 64 Mi elements. Without those bounds a sixteen-byte
+// header claims a gibibyte and the parser allocates it before discovering there is no such
+// data: measured before the bounds existed, 1024 MiB for one string claim and 6144 MiB for
+// an array claim, both from a file under a kilobyte. With them, the same 64 Mi-element
+// claim in a 51-byte file allocates nothing measurable and reports the element that is
+// missing.
+//
+// The string bound alone was not enough, which is why the read is chunked: a claim just
+// under the cap used to reserve its whole length up front, so eight bytes of input could
+// still cost a gibibyte. The bound limits the damage; growing the buffer with the bytes
+// that arrive is what makes a false claim cost only what it delivers.
 //
 // The same reasoning covers arithmetic rather than sizes. A tensor offset above MaxInt64
 // wraps negative when cast to int64, and `start + n > size` then passes for a range that

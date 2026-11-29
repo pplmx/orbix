@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -2369,9 +2370,49 @@ func TestOpenCountCountsParsesNotAttempts(t *testing.T) {
 func TestMaxArrayElementsIsTheDocumentedBound(t *testing.T) {
 	if maxArrayElements != 67108864 {
 		t.Errorf("maxArrayElements is %d, want 67108864 (64 Mi): doc.go states that bound and "+
-			"derives its 6144 MiB array-claim measurement from it", maxArrayElements)
+			"derives its array-claim measurement from it", maxArrayElements)
+	}
+	if maxMetadataBytes != 67108864 {
+		t.Errorf("maxMetadataBytes is %d, want 67108864 (64 Mi): doc.go states that bound",
+			maxMetadataBytes)
+	}
+
+	// And doc.go's own two figures, which nothing read. `just check-guard` turning its "64 Mi
+	// elements" to 65 Mi, or its "64 MiB" string bound to 32, stayed green -- the assertion
+	// above compares two constants to literals, which says nothing about the prose.
+	//
+	// The 6144 MiB figure is a record of a measurement taken before these bounds existed, and
+	// doc.go now says so ("measured before the bounds existed"). It is asserted as a figure
+	// rather than reproduced: reproducing it would mean reverting the bounds.
+	raw, err := os.ReadFile("doc.go")
+	if err != nil {
+		t.Fatalf("reading doc.go: %v", err)
+	}
+	for _, c := range []struct {
+		pattern *regexp.Regexp
+		want    string
+		why     string
+	}{
+		{docArrayBound, "64 Mi", "the array element bound the constant above implements"},
+		{docStringBound, "64 MiB", "the string and byte-run bound the constant above implements"},
+	} {
+		m := c.pattern.FindStringSubmatch(string(raw))
+		if m == nil {
+			t.Errorf("doc.go no longer states %s in a form this test reads; update the pattern "+
+				"or restore the sentence", c.why)
+			continue
+		}
+		if m[1] != c.want {
+			t.Errorf("doc.go says %s is %s; the bound in reader.go is %s", c.why, m[1], c.want)
+		}
 	}
 }
+
+// The two bounds as doc.go's untrusted-input paragraph states them.
+var (
+	docArrayBound  = regexp.MustCompile(`one metadata array at (\d+ Mi)`)
+	docStringBound = regexp.MustCompile(`one string or byte run\s*\n?//\s*at (\d+ ?MiB)`)
+)
 
 // TestUnknownArrayElementTypeIsRefused covers the wrapper around an array element's error.
 //

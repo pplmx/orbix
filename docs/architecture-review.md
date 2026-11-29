@@ -14,14 +14,14 @@
 | `cmd/orbix`         | 4102      | 91             | 86       | 9549      | 2.33      |
 | `internal/chat`     | 3747      | 90             | 49       | 5904      | 1.58      |
 | `internal/engine`   | 2132      | 48             | 21       | 6466      | 3.03      |
-| `internal/gguf`     | 1505      | 51             | 14       | 3259      | 2.17      |
+| `internal/gguf`     | 1512      | 51             | 14       | 3300      | 2.18      |
 | `internal/quant`    | 990       | 28             | 21       | 4514      | 4.56      |
 | `internal/gguftest` | 864       | 24             | 14       | 469       | 0.54      |
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 5435      | 388.21    |
-| **合计**            | **30733** | **798**        | **455**  | **77018** | **2.51**  |
+| **合计**            | **30740** | **798**        | **455**  | **77059** | **2.51**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -3833,3 +3833,17 @@ README 的层表每层一行，其中两行的右列在**列举代码里有什�
 两个文件用不同的措辞说同一件事（`64-event buffer` 与 `64 events buffer per sequence`；`waits two seconds for it to drain` 与 `two seconds of grace`），所以 pattern 是一个带两个分支的组，取非空的那个捕获组——一条只认一种措辞的正则会在另一份文件上静默落空。
 
 `internal/engine` 测试行 6382 → 6466，比例 2.99 → 3.03，观察 2 里 `engine` 那个数也跟着改，合计 77018，总比例 2.51。
+
+### `doc.go` 把修好前的测量写成了现在式，2026-11-29
+
+`internal/gguf/doc.go` 有一段讲不可信长度字段，原文：
+
+> …measured at 1024 MiB for one string claim and 6144 MiB for an array claim, both from a file under a kilobyte.
+
+这句话**用现在时描述了一个已经不成立的行为**。6144 MiB 是数组上限改成 64 Mi 元素、slice 改成随到随长**之前**的读数。实测当前代码：一个 51 字节的文件声明 64 Mi 元素（正好在上限内），`Read` 分配 0.0 MiB，报 `array element 0: EOF`。读者照那句话理解，会以为现在仍会分配 6 GiB。
+
+改成「measured before the bounds existed」，并把当前行为也写进去。同一段补了一句为什么光有上限不够（上限内的声明一次预留全部长度，八个字节仍能换一个 GiB），那是 `reader.go` 里分块读取存在的理由，此前只有 `reader.go` 的注释写了，`doc.go` 没写。
+
+顺带发现这两个数**没有任何测试读**：`TestMaxArrayElementsIsTheDocumentedBound` 只把两个常量比字面量（`67108864`），`doc.go` 里写 64 还是 65 都无所谓——`just check-guard` 把「one metadata array at 64 Mi」改成 65 Mi、把「at 64 MiB」改成 32 MiB，两条都绿。现在该测试读 `doc.go` 并核对两处措辞，两条注入 RED。
+
+`internal/gguf` 代码行 1505 → 1512、测试行 3259 → 3300、比例 2.17 → 2.18，合计 30740 / 77059，总比例 2.51。

@@ -6124,3 +6124,33 @@ qdump_test.go 的 f.size*8 改成 *9   → RED「14 formats x 11 blocks gives 16
 改之前那版对着同一个注入是**绿的**（它仍然用 2+8=10，而 14750/14/10 正好等于表里的 blockSize 和，所以算出来还是 14750）。
 
 `internal/arch` 测试行 8994 → 9009，比例 643.50，合计 81695。
+
+### 八个命令逐个跑 `-h`，外加两条真实行为，2026-11-29
+
+AGENTS.md 的依赖表里说 CLI 有 **8** 个命令（`run`/`bench`/`chat`/`serve`/`healthcheck`/`model`/`version`/`help`），这个数有守卫。守卫查的是 `main.go` 的 dispatch 与文档是否一致——它不证明每条命令真能跑起来。
+
+```text
+run bench chat serve healthcheck model version help   → 八个全部 exit 0
+```
+
+再验两条不是「打印帮助」的行为：
+
+```text
+$ orbix version --json
+{
+  "version": "v0.3.0-446-g4bd7b7c",
+  "commit": "4bd7b7c",
+  ...
+
+$ orbix healthcheck --addr 127.0.0.1:19999
+orbix: healthcheck: --addr is a base URL such as http://127.0.0.1:8080, got
+"127.0.0.1:19999"; the bare host:port that serve accepts is not a URL
+```
+
+第二条值得单独说：它**没有**只说「invalid addr」，而是点出 `serve` 接受的那种写法在这里不成立，并给出一个能照抄的例子。`serve` 与 `healthcheck` 的 `--addr` 语义不同（一个要监听地址，一个要 URL），这个差异只有踩过的人知道，消息把差异写出来了。
+
+## 一个我原以为能用的统计方法不成立
+
+先想用 `grep -rl "orbix <cmd>" cmd/orbix/*_test.go` 数每个命令的测试覆盖，结果八个里七个是 0。**那个数是假的**：测试把命令名作为字符串参数传给 dispatch 函数，不会出现 `case "<cmd>":` 这种形式。
+
+改成实际运行每个子命令才得到真结果。这与 AGENTS.md 里「数行不是数事件」那条同源——**grep 命中的是某种拼写，不是某种行为**。

@@ -111,8 +111,22 @@ func parseRecipes(out string) []string {
 // Only the count is checked. Which job checks what is a sentence a person writes, and it has
 // no mechanical form -- but a count that disagrees is proof the sentence is stale, which is
 // enough to make someone read it.
+//
+// Four sentences state this count and only one of them was read. The other three were found by
+// running `just check-guard` against each in turn: breaking "十三个 job 各自验证一件事" in
+// AGENTS.md reports RED, and breaking any of the following reports GREEN, which is the same
+// silent pass the earlier drifts were.
+//
+//   - AGENTS.md's pointer: "CI 十三个 job 的逐个核对记录"
+//   - docs/architecture-review.md's section heading: "CI 十三个 job 的逐个核对（2026-11-28）"
+//   - the sentence under it: "把 ci.yml 的十三个 job 逐个核对了一遍"
+//
+// All four are checked now. The docs/ heading and the sentence under it are two spellings of the
+// same number in the same section, which is why they are separate patterns rather than one: a
+// single regexp would match whichever came first and leave the other unread.
 func TestArchitectureReviewCIJobCountMatchesTheWorkflow(t *testing.T) {
-	workflow, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "ci.yml"))
+	root := filepath.Join("..", "..")
+	workflow, err := os.ReadFile(filepath.Join(root, ".github", "workflows", "ci.yml"))
 	if err != nil {
 		t.Fatalf("read ci.yml: %v", err)
 	}
@@ -122,17 +136,28 @@ func TestArchitectureReviewCIJobCountMatchesTheWorkflow(t *testing.T) {
 			"stopped matching", jobs)
 	}
 
-	agents, err := os.ReadFile(filepath.Join("..", "..", "AGENTS.md"))
-	if err != nil {
-		t.Fatalf("read AGENTS.md: %v", err)
-	}
-	claim := ciJobCount.FindStringSubmatch(string(agents))
-	if claim == nil {
-		t.Fatalf("AGENTS.md no longer states the job count as \"N 个 job 各自验证一件事\"; " +
-			"restore that phrasing or update this pattern")
-	}
-	if want := chineseNumeral(claim[1]); want != jobs {
-		t.Errorf("AGENTS.md says %s jobs; ci.yml defines %d", claim[1], jobs)
+	for _, c := range []struct {
+		file    string
+		pattern *regexp.Regexp
+	}{
+		{"AGENTS.md", ciJobCount},
+		{"AGENTS.md", ciJobPointerCount},
+		{filepath.Join("docs", "architecture-review.md"), ciJobHeadingCount},
+		{filepath.Join("docs", "architecture-review.md"), ciJobProseCount},
+	} {
+		raw, err := os.ReadFile(filepath.Join(root, c.file))
+		if err != nil {
+			t.Fatalf("read %s: %v", c.file, err)
+		}
+		m := c.pattern.FindStringSubmatch(string(raw))
+		if m == nil {
+			t.Errorf("%s no longer states the job count in the form %s reads; restore that "+
+				"phrasing or update the pattern", c.file, c.pattern)
+			continue
+		}
+		if got := chineseNumeral(m[1]); got != jobs {
+			t.Errorf("%s says %s jobs; ci.yml defines %d", c.file, m[1], jobs)
+		}
 	}
 }
 
@@ -166,6 +191,12 @@ func countCIJobs(src string) int {
 var (
 	ciJobLine  = regexp.MustCompile(`^  [a-z][a-z0-9-]*:$`)
 	ciJobCount = regexp.MustCompile(`([一二三四五六七八九十]+|\d+) ?个 job 各自验证一件事`)
+	// The pointer in AGENTS.md's last section and the two sentences in the review's audit
+	// section. Each captures the count in group 1 and nothing else, so the number is compared
+	// against the workflow rather than against a copy of itself.
+	ciJobPointerCount = regexp.MustCompile(`CI ([一二三四五六七八九十]+|\d+) ?个 job 的逐个核对记录`)
+	ciJobHeadingCount = regexp.MustCompile(`### CI ([一二三四五六七八九十]+|\d+) ?个 job 的逐个核对`)
+	ciJobProseCount   = regexp.MustCompile(`把 ci\.yml 的 ?([一二三四五六七八九十]+|\d+) ?个 job 逐个核对了一遍`)
 )
 
 // chineseNumeral converts the counts this sentence plausibly uses. The map stops where the

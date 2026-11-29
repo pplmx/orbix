@@ -20,8 +20,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 4929      | 352.07    |
-| **合计**            | **30733** | **798**        | **455**  | **76389** | **2.49**  |
+| `internal/arch`     | 14        | 0              | 0        | 4960      | 354.29    |
+| **合计**            | **30733** | **798**        | **455**  | **76420** | **2.49**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -3714,3 +3714,22 @@ e=-11: after shift mant=0 round=0 rem=16777215
 只有传递那一档给出 46，而它也没有明显更对：`TestEveryErrorCodeIsDocumented`、`TestInspectJSONShapeIsTheDocumentedContract`、`TestMaxArrayElementsIsTheDocumentedBound` 名字里都有 `Documented`，但它们是拿常量跟 `doc.go` 的注释比，不读任何 `.md`——名前缀那一档（49）把它们算进来，前两档把 `TestMetricsDocListsEveryMetric` 这种连读两个文件的算成一个。
 
 **写成哪个数都会在下一次有人加守卫时过期，而它过期没有任何东西会红。** 这正是本节反复在讲的那件事，只不过这次犯在讨论它的那段话里。改成不写数——「其余读文档的守卫都可以照这个办法逐个过一遍」——保留的是那个可执行的动作，去掉的是那个没人能复算的计数。
+
+### 同一句话的另外三份副本没有守卫，2026-11-29
+
+`TestArchitectureReviewCIJobCountMatchesTheWorkflow` 只读 `AGENTS.md` 里「十三个 job 各自验证一件事」这一句。同一个数字在仓库里写了**四份**，用 `just check-guard` 逐个破坏，结果：
+
+| 位置                                                                   | 改动           | 结果      |
+| ------------------------------------------------------------------     | -------------- | -------   |
+| `AGENTS.md`「十三个 job 各自验证一件事」                               | 十三 → 十二    | **RED**   |
+| `AGENTS.md`「CI 十三个 job 的逐个核对记录」                            | 十三 → 十五    | **GREEN** |
+| `docs/architecture-review.md` 标题「CI 十三个 job 的逐个核对」         | 十三 → 十五    | **GREEN** |
+| `docs/architecture-review.md`「把 ci.yml 的十三个 job 逐个核对了一遍」 | 十三 → 十五    | **GREEN** |
+
+三条 GREEN 就是 `AGENTS.md` 里那句「同一事实写在两份文档里，两份都要守」每次被违反时的样子。后两条尤其没什么借口：它们就在 `docs/architecture-review.md` 审计一节的标题和第一句里，紧挨着正文反复讲的那件事。
+
+守卫现在读四份，每条 pattern 单独捕获数字。**三条新 pattern 的第一版全都不匹配**，因为我在中文数字和量词之间放了空格（`十三个` 是连写的，不是 `十三 个`）——四份副本里已有那条写成了 `?个`，而新写的三条没有。这正是「pattern 落空时静默」的形态，只是这次它在自己身上发生：三条 `t.Fatalf` 立刻把这个错误报成「文档不再以这种形式陈述」，而不是报成 GREEN。
+
+修正后四条注入全 RED，而且确认红的是**数字比较**而不是 pattern 落空——把标题改成「十五个」时，报出的是 `docs/architecture-review.md says 十五 jobs; ci.yml defines 13`。
+
+代价照例记一下：`internal/arch` 的测试行 4929 → 4960，比例 352.07 → 354.29，合计 76389 → 76420。三处都由尺寸表自己的守卫先红、后复算、再改。

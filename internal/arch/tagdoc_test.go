@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -103,6 +104,42 @@ func TestDocsExplainTheirVersionMarkers(t *testing.T) {
 // stating a threshold at all is not failed here -- markerRows above already requires the word
 // "tagged" -- but a document that states one is held to it.
 var statedThreshold = regexp.MustCompile("at or below `?(v0\\.\\d+)`?")
+
+// TestReadmeContainerTagIsARelease checks the image tag README tells a reader to pull.
+//
+// README's container example is `ghcr.io/pplmx/orbix:0.3.0`, and it is the first thing a reader
+// copies. Nothing read it: `just check-guard` turning 0.3.0 into 0.3.9 left the whole suite
+// green -- TestDocsExplainTheirVersionMarkers covers the version markers in docs/models.md,
+// cli.md and performance.md, and README is not one of the three.
+//
+// A stale tag here is worse than a stale marker in a table: `docker run ...:0.3.9` fails with
+// "manifest unknown", and the reader has no way to tell that from a broken registry.
+//
+// The tag has to exist as a git tag, which is the same fact .cz.toml's version records and the
+// release workflow pushes -- so this cannot agree with itself the way comparing against a literal
+// would.
+func TestReadmeContainerTagIsARelease(t *testing.T) {
+	root := repoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(root, "README.md"))
+	if err != nil {
+		t.Fatalf("reading README.md: %v", err)
+	}
+	m := readmeImageTag.FindStringSubmatch(string(raw))
+	if m == nil {
+		t.Fatalf("README.md no longer shows a ghcr.io image tag this test can read; update the " +
+			"pattern or restore the example")
+	}
+	tag := "v" + m[1]
+	tags := gitTags(t, root)
+	if !slices.Contains(tags, tag) {
+		t.Errorf("README.md's container example pulls %s, and no git tag %s exists; a reader "+
+			"copying that line gets \"manifest unknown\". Tags present: %v",
+			"ghcr.io/pplmx/orbix:"+m[1], tag, tags)
+	}
+}
+
+// readmeImageTag captures the image reference in README's docker run example.
+var readmeImageTag = regexp.MustCompile(`ghcr\.io/pplmx/orbix:(\d+\.\d+\.\d+)`)
 
 // newestTagMinor returns the minor number of the highest v0.N.0 tag, and fails when there is none.
 //

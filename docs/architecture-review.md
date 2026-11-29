@@ -20,8 +20,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 5532      | 395.14    |
-| **合计**            | **30740** | **798**        | **455**  | **77706** | **2.53**  |
+| `internal/arch`     | 14        | 0              | 0        | 5569      | 397.79    |
+| **合计**            | **30740** | **798**        | **455**  | **77743** | **2.53**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -4081,3 +4081,24 @@ load 170 在 128 核上意味着 CPU 已饱和。`AGENTS.md` 里那条「跑 ben
 第二条是这条守卫真正的价值：只守数字时，删掉一行而数字不动照样绿；只守行数时会漏掉句子被改写。**两种注入都跑过才算守住了**，这跟尺寸表「逐行 + 合计」是同一个理由。
 
 `internal/server` 测试行 15095 → 15138，合计 77706。
+
+### README 的容器示例里那个镜像 tag，没人读，2026-11-29
+
+README 的容器一节：
+
+```bash
+docker run --rm -p 8080:8080 \
+  -v /path/to/models:/models:ro \
+  ghcr.io/pplmx/orbix:0.3.0 \
+  serve --model /models/your-model.gguf
+```
+
+`0.3.0` 正是当前版本（`git tag` 是 `v0.3.0`，`.cz.toml` 的 `version = "0.3.0"`，`CHANGELOG.md` 也这么写）。**但它没有任何守卫**：`just check-guard` 改成 `0.3.9`，套件全绿。
+
+`TestDocsExplainTheirVersionMarkers` 守的是 `docs/models.md`、`cli.md`、`performance.md` 三个文档里的版本**标记**，README 不在其中——那三个是表格里的「哪一版引入」，README 这一格是**读者会原样复制的一行命令**。两者过期方式不同：标记写错，读者读到一条错的历史；tag 写错，`docker run` 报 `manifest unknown`，而读者分不清是 tag 错了还是仓库挂了。
+
+新增 `TestReadmeContainerTagIsARelease`：取 README 里的 tag，与 `git tag --list` 取的交集比对。**不拿 `.cz.toml` 的字面量做对照**——那样两边可以一起改、一起错；git tag 是发布时真正推上去的东西，也是 `release.yml` 唯一会产出的依据。
+
+注入 `0.3.9` → 红，报 `pulls ghcr.io/pplmx/orbix:0.3.9, and no git tag v0.3.9 exists; a reader copying that line gets "manifest unknown". Tags present: [v0.1.0 v0.2.0 v0.3.0]`——把现有 tag 一起打出来，读者不用再查。
+
+`internal/arch` 测试行 5532 → 5569，比例 395.14 → 397.79，合计 77743。

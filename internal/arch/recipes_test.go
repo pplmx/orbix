@@ -1878,3 +1878,57 @@ var (
 	kvEightGiBClaim = regexp.MustCompile(`window x layers x kv_heads x head_dim x 2 x 4` + "`?" + `\s*=\s*([0-9]+(?:\s+x\s+[0-9]+){3,})`)
 	kvFactor        = regexp.MustCompile(`\b\d+\b`)
 )
+
+// TestBenchTableRateColumnRecomputes checks that the TOK/S column of docs/cli.md's bench example
+// is the quotient of the two columns beside it.
+//
+// The table is a snapshot, and its absolute values are not guarded. What is guarded is the
+// arithmetic inside a row: tokens divided by elapsed gives the rate, so the three columns cannot
+// disagree. That is a different claim from "the measurement was right" -- it says the row was
+// transcribed consistently, which is what a reader comparing their own run relies on.
+//
+// The tolerance comes from the elapsed column being rounded to whole milliseconds: at 78 ms, one
+// millisecond is 1.3%, so a rate within 2% of the quotient is what consistent rounding produces.
+// A wrong rate is normally further off than that; the one case this cannot catch is a rate that is
+// wrong by less than the rounding, which is the same size as the noise in the measurement itself.
+func TestBenchTableRateColumnRecomputes(t *testing.T) {
+	root := repoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(root, "docs", "cli.md"))
+	if err != nil {
+		t.Fatalf("reading cli.md: %v", err)
+	}
+
+	rows := benchTableNumbers.FindAllStringSubmatch(string(raw), -1)
+	if len(rows) < 5 {
+		t.Fatalf("found %d numeric rows in docs/cli.md's bench table, too few to be the example; "+
+			"update this pattern or restore the table", len(rows))
+	}
+
+	for _, m := range rows {
+		name := strings.TrimSpace(m[1])
+		tokens, err := strconv.Atoi(m[2])
+		if err != nil {
+			t.Fatalf("%s: token count %q is not a number", name, m[2])
+		}
+		ms, err := strconv.Atoi(m[3])
+		if err != nil {
+			t.Fatalf("%s: elapsed %q is not a number", name, m[3])
+		}
+		rate, err := strconv.ParseFloat(m[4], 64)
+		if err != nil {
+			t.Fatalf("%s: rate %q is not a number", name, m[4])
+		}
+		if ms <= 0 {
+			t.Errorf("%s: elapsed is %d ms", name, ms)
+			continue
+		}
+		want := float64(tokens) / (float64(ms) / 1000)
+		if math.Abs(rate-want)/want > 0.02 {
+			t.Errorf("%s: the table says %.1f tok/s for %d tokens in %d ms, which is %.1f", name,
+				rate, tokens, ms, want)
+		}
+	}
+}
+
+// benchTableNumbers captures one data row of the bench example: scenario, tokens, elapsed, rate.
+var benchTableNumbers = regexp.MustCompile(`(?m)^([a-z][a-z0-9 ]*?)\s{2,}(\d+)\s+(\d+)ms\s+([\d.]+)`)

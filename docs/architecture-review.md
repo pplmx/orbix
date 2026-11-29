@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 8239      | 588.50    |
-| **合计**            | **30748** | **798**        | **455**  | **80815** | **2.63**  |
+| `internal/arch`     | 14        | 0              | 0        | 8306      | 593.29    |
+| **合计**            | **30748** | **798**        | **455**  | **80882** | **2.63**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -5416,3 +5416,45 @@ docs/usage.md:952:42: [MD051] Link fragment 'core-interfacez' not found in 'arch
 按 AGENTS.md 记过的规则：「有些改动在测试层面根本不可观测，这时不要写一条『通过但无判别力』的测试。留一条为错的理由通过的测试比没有更糟。」
 
 六个方向里没有一个能写出有判别力的守卫。**这一轮的产出是这份排除记录**——它让下一轮的人不必再查这六处，也把「justfile 没有跨配方调用」这个容易误判的事实写下来。
+
+### 这一轮把几个独立门槛全都真跑了一遍，2026-11-29
+
+上一轮只查了引用，一个缺口都没找到。这轮改成**跑**——那些不进 `check` 的配方，实际执行看它们过不过：
+
+```text
+just isolate        13 个包全部 ok（-count=2 -shuffle=on）
+just jinja-diff     1016 cases, 1003 agree, 4 diverge by design, 9 unsupported, 1 skipped
+just xcheck-pre     10 families, 1200 inputs, 1200 agree, 0 differ
+just xcheck-quant   14 formats, 14 agree, 0 differ, 14750 values
+just xcheck-rope    8 cases, 8 agree, 0 differ
+just xcheck-fixture 18 metadata keys, 21 tensors, 0 differences
+just xcheck         39 tensors compared; all agree on type, shape and SHA-256（MODEL=.cache/stress.gguf）
+```
+
+**全部通过。** 其中 xcheck-quant 的 14750 与 xcheck-rope 的 8 与 AGENTS.md 记录的一致（那两个数早有守卫）。
+
+## 一个我差点误判的数字
+
+`xcheck-fixture` 报 **21 tensors**，而 AGENTS.md 说 `just fixture` 的合成文件「39 个张量全对」。看上去像文档错了。
+
+实测两个都对，但它们说的是**不同文件**：
+
+- `xcheck-fixture` 比的是 `internal/gguftest` 的 2 层 fixture（21 个）；
+- AGENTS.md 那句说的是 `just fixture` 写的 4 层 `stress.gguf`（39 个）。
+
+直接问 Python 的 gguf 读者：`GGUFReader('.cache/stress.gguf')` 的 `len(r.tensors)` 是 **39**，其中 3 个全局（`token_embd`、`output_norm`、`output`）、9 个属于每一层（attention norm/q/k/v/output + ffn norm/gate/up/down）。`3 + 9 × 4 = 39`。
+
+## 39 这个数没有守卫，现在有了
+
+它是**算出来的**，不是谁选的：`3 + 9 × layers`，而 `layers` 来自 `genfixture` 的 `-layers` 默认值 4。改那个默认值，AGENTS.md 就开始描述一个 `just fixture` 不再生成的文件。
+
+`TestAgentsDocFixtureTensorCountMatchesTheGenerator` 从生成器自己的 flag 重算，两条注入 RED：
+
+```text
+文档改 38                    → RED
+genfixture 默认层数 4 → 5    → RED，"3 global + 9 per layer x 5 layers is 48"
+```
+
+每层 9 个是单独写的常量而不是从层数推的，因为**布局变化和层数变化是两件事**：前者改每层的数量，后者只改倍数。
+
+`internal/arch` 测试行 8239 → 8306，比例 588.50 → 593.29，合计 80882。

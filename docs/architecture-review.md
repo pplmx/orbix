@@ -2004,3 +2004,33 @@ invalid_type              server_test.go:246, 1236, 1342
 第二个注入比第一个有信息量。注释特意论证了 `cancel` 为什么映射到 `length` 而不是 `stop`（「the generation did not complete on its own ... any choice is wrong about the cause」），这是一条会被「看起来更自然」的直觉改掉的规则。**有专门的测试只盯这一条**，说明它不是只靠在六个测试的总体覆盖里顺便得到保护。
 
 两个方向都验过，这一处没有缺口。
+
+### `codecs` 与 gguf 的尺寸表确实被绑在一起，2026-11-29
+
+`internal/quant/dequant.go` 的 `codecs` 表每个量化类型带 `block`（一个编码块含多少权重）与 `size`（一块占多少字节）两个数，注释写着：
+
+> Adding a type is a two-step change: implement its block layout here, and add it to gguf's size table. The two must agree, which TestCodecsMatchGGUF enforces by comparing against the declared block size.
+
+这类「两处必须一致」的声明最容易变成只说了没做，所以两个字段各注入一次（都是 Q4_0，正常值 `{32, 18}`）。
+
+**改 size**（18 → 19）：
+
+```text
+--- FAIL: TestCodecsMatchGGUF
+--- FAIL: TestDecodeQ4_0Layout
+--- FAIL: TestDecodeQ4_0MultipleBlocks
+--- FAIL: TestDecodeRejectsMismatchedSizes/q4_0_long_source
+```
+
+**改 block**（32 → 16）：
+
+```text
+--- FAIL: TestCodecsMatchGGUF
+--- FAIL: TestDecodeQ4_0Layout
+--- FAIL: TestDecodeQ4_0MultipleBlocks
+--- FAIL: TestDecodeRejectsMismatchedSizes/q4_0_partial_block
+```
+
+两个方向都红，且 `TestCodecsMatchGGUF` 每次都在里面——注释点名的那个测试确实在做它说的事。
+
+顺带记一次自己的失误：第一次注入用 `{32, 18` 两个空格去匹配源码里的三个空格，`assert` 挡住了，但**如果没挡住**，`go build` 与 `go test` 会因为「什么都没改」而全绿，读起来正好是「守卫没有判别力」。这跟 AGENTS.md 里「一次注入的可信度不超过它的构建结果」是同一件事的另一面：**注入没生效和守卫没判别力，输出完全一样**。判据是替换后先用 `git diff` 或 `grep` 确认文件真的变了，再跑测试。

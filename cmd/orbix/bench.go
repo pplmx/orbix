@@ -129,7 +129,7 @@ func cmdBench(args []string) error {
 		fmt.Printf("kv cache:    paged, %d blocks x %d positions = %.2f MiB shared\n",
 			pool.Blocks(), pool.BlockSize(), float64(pool.Bytes())/(1<<20))
 	} else {
-		perSeq := int64(cfg.ContextLen) * int64(cfg.KVHeads) * int64(cfg.HeadDim) * 2 * 4 * int64(cfg.Layers)
+		perSeq := kvBytesPerRequest(cfg)
 		fmt.Printf("kv cache:    contiguous, %.2f MiB reserved per request\n",
 			float64(perSeq)/(1<<20))
 	}

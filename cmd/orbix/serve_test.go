@@ -123,6 +123,25 @@ func TestReservationWarning(t *testing.T) {
 	if got := reservationWarning(wide, 1, 0); got == "" {
 		t.Error("no warning for a single 8GiB request")
 	}
+
+	// The boundary itself, which the three cases above straddle rather than land on. The check is
+	// `total < warnAbove`, so exactly one gibibyte warns; a `<` to `<=` change would silence the
+	// line for the one size an operator is most likely to compute by hand and compare against a
+	// machine they know the size of. ContextLen is the knob so the arithmetic is exact:
+	// 2^20 positions x 1 head x 16 dims x 2 x 4 bytes x 8 layers = 1 << 30.
+	exact := llama.Config{Layers: 8, KVHeads: 1, HeadDim: 16, ContextLen: 1 << 20}
+	if got := kvBytesPerRequest(exact); got != 1<<30 {
+		t.Fatalf("the boundary fixture reserves %d bytes, not one gibibyte; the two assertions "+
+			"below are then not testing the boundary", got)
+	}
+	if got := reservationWarning(exact, 1, 0); got == "" {
+		t.Error("no warning at exactly one gibibyte; the threshold is inclusive, so this size " +
+			"must still be announced")
+	}
+	exact.ContextLen--
+	if got := reservationWarning(exact, 1, 0); got != "" {
+		t.Errorf("warning for one position under the gibibyte: %q", got)
+	}
 }
 
 // TestPoolReservationWarning covers the counterpart of the contiguous warning, for the mode

@@ -487,10 +487,21 @@ func chatFormatNote(renderer *engine.ChatRenderer) string {
 	return fmt.Sprintf("chat:       neutral transcript (%s)", renderer.FallbackReason())
 }
 
+// kvBytesPerRequest is the KV cost of one sequence holding its whole context.
+//
+// One formula, three call sites: the contiguous-cache banner line, the warning that follows it,
+// and bench's own contiguous line. They were three literal copies of the same expression, which
+// is the shape where a correction lands in one of them. The arithmetic is written out here rather
+// than derived from a constant so it stays readable next to its test: K and V, one float32 each,
+// per position, per KV head, per layer.
+func kvBytesPerRequest(cfg llama.Config) int64 {
+	return int64(cfg.ContextLen) * int64(cfg.KVHeads) * int64(cfg.HeadDim) * 2 * 4 * int64(cfg.Layers)
+}
+
 func contiguousMemoryNote(cfg llama.Config, maxActive, queued int) string {
 	// A sequence reserves its whole context the moment it is accepted, so the worst case is
 	// every slot plus every queued request holding one.
-	perRequest := int64(cfg.ContextLen) * int64(cfg.KVHeads) * int64(cfg.HeadDim) * 2 * 4 * int64(cfg.Layers)
+	perRequest := kvBytesPerRequest(cfg)
 	total := perRequest * int64(maxActive+queued)
 	return fmt.Sprintf("kv cache:   contiguous, about %s per request, %s for %d active + %d queued",
 		humanBytes(perRequest), humanBytes(total), maxActive, queued)
@@ -587,7 +598,7 @@ func humanBytes(n int64) string {
 // noise on a shared host.
 func reservationWarning(cfg llama.Config, maxActive, queued int) string {
 	const warnAbove = 1 << 30
-	perRequest := int64(cfg.ContextLen) * int64(cfg.KVHeads) * int64(cfg.HeadDim) * 2 * 4 * int64(cfg.Layers)
+	perRequest := kvBytesPerRequest(cfg)
 	if perRequest*int64(maxActive+queued) < warnAbove {
 		return ""
 	}

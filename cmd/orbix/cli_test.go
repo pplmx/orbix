@@ -158,12 +158,26 @@ func TestHelpForACommandPrintsThatCommandsFlags(t *testing.T) {
 // What this test keeps is the observable fact that made the redundancy invisible: `help model`
 // prints the subcommand's usage.
 //
-// `help help` is deliberately not asserted. Its branch calls usage() directly, and the
-// alternative a caller might substitute -- run([]string{"help", "-h"}) -- reaches usage() through
-// the top-level help case instead. Measured: swapping the two leaves this test green, because
-// both print the same overview. A test that cannot tell the two implementations apart is worse
-// than none, so the branch is documented here rather than fenced.
+// `help help` is asserted through helpFor directly rather than through run, and the difference
+// matters. Driving it as run([]string{"help", "help"}) cannot tell the branch from the
+// alternative implementation -- run([]string{"help", "-h"}) reaches usage() through the top-level
+// help case -- so that form was measured green under the swap and removed.
+//
+// Calling helpFor is a different question: it asserts the branch returns nil and writes the
+// overview. Replacing its body with return fmt.Errorf(...) turns it red, which the run-level
+// version could not, because at that level the top-level dispatcher had already chosen the path.
 func TestHelpCoversTheRemainingCommands(t *testing.T) {
+	t.Run("help help returns nil and prints the overview", func(t *testing.T) {
+		out := captureStdout(t, func() {
+			if err := helpFor("help"); err != nil {
+				t.Errorf("helpFor(\"help\") = %v, want nil", err)
+			}
+		})
+		if !strings.Contains(out, "Commands:") {
+			t.Errorf("helpFor(\"help\") did not print the overview:\n%s", out)
+		}
+	})
+
 	t.Run("help model runs model's own help", func(t *testing.T) {
 		// model writes its usage to stdout rather than through the flag package's stderr, so the
 		// stream differs from the four commands the other test covers.

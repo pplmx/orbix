@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 8373      | 598.07    |
-| **合计**            | **30748** | **798**        | **455**  | **80977** | **2.63**  |
+| `internal/arch`     | 14        | 0              | 0        | 8457      | 604.07    |
+| **合计**            | **30748** | **798**        | **455**  | **81061** | **2.64**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -5594,3 +5594,38 @@ tokenize/pre.go 14 处翻转      → 14/14 caught
 ```
 
 **0 of 14 survived 与 0 of 2 survived 都是好消息**，但它们说的是「这个文件里的布尔判断被测试覆盖」，不是「这个文件对」。前几轮记过 mutate 的局限：拒绝路径的返回值常在写出响应之后才被读，存活的未必是缺陷，全捕的也未必没缺陷。
+
+### 上一轮说「判不了」的那条，其实能判，2026-11-29
+
+上一轮我写下：`window_test.go` 的「four places, one per attention implementation」可数，但「一处」的定义需要判断，硬写只会把「实现」编码成「调用点计数」——所以不写守卫。
+
+**这个判断错了一半。** 数清楚之后：
+
+```text
+internal/llama/forward.go:239   func (m *Model) attention(
+internal/llama/attention.go:252 func (m *Model) attentionCached(
+internal/llama/batch.go:246     func (m *Model) attentionBatch(
+internal/llama/batch.go:575     func (b *decodeBatch) attention(
+```
+
+**正好四个，各是一个函数**，不是五个调用点。上一轮我把 `attention.go` 里三处 `reach(cfg.WindowLen)` 当成了反证，但那三处是 `attentionParams` 内部的三个分支（按层判断窗口），不是三个实现。
+
+真正该守的也不是「有四个」，而是**它们都从同一个地方取窗口**：`forward.go:284`、`batch.go:295`、`batch.go:603` 都调 `attentionParams(cfg, l)`。这一条才是让四个窗口测试有意义的原因——四个测试各证一条路径遵守窗口，而四条路径遵守的是同一条规则。
+
+`TestEveryAttentionPathReadsTheWindowFromOnePlace` 查两件事：四处都调 `attentionParams`，且都不直接读 `cfg.WindowLen`。**只数四个是弱判据**：四个函数可以各算各的窗口，仍然是四个。
+
+三条注入 RED：
+
+```text
+forward.go 的 attention 里加 `_ = cfg.WindowLen`   → "reads the window field itself"
+batch.go 的 attentionBatch 去掉 attentionParams    → "does not call attentionParams"
+attentionCached 改名                                → "no longer exists in attention.go"
+```
+
+## 一次注入的清理不彻底
+
+第二次注入改的是 `batch.go`，我用 `sed -i 's|m.attentionCached(...)|...|g' internal/llama/*.go` 时连带改到了它，而 `git checkout internal/llama/attention.go` 只恢复了那一个文件。`git status --short` 显示 `M internal/llama/batch.go`，才补上恢复。
+
+**这正是 AGENTS.md 要求的「注入后立刻复原并跑 `git status --short`」存在的理由**，而我第一次跑时确实看到了它、却先去看测试结果了。
+
+`internal/arch` 测试行 8373 → 8457，比例 598.07 → 604.07，合计 81061。

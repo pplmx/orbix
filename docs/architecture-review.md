@@ -11,7 +11,7 @@
 | `internal/server`   | 5640      | 121            | 60       | 14412     | 2.56      |
 | `internal/tokenize` | 4900      | 139            | 110      | 7366      | 1.50      |
 | `internal/llama`    | 5105      | 139            | 42       | 14850     | 2.91      |
-| `cmd/orbix`         | 4078      | 89             | 84       | 9479      | 2.32      |
+| `cmd/orbix`         | 4078      | 89             | 84       | 9481      | 2.32      |
 | `internal/chat`     | 3706      | 89             | 48       | 5867      | 1.58      |
 | `internal/engine`   | 2125      | 48             | 21       | 6284      | 2.96      |
 | `internal/gguf`     | 1499      | 51             | 14       | 3099      | 2.07      |
@@ -21,7 +21,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2219      | 3.01      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 4888      | 349.14    |
-| **合计**            | **30642** | **795**        | **452**  | **75629** | **2.47**  |
+| **合计**            | **30642** | **795**        | **452**  | **75631** | **2.47**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -2756,3 +2756,39 @@ exclude = [
 修正后的注释把这层机制指名到行，并说明两条排除缺一不可。
 
 `depguard` 规则本身也注入验证过：往 `internal/chat` 加一条对 `internal/quant` 的 import 并在代码里真用上，`just lint` 报 `depguard: 1`。**第一次注入失败**——只加 import 不使用时 `go build` 因为未使用 import 先失败，`depguard` 根本没机会跑；补上一行使用才测到目标。这与 `AGENTS.md` 记的「注入之后先 go build」是同一件事的变体：**编译不过时，被测的检查器没有运行，而不是通过了。**
+
+### Markdown 的三个空白属性，由不同的钩子分别守着，2026-11-29
+
+`.pre-commit-config.yaml` 里 `trailing-whitespace` 排除了**所有** `.md`：
+
+```yaml
+exclude: (internal/chat/testdata/.*\.jinja|\.md)$
+```
+
+注释解释了为什么正则不能锚定（要同时匹配 `docs/usage.md` 与模板资产），但没说明**排掉整个 Markdown 之后谁来管它**。这轮把三种空白属性逐一实测：
+
+| 改法               | `trailing-whitespace` | `rumdl`               | `mixed-line-ending` |
+| ------------------ | --------------------- | --------------------- | ------------------- |
+| `.md` 行尾三个空格 | Passed                | **MD009，并自动修复** | —                   |
+| `.md` 末尾无换行   | Passed                | **报错**              | —                   |
+| `.md` 用 CRLF      | Passed                | **No issues**（不管） | **Failed，改成 LF** |
+
+所以三种属性都还有人守，只是分工不同。第三条尤其值得记：**rumdl 不看行尾**，CRLF 完全靠 `mixed-line-ending`，而那个钩子恰好**没有**排除 `.md`。两个排除项的范围差一格，拼起来才是全覆盖；去掉 rumdl 那对钩子，第一个排除就变成真缺口。
+
+## 两次测试方法错误，都出在「工具扫的范围」
+
+这轮有两次差点写出错误结论，原因相同——**被测对象不在工具扫的范围内**。
+
+**第一次**：在仓库根创建 `probe_ws.md`（未跟踪），写入尾随空格，`just hooks` 报 `trim trailing whitespace ... Passed`，据此几乎判定「Markdown 的尾随空格无人管」。
+
+实际这不是缺口：`just hooks` 跑的是 `prek run --all-files`，而 `--all-files` 指**git 跟踪的文件**。未跟踪的探针文件根本没被扫。换成已跟踪的 `CONTRIBUTING.md` 再测，`mixed line ending` 立刻报 `Failed` 并改写了文件（`od -c` 确认全是 `\n`）。
+
+**第二次**是同一个错的另一半：我用未跟踪的 `probe_crlf.md` 测 `mixed-line-ending`，也得到 Passed，于是有了「CRLF 无人管」的错误印象。`prek run mixed-line-ending --files probe_crlf.md` 显式指定文件时才报 `Fixing`。
+
+判据与 `AGENTS.md` 里那条「搜索范围太窄」是同一类，只是这次的「范围」是**工具的默认文件集**而不是 grep 的路径参数。写探针文件时要么先 `git add`，要么用 `prek run <hook> --files <path>` 显式指名——否则「未跟踪」和「未检查」在输出上完全一样。
+
+**第三次是这一轮的 `just check` 红，而且红得对。** 我把 `prek run --all-files` 写进上面这段叙述，`TestConfigurationDocNamesOnlyRealFlags` 立刻报「architecture-review.md names --all-files, which no command accepts」。它扫的是 `docs/*.md` 全文，防的是文档杜撰出不存在的 flag——我恰好杜撰了一个（`--all-files` 属于 prek，不属于 orbix）。
+
+`notOurFlags` 白名单就是为这类情况准备的，已有三条：docker 的 `--build-arg`、llama.cpp 转换脚本的 `--template-file`，以及 `--drain-timeout`（那条的注释说它「根本不是 flag」，是这个测试证明自己能咬人时虚构的）。加第四条 `--all-files`，去掉它测试重新变红，确认载荷有效。
+
+值得记的是**这条守卫的形状**：它不检查「文档里提到的 flag 是否存在」这种笼统命题，而是把 `docs/*.md` 全文当输入、维护一张显式的他人 flag 白名单。这样一个 `prek` 选项混进中文段落也会被抓住，而不是靠人记得「写外部工具时别带反引号」。

@@ -180,4 +180,6 @@ var notOurFlags = map[string]bool{
 	// Not a flag at all: architecture-review.md's row for this very test records that inventing
 	// `--drain-timeout` is how the check was shown to bite.
 	"drain-timeout": true,
+	// prek's, in the architecture-review note about what `just hooks` scans.
+	"all-files": true,
 }

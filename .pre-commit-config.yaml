@@ -27,6 +27,17 @@ repos:
             # Unanchored on purpose: the alternative has to match markdown paths like docs/
             # usage.md as well as the template assets, so anchoring the whole pattern would leave
             # only a file literally named ".md" excluded.
+            #
+            # Excluding every .md here does not leave Markdown unchecked; the rumdl hook below
+            # covers it, and that division was measured rather than assumed 2026-11-29:
+            #
+            #   trailing spaces in a .md   -> this hook says Passed, rumdl reports MD009 and fixes it
+            #   no final newline in a .md  -> rumdl reports it
+            #   CRLF in a .md              -> rumdl says "No issues", so mixed-line-ending (which
+            #                                 does NOT exclude .md) is what catches it
+            #
+            # So all three whitespace properties are still guarded, by different hooks. If the
+            # rumdl hooks are ever removed from this file, this exclusion has to go with them.
             exclude: (internal/chat/testdata/.*\.jinja|\.md)$
           - id: check-toml
           - id: check-yaml

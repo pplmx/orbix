@@ -80,3 +80,130 @@ func TestEmitTakesTheCancelArmBeforeTheDeadline(t *testing.T) {
 		})
 	})
 }
+
+// TestEmitDeliversOnceTheBufferDrains covers the arm between the two that TestEmitTakesThe
+// CancelArmBeforeTheDeadline exercises -- the one `just mutate` reports as surviving.
+//
+// emit's bounded wait has three exits: a cancel, the grace deadline, and the send succeeding
+// once the reader catches up. The first two were tested; the third was not. Flipping its
+// `return true` to `return false` left the whole engine suite green, because every existing
+// case is at a fixed end of the range: a reader that keeps up never fills the buffer (so the
+// wait is never entered), and a reader that never reads never drains it (so the deadline is
+// the only exit). The middle -- full now, room shortly -- is the one the grace exists for, and
+// nothing constructed it.
+//
+// Under synctest that middle is exact rather than racy: a sender durably blocked in the select
+// and a receiver that runs one step later are deterministic, and time only advances when every
+// goroutine is blocked, so the send wins against the timer instead of competing with it.
+func TestEmitDeliversOnceTheBufferDrains(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &sequence{req: Request{Cancel: make(chan struct{})}, events: make(chan Event, 1)}
+		s.events <- Event{} // full: the first send attempt cannot succeed
+
+		const tokens = 3
+		var got []Event
+		reader := make(chan struct{})
+		go func() {
+			defer close(reader)
+			for range tokens {
+				got = append(got, <-s.events)
+			}
+		}()
+
+		// Enough sends to overflow the buffer by one: the third blocks and waits.
+		for i := range tokens {
+			if !s.emit(Event{Token: int32(i + 1)}) {
+				t.Fatalf("emit(%d) reported failure before the grace expired; the reader drains "+
+					"the buffer, so the wait has to succeed", i+1)
+			}
+		}
+		<-reader
+
+		if s.abandoned {
+			t.Error("the sequence was marked abandoned, so the send took the deadline arm " +
+				"even though the buffer drained within the grace")
+		}
+		if want := tokens; len(got) != want {
+			t.Fatalf("read %d events, want %d", len(got), want)
+		}
+		// The first event was planted as the full-buffer occupant, so everything after it is
+		// what emit delivered, in order.
+		for i, ev := range got[1:] {
+			if ev.Token != int32(i+1) {
+				t.Errorf("event %d carries Token %d, want %d: the delivered events are out of "+
+					"order", i, ev.Token, i+1)
+			}
+		}
+	})
+}
+
+// TestEmitDeliversWithoutACancelOnceTheBufferDrains covers the same arm on the other branch.
+//
+// emit has two bounded waits -- one when the request carries a cancel channel and one when it
+// does not -- and each has a success exit. The cancel-less one is the common case: a caller
+// reading its stream normally. Flipping its `return true` to `return false` also left the
+// suite green, for the same reason: no test put a full buffer in front of a reader that then
+// caught up.
+//
+// A request with no cancel channel cannot be abandoned by leaving, so this arm is the only way
+// a slow-but-alive caller is ever served after the buffer fills. Getting it wrong would turn
+// every burst into a truncated stream.
+func TestEmitDeliversWithoutACancelOnceTheBufferDrains(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &sequence{req: Request{}, events: make(chan Event, 1)}
+		s.events <- Event{} // full, and there is no cancel channel to exit through
+
+		const tokens = 3
+		var got []Event
+		reader := make(chan struct{})
+		go func() {
+			defer close(reader)
+			for range tokens {
+				got = append(got, <-s.events)
+			}
+		}()
+
+		for i := range tokens {
+			if !s.emit(Event{Token: int32(i + 1)}) {
+				t.Fatalf("emit(%d) failed although the only exit available was the send and the "+
+					"reader drains the buffer", i+1)
+			}
+		}
+		<-reader
+
+		if s.abandoned {
+			t.Error("the sequence was marked abandoned after a delivery that succeeded")
+		}
+		if want := tokens; len(got) != want {
+			t.Fatalf("read %d events, want %d", len(got), want)
+		}
+	})
+}
+
+// TestEmitRefusesEverythingAfterAbandonment covers emit's first guard.
+//
+// Once a sequence is abandoned its terminal event has already been handed to finish, so any
+// later token would arrive after the stream ended -- and worse, emit's return value is what
+// pump's caller reads as "this sequence is still alive". Flipping the guard's `return false`
+// to `return true` left the whole engine suite green: no case emitted twice into an abandoned
+// sequence, only once.
+//
+// The state is built directly rather than reached through a full pump run, for the reason
+// TestEmitTakesTheCancelArmBeforeTheDeadline gives: the guard is about what emit does with the
+// flag, and a real abandonment would bring its own timing along.
+func TestEmitRefusesEverythingAfterAbandonment(t *testing.T) {
+	s := &sequence{req: Request{}, events: make(chan Event, 4)}
+	s.abandoned = true
+
+	// An empty buffer, so a version without the guard would report delivery and put the event
+	// in the channel rather than reaching any bounded wait.
+	if s.emit(Event{Token: 1}) {
+		t.Error("emit accepted an event after the sequence was abandoned, so a token would " +
+			"reach a stream whose terminal event has already been sent")
+	}
+	select {
+	case ev := <-s.events:
+		t.Errorf("emit delivered %+v into the channel despite the abandonment", ev)
+	default:
+	}
+}

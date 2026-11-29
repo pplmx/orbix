@@ -76,6 +76,39 @@ func TestQuantSizeTable(t *testing.T) {
 	}
 }
 
+// TestQuantSizeRefusesWhatItCannotSize covers Size's two guards, neither of which had a case.
+//
+// Both exist because the element count comes from a product of dimensions read out of a file,
+// so it can be any int64 at all. Removing either one left the whole package green:
+//
+//   - A count that is not a multiple of the block size would floor silently, understating the
+//     byte count and letting a bounds check pass for a reader that runs out halfway.
+//   - blocks * size can exceed MaxInt64, and a negative byte count is worse than an unavailable
+//     one: a `start + nbytes > fileSize` test passes for it.
+//
+// F64 is the type that reaches the second guard with the smallest count, since it has the
+// largest bytes-per-weight ratio at 8.
+func TestQuantSizeRefusesWhatItCannotSize(t *testing.T) {
+	if got, ok := Q4_0.Size(33); ok {
+		t.Errorf("Q4_0.Size(33) = %d, %v; 33 is not a whole number of 32-weight blocks, so the "+
+			"count describes a tensor this package cannot size", got, ok)
+	}
+	if got, ok := Q4_0.Size(4095); ok {
+		t.Errorf("Q4_0.Size(4095) = %d, %v; one short of 128 blocks", got, ok)
+	}
+	// The largest int64 is a whole number of F64 weights, so the block check passes and the
+	// byte-count check is what has to refuse it: 8 bytes each cannot fit an int64.
+	if got, ok := F64.Size(math.MaxInt64); ok {
+		t.Errorf("F64.Size(MaxInt64) = %d, %v; that many doubles cannot be sized in an int64, "+
+			"and a wrapped answer would be negative", got, ok)
+	}
+	// Just under the point where it overflows must still be answered.
+	const fits = math.MaxInt64/8 - 1
+	if got, ok := F64.Size(fits); !ok || got != fits*8 {
+		t.Errorf("F64.Size(%d) = %d, %v; want %d", fits, got, ok, fits*8)
+	}
+}
+
 func TestQuantSizeScalesWithElementCount(t *testing.T) {
 	// 4096 Q4_0 weights are 128 blocks of 18 bytes.
 	if got, ok := Q4_0.Size(4096); !ok || got != 128*18 {

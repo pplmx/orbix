@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 9140      | 652.86    |
-| **合计**            | **30752** | **798**        | **455**  | **81826** | **2.66**  |
+| `internal/arch`     | 14        | 0              | 0        | 9227      | 659.07    |
+| **合计**            | **30752** | **798**        | **455**  | **81913** | **2.66**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -383,7 +383,7 @@ fuzz 的 seed 语料只有两个**文件**，都在 `internal/gguf/testdata/fuzz
 
    真正修掉这一点的是给新构造逐个补上语料条目，并各做一次注入。四种改动当时**全都不让门槛变红**：`<` 改成 `<=`、切片的负起点当成 0、`split` 按首字符切、`namespace` 写回当前帧。原因是旧语料里没有相等边界、负索引、多字符分隔符，也没有 loop 之外的字段赋值。补上这些用例后再注入，四种都被抓住。语料条目是对照的判别力所在，不是例数。
 
-覆盖率与 checkpoint 门禁：68 处 `t.Skip` 分布在 27 个测试文件里（2026-11-29 复算；比上一版的 67/26 多一处，来自 `czversion_test.go`——它在没有 tag 的 checkout 里跳过，理由与 `clistatus_test.go` 相同：发布号相对 tag 才成立）。此前的读数依次是 75/27、76/28、77/29、76/29、
+覆盖率与 checkpoint 门禁：69 处 `t.Skip` 分布在 28 个测试文件里（2026-11-29 复算；比上一版的 67/26 多一处，来自 `czversion_test.go`——它在没有 tag 的 checkout 里跳过，理由与 `clistatus_test.go` 相同：发布号相对 tag 才成立）。此前的读数依次是 75/27、76/28、77/29、76/29、
 75/28、74/28、73/28、64/24，写下时是 65 和 24。，由 **14** 个环境变量控制——`MODEL`、`QWEN2_MODEL`、`QWEN3_MODEL`、`GEMMA_MODEL`、`GEMMA2_MODEL`、`GEMMA3_MODEL`、`MISTRAL_MODEL`、`MIXTRAL_MODEL`、`MODEL_KQUANT`、`MODEL_Q4_1`、`MODEL_Q5_0`、`MODEL_Q5_1`、`MODEL_IQ4_NL`、`CODER_MODEL`。复算当时本机没有任何 `.gguf`，所以那一轮**所有与真实权重相关的结论都没有被复测**；CI 的 skipped-tests 报告行存在的意义就是这个。
 
 **2026-11-29 补测了这一点。** 本机凑到六个真实 checkpoint（stories15M-q4_0、`hf_to_gguf.py` 转出的
@@ -6193,3 +6193,38 @@ major_version_zero = false    → RED「no longer sets major_version_zero」
 排序按 semver 而不是字符串，这样 `v0.10.0` 会正确地排在 `v0.9.0` 之后——字符串排序会把 0.10.0 判成更旧。
 
 `internal/arch` 测试行 9009 → 9140，比例 652.86，合计 81826。
+
+### 「已发布哪些 tag」这句话写在三份文档里，一份都没有守卫，2026-11-29
+
+三份文档各自需要读者知道哪些版本标记是历史、哪些是计划：
+
+```text
+docs/models.md:4    Three have been tagged -- `v0.1.0`, `v0.2.0` and `v0.3.0` --
+docs/cli.md:52      Three have been tagged (`v0.1.0`, `v0.2.0`, `v0.3.0`)
+docs/performance.md:329  Three of them are tagged -- `v0.1.0`, `v0.2.0`, `v0.3.0` --
+```
+
+三处都对，但**一处守卫都没有**。README 那一个 tag 有 `TestReadmeContainerTagIsARelease`，`.cz.toml` 的版本号有 `TestCzVersionMatchesTheNewestTag`，这两条都不看这三份清单。打 `v0.4.0` 时三处会同时过期，而全部测试仍然绿。
+
+`TestDocsAgreeOnWhichReleasesAreTagged` 补上：名字集合与 `git tag --list` 逐字比对，计数词也与实际个数比对。
+
+## 三份文档的句式不同，这是第二个坑
+
+`models.md` 与 `cli.md` 是「Three **have been** tagged」，`performance.md` 是「Three **of them are** tagged」。第一版正则只匹配前一种，`performance.md` 报「no longer states ... in the form this test reads」——那**不是**文档错了，是模式覆盖不全。
+
+两条路径合进一个 alternation 之后三份都读到。这与前面几轮「测量方法挡住被测对象」同源：一条「读不出来」的消息，先怀疑模式。
+
+## 第三个坑：`FindAllString` 会把反引号一起带出来
+
+`tagInProse` 是 `` `(v[0-9]+\.[0-9]+\.[0-9]+)` ``，反过来写的是 `` `v0.1.0` `` 带反引号。第一次比对得到 `[`v0.1.0` `v0.2.0` `v0.3.0`]` vs `[v0.1.0 v0.2.0 v0.3.0]`，**看起来像文档错了**，实际是我取了 `FindAllString` 而不是 `FindAllStringSubmatch`。
+
+## 两次注入，名字与计数各一次
+
+```text
+models.md 的 v0.3.0 改成 v0.9.9   → RED「repository has [v0.1.0 v0.2.0 v0.3.0]」
+cli.md 的 Three 改成 Four         → RED「says Four releases are tagged」
+```
+
+后两次是同一模式的两个方向（名字、计数），都红。
+
+`internal/arch` 测试行 9140 → 9227，比例 659.07，合计 81913；`t.Skip` 计数 68/27 → 69/28。

@@ -746,6 +746,21 @@ func evalFilter(f filterExpr, sc *scope) (value, error) {
 	}
 	switch f.name {
 	case "trim":
+		// Jinja2's do_trim is soft_str(value).strip(chars): it stringifies first, so a list
+		// arrives as Python's repr. This package does not produce reprs (printErr explains
+		// why), and reading v.text instead gives the empty string for every container -- so
+		// `{{ messages | trim }}` rendered nothing at all rather than failing. Measured
+		// against real Jinja2 on the same expression: this package produced "[]", Jinja2
+		// produced "[[{'role': 'user', 'content': '  hi  '}]]". Refusing is the honest half:
+		// a template doing this wants a container's text, which is not a thing this subset
+		// has an answer for.
+		if v.isList || v.isMap {
+			return value{}, fmt.Errorf("chat: trim is a string filter; a template that "+
+				"applies it to a %s is outside the supported subset", v.shapeName())
+		}
+		if v.isNone {
+			return strValue(strings.TrimSpace("None")), nil
+		}
 		return strValue(strings.TrimSpace(v.text)), nil
 	case "tojson":
 		// "tojson(indent=n)" asks for indented JSON; with no argument Python's json.dumps

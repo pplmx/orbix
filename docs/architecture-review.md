@@ -12,7 +12,7 @@
 | `internal/tokenize` | 4900      | 139            | 110      | 7366      | 1.50      |
 | `internal/llama`    | 5105      | 139            | 42       | 14850     | 2.91      |
 | `cmd/orbix`         | 4102      | 91             | 86       | 9549      | 2.33      |
-| `internal/chat`     | 3736      | 90             | 49       | 5875      | 1.57      |
+| `internal/chat`     | 3751      | 90             | 49       | 5904      | 1.57      |
 | `internal/engine`   | 2132      | 48             | 21       | 6382      | 2.99      |
 | `internal/gguf`     | 1499      | 51             | 14       | 3136      | 2.09      |
 | `internal/quant`    | 990       | 28             | 21       | 4433      | 4.48      |
@@ -21,7 +21,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2219      | 3.01      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 4929      | 352.07    |
-| **合计**            | **30703** | **798**        | **455**  | **76147** | **2.48**  |
+| **合计**            | **30718** | **798**        | **455**  | **76176** | **2.48**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -37,7 +37,7 @@
 
 三个观察：
 
-1. **仓库的重心在 token 与提示词，不在算子。** `tokenize` + `chat` 合计 8636 行，是 `kernel`（737 行）的 11.7 倍；`llama` 里真正属于"数学生成"的部分（attention、feedForward、rope、logprob）约 900 行。这与 README 的自述一致——这是学习工程，难点被有意放在"文件格式与模型格式"上。
+1. **仓库的重心在 token 与提示词，不在算子。** `tokenize` + `chat` 合计 8651 行，是 `kernel`（737 行）的 11.7 倍；`llama` 里真正属于"数学生成"的部分（attention、feedForward、rope、logprob）约 900 行。这与 README 的自述一致——这是学习工程，难点被有意放在"文件格式与模型格式"上。
 2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（4.48）、`kernel`（3.01）、`engine`（2.99）最高，因为它们和外部参考逐值比对；`tokenize`（1.50）与 `chat`（1.57）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
 3. **`cmd/orbix` 的 86 个顶层函数里只有 8 个是命令入口**，其余是渲染、校验与错误解释。CLI 不是薄壳，它持有真实的业务规则（见第五节）。
 
@@ -600,7 +600,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 141、`cli.chatSession` 135、`llama.attentionBatch` 127、`tokenize.splitKimiK2` 123、`engine.Submit`
 127、`server.handleChat` 122、`gguftest.kvs` 123、`server.resolvePrompt` 108、`gguf.Read` 107、
 `chat.lex` 103、`cli.validateServeFlags` 101、`chat.parseCompare` 105、
-`chat.evalStringMethod` 112、`chat.evalFilter` 103、`chat.collectReads` 102。
+`chat.evalStringMethod` 112、`chat.evalFilter` 118、`chat.collectReads` 102。
 
 **这份清单按总行数排，会误导一部分判断。** 2026-11-29 量了一次注释占比：`streamOneChoice` 的
 333 里 **169 行是注释、164 行是代码**，注释密度 51%——它排第一，但按代码行它和 `evalExpr`
@@ -3135,3 +3135,38 @@ Jinja2 那一列是用 `uv run --with jinja2` 对同样两个表达式实测的�
 修复加了一个 `stringMethods` 集合来门控类型检查，**这一点是被测试逼出来的**：第一版把检查放在方法分派之前，`TestJoinIsRefusedAtTheRightStage` 立刻红了——它要求 `{{ messages.join('-') }}` 报 `not implemented`（在说这个功能没有），而我的检查把它改成了 `called on a sequence`（在说接收者不对）。两个诊断对调用者是不同的事：一个要改模板，一个要换实现。所以检查只对**已实现的方法名**生效，未实现的仍落到兜底。
 
 判据：**一个新加的拒绝有多容易误伤已有诊断，取决于它插在分派的哪一层。** 这条测试存在之前，两种写法都能让 chat 套件变绿。
+
+### `trim` 是同一个形状的第二个实例，2026-11-29
+
+上一轮修了 `evalStringMethod` 对容器静默取 `recv.text`。这一轮问「这个形状还有几处」，`evalFilter` 的 `trim` 是第二处：
+
+```go
+case "trim":
+	return strValue(strings.TrimSpace(v.text)), nil
+```
+
+`v.text` 对列表和映射是空串，所以 `{{ messages | trim }}` 渲染出 `[]`（在外层方括号之间什么都没有），无错误。
+
+**但这一处与上一处不同，差异决定了修法。** 上一处 Jinja2 直接报 `UndefinedError`，所以照它报错就行。这一处 Jinja2 **有答案**——`do_trim` 的第一句是 `soft_str(value)`，对列表返回 Python 的 repr：
+
+| 表达式                   | 本包（修复前） | 真实 Jinja2                                 |
+| ------------------------ | -------------- | ------------------------------------------- |
+| `{{ messages \| trim }}` | `[]`           | `[[{'role': 'user', 'content': '  hi  '}]]` |
+
+所以不能简单照抄。本包的 `printErr` 已经写明：dict 在 Jinja2 里打印成 Python repr，而「这在 chat prompt 里没有用处，且本包未实现」。让 `trim` 去产出 repr 会引入这个包刻意不支持的形式。
+
+**取的是第三条路：拒绝，并说明为什么。** 既不是静默给空串（错答案），也不是模仿 repr（引入不想要的形式）。
+
+顺带发现 `none` 是这一处独有的：`soft_str(None)` 是 `"None"`，而本包原来的 `v.text` 给空串。一并按 Jinja2 改，实测对齐。
+
+### 判据：同一个形状，修法要看参考实现对它的答案是什么
+
+两次遇到「容器落到 `v.text`」，但一次该报错、一次该拒绝，还有一次（`| string` filter）保持不动——因为它的契约就是「像打印一样渲染」，而打印对容器已经由 `printErr` 负责。
+
+所以「找到同类缺陷」只完成一半，还要问参考实现在这个输入上的行为是三种里的哪一种：
+
+- **它报错** → 照它报错（`startswith` 那处）
+- **它有答案但答案用的是本包刻意不支持的形式** → 拒绝并说明（`trim` 这处）
+- **该 filter 的契约本来就是「渲染」** → 让它走已有的 `printErr`，不要在这里重复拒绝（`string` 那处）
+
+三处都在 `internal/chat`，同一行 `v.text` 读法，三种不同处理。把它统一成一种会有一处是错的。

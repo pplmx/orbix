@@ -240,6 +240,35 @@ func TestRenderFilters(t *testing.T) {
 	}
 }
 
+// TestTrimRefusesContainers covers trim's refusal path, which the success table cannot.
+//
+// Jinja2's do_trim is soft_str(value).strip(chars), so a list arrives there as Python's repr
+// and the filter returns it unchanged. This package does not produce reprs, and reading
+// value.text gives the empty string for every container -- so `{{ messages | trim }}` used to
+// render nothing at all with no error. Measured against real Jinja2 on the same expression:
+// this package produced "[]", Jinja2 produced "[[{'role': 'user', 'content': '  hi  '}]]".
+//
+// none is the other half of soft_str and does have an answer here: Jinja2 renders it through
+// the string filter's special case, "None", so `{{ none | trim }}` is "None" and not an error.
+func TestTrimRefusesContainers(t *testing.T) {
+	msgs := []Message{{Role: "user", Content: "  hi  "}}
+	for _, src := range []string{`{{ messages | trim }}`, `{{ messages[0] | trim }}`} {
+		tpl, err := Parse(src)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", src, err)
+		}
+		if _, err := tpl.Render(msgs, Inputs{}); err == nil {
+			t.Errorf("%q rendered; trim on a container has no string answer and must say so",
+				src)
+		} else if !strings.Contains(err.Error(), "outside the supported subset") {
+			t.Errorf("%q: error %q does not say the construct is outside the subset", src, err)
+		}
+	}
+	if got := render(t, `{{ none | trim }}`, nil, Inputs{}); got != "None" {
+		t.Errorf(`{{ none | trim }} = %q, want "None" (Jinja2's soft_str)`, got)
+	}
+}
+
 // TestParseRejectsUnsupportedConstructs is the property the whole design rests on: an
 // unsupported construct is reported at parse time, never rendered halfway.
 func TestParseRejectsUnsupportedConstructs(t *testing.T) {

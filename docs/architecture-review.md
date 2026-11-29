@@ -20,8 +20,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 5263      | 375.93    |
-| **合计**            | **30733** | **798**        | **455**  | **76762** | **2.50**  |
+| `internal/arch`     | 14        | 0              | 0        | 5309      | 379.21    |
+| **合计**            | **30733** | **798**        | **455**  | **76808** | **2.50**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -3790,3 +3790,15 @@ README 的层表每层一行，其中两行的右列在**列举代码里有什�
 这条与 `AGENTS.md` 里那六次「守卫还在、还绿、却不看原来那件事」是同一种形态，只是这次是**刚写下的**守卫：不注入那五下，它看起来和真的一样。
 
 `internal/arch` 测试行 5014 → 5263，比例 375.93，合计 76762，总比例 2.49 → 2.50。
+
+### 「34 个预分词族」是代码事实，只有人眼看过，2026-11-29
+
+尺寸表下面第二条观察用「`pre.go` 是 34 个预分词族的表驱动实现」解释 tokenize 的低测试密度。上一节记着这个数**实测正确**（`preFamilyOf` 有 34 个 `case pre*`），但那次是手工读的，没有守卫：`just check-guard` 把它改成 35，套件仍绿。
+
+现在由 `TestArchitectureReviewObservationsMatchTheTable` 的 observation 2 子测试复算，**数的是 `preType` 常量块而不是 switch 的 case**。两者今天都等于 34，但它们量的不是同一件事：`preNone` 是 iota 种子、不是族、也没有 case，所以「case 数」和「族数」只是恰好相等。常量块才是这个包声明它认识什么；switch 与常量的对应关系另有测试（`TestKnownPreNamesAllReachAFamily`）管。
+
+注入改成 35 → 红，报的是 `the observation says pre.go implements 35 pre-tokenizer families; the preType constants declare 34`。
+
+顺带一提：写这段注释时我先引了一个不存在的测试名，真名叫 `TestKnownPreNamesAllReachAFamily`。这正是 `TestDocsCiteRealTestNames` 守的那件事，所以改成真名再提交。
+
+`internal/arch` 测试行 5263 → 5309，比例 379.21，合计 76808。

@@ -14,6 +14,77 @@ import (
 	"testing"
 )
 
+// TestAgentsDocStatesTheRealRecipeCounts checks the number AGENTS.md gives for the recipes that
+// are neither gates nor `default`.
+//
+// The document says the block above is the gates and release entry points, that "another
+// seventeen are auxiliary recipes", and that `default` is separate. Measured today: 31 recipes in
+// all, 13 named in the gate block, so 17 auxiliary plus default -- the sentence is right.
+// Nothing computed it, and this file is full of the same failure in other places (the threshold
+// below records a "seventeen" that was stale), so the number is guarded rather than trusted.
+//
+// The gate list is read out of the document rather than written here: which recipes are gates is
+// a judgement that belongs in the prose, and copying the list into the test would make the two
+// agree by construction.
+func TestAgentsDocStatesTheRealRecipeCounts(t *testing.T) {
+	root := repoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(root, "AGENTS.md"))
+	if err != nil {
+		t.Fatalf("reading AGENTS.md: %v", err)
+	}
+	text := string(raw)
+
+	out, err := exec.Command("just", "--summary").Output()
+	if err != nil {
+		t.Fatalf("just --summary: %v", err)
+	}
+	all := strings.Fields(string(out))
+	if len(all) < 20 {
+		t.Fatalf("parsed %d recipes from just --summary, too few to be the real justfile: %v",
+			len(all), all)
+	}
+
+	blockStart := strings.Index(text, "上面是门槛和发布入口")
+	if blockStart < 0 {
+		t.Fatalf("AGENTS.md no longer separates the gate recipes from the auxiliary ones with " +
+			"that sentence; this test reads the boundary from it")
+	}
+	gates := map[string]bool{}
+	for _, m := range justRecipeMention.FindAllStringSubmatch(text[:blockStart], -1) {
+		gates[m[1]] = true
+	}
+	if len(gates) < 8 {
+		t.Fatalf("found %d gate recipes in AGENTS.md, too few: the block moved or its shape "+
+			"changed", len(gates))
+	}
+
+	auxiliary := 0
+	for _, r := range all {
+		if r == "default" || gates[r] {
+			continue
+		}
+		auxiliary++
+	}
+
+	m := auxiliaryClaim.FindStringSubmatch(text)
+	if m == nil {
+		t.Errorf("AGENTS.md no longer states how many auxiliary recipes there are; update this " +
+			"pattern or restore the sentence")
+	} else if want, ok := chineseNumerals[m[1]]; !ok {
+		t.Errorf("AGENTS.md states the auxiliary count as %q, which this test cannot read as a "+
+			"number", m[1])
+	} else if want != auxiliary {
+		t.Errorf("AGENTS.md says %d auxiliary recipes (%s); the justfile has %d: %d total minus "+
+			"%d gates minus default", want, m[1], auxiliary, len(all), len(gates))
+	}
+}
+
+// justRecipeMention matches a `just <recipe>` reference in the prose.
+var justRecipeMention = regexp.MustCompile(`just ([a-z][a-z0-9-]*)`)
+
+// auxiliaryClaim captures the count in AGENTS.md's sentence about auxiliary recipes.
+var auxiliaryClaim = regexp.MustCompile(`另外(\S+?)个是辅助配方`)
+
 // TestEveryRecipeIsDocumented checks that a recipe added to the justfile is named in a document a
 // contributor or an agent would read.
 //

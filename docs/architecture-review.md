@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 6217      | 444.07    |
-| **合计**            | **30745** | **798**        | **455**  | **78525** | **2.55**  |
+| `internal/arch`     | 14        | 0              | 0        | 6288      | 449.14    |
+| **合计**            | **30745** | **798**        | **455**  | **78596** | **2.56**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -4375,3 +4375,32 @@ docs/cli.md                   8
 两条注入都 RED，分别报 `a Backend type is declared in internal/engine/policy.go` 与 `internal/engine/policy.go declares one`。
 
 `internal/arch` 测试行 6128 → 6217，比例 437.71 → 444.07，合计 78525。
+
+### AGENTS.md 的「另外十七个是辅助配方」，没人算过，2026-11-29
+
+`AGENTS.md` 的入口一节说：
+
+> 上面是门槛和发布入口。**另外十七个**是辅助配方，不进门槛，但会用得上。另有 `default`，不带配方时等价于 `just check`。
+
+`just --summary` 给出 **31** 个配方；前面那段点名了 **13** 个门槛/发布配方；31 − 13 − 1（`default`）= **17**。今天是对的。
+
+但没人算过它，而这份文档在同类数字上已经过期两次（`longfuncs_test.go` 的开头就记着一次「说十七、脚本打出来是别的数」）。所以给它加守卫。
+
+`TestAgentsDocStatesTheRealRecipeCounts` 的做法值得说明：**门槛清单从文档里读，不写进测试**。「哪些算门槛」是判断，该留在散文里；把清单抄进测试会让两边由构造而一致，于是加一个配方时两边一起变、守卫什么都不说。
+
+三条判据：
+
+1. 从 `just --summary` 数出总数（少于 20 个就 Fatal——格式变了要说出来）；
+2. 从前言里抓 `just <name>`，得到门槛集合（少于 8 个就 Fatal）；
+3. 辅助 = 总数 − 门槛 − `default`，与「另外（中文数字）个是辅助配方」比。
+
+两条注入 RED：
+
+```text
+文档改十八个   → RED
+justfile 加一个 probe-recipe → AGENTS.md says 17 auxiliary recipes (十七); the justfile has 18: 32 total minus 13 gates minus default
+```
+
+第二条同时验证了判据的分解是自洽的——报错里把 32、13、default 三个数都写出来，读者不用重算。
+
+`internal/arch` 测试行 6217 → 6288，比例 444.07 → 449.14，合计 78596，总比例 2.55 → 2.56。

@@ -159,6 +159,14 @@ func TestStringMethodRefusals(t *testing.T) {
 	cases := []struct{ src, wantSubstr string }{
 		// A boolean has no text to strip; saying so is better than rendering "True".
 		{`{% set b = true %}{{ b.strip() }}`, "called on a boolean"},
+		// A sequence or a mapping is the case that used to *answer*. `s := recv.text` is the
+		// empty string for both, so `messages.startswith('x')` rendered "False" and
+		// `messages.strip()` rendered "" with no error -- a half-rendered prompt that looks
+		// plausible. Real Jinja2 raises UndefinedError for both (measured on the same two
+		// expressions). The mapping case is checked through a message's own fields.
+		{`{{ messages.startswith('x') }}`, "called on a sequence"},
+		{`{{ messages.strip() }}`, "called on a sequence"},
+		{`{{ none.strip() }}`, "called on a none"},
 		{`{{ 'x'.strip('a', 'b') }}`, "takes at most one argument"},
 		// Python's str.strip("") raises ValueError; this says the same thing in words.
 		{`{{ 'x'.strip('') }}`, "removes nothing"},

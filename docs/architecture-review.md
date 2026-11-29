@@ -12,7 +12,7 @@
 | `internal/tokenize` | 4900      | 139            | 110      | 7366      | 1.50      |
 | `internal/llama`    | 5105      | 139            | 42       | 14850     | 2.91      |
 | `cmd/orbix`         | 4102      | 91             | 86       | 9549      | 2.33      |
-| `internal/chat`     | 3706      | 89             | 48       | 5867      | 1.58      |
+| `internal/chat`     | 3736      | 90             | 49       | 5875      | 1.57      |
 | `internal/engine`   | 2132      | 48             | 21       | 6382      | 2.99      |
 | `internal/gguf`     | 1499      | 51             | 14       | 3136      | 2.09      |
 | `internal/quant`    | 990       | 28             | 21       | 4433      | 4.48      |
@@ -21,7 +21,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2219      | 3.01      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 4929      | 352.07    |
-| **合计**            | **30673** | **797**        | **454**  | **76139** | **2.48**  |
+| **合计**            | **30703** | **798**        | **455**  | **76147** | **2.48**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -37,8 +37,8 @@
 
 三个观察：
 
-1. **仓库的重心在 token 与提示词，不在算子。** `tokenize` + `chat` 合计 8606 行，是 `kernel`（737 行）的 11.7 倍；`llama` 里真正属于"数学生成"的部分（attention、feedForward、rope、logprob）约 900 行。这与 README 的自述一致——这是学习工程，难点被有意放在"文件格式与模型格式"上。
-2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（4.48）、`kernel`（3.01）、`engine`（2.99）最高，因为它们和外部参考逐值比对；`tokenize`（1.50）与 `chat`（1.58）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
+1. **仓库的重心在 token 与提示词，不在算子。** `tokenize` + `chat` 合计 8636 行，是 `kernel`（737 行）的 11.7 倍；`llama` 里真正属于"数学生成"的部分（attention、feedForward、rope、logprob）约 900 行。这与 README 的自述一致——这是学习工程，难点被有意放在"文件格式与模型格式"上。
+2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（4.48）、`kernel`（3.01）、`engine`（2.99）最高，因为它们和外部参考逐值比对；`tokenize`（1.50）与 `chat`（1.57）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
 3. **`cmd/orbix` 的 86 个顶层函数里只有 8 个是命令入口**，其余是渲染、校验与错误解释。CLI 不是薄壳，它持有真实的业务规则（见第五节）。
 
 复算命令：
@@ -579,7 +579,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 第九节的三项是小时的清理，第三节到第七节是结构问题。这件事两者都不是，却是最影响阅读的：
 **23 个函数在 100 行以上**（2026-11-26 复算；本轮拆分前是 18，详见本节末尾的清单；
 用 AST 按 `FuncDecl` 的起止行数，不用括号计数——注释里的花括号会把
-统计骗成几千行；797 个函数）。本轮按当下代码逐个处理，每改一个都核对错误字符串
+统计骗成几千行；798 个函数）。本轮按当下代码逐个处理，每改一个都核对错误字符串
 与字段赋值是否逐字保留。
 
 | 函数                      | 之前 | 之后 | 拿出来的部分                                                                        |
@@ -594,13 +594,13 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 `cmdServe` 与 `cmdBench` 仍在 200 行以上：剩下的部分是"装配 + 运行"，是一条连续流程，再切只会
 把一步拆成两半而不减少读者要在脑中持有的东西。
 
-**现存 23 个 >=100 行函数**（`go run ./scripts/count.go -long` 实测，797 个函数）：`chat.evalExpr`
+**现存 23 个 >=100 行函数**（`go run ./scripts/count.go -long` 实测，798 个函数）：`chat.evalExpr`
 316、`cli.cmdServe` 275、`tokenize.preFamilyOf` 277、`cli.cmdBench` 246、`server.streamOneChoice`
 333、`server.generate` 208、`cli.runTo` 182、`tokenize.loadPreTokenization` 157、`server.blockingResponse`
 141、`cli.chatSession` 135、`llama.attentionBatch` 127、`tokenize.splitKimiK2` 123、`engine.Submit`
 127、`server.handleChat` 122、`gguftest.kvs` 123、`server.resolvePrompt` 108、`gguf.Read` 107、
 `chat.lex` 103、`cli.validateServeFlags` 101、`chat.parseCompare` 105、
-`chat.evalStringMethod` 108、`chat.evalFilter` 103、`chat.collectReads` 102。
+`chat.evalStringMethod` 112、`chat.evalFilter` 103、`chat.collectReads` 102。
 
 **这份清单按总行数排，会误导一部分判断。** 2026-11-29 量了一次注释占比：`streamOneChoice` 的
 333 里 **169 行是注释、164 行是代码**，注释密度 51%——它排第一，但按代码行它和 `evalExpr`
@@ -3108,3 +3108,30 @@ scripts/genfixture/main.go:22  main
 两次都是同一个毛病：**把工具的输出当成被测事实**。第一次是正则写宽了，第二次是没注意同一份数据被打印了多遍。本文件记过好几回同类（`grep -c` 数的是行数不是次数、`cmd | head` 之后 `$?` 读的是 `head` 的），这次是它在 `awk` 与 `sort -u` 上的新形态。
 
 判据不变：一个计数落笔前，先问「这条命令有没有可能把同一件事数两遍，或者把别的东西数进来」。`grep '0.0%'` 与 `grep -c '0.0%'` 看上去在数覆盖率，实际在数字符串。
+
+### 序列上调字符串方法返回了空串而不是报错，2026-11-29
+
+`internal/chat` 的 `evalStringMethod` 开头只拒绝了一种接收者：
+
+```go
+if !recv.isList && !recv.isMap && !recv.isNone && recv.isBool {
+	return value{}, fmt.Errorf("chat: method %q called on a boolean", t.name)
+}
+```
+
+列表、映射与 `none` 都被这个条件**放行**，然后落到 `s := recv.text`——对它们来说那是空串。于是：
+
+| 模板                             | 本包修复前               | 真实 Jinja2                                                   |
+| -------------------------------- | ------------------------ | ------------------------------------------------------------- |
+| `{{ messages.startswith('x') }}` | 渲染出 `"False"`，无错误 | `UndefinedError: 'list object' has no attribute 'startswith'` |
+| `{{ messages.strip() }}`         | 渲染出 `""`，无错误      | 同一个 `UndefinedError`                                       |
+
+Jinja2 那一列是用 `uv run --with jinja2` 对同样两个表达式实测的，不是按文档推的。
+
+**为什么这是缺陷而不是取舍。** 同一个文件里 `isMap` 的注释自己写着「这样在缺失键上访问属性会报错，而不是静默返回空串」——作者为属性访问专门做了这种区分，只是没覆盖到方法调用。而且静默答案比报错更糟：半渲染的 prompt 看起来合理，正是 `doc.go` 里反复强调要避免的那种失败。
+
+**当前 5 个真实模板不受影响**，实测它们调用字符串方法的对象全是字符串（`content.lstrip(`、`content.split(`、`message.content.startswith(`、`message.content.endswith(`、`reasoning_content.strip(`）。所以这是给未来模板埋的坑，不是现网缺陷。
+
+修复加了一个 `stringMethods` 集合来门控类型检查，**这一点是被测试逼出来的**：第一版把检查放在方法分派之前，`TestJoinIsRefusedAtTheRightStage` 立刻红了——它要求 `{{ messages.join('-') }}` 报 `not implemented`（在说这个功能没有），而我的检查把它改成了 `called on a sequence`（在说接收者不对）。两个诊断对调用者是不同的事：一个要改模板，一个要换实现。所以检查只对**已实现的方法名**生效，未实现的仍落到兜底。
+
+判据：**一个新加的拒绝有多容易误伤已有诊断，取决于它插在分派的哪一层。** 这条测试存在之前，两种写法都能让 chat 套件变绿。

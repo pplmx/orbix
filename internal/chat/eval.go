@@ -1149,6 +1149,32 @@ func evalArithmetic(op, left, right string) (value, error) {
 	}
 }
 
+// stringMethods is the set of methods this file implements on text. It gates the receiver-type
+// check: a name outside it has to keep falling through to "not implemented", which is a
+// different diagnostic -- join() parses anywhere and the caller needs to know the feature is
+// missing, not that the receiver was a sequence.
+var stringMethods = map[string]bool{
+	"strip": true, "lstrip": true, "rstrip": true, "split": true,
+	"startswith": true, "endswith": true,
+}
+
+// typeName names a value's kind for an error message.
+func typeName(v value) string {
+	switch {
+	case v.isNone:
+		return "none"
+	case v.isList:
+		return "sequence"
+	case v.isMap:
+		return "mapping"
+	case v.isBool:
+		return "boolean"
+	case v.isNumber:
+		return "number"
+	}
+	return "string"
+}
+
 // evalStringMethod evaluates `s.strip(...)` and its three siblings.
 //
 // The argument semantics are Python's, not Go's, and the difference matters for the templates
@@ -1163,6 +1189,10 @@ func evalArithmetic(op, left, right string) (value, error) {
 func evalStringMethod(t callExpr, recv value, sc *scope) (value, error) {
 	if !recv.isList && !recv.isMap && !recv.isNone && recv.isBool {
 		return value{}, fmt.Errorf("chat: method %q called on a boolean", t.name)
+	}
+	if stringMethods[t.name] && (recv.isList || recv.isMap || recv.isNone) {
+		return value{}, fmt.Errorf("chat: method %q called on a %s, not a string", t.name,
+			typeName(recv))
 	}
 	// items() is a mapping method, and the only one here that is not about text: it yields one
 	// two-element sequence per field, which a `for key, val in ...` header unpacks. Mistral's

@@ -3953,3 +3953,24 @@ internal/engine/engine.go: 12 candidate site(s)
 **这张表本身没有守卫**，也没有必要有：位点随代码变动，守卫会在无关提交上变红。但它应当被**复算**，所以 `AGENTS.md` 那句「谁在哪存活」改成了指向本节，避免两份数字各自过期。
 
 判据仍然成立：**没读过的存活位点**一定是没查过的角落；读过之后写清「为什么不可测」，才把它关掉。
+
+### `just coverage` / `just isolate` / `just test-race` 本轮复跑，2026-11-29
+
+三条不进 `check` 的门槛，这一轮都跑了：
+
+```text
+just coverage    functions at 0%: 6
+                 cmd/orbix/main.go:17 main, scripts/count.go:29 main,
+                 scripts/count.go:111 printTable, :155 printLong, :178 relTo,
+                 scripts/genfixture/main.go:22 main
+just isolate     go test -count=2 -shuffle=on ./...  13 packages ok
+just test-race   CGO_ENABLED=1 go test -race -tags race ./...  13 packages ok，无 DATA RACE
+```
+
+**`coverage` 的 6 个 0% 与 `AGENTS.md` 的说法逐条对上**：三个 `main`（测试调不到），加 `count.go` 的另外三个函数（`printTable`、`printLong`、`relTo`，开发工具不是引擎的一层）。这一轮新增了「反射 + AST 守卫」和三个 `synctest` 用例，没有新增 0% 函数。
+
+**`isolate` 值得单独看**，因为这一轮加了三个 `testing/synctest` 测试。`synctest` 的保证是「bubble 内所有 goroutine 都阻塞时」才推进虚拟时钟，而 `-shuffle=on -count=2` 会把测试顺序打乱、每条跑两遍——如果哪个 bubble 泄漏了 goroutine 或共享了包级状态，这里会红。全绿说明没有。
+
+**`test-race` 里 `internal/f16` 用了 61.4 s**，比别的包慢得多，而它只有 154 行代码。原因不在被测代码：`race` 版对每次内存访问插桩，f16 的测试是 65536 个位模式逐个比对，本身是纯循环。记下来免得下次把它当成回归。
+
+三条都不是「跑过就算」：`coverage` 的数与文档声明做了逐条对照，`isolate` 的失败模式是顺序依赖（这一轮正好有新测试可能引入），`test-race` 的失败模式是数据竞争（`emit` 的改动直接相关）。

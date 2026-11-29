@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pplmx/orbix/internal/gguf"
@@ -1402,44 +1403,53 @@ func TestTerminalEventReportsGeneratedTotal(t *testing.T) {
 	})
 
 	t.Run("an abandoned sequence sends no terminal event", func(t *testing.T) {
-		// Big context so the budget alone would keep it running; the test relies on the
-		// abandon, not on running out of positions.
-		long := gguftest.Model{NoEOS: true, ContextLen: 1000}.Write(t, t.TempDir())
-		e, tok := loadEngineAt(t, long, Options{MaxActive: 1})
-		prompt := tok.Encode("Once upon a time", true)
+		// synctest so the sleep below is the grace being waited out rather than three seconds
+		// of wall clock. This subtest took 3.01s before; the fake clock still advances by the
+		// full abandonGrace, so what it exercises is unchanged.
+		synctest.Test(t, func(t *testing.T) {
+			// Big context so the budget alone would keep it running; the test relies on the
+			// abandon, not on running out of positions.
+			long := gguftest.Model{NoEOS: true, ContextLen: 1000}.Write(t, t.TempDir())
+			e, tok := loadEngineAt(t, long, Options{MaxActive: 1})
+			prompt := tok.Encode("Once upon a time", true)
 
-		ch, err := e.Submit(Request{Prompt: prompt, MaxTokens: 900})
-		if err != nil {
-			t.Fatalf("Submit: %v", err)
-		}
-		go func() {
-			for e.Pump() > 0 {
+			ch, err := e.Submit(Request{Prompt: prompt, MaxTokens: 900})
+			if err != nil {
+				t.Fatalf("Submit: %v", err)
 			}
-		}()
-		// Read a few, then stop long enough for the buffer to fill and emit's grace to retire
-		// the sequence. The sleep is the load-bearing part: ranging over ch immediately after
-		// would keep draining the buffer, emit would succeed again, and no abandon would
-		// happen -- which is exactly how my first version of this subtest read 897 tokens and
-		// saw a Done.
-		for range 3 {
-			<-ch
-		}
-		time.Sleep(3 * time.Second)
-		sawDone, received := false, 0
-		for ev := range ch {
-			if ev.HasToken {
-				received++
+			go func() {
+				for e.Pump() > 0 {
+				}
+			}()
+			// Read a few, then stop long enough for the buffer to fill and emit's grace to retire
+			// the sequence. The sleep is the load-bearing part: ranging over ch immediately after
+			// would keep draining the buffer, emit would succeed again, and no abandon would
+			// happen -- which is exactly how my first version of this subtest read 897 tokens and
+			// saw a Done.
+			//
+			// Under synctest this sleep costs no wall time but still moves the bubble's clock
+			// past abandonGrace, which is what makes emit give up. Dropping it would not make
+			// the test slower -- it would stop testing the abandon at all.
+			for range 3 {
+				<-ch
 			}
-			if ev.Done {
-				sawDone = true
+			time.Sleep(3 * time.Second)
+			sawDone, received := false, 0
+			for ev := range ch {
+				if ev.HasToken {
+					received++
+				}
+				if ev.Done {
+					sawDone = true
+				}
 			}
-		}
-		if sawDone {
-			t.Errorf("an abandoned sequence delivered a terminal event; received %d tokens", received)
-		}
-		if got := e.Stats().Active; got != 0 {
-			t.Errorf("Active = %d after the sequence was abandoned", got)
-		}
+			if sawDone {
+				t.Errorf("an abandoned sequence delivered a terminal event; received %d tokens", received)
+			}
+			if got := e.Stats().Active; got != 0 {
+				t.Errorf("Active = %d after the sequence was abandoned", got)
+			}
+		})
 	})
 }
 
@@ -2194,43 +2204,49 @@ func TestQueueFullReturnsNoChannel(t *testing.T) {
 // The channel is drained after the reap so the terminal event can be read: the point is that it
 // carries a definite outcome even though nobody was listening when it happened.
 func TestAbandonedSequenceIsCountedAsAbandoned(t *testing.T) {
-	e, tok, _ := loadModelPath(t, Options{})
-	prompt := tok.Encode("Once upon a time", true)
+	// Inside a synctest bubble, so the abandonGrace wait costs no wall time. The behaviour is
+	// unchanged: the fake clock advances by exactly abandonGrace because emit really does wait
+	// that long -- measured, time.Since around the Pump loop reads 2s against a real 0.02s of
+	// wall clock. This test used to take 2.01s for that reason alone.
+	synctest.Test(t, func(t *testing.T) {
+		e, tok, _ := loadModelPath(t, Options{})
+		prompt := tok.Encode("Once upon a time", true)
 
-	// Submit and never read: the channel's buffer fills, the send cannot proceed, and the
-	// sequence is marked abandoned rather than stalling the pump.
-	ch, err := e.Submit(Request{Prompt: prompt, MaxTokens: 100})
-	if err != nil {
-		t.Fatalf("Submit: %v", err)
-	}
-	for e.Pump() > 0 {
-	}
+		// Submit and never read: the channel's buffer fills, the send cannot proceed, and the
+		// sequence is marked abandoned rather than stalling the pump.
+		ch, err := e.Submit(Request{Prompt: prompt, MaxTokens: 100})
+		if err != nil {
+			t.Fatalf("Submit: %v", err)
+		}
+		for e.Pump() > 0 {
+		}
 
-	st := e.Stats()
-	idx, ok := reasonIndex("abandoned")
-	if !ok {
-		t.Fatal("reasonIndex does not know the abandoned reason")
-	}
-	if got := st.FinishedByReason[idx]; got != 1 {
-		t.Errorf("FinishedByReason[abandoned] = %d, want 1 (all reasons: %v)",
-			got, st.FinishedByReason)
-	}
-	idxCancel, _ := reasonIndex("cancel")
-	if got := st.FinishedByReason[idxCancel]; got != 0 {
-		t.Errorf("a reaped sequence was also counted as cancelled (%d)", got)
-	}
+		st := e.Stats()
+		idx, ok := reasonIndex("abandoned")
+		if !ok {
+			t.Fatal("reasonIndex does not know the abandoned reason")
+		}
+		if got := st.FinishedByReason[idx]; got != 1 {
+			t.Errorf("FinishedByReason[abandoned] = %d, want 1 (all reasons: %v)",
+				got, st.FinishedByReason)
+		}
+		idxCancel, _ := reasonIndex("cancel")
+		if got := st.FinishedByReason[idxCancel]; got != 0 {
+			t.Errorf("a reaped sequence was also counted as cancelled (%d)", got)
+		}
 
-	// The channel is closed once the sequence is reaped, so a caller that comes back to it sees
-	// an end rather than blocking forever. The terminal event itself is best effort -- the
-	// buffer was full when it was sent, which is what made the sequence abandoned -- so the
-	// reason is asserted through the counter above rather than through the channel.
-	drained := 0
-	for range ch {
-		drained++
-	}
-	if drained > 64 {
-		t.Errorf("read %d events from a 64-event buffer", drained)
-	}
+		// The channel is closed once the sequence is reaped, so a caller that comes back to it sees
+		// an end rather than blocking forever. The terminal event itself is best effort -- the
+		// buffer was full when it was sent, which is what made the sequence abandoned -- so the
+		// reason is asserted through the counter above rather than through the channel.
+		drained := 0
+		for range ch {
+			drained++
+		}
+		if drained > 64 {
+			t.Errorf("read %d events from a 64-event buffer", drained)
+		}
+	})
 }
 
 // TestPromptThatFillsTheContextIsAcceptedButCannotGenerate covers the accepted boundary.

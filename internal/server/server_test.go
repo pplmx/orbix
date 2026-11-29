@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pplmx/orbix/internal/chat"
@@ -7512,64 +7513,92 @@ func TestResponseIDStaysUniqueWithAFrozenClock(t *testing.T) {
 //
 // The timestamp is now taken once, in generate, and threaded through streamResponse.
 //
-// The stream is fed by hand and deliberately straddles a second boundary, because that is the
-// only way this property can fail: the fixture replies used elsewhere finish well inside one
-// second, so a test driven through the handler passes even with the per-chunk clock restored
-// -- verified by doing exactly that five times. Waiting for the real boundary costs up to a
-// second of suite time, which is why the event channel is driven directly rather than by a
-// longer generation.
+// The stream is fed by hand and deliberately straddles a second boundary. Waiting for the real
+// boundary costs up to a second of suite time, which is why the event channel is driven
+// directly rather than by a longer generation.
+//
+// What this test can catch, measured 2026-11-29 by injection rather than assumed:
+//
+//   - Comparing the chunks with each other catches nothing. eventEnvelope is built once, at the
+//     top of streamResponse (server.go:1936), before any event is read, so every chunk reuses
+//     that one envelope and no code path can produce a second value. The len() check below
+//     cannot fail on any input, and deleting the straddling sleep leaves the test green.
+//   - Comparing them against the created this call was handed does catch something. Injecting
+//     `created: time.Now().Unix()` in place of the parameter turns the test red with 0 of 3
+//     chunks carrying the value passed in -- they carry the bubble's clock instead
+//     (946684800, 2000-01-01). That is the shape the code used to have, and the assertion at
+//     the output boundary is where it would reappear.
+//
+// The second assertion is the one with discriminating power; the first is kept because
+// "the chunks agree with each other" is the property a reader would look for, and stating both
+// makes clear which is load-bearing.
+//
+// It still runs in a synctest bubble, because the boundary crossing is exact there and costs
+// no wall time: the fake clock advances 1.05s while the test finishes in 0.02s.
 func TestStreamChunksShareOneTimestamp(t *testing.T) {
-	srv, tok := newTestServer(t)
+	synctest.Test(t, func(t *testing.T) {
+		srv, tok := newTestServer(t)
 
-	// Drive streamResponse directly so the two events can be separated by more than the
-	// remaining time in the current second.
-	ch := make(chan engine.Event, 4)
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/v1/completions", nil)
-	go func() {
-		id := tok.Encode("hello", false)
-		if len(id) > 0 {
-			ch <- engine.Event{Token: id[0], HasToken: true}
-		}
-		// Sleep past the next second boundary, so a per-chunk clock would produce a second
-		// value for the chunks after it.
-		time.Sleep(time.Until(time.Unix(time.Now().Unix()+1, 0)) + 50*time.Millisecond)
-		if len(id) > 1 {
-			ch <- engine.Event{Token: id[1], HasToken: true}
-		}
-		ch <- engine.Event{Done: true, FinishReason: "length", Generated: 2}
-		close(ch)
-	}()
-	const createdArg = int64(1700000000)
-	srv.streamResponse(rec, req, []<-chan engine.Event{ch}, "cmpl-test", createdArg,
-		generateParams{chat: false, includeUsage: true}, 3)
+		// Drive streamResponse directly so the two events can be separated by more than the
+		// remaining time in the current second.
+		ch := make(chan engine.Event, 4)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/v1/completions", nil)
+		go func() {
+			id := tok.Encode("hello", false)
+			if len(id) > 0 {
+				ch <- engine.Event{Token: id[0], HasToken: true}
+			}
+			// Sleep past the next second boundary, so a per-chunk clock would produce a second
+			// value for the chunks after it.
+			time.Sleep(time.Until(time.Unix(time.Now().Unix()+1, 0)) + 50*time.Millisecond)
+			if len(id) > 1 {
+				ch <- engine.Event{Token: id[1], HasToken: true}
+			}
+			ch <- engine.Event{Done: true, FinishReason: "length", Generated: 2}
+			close(ch)
+		}()
+		const createdArg = int64(1700000000)
+		srv.streamResponse(rec, req, []<-chan engine.Event{ch}, "cmpl-test", createdArg,
+			generateParams{chat: false, includeUsage: true}, 3)
 
-	created := make(map[int64]int, 8)
-	chunks := 0
-	for _, line := range strings.Split(rec.Body.String(), "\n") {
-		if !strings.HasPrefix(line, "data: ") || strings.HasSuffix(line, "[DONE]") {
-			continue
+		created := make(map[int64]int, 8)
+		chunks := 0
+		for _, line := range strings.Split(rec.Body.String(), "\n") {
+			if !strings.HasPrefix(line, "data: ") || strings.HasSuffix(line, "[DONE]") {
+				continue
+			}
+			var got struct {
+				ID      string `json:"id"`
+				Created int64  `json:"created"`
+			}
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &got); err != nil {
+				continue
+			}
+			if got.ID == "" {
+				continue
+			}
+			chunks++
+			created[got.Created]++
 		}
-		var got struct {
-			ID      string `json:"id"`
-			Created int64  `json:"created"`
+		if chunks < 2 {
+			t.Fatalf("only %d chunks carried an id; the fixture is too small to test this", chunks)
 		}
-		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &got); err != nil {
-			continue
+		if len(created) != 1 {
+			t.Errorf("%d chunks reported %d distinct created values: %v; one response has one creation time",
+				chunks, len(created), created)
 		}
-		if got.ID == "" {
-			continue
+		// Assert the value against the argument, not only against itself. Every chunk sharing
+		// one value is true by construction -- eventEnvelope is built once -- so the len() check
+		// above cannot fail on any input. Requiring the chunks to carry the created this call
+		// was handed is what would notice a writer that read the clock instead: it would emit
+		// the bubble's time (2000-01-01, 946684800), not createdArg.
+		if got := created[createdArg]; got != chunks {
+			t.Errorf("%d of %d chunks carried created=%d, the value passed in; the rest carry "+
+				"something else, which means the writer did not use the timestamp it was given: %v",
+				got, chunks, createdArg, created)
 		}
-		chunks++
-		created[got.Created]++
-	}
-	if chunks < 2 {
-		t.Fatalf("only %d chunks carried an id; the fixture is too small to test this", chunks)
-	}
-	if len(created) != 1 {
-		t.Errorf("%d chunks reported %d distinct created values: %v; one response has one creation time",
-			chunks, len(created), created)
-	}
+	})
 }
 
 // TestBlockingResponseCarriesTheGeneratesTimestamp covers the same property as the streaming

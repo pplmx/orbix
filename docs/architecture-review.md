@@ -1734,3 +1734,18 @@ recipes_test.go:234: AGENTS.md no longer states the CLI scale as
 顺带核对的两项：`internal/arch` 的 38 条守卫全部 PASS，零 FAIL 零 SKIP；文档引用的 21 个提交哈希全部存在（`TestReviewedCommitsExist`）。
 
 **一轮没找到缺口也是结果。** 把它写下来，是因为下一个人读这份记录时会想知道哪些方向已经扫过、结论是什么——而不是把同样的四处再验一遍。
+
+### 三处存活数经干净复测确认，2026-11-29
+
+第 2 轮并行跑过两个 `mutate`，得到 `engine.go 0/12`、`prefix.go 0/6` 全部捕获——与本节记的 5 和 1 矛盾。那批结果当时就被判为作废（`mutate` 会临时改写源码并跑全套测试，两个实例互相看到对方的注入），但没有在干净基线上重测过。
+
+这轮补齐了。基线先确认 13 包全绿，然后逐个串行跑：
+
+```text
+internal/engine/engine.go: 12 sites -> 5 survived (888, 922, 925, 928, 933)
+internal/llama/prefix.go:  6 sites -> 1 survived (248)
+```
+
+与本节原本记的数字一致。五个 `engine.go` 位点全部落在 `emit` 的 select 三条臂上（写进缓冲区 / cancel 关闭 / deadline 到点），正是那段注释写明的「The cancel arm of that select is the one branch here without a test」；`prefix.go:248` 是 `entries[key]` 查不到时的 `return false`，而 `pick` 取自 `x.order`、`order` 与 `entries` 同步维护，所以不可达。
+
+**这条记录的价值不在数字复现，而在它推翻了一个曾经像发现的读数。** 第 2 轮那批「0 存活」如果被当成结论写下来，会得出「engine 与 prefix 已被测试全部锁住」——一个比实际乐观得多的判断。当时只写了「作废重做」，现在有了重做的结果。

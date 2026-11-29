@@ -183,12 +183,11 @@ func New(eng *engine.Engine, tok *tokenize.Tokenizer, cfg Config) (*Server, erro
 
 	s := &Server{eng: eng, tok: tok, cfg: cfg, log: cfg.Logger, stop: make(chan struct{})}
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/chat/completions", s.handleChat)
-	mux.HandleFunc("POST /v1/completions", s.handleCompletion)
-	mux.HandleFunc("GET /v1/models", s.handleModels)
-	// The SDKs' models.retrieve calls this path, so a client that validates a model by id
-	// rather than by listing gets an answer instead of a 404.
-	mux.HandleFunc("GET /v1/models/{model}", s.handleModel)
+	// One table drives the registration and the fallback's route lookup, so the two cannot
+	// disagree about which paths exist or which method each takes. See v1Routes.
+	for _, r := range s.v1Routes() {
+		mux.HandleFunc(r.method+" "+r.path, r.handler)
+	}
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
 	// Everything else under /v1 answers in the API's own error envelope. Without this, a Go
@@ -712,23 +711,66 @@ func (s *Server) handleModel(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.modelObject())
 }
 
-// handleUnimplemented answers any other path under /v1 in the API's error envelope.
+// v1Route is one endpoint under /v1: the path the mux matches and the method it answers.
 //
-// A missing endpoint is not a client bug to be silently ignored: the SDKs call endpoints this
-// engine deliberately does not implement (embeddings, images, responses), and the honest
-// answer is a JSON 404 naming the path rather than Go's plain-text "404 page not found",
-// which the SDK cannot decode and reports as a parse failure.
-// v1Routes is every path under /v1 this server serves, with the method each answers.
+// The path is written as a mux pattern, so "{model}" stands for one dynamic segment. That is
+// the form the mux takes, which is what lets this table serve as both the registration list
+// and the answer to "is this path a route".
+type v1Route struct {
+	path    string
+	method  string
+	handler http.HandlerFunc
+}
+
+// v1Routes is every endpoint under /v1 this server serves.
 //
-// It exists so the fallback can tell "this route does not take that method" from "this path
-// is not a route": the first is a 405 with an Allow header, which is what a mux would have
-// said had the method-less fallback not taken the path from it, and the second is a 404. The
-// distinction is not cosmetic -- a cross-origin preflight is answered by the 405 and not by
-// a 404, which is what keeps a browser from sending an unauthenticated inference request.
-var v1Routes = map[string]string{
-	"/v1/chat/completions": http.MethodPost,
-	"/v1/completions":      http.MethodPost,
-	"/v1/models":           http.MethodGet,
+// It is one table rather than a registration list plus a lookup list because those two used to
+// be separate, and nothing compared them. Both directions of drift were silent: a route
+// registered in the mux but missing from the lookup answered 404 to the wrong method instead of
+// 405, and a route in the lookup but not registered answered 405 naming a method that reached
+// nothing at all -- measured by inserting each in turn, with the suite green both times. The
+// second is the worse one: a caller following the Allow header revises a request that cannot
+// work.
+//
+// The table exists as a table so the fallback can tell "this route does not take that method"
+// from "this path is not a route": the first is a 405 with an Allow header, which is what a mux
+// would have said had the method-less fallback not taken the path from it, and the second is a
+// 404. The distinction is not cosmetic -- a cross-origin preflight is answered by the 405 and
+// not by a 404, which is what keeps a browser from sending an unauthenticated inference request.
+func (s *Server) v1Routes() []v1Route {
+	return []v1Route{
+		{"/v1/chat/completions", http.MethodPost, s.handleChat},
+		{"/v1/completions", http.MethodPost, s.handleCompletion},
+		// The SDKs' models.retrieve calls this path, so a client that validates a model by id
+		// rather than by listing gets an answer instead of a 404.
+		{"/v1/models", http.MethodGet, s.handleModels},
+		{"/v1/models/{model}", http.MethodGet, s.handleModel},
+	}
+}
+
+// allowsMethod reports whether path names this route, and if so the method it answers.
+//
+// A pattern segment written in braces matches exactly one non-empty path segment, which is
+// what the mux does with it. Keeping the rule here rather than restating the paths means a
+// dynamic route cannot answer 405 for a path the mux would not have routed.
+func (r v1Route) allowsMethod(path string) (string, bool) {
+	pat := strings.Split(r.path, "/")
+	got := strings.Split(path, "/")
+	if len(pat) != len(got) {
+		return "", false
+	}
+	for i := range pat {
+		if strings.HasPrefix(pat[i], "{") && strings.HasSuffix(pat[i], "}") {
+			if got[i] == "" {
+				return "", false
+			}
+			continue
+		}
+		if pat[i] != got[i] {
+			return "", false
+		}
+	}
+	return r.method, true
 }
 
 // handleUnimplemented answers a request under /v1 that no route above matched.
@@ -745,11 +787,15 @@ var v1Routes = map[string]string{
 //     called an endpoint this engine does not implement raises a not-found rather than a
 //     JSON parse error.
 func (s *Server) handleUnimplemented(w http.ResponseWriter, r *http.Request) {
-	// A models sub-path is a dynamic route, so it is matched by prefix rather than by the
-	// exact entries above.
-	allowed, known := v1Routes[r.URL.Path]
-	if !known && strings.HasPrefix(r.URL.Path, "/v1/models/") {
-		allowed, known = http.MethodGet, true
+	// The same table the mux was registered from, so a path is a route here exactly when it is
+	// one there. The old version kept a hand-written copy of the exact paths and matched the
+	// dynamic models sub-path by prefix, which meant two lists to keep in step.
+	allowed, known := "", false
+	for _, rt := range s.v1Routes() {
+		if got, ok := rt.allowsMethod(r.URL.Path); ok {
+			allowed, known = got, true
+			break
+		}
 	}
 	if known && allowed != r.Method {
 		w.Header().Set("Allow", allowed)

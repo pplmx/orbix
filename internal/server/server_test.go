@@ -10169,3 +10169,93 @@ func TestAbandonedRequestIs503WithoutRetryAfter(t *testing.T) {
 		t.Errorf("message = %q, want it to say the request was abandoned", got.Error.Message)
 	}
 }
+
+// TestEveryV1RouteIsRegisteredAndReachable closes the gap between the two lists the router
+// used to keep.
+//
+// The mux was registered from hand-written `mux.HandleFunc` lines while handleUnimplemented
+// looked routes up in a separate var, and nothing compared them. Two directions of drift were
+// measured:
+//
+//   - Registered in the mux but absent from the lookup, on a path no existing test mentions:
+//     the suite stayed green, and a wrong method on it answered 404 instead of 405. On the
+//     paths the tests do mention a second, coincidental guard lives -- TestModelObjectFields
+//     exercises models.retrieve and asserts its status -- so that half was only covered by an
+//     assertion written for another reason.
+//   - Present in the lookup but never registered: a wrong method answered 405 with an Allow
+//     naming a method that reaches nothing. Green suite. This is the worse half -- the header
+//     tells a caller to retry with a verb that cannot work.
+//
+// Neither direction is left to chance now: the table is the single source for both, so the two
+// cannot disagree by construction. This test still checks it, because "one table" is a property
+// a later edit can undo without failing anything else. It asserts each entry is actually
+// routed, by calling it and requiring an answer that is not the fallback's.
+//
+// It is a liveness check, not a semantic one: any non-fallback answer passes, including a 400
+// for a malformed body. What it rules out is the route being unregistered, which is the state
+// that made the Allow header a lie.
+func TestEveryV1RouteIsRegisteredAndReachable(t *testing.T) {
+	srv, _ := newTestServer(t)
+	h := srv.Handler()
+
+	routes := srv.v1Routes()
+	if len(routes) < 4 {
+		t.Fatalf("the table has %d routes, too few to be the real one: %v", len(routes), routes)
+	}
+
+	for _, rt := range routes {
+		// The concrete path a client would send: a dynamic segment is filled with a plausible
+		// value, since the point is routing rather than the handler's answer.
+		concrete := strings.ReplaceAll(rt.path, "{model}", "some-model")
+		body := ""
+		if rt.method == http.MethodPost {
+			body = `{}`
+		}
+		req := httptest.NewRequest(rt.method, concrete, strings.NewReader(body))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+
+		// The fallback answers with one of exactly two codes, so its presence means "no route
+		// matched". Every handler answers something else, whatever the status.
+		var e errorBody
+		isFallback := json.Unmarshal(w.Body.Bytes(), &e) == nil &&
+			(e.Error.Code == "unknown_endpoint" || e.Error.Code == "method_not_allowed")
+		if isFallback {
+			t.Errorf("%s %s reached the fallback (%d, code %q): the route is in the table but "+
+				"is not routed, so the Allow header the fallback sends points at nothing",
+				rt.method, concrete, w.Code, e.Error.Code)
+		}
+
+		// And the fallback agrees this path is a route, which is what makes a wrong method on
+		// it a 405 rather than a 404. Asking with a method no route uses is the cheapest way
+		// to see that answer without sending a second valid request.
+		wrong := http.MethodDelete
+		if rt.method == http.MethodDelete {
+			wrong = http.MethodPut
+		}
+		req = httptest.NewRequest(wrong, concrete, nil)
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s %s = %d, want 405: the fallback does not recognise a path the table "+
+				"lists, so a caller using the wrong verb is told the endpoint does not exist",
+				wrong, concrete, w.Code)
+			continue
+		}
+		if got := w.Header().Get("Allow"); got != rt.method {
+			t.Errorf("%s %s Allow = %q, want %q", wrong, concrete, got, rt.method)
+		}
+	}
+
+	// The dynamic pattern has to match one segment and stop there. A prefix match would make
+	// /v1/models/a/b a route with method GET, which the mux does not route.
+	for _, path := range []string{"/v1/models/a/b", "/v1/models/"} {
+		req := httptest.NewRequest(http.MethodDelete, path, nil)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusNotFound {
+			t.Errorf("DELETE %s = %d, want 404: a dynamic segment stands for one path segment, "+
+				"so neither of these is the models.retrieve route", path, w.Code)
+		}
+	}
+}

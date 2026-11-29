@@ -8,7 +8,7 @@
 
 | 包                  | 代码行    | 函数（含方法） | 顶层函数 | 测试行    | 测试/代码 |
 | ------------------- | --------- | -------------- | -------- | --------- | --------- |
-| `internal/server`   | 5588      | 119            | 60       | 14100     | 2.52      |
+| `internal/server`   | 5634      | 121            | 60       | 14190     | 2.52      |
 | `internal/tokenize` | 4897      | 139            | 110      | 7319      | 1.49      |
 | `internal/llama`    | 5105      | 139            | 42       | 14848     | 2.91      |
 | `cmd/orbix`         | 4070      | 89             | 84       | 9258      | 2.27      |
@@ -21,7 +21,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2219      | 3.01      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 4441      | 317.21    |
-| **合计**            | **30579** | **793**        | **452**  | **74582** | **2.44**  |
+| **合计**            | **30625** | **795**        | **452**  | **74672** | **2.44**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -579,7 +579,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 第九节的三项是小时的清理，第三节到第七节是结构问题。这件事两者都不是，却是最影响阅读的：
 **23 个函数在 100 行以上**（2026-11-26 复算；本轮拆分前是 18，详见本节末尾的清单；
 用 AST 按 `FuncDecl` 的起止行数，不用括号计数——注释里的花括号会把
-统计骗成几千行；793 个函数）。本轮按当下代码逐个处理，每改一个都核对错误字符串
+统计骗成几千行；795 个函数）。本轮按当下代码逐个处理，每改一个都核对错误字符串
 与字段赋值是否逐字保留。
 
 | 函数                      | 之前 | 之后 | 拿出来的部分                                                                        |
@@ -594,7 +594,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 `cmdServe` 与 `cmdBench` 仍在 200 行以上：剩下的部分是"装配 + 运行"，是一条连续流程，再切只会
 把一步拆成两半而不减少读者要在脑中持有的东西。
 
-**现存 23 个 >=100 行函数**（`go run ./scripts/count.go -long` 实测，793 个函数）：`chat.evalExpr`
+**现存 23 个 >=100 行函数**（`go run ./scripts/count.go -long` 实测，795 个函数）：`chat.evalExpr`
 316、`cli.cmdServe` 275、`tokenize.preFamilyOf` 277、`cli.cmdBench` 246、`server.streamOneChoice`
 333、`server.generate` 208、`cli.runTo` 182、`tokenize.loadPreTokenization` 157、`server.blockingResponse`
 141、`cli.chatSession` 135、`llama.attentionBatch` 127、`tokenize.splitKimiK2` 123、`engine.Submit`
@@ -2301,3 +2301,31 @@ scripts/genfixture/main.go:22  main
 **这轮里我先用错了两次方法。** 第一次用 `go test ./internal/X -coverpkg=./...`，得到 `engine zero-cov-funcs=413` 之类的数字——那个命令把全仓函数都 instrument 了，单个包的测试当然够不到别的包，数字与「哪些函数没人调用」无关。第二次 grep 用了 `0\.0%`，把 `100.0%` 也数了进去，得出 658。
 
 判据：**复算一条声称时，测法要与声称的测法一致**。AGENTS.md 那条明确写的是 `just coverage`（`-coverpkg=./...` 跑全仓后合并），用别的命令得到的数既不能证实也不能否证它。
+
+### 路由表与 mux 是两份清单，两向漂移都静默，2026-11-29
+
+`internal/server` 的 `New` 里那六行 `mux.HandleFunc` 是路由**注册**，而 `handleUnimplemented` 查的是另一个 `var v1Routes`，那是路由**识别**。两份清单，没有任何测试比对它们。
+
+两个方向各注入一次，套件两向都绿：
+
+- **注册了、没进查询表**：往 mux 加一条不动 `v1Routes` 的路由，错方法答 **404 `unknown_endpoint`** 而不是 405。用 `/v1/embeddings` 时套件会红，但那是**巧合**——`TestModelRetrieveAndUnknownEndpoints/unimplemented_endpoint` 正拿它当「未实现路径」断言 404。换成没有任何测试提过的 `/v1/tokenize` 后，导入照旧、构建通过、整个 `internal/server` **全绿**，而 `GET /v1/tokenize` 实际答 404。这个方向确有覆盖，但覆盖来自 `TestModelObjectFields` 顺手断言的 models.retrieve 状态码，不是为路由表写的。
+- **进了查询表、没注册**：往 `v1Routes` 加 `/v1/embeddings`，`GET /v1/embeddings` 答 **405 `Allow: POST`**，而那个方法打到的是 fallback 的 `handleUnimplemented`，什么也没接到。套件全绿。
+
+第二个方向更糟：`Allow` 头是在叫调用方换个动词重试一条走不通的路。
+
+顺带查了原实现里按前缀匹配的动态度：`strings.HasPrefix(path, "/v1/models/")` 让 `/v1/models/` 和 `/v1/models/a/b` 都算「是路由」，而 mux 两个都不路由。实测这个偏差当前不改变状态码（`POST /v1/models/a/b` 本来也是 405），但它是靠巧合对齐的，不是靠规则。
+
+改法是把注册与识别收进**一张表**：`v1Routes()` 返回 `[]v1Route{path, method, handler}`，`New` 用 `mux.HandleFunc(r.method+" "+r.path, r.handler)` 循环注册，`handleUnimplemented` 用同一个切片判断。`{model}` 段的匹配规则写进 `allowsMethod`，与 mux 的「一段非空」对齐——实测两边对 `/v1/models/`、`/v1/models/x`、`/v1/models/x/y` 判定一致，对 `/v1/models//x` 都是 307 前的重定向。
+
+补 `TestEveryV1RouteIsRegisteredAndReachable`，四次注入全部变红：
+
+| 注入                             | 报出什么                             |
+| -------------------------------- | ------------------------------------ |
+| 从表里删掉 models.retrieve 一行  | 表的长度断言先红（3 条）             |
+| 删掉 `allowsMethod` 的花括号分支 | `DELETE /v1/models/some-model = 404` |
+| 去掉动态段「非空」判断           | `DELETE /v1/models/ = 405`           |
+| 让 fallback 只看表的前三条       | `DELETE /v1/models/some-model = 404` |
+
+只删一条路由时先红的是 `len(routes) < 4`，这是个弱判据——它抓住的是「表变短了」，不是「表与 mux 不一致」。真正有判别力的是后两列那两条：它们把「这个路径是路由」这个事实分别从 mux 和 fallback 两边问一遍，任一边没接上就红。
+
+这次改动让尺寸表的四个格子与两处函数总数过期（`internal/server` 5588→5634 行、119→121 个函数、14100→14188 测试行，全仓 793→795 个函数），四处都是守卫先红、再复算、再改文档。**这是这两条守卫第一次在本会话里挡住一次真实改动**，此前它们只被手工注入验过。

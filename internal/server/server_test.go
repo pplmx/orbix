@@ -2825,6 +2825,79 @@ func TestSamplerErrorsNameTheField(t *testing.T) {
 	}
 }
 
+// TestUsageTotalsEveryChoice pins the usage half of the n>1 contract.
+//
+// docs/usage.md: "With stream_options.include_usage, the usage chunk totals every choice the
+// same way the non-streaming body does", measured there as completion_tokens 12 for n=2 with
+// max_tokens 6. The point of the number is that it scales: a caller pays per token generated,
+// and two choices at six tokens each cost twelve.
+//
+// Nothing asserted that. The existing usage assertions check TotalTokens == PromptTokens +
+// CompletionTokens, which holds just as well for an implementation reporting one choice's
+// tokens -- the identity says nothing about whether the other choices were counted. That is
+// the tautology shape: an assertion that holds under both the right and the wrong behaviour.
+//
+// Measured 2026-11-29 on the fixture, same prompt and budget: n=1 gives completion 6, n=2
+// gives 12, n=4 gives 24, with prompt_tokens 3 throughout. The test asserts the ratio rather
+// than those absolute counts, so it survives a change to the fixture's tokenizer.
+func TestUsageTotalsEveryChoice(t *testing.T) {
+	srv, _ := newTestServerModel(t, gguftest.Model{NoEOS: true, ContextLen: 512})
+
+	type usage struct {
+		Prompt     int `json:"prompt_tokens"`
+		Completion int `json:"completion_tokens"`
+		Total      int `json:"total_tokens"`
+	}
+	perChoice := func(t *testing.T, n int) (usage, int) {
+		t.Helper()
+		body := fmt.Sprintf(`{"prompt": "hi", "max_tokens": 6, "n": %d, "temperature": 1.2, `+
+			`"seed": 5}`, n)
+		resp := post(t, srv.Handler(), "/v1/completions", body)
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			raw, _ := io.ReadAll(resp.Body)
+			t.Fatalf("n=%d answered %d: %s", n, resp.StatusCode, raw)
+		}
+		var out struct {
+			Choices []struct{} `json:"choices"`
+			Usage   usage      `json:"usage"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if len(out.Choices) != n {
+			t.Fatalf("got %d choices for n=%d", len(out.Choices), n)
+		}
+		if out.Usage.Total != out.Usage.Prompt+out.Usage.Completion {
+			t.Errorf("n=%d: total %d is not prompt %d plus completion %d",
+				n, out.Usage.Total, out.Usage.Prompt, out.Usage.Completion)
+		}
+		return out.Usage, len(out.Choices)
+	}
+
+	one, _ := perChoice(t, 1)
+	two, twoChoices := perChoice(t, 2)
+	if one.Completion <= 0 {
+		t.Fatalf("n=1 reported completion_tokens %d; the ratio below is meaningless that way",
+			one.Completion)
+	}
+	if got, want := two.Completion, one.Completion*twoChoices; got != want {
+		t.Errorf("n=2 reported completion_tokens %d, want %d (twice the %d of a single choice): "+
+			"usage has to total every choice, and a report of one choice's tokens satisfies "+
+			"total==prompt+completion just as well", got, want, one.Completion)
+	}
+	if two.Prompt != one.Prompt {
+		t.Errorf("prompt_tokens changed with n: %d at n=1, %d at n=2; the prompt is sent once",
+			one.Prompt, two.Prompt)
+	}
+
+	// Four choices, so the assertion is not an artefact of doubling.
+	four, fourChoices := perChoice(t, 4)
+	if got, want := four.Completion, one.Completion*fourChoices; got != want {
+		t.Errorf("n=4 reported completion_tokens %d, want %d (%d per choice)", got, want, one.Completion)
+	}
+}
+
 // TestChoicesDifferOnlyWhenSamplingIsOn pins the behaviour docs/usage.md warns callers about.
 //
 // The page says: "The choices differ from each other only when sampling is on. Greedy decoding

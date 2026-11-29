@@ -733,3 +733,121 @@ func TestModelsDocStatesTheSameGateCount(t *testing.T) {
 			"reads %d gate variables", got, gateCount)
 	}
 }
+
+// TestLoaderTestCommentCountsTheTwoTypeTables recomputes the arithmetic its own comment quotes.
+//
+// TestSizedButUndecodableTypeIsNamed explains why it says "seventeen others": "gguf names 34 types
+// and this package decodes 14, counted from the two tables rather than estimated". Three numbers,
+// and nothing recomputed any of them -- a comment that says "counted" is still a comment.
+//
+// The claim matters because it is the justification for the test's shape: the seventeen are the
+// types that size but do not decode, and if either table gains entries the example list above the
+// test goes stale while the test keeps passing on IQ1_S.
+func TestLoaderTestCommentCountsTheTwoTypeTables(t *testing.T) {
+	root := repoRootQuant(t)
+
+	types, err := os.ReadFile(filepath.Join(root, "internal", "gguf", "types.go"))
+	if err != nil {
+		t.Fatalf("reading types.go: %v", err)
+	}
+	named := len(quantTypeConst.FindAllSubmatch(types, -1))
+	if named < 20 {
+		t.Fatalf("found %d QuantType constants, too few to be the real table", named)
+	}
+
+	dequant, err := os.ReadFile(filepath.Join(root, "internal", "quant", "dequant.go"))
+	if err != nil {
+		t.Fatalf("reading dequant.go: %v", err)
+	}
+	block := codecsBlock.FindSubmatch(dequant)
+	if block == nil {
+		t.Fatalf("could not find the codecs map in dequant.go; this test reads it")
+	}
+	decoded := len(codecKey.FindAllSubmatch(block[1], -1))
+	if decoded < 5 {
+		t.Fatalf("found %d codecs, too few to be the real map", decoded)
+	}
+
+	comment, err := os.ReadFile(filepath.Join(root, "internal", "quant", "loader_test.go"))
+	if err != nil {
+		t.Fatalf("reading loader_test.go: %v", err)
+	}
+	m := typeTableClaim.FindSubmatch(comment)
+	if m == nil {
+		t.Fatalf("loader_test.go no longer states the two table sizes; update this pattern or " +
+			"remove the claim")
+	}
+	gotNamed := quantAtoi(t, string(m[1]))
+	gotDecoded := quantAtoi(t, string(m[2]))
+	if gotNamed != named {
+		t.Errorf("the comment says gguf names %d types; types.go declares %d", gotNamed, named)
+	}
+	if gotDecoded != decoded {
+		t.Errorf("the comment says this package decodes %d; the codecs map holds %d",
+			gotDecoded, decoded)
+	}
+
+	// And the "seventeen others" sentence is the difference, not a third independent figure.
+	// "and seventeen others" is the difference, spelled out rather than written as a digit, so it
+	// needs the word table: a digit reader here silently skipped the whole check, which is how the
+	// first version of this test passed an injected "eighteen".
+	if m := undecodedClaim.FindSubmatch(comment); m == nil {
+		t.Errorf("loader_test.go no longer states how many types size but do not decode; update " +
+			"this pattern or restore the sentence")
+	} else if got, ok := quantNumberWord(string(m[1])); !ok {
+		t.Errorf("the comment says %q others, which this test cannot read as a number", m[1])
+	} else {
+		// The sentence names three types explicitly and then counts the rest: "IQ1_S, Q8_K,
+		// MXFP4 and seventeen others". So the arithmetic is named - decoded - the three it
+		// lists, not named - decoded. Writing it as named - decoded is how this check reported
+		// the correct comment as wrong on its first run: 34 - 14 = 20, and 20 is 3 + 17.
+		const spelledOut = 3
+		if want := named - decoded - spelledOut; got != want {
+			t.Errorf("the comment names %d types and says \"%s others\"; %d named minus %d "+
+				"decoded minus the %d it lists is %d", spelledOut, m[1], named, decoded,
+				spelledOut, want)
+		}
+	}
+}
+
+// repoRootQuant is repoRoot for this package, which lives one directory deeper than internal/arch.
+func repoRootQuant(t *testing.T) string {
+	t.Helper()
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolving the repository root: %v", err)
+	}
+	return root
+}
+
+var (
+	quantTypeConst = regexp.MustCompile(`(?m)^\t([A-Z][A-Z0-9_]*)\s+QuantType\s*=`)
+	codecsBlock    = regexp.MustCompile(`(?s)codecs\s*=\s*map\[gguf\.QuantType\][^{]*\{(.*?)\n\t?\}`)
+	codecKey       = regexp.MustCompile(`(?m)^\t\t?gguf\.([A-Z][A-Z0-9_]*):`)
+	typeTableClaim = regexp.MustCompile(`gguf names (\d+) types and this package decodes (\d+)`)
+	undecodedClaim = regexp.MustCompile(`(?s)MXFP4 and (\w+)\s*(?://\s*)?others`)
+)
+
+// quantAtoi reads a decimal the tests quote, failing rather than returning a zero the comparison
+// would then treat as a real figure.
+func quantAtoi(t *testing.T, s string) int {
+	t.Helper()
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		t.Fatalf("%q is not a number", s)
+	}
+	return n
+}
+
+// quantNumberWord reads the written-out number that comment uses. Seventeen and fourteen are the
+// shapes here; the table covers the plausible replacements rather than two literal strings, so a
+// wrong count is reported as a number rather than as unreadable text.
+func quantNumberWord(s string) (int, bool) {
+	n, ok := map[string]int{
+		"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
+		"eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13,
+		"fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18,
+		"nineteen": 19, "twenty": 20,
+	}[s]
+	return n, ok
+}

@@ -17,13 +17,13 @@
 | `internal/chat`     | 3747      | 90             | 49       | 5904      | 1.58      |
 | `internal/engine`   | 2132      | 48             | 21       | 6708      | 3.15      |
 | `internal/gguf`     | 1512      | 51             | 14       | 3300      | 2.18      |
-| `internal/quant`    | 990       | 28             | 21       | 4514      | 4.56      |
+| `internal/quant`    | 990       | 28             | 21       | 4632      | 4.68      |
 | `internal/gguftest` | 864       | 24             | 14       | 469       | 0.54      |
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 6835      | 488.21    |
-| **合计**            | **30745** | **798**        | **455**  | **79161** | **2.57**  |
+| **合计**            | **30745** | **798**        | **455**  | **79279** | **2.58**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -40,7 +40,7 @@
 三个观察：
 
 1. **仓库的重心在 token 与提示词，不在算子。** `tokenize` + `chat` 合计 8647 行，是 `kernel`（737 行）的 11.7 倍；`llama` 里真正属于"数学生成"的部分（attention、feedForward、rope、logprob）约 900 行。这与 README 的自述一致——这是学习工程，难点被有意放在"文件格式与模型格式"上。
-2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（4.56）、`kernel`（3.02）、`engine`（3.15）最高，因为它们和外部参考逐值比对；`tokenize`（1.50）与 `chat`（1.58）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
+2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（4.68）、`kernel`（3.02）、`engine`（3.15）最高，因为它们和外部参考逐值比对；`tokenize`（1.50）与 `chat`（1.58）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
 3. **`cmd/orbix` 的 86 个顶层函数里只有 8 个是命令入口**，其余是渲染、校验与错误解释。CLI 不是薄壳，它持有真实的业务规则（见第五节）。
 
 复算命令：
@@ -4612,3 +4612,37 @@ serve_test.go:1206: the baseline is rejected, so every case below would be measu
 两条注入 RED：把 `--temp` 的注册值改成 `0.8`（报 `registered with a default of "0.8"`）、把文档的「which is the default」改掉。
 
 `internal/arch` 测试行 6724 → 6835，比例 480.29 → 488.21，合计 79161。
+
+### 测试注释里「counted from the two tables」的三个数，没人算过，2026-11-29
+
+`quant/loader_test.go` 的 `TestSizedButUndecodableTypeIsNamed` 有一段注释为它自己选的例子辩护：
+
+> A type this package can size but has no codec for -- IQ1_S, Q8_K, MXFP4 and **seventeen** others ...
+>
+> Seventeen rather than a round number: gguf names **34** types and this package decodes **14**, counted from the two tables rather than estimated.
+
+三个数，`just check-guard` 改任一个都不会让测试失败。**注释里写了「counted from the two tables」也还是注释。**
+
+实测三者都对：`internal/gguf/types.go` 有 34 个 `QuantType` 常量，`internal/quant/dequant.go` 的 `codecs` map 有 14 项。
+
+`TestLoaderTestCommentCountsTheTwoTypeTables` 从两张表复算。
+
+## 三次失败，每次的「错」都不一样
+
+**第一次**：`quantAtoi` 只能读数字，而注释写的是英文单词 `seventeen`，那条分支被静默跳过——注入 `eighteen` 报 GREEN。加了 `quantNumberWord`。
+
+**第二次**：正则 `MXFP4 and (\w+) others` 匹配不到，因为注释在「seventeen」处**换行**了，下一行是 `// others -- passes that check...`。加 `(?s)` 不够，因为跨过的是 `//` 而不是空白；改成 `\s*(?://\s*)?others`。
+
+**第三次最有意思**：守卫报
+
+```text
+the comment says "and seventeen others"; 34 named minus 14 decoded is 20
+```
+
+**文档是对的，是我的算术错了。** 那句先点名了三个类型（`IQ1_S, Q8_K, MXFP4`），再数「and seventeen others」，所以 17 = 34 − 14 − 3。我按 `named − decoded` 算，得到 20，把一句正确的注释报成错的。
+
+这与本会话反复记的「先怀疑检查工具本身」是同一条，只是这次怀疑的对象是我刚写的守卫而不是别人的工具。
+
+三条注入最终都 RED。
+
+`internal/quant` 测试行 4514 → 4632，比例 4.56 → 4.68，合计 79279，总比例 2.57 → 2.58。

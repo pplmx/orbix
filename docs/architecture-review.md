@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 8147      | 581.93    |
-| **合计**            | **30748** | **798**        | **455**  | **80723** | **2.63**  |
+| `internal/arch`     | 14        | 0              | 0        | 8195      | 585.36    |
+| **合计**            | **30748** | **798**        | **455**  | **80771** | **2.63**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -5323,3 +5323,34 @@ release.yml builds linux/riscv64, but README does not say so                    
 判据：注入不生效时，先确认 `-run` 的名字指向的是不是刚改的那个函数。`go test -run` 匹配不到时退出 0，和「测试通过」长得一样。
 
 `internal/arch` 测试行 8116 → 8147，比例 579.71 → 581.93，合计 80723。
+
+### `justfile` 里的脚本路径，不在文档路径守卫的范围内，2026-11-29
+
+`TestDocsCiteRealPaths` 扫的是 `AGENTS.md`、`README.md` 和 `docs/*.md` 里的路径。**`justfile` 不在其中**，而它里面有 8 处脚本路径：
+
+```text
+scripts/count.go  scripts/fixture_xcheck.py  scripts/gguf_xcheck.py  scripts/jinja_diff.py
+scripts/pre_xcheck.py  scripts/quant_xcheck.py  scripts/rope_xcheck.py  scripts/stress.sh
+```
+
+实测八个全部存在。但改一个名字，对应配方就在**最需要它的时刻**报 `no such file`——比如 `just xcheck` 是那四个对外参考实现比对里唯一常跑的入口。
+
+`TestJustfileScriptPathsExist` 补上。注释行里的路径也一并检查：注释指向一个已删除的文件，和命令里这么做是同一类陈旧指针，只是后果小一点。
+
+注入（把其中一个脚本名加一个字符）变红，报错说出「the recipe that runs it fails with "no such file" whenever someone needs that gate」。
+
+## 为什么这条值得单独一条守卫
+
+前面已经有好几条「文档引用路径」的守卫（`TestDocsCiteRealPaths`、`TestDocsCiteRealTestNames`、行号引用那三条）。它们的共性是**读者**会被误导。这一条不同：**命令自己会坏**。
+
+按 AGENTS.md 的分层，能机械判定的就该测。脚本存在性完全机械，7 行就能查完，没有任何判断成分。
+
+`internal/arch` 测试行 8147 → 8195，比例 581.93 → 585.36，合计 80771。
+
+## 又一次，新守卫抓到了写它的那篇日志
+
+`TestJustfileScriptPathsExist` 加完之后，`just check` 红在 `TestDocsCiteRealPaths` 上——因为上面那节用「把脚本名加一个字符」举了例，而那个假路径被文档路径守卫当成了真实引用。
+
+**这与上一轮裸包符号守卫抓到自己的日志是同一件事**，而且两次都是在写「这类引用要小心」的那一节里犯的。修法同样是改措辞，不是给守卫开例外。
+
+值得记的是这两条的差别：`TestDocsCiteRealPaths` 早就在防这个，它拦下的是**文档里的死路径**；而本轮新加的 `TestJustfileScriptPathsExist` 防的是**配方里的死路径**。两者互补，而这次是旧的那条抓住了新的我。

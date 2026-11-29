@@ -20,8 +20,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 5435      | 388.21    |
-| **合计**            | **30740** | **798**        | **455**  | **77059** | **2.51**  |
+| `internal/arch`     | 14        | 0              | 0        | 5457      | 389.79    |
+| **合计**            | **30740** | **798**        | **455**  | **77081** | **2.51**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -3847,3 +3847,21 @@ README 的层表每层一行，其中两行的右列在**列举代码里有什�
 顺带发现这两个数**没有任何测试读**：`TestMaxArrayElementsIsTheDocumentedBound` 只把两个常量比字面量（`67108864`），`doc.go` 里写 64 还是 65 都无所谓——`just check-guard` 把「one metadata array at 64 Mi」改成 65 Mi、把「at 64 MiB」改成 32 MiB，两条都绿。现在该测试读 `doc.go` 并核对两处措辞，两条注入 RED。
 
 `internal/gguf` 代码行 1505 → 1512、测试行 3259 → 3300、比例 2.17 → 2.18，合计 30740 / 77059，总比例 2.51。
+
+### `measuredQwenParams` 失败时静默跳过，2026-11-29
+
+`TestConfigurationMemoryTableIsArithmeticallyConsistent` 有一段交叉验证：表格里 Qwen 那一行的参数数要跟 `docs/models.md` 里 `orbix run --stats` 记的 `494032768` 对得上。取数函数这样写：
+
+```go
+if m, ok := measuredQwenParams(); ok && strings.HasPrefix(...) {
+```
+
+`ok` 在三种情况下是 false——文件读不到、正则没匹配、解析失败——**而调用方会静默跳过整段检查**。文件一改名，这一半守卫就关掉了，套件仍是绿的。这是 `AGENTS.md` 记了六次的同一形状：守卫还在跑、还是绿的、不看原来那件事。
+
+改成失败：读不到就 `t.Fatalf`，并说明「读不到」与「通过」不是一回事。
+
+改的过程中又发现第二个问题：`measuredParams` 用的是 `FindSubmatch`，**只取第一处**。而 models.md 里这个数出现两次——引用的 `orbix run --stats` 那行，和紧下面「`params 494032768` matches the safetensors header」那句。改第二处，套件全绿（实测 494032769 → PASS）。现在读全部出现处并要求彼此一致，另外要求**至少两处**：只剩一处说明有一处被改名了。
+
+两条注入都 RED：把两处都改名 → 报「records a `params <n>` figure 0 time(s)」；只改第二处 → 报「states the parameter count twice and the copies disagree: 4.94032768e+08 and 4.94032769e+08」。
+
+`internal/arch` 测试行 5435 → 5457，比例 389.79，合计 77081。

@@ -42,7 +42,12 @@ func TestConfigurationMemoryTableIsArithmeticallyConsistent(t *testing.T) {
 		// every check above, because that row was internally consistent too. What catches it is
 		// the one place the engine printed the count: docs/models.md records
 		// "params 494032768" from the same checkpoint family, and the table row has to match it.
-		if m, ok := measuredQwenParams(); ok && strings.HasPrefix(r.name, "Qwen2.5-0.5B") {
+		if strings.HasPrefix(r.name, "Qwen2.5-0.5B") {
+			// measuredQwenParams used to signal "could not read it" with a bool the caller
+			// silently skipped on, so a rename in models.md would have turned this half of the
+			// guard off while it stayed green -- the failure mode AGENTS.md records six times.
+			// It fails now.
+			m := measuredQwenParams(t)
 			if diff := r.params - m; diff > m*0.02 || diff < -m*0.02 {
 				t.Errorf("%s: the table says %g parameters but docs/models.md records %d from "+
 					"`orbix run --stats`; the table is the copy that moved", r.name, r.params, int64(m))
@@ -121,20 +126,37 @@ func gibToMiB(t *testing.T, peak, name string) float64 {
 
 // measuredQwenParams reads the parameter count docs/models.md records from an orbix run, which is
 // the only figure in either document that a tool produced rather than a person typing.
-func measuredQwenParams() (float64, bool) {
+func measuredQwenParams(t *testing.T) float64 {
+	t.Helper()
 	body, err := os.ReadFile("../../docs/models.md")
 	if err != nil {
-		return 0, false
+		t.Fatalf("reading docs/models.md: %v", err)
 	}
-	m := measuredParams.FindSubmatch(body)
-	if m == nil {
-		return 0, false
+	// Every occurrence has to agree. models.md states the figure twice -- once in the quoted
+	// `orbix run --stats` line and once in the sentence that reconciles it against the
+	// safetensors header -- and taking only the first match let the second drift unwatched.
+	// Measured: changing the sentence's copy to 494032769 left this test green.
+	all := measuredParams.FindAllSubmatch(body, -1)
+	if len(all) < 2 {
+		t.Fatalf("docs/models.md records a `params <n>` figure %d time(s); this test expects it "+
+			"both in the quoted run line and in the sentence that reconciles it, so one of the "+
+			"two was renamed", len(all))
 	}
-	v, err := strconv.ParseFloat(string(m[1]), 64)
+	v, err := strconv.ParseFloat(string(all[0][1]), 64)
 	if err != nil {
-		return 0, false
+		t.Fatalf("parsing the parameter count %q from docs/models.md: %v", all[0][1], err)
 	}
-	return v, true
+	for _, m := range all[1:] {
+		other, err := strconv.ParseFloat(string(m[1]), 64)
+		if err != nil {
+			t.Fatalf("parsing the parameter count %q from docs/models.md: %v", m[1], err)
+		}
+		if other != v {
+			t.Errorf("docs/models.md states the parameter count twice and the copies disagree: "+
+				"%g and %g", v, other)
+		}
+	}
+	return v
 }
 
 var measuredParams = regexp.MustCompile(`params (\d{6,})`)

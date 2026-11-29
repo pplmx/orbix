@@ -313,6 +313,13 @@ func TestParserRejectsStructuralCorruption(t *testing.T) {
 			// message quoting it is the difference between "your name is not here" and a
 			// message that would read the same for every miss.
 			t.Errorf("error %q does not quote the name that was asked for", err)
+		} else if !errors.Is(err, ErrNoTensor) {
+			// ErrNoTensor is exported so a caller can branch on "this file has no such tensor"
+			// without matching the message, and nothing returned it before this assertion
+			// existed -- the sentinel was declared and unused, which no test noticed because no
+			// test named it.
+			t.Errorf("error %q does not wrap ErrNoTensor, so a caller cannot use errors.Is to "+
+				"tell a missing tensor apart from a corrupt file", err)
 		}
 	})
 

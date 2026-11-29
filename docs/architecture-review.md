@@ -16,14 +16,14 @@
 | `cmd/orbix`         | 4102      | 91             | 86       | 9567      | 2.33      |
 | `internal/chat`     | 3747      | 90             | 49       | 5904      | 1.58      |
 | `internal/engine`   | 2135      | 48             | 21       | 6708      | 3.14      |
-| `internal/gguf`     | 1512      | 51             | 14       | 3300      | 2.18      |
+| `internal/gguf`     | 1516      | 51             | 14       | 3307      | 2.18      |
 | `internal/quant`    | 990       | 28             | 21       | 4743      | 4.79      |
 | `internal/gguftest` | 864       | 24             | 14       | 469       | 0.54      |
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 8472      | 605.14    |
-| **合计**            | **30748** | **798**        | **455**  | **81079** | **2.64**  |
+| **合计**            | **30752** | **798**        | **455**  | **81086** | **2.64**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -5662,3 +5662,32 @@ attentionCached 改名                                → "no longer exists in a
 ## 尺寸表连带
 
 `internal/llama` 的测试行 14850 → 14853（注释改长），`internal/arch` 8457 → 8472，合计 81079。改这张表时我先只更新了 `internal/arch` 一行，`TotalsAreSummed` 立刻红——**它守的正是「改了行忘了合计」这件事**。
+
+### `ErrNoTensor` 声明了、注释解释了、没有一处代码返回它，2026-11-29
+
+扫全仓 119 个导出符号里哪些从未被任何测试文件点名，得到 5 个。逐个看：四个有生产调用方、经别的路径被覆盖，**只有 `ErrNoTensor` 是真的死代码**——全仓（含测试）搜它只命中它自己的注释和 `var` 行。
+
+它的注释写着「is returned when a required tensor is missing from a file」，而真正缺张量时走的是：
+
+```go
+ti, ok := f.Tensor(name)
+if !ok {
+    return nil, fmt.Errorf("gguf: no tensor named %q", name)   // 顺手糊了一条新错误
+}
+```
+
+`quant/loader.go` 里还有两处同样的手写。**哨兵错误的意义是让调用方用 `errors.Is` 分支，而四处缺张量没有一处能这样判。**
+
+改成 `fmt.Errorf("gguf: no tensor named %q: %w", name, ErrNoTensor)`：消息文本不变（四条断言 `"no tensor named"` 的测试仍然过），多的是可判性。
+
+## 三次「注入不生效」，第三次的原因又是测错了东西
+
+第一次用 `-run 'Tensor'`，注入后绿；第二次改用 `-run 'TestTensorData/unknown_tensor_name'`，还是绿。
+
+真实原因：**那个子测试属于 `TestParserRejectsStructuralCorruption`，不在 `TestTensorData` 里**。我加的 `errors.Is` 断言位置是对的，但一直用错误的名字去 `-run`，所以它从未被执行。
+
+`go test -run 'TestTensorData/unknown_tensor_name'` 之所以不报错，是因为 Go 会按斜杠逐段匹配，第一段 `TestTensorData` 匹配上了，子测试名匹配不上就静默跳过——**退出码 0，和通过无法区分**。换成正确的父测试名后注入立刻红。
+
+这是本会话第三次同一形状（前两次：变量遮蔽、改错函数）。判据已经写在 AGENTS.md 里，但这次是我在读到自己写的条目之前又犯了一次：**报「注入不生效」时，先确认 `-run` 命中的是刚改的那个测试。**
+
+`internal/gguf` 代码行 1512 → 1516、测试行 3300 → 3307，`internal/arch` 8472，合计 81086。

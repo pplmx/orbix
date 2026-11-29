@@ -340,7 +340,11 @@ func (f *File) TensorData(path, name string) (io.ReadCloser, error) {
 
 	ti, ok := f.Tensor(name)
 	if !ok {
-		return nil, fmt.Errorf("gguf: no tensor named %q", name)
+		// Wrapped rather than formatted: ErrNoTensor exists so a caller can tell "this file has
+		// no such tensor" from "this file is corrupt" without matching on the message, and until
+		// now nothing returned it. The text is unchanged, so the four tests that assert on it
+		// still hold.
+		return nil, fmt.Errorf("gguf: no tensor named %q: %w", name, ErrNoTensor)
 	}
 	n, ok := ti.Bytes()
 	if !ok {

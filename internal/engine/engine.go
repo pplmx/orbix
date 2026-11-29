@@ -49,7 +49,10 @@ type Event struct {
 	Done bool
 	// Err is set when the sequence failed; it is the last event.
 	Err error
-	// FinishReason says why generation stopped: "length", "stop", or "error".
+	// FinishReason says why generation stopped: "stop", "length", "cancel", "abandoned" or
+	// "error". The names come from FinishReason.String, which is also what fills the HTTP
+	// response's finish_reason and the metrics label, so this list is a restatement of that
+	// method's cases rather than a rule of its own.
 	FinishReason string
 	// Generated is how many tokens the sequence produced in total, set on the terminal
 	// event. It is the honest figure for usage reporting, because a caller can stop reading

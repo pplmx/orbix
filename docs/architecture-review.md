@@ -15,15 +15,15 @@
 | `internal/llama`    | 5123      | 139            | 42       | 14850     | 2.90      |
 | `cmd/orbix`         | 4102      | 91             | 86       | 9567      | 2.33      |
 | `internal/chat`     | 3747      | 90             | 49       | 5904      | 1.58      |
-| `internal/engine`   | 2132      | 48             | 21       | 6708      | 3.15      |
+| `internal/engine`   | 2135      | 48             | 21       | 6708      | 3.14      |
 | `internal/gguf`     | 1512      | 51             | 14       | 3300      | 2.18      |
-| `internal/quant`    | 990       | 28             | 21       | 4632      | 4.68      |
+| `internal/quant`    | 990       | 28             | 21       | 4715      | 4.76      |
 | `internal/gguftest` | 864       | 24             | 14       | 469       | 0.54      |
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 6895      | 492.50    |
-| **合计**            | **30745** | **798**        | **455**  | **79339** | **2.58**  |
+| **合计**            | **30748** | **798**        | **455**  | **79422** | **2.58**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -40,7 +40,7 @@
 三个观察：
 
 1. **仓库的重心在 token 与提示词，不在算子。** `tokenize` + `chat` 合计 8647 行，是 `kernel`（737 行）的 11.7 倍；`llama` 里真正属于"数学生成"的部分（attention、feedForward、rope、logprob）约 900 行。这与 README 的自述一致——这是学习工程，难点被有意放在"文件格式与模型格式"上。
-2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（4.68）、`kernel`（3.02）、`engine`（3.15）最高，因为它们和外部参考逐值比对；`tokenize`（1.50）与 `chat`（1.58）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
+2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（4.76）、`kernel`（3.02）、`engine`（3.14）最高，因为它们和外部参考逐值比对；`tokenize`（1.50）与 `chat`（1.58）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
 3. **`cmd/orbix` 的 86 个顶层函数里只有 8 个是命令入口**，其余是渲染、校验与错误解释。CLI 不是薄壳，它持有真实的业务规则（见第五节）。
 
 复算命令：
@@ -4674,3 +4674,31 @@ batch x4         32      266ms    ...
 顺带一个判据边界：把 `single stream 8` 改成 `9` 不报红，因为守卫不看数字。这是设计，不是遗漏——如果哪天要守 `TOKENS` 那一列，它同样是套件的固定属性（每个场景的请求数 × `max-tokens`），可以另加，但 `ELAPSED`/`TOK/S` 永远不该守。
 
 `internal/arch` 测试行 6835 → 6895，比例 488.21 → 492.50，合计 79339。
+
+### `Event.FinishReason` 的注释写着三种原因，实际有五种，2026-11-29
+
+`internal/engine/engine.go` 的字段注释：
+
+```go
+// FinishReason says why generation stopped: "length", "stop", or "error".
+FinishReason string
+```
+
+实际有 **5** 种：`stop`、`length`、`cancel`、`abandoned`、`error`。`cancel` 和 `abandoned` 是后来加的，注释没跟着改。
+
+**`docs/cli.md` 那边是对的**（第 243 行列全了五个），而且它把这件事当成一个卖点：「the two cannot drift: `stop`, `length`, `cancel`, `abandoned` and `error`」——说的是指标标签与 HTTP `finish_reason` 字段来自同一个 `FinishReason.String`，因此不会分叉。
+
+所以是**同一份事实写了三处**（`stats.go` 的 `String()` 实现、`engine.go` 的字段注释、`cli.md` 的句子），只有中间那处烂了。
+
+`TestCLIDocNamesEveryFinishedReason` 以 `stats.go` 里 `FinishReason.String()` 的 `case` 为源，比对另外两处。两处分别注入 RED：
+
+```text
+文档改成三种   → RED
+注释改成三种   → Event.FinishReason's comment names 3 reasons ([stop length error]); the engine has 5
+```
+
+守卫里有个小细节：`cli.md` 用反引号包名字，Go 注释用双引号，所以 `reasonQuoted` 两种都认 `[`"]([a-z]+)[`"]`。不加这一条时注释侧一直报「names 0 reasons」——**守卫读不到，而不是文档错了**。
+
+顺带：修注释把 `internal/engine` 的代码行从 2132 推到 2135（注释写成三行），比例随之从 3.15 变成 3.14，观察 2 也要改。三处数字都是守卫在起作用。
+
+`internal/engine` 代码行 2132 → 2135，`internal/quant` 测试行 4632 → 4715，比例 4.68 → 4.76，合计 30748 / 79422。

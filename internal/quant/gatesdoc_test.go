@@ -851,3 +851,86 @@ func quantNumberWord(s string) (int, bool) {
 	}[s]
 	return n, ok
 }
+
+// TestCLIDocNamesEveryFinishedReason checks the five reason names docs/cli.md lists against the
+// engine's own table, and against the list in Event.FinishReason's comment.
+//
+// The document states them as a closed set: "the two cannot drift: stop, length, cancel,
+// abandoned and error". That sentence is the reader's proof that the metric label and the HTTP
+// finish_reason field agree, and it was wrong in one place for a while -- Event.FinishReason's
+// comment said "length, stop, or error", three of the five, because cancel and abandoned were
+// added afterwards. `docs/cli.md` itself was right.
+//
+// Two shapes are checked because the repository states this set twice: the document and that
+// comment. Checking only the document would leave the comment free to fall behind again.
+func TestCLIDocNamesEveryFinishedReason(t *testing.T) {
+	root := repoRootQuant(t)
+
+	// The engine's table is the source: FinishReasons() is exported precisely so a consumer can
+	// enumerate them, and its doc comment says a hardcoded set elsewhere would keep compiling.
+	src, err := os.ReadFile(filepath.Join(root, "internal", "engine", "stats.go"))
+	if err != nil {
+		t.Fatalf("reading stats.go: %v", err)
+	}
+	var want []string
+	for _, m := range finishReasonCase.FindAllStringSubmatch(string(src), -1) {
+		want = append(want, m[1])
+	}
+	if len(want) < 4 {
+		t.Fatalf("found %d finish reasons in stats.go, too few to be the real table: %v", len(want), want)
+	}
+
+	doc, err := os.ReadFile(filepath.Join(root, "docs", "cli.md"))
+	if err != nil {
+		t.Fatalf("reading cli.md: %v", err)
+	}
+	m := docReasonList.FindStringSubmatch(string(doc))
+	if m == nil {
+		t.Fatalf("docs/cli.md no longer lists the reason values in a form this test can read")
+	}
+	got := splitReasonList(m[1])
+	if !slices.Equal(got, want) {
+		t.Errorf("docs/cli.md lists the reasons as %v; the engine's table is %v", got, want)
+	}
+
+	// And the comment on Event.FinishReason, which had three of the five.
+	ev, err := os.ReadFile(filepath.Join(root, "internal", "engine", "engine.go"))
+	if err != nil {
+		t.Fatalf("reading engine.go: %v", err)
+	}
+	cm := eventReasonDoc.FindStringSubmatch(string(ev))
+	if cm == nil {
+		t.Errorf("Event.FinishReason's comment no longer lists the reasons; update this pattern or " +
+			"restore the sentence")
+	} else {
+		listed := reasonQuoted.FindAllStringSubmatch(cm[1], -1)
+		var names []string
+		for _, q := range listed {
+			names = append(names, q[1])
+		}
+		if len(names) != len(want) {
+			t.Errorf("Event.FinishReason's comment names %d reasons (%v); the engine has %d (%v)",
+				len(names), names, len(want), want)
+		}
+	}
+}
+
+// splitReasonList turns "`stop`, `length` and `error`" into its names.
+func splitReasonList(s string) []string {
+	var out []string
+	for _, m := range reasonQuoted.FindAllStringSubmatch(s, -1) {
+		out = append(out, m[1])
+	}
+	return out
+}
+
+var (
+	// finishReasonCase captures the string each FinishReason case returns.
+	finishReasonCase = regexp.MustCompile(`(?m)^\tcase Finish[A-Z]\w*:\n\t\treturn "([a-z]+)"`)
+	// docReasonList captures the backticked run that ends cli.md's sentence about the label.
+	docReasonList = regexp.MustCompile(`cannot drift: ([^.]+)\.`)
+	// reasonQuoted matches a reason name in either quoting style: cli.md writes them in
+	// backticks and the Go comment writes them in double quotes.
+	reasonQuoted   = regexp.MustCompile("[`\"]([a-z]+)[`\"]")
+	eventReasonDoc = regexp.MustCompile(`(?s)// FinishReason says why generation stopped: (.+?)\n\tFinishReason string`)
+)

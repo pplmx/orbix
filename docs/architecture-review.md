@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 9009      | 643.50    |
-| **合计**            | **30752** | **798**        | **455**  | **81695** | **2.66**  |
+| `internal/arch`     | 14        | 0              | 0        | 9140      | 652.86    |
+| **合计**            | **30752** | **798**        | **455**  | **81826** | **2.66**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -383,7 +383,7 @@ fuzz 的 seed 语料只有两个**文件**，都在 `internal/gguf/testdata/fuzz
 
    真正修掉这一点的是给新构造逐个补上语料条目，并各做一次注入。四种改动当时**全都不让门槛变红**：`<` 改成 `<=`、切片的负起点当成 0、`split` 按首字符切、`namespace` 写回当前帧。原因是旧语料里没有相等边界、负索引、多字符分隔符，也没有 loop 之外的字段赋值。补上这些用例后再注入，四种都被抓住。语料条目是对照的判别力所在，不是例数。
 
-覆盖率与 checkpoint 门禁：67 处 `t.Skip` 分布在 26 个测试文件里（2026-11-29 复算；上一版是 66/25，新增的一处来自 `clistatus_test.go`——它在没有 tag 的 checkout 里跳过，因为「版本号是真的」相对 tag 才成立，没有 tag 时跳过比判真或判假都准确）。此前的读数依次是 75/27、76/28、77/29、76/29、
+覆盖率与 checkpoint 门禁：68 处 `t.Skip` 分布在 27 个测试文件里（2026-11-29 复算；比上一版的 67/26 多一处，来自 `czversion_test.go`——它在没有 tag 的 checkout 里跳过，理由与 `clistatus_test.go` 相同：发布号相对 tag 才成立）。此前的读数依次是 75/27、76/28、77/29、76/29、
 75/28、74/28、73/28、64/24，写下时是 65 和 24。，由 **14** 个环境变量控制——`MODEL`、`QWEN2_MODEL`、`QWEN3_MODEL`、`GEMMA_MODEL`、`GEMMA2_MODEL`、`GEMMA3_MODEL`、`MISTRAL_MODEL`、`MIXTRAL_MODEL`、`MODEL_KQUANT`、`MODEL_Q4_1`、`MODEL_Q5_0`、`MODEL_Q5_1`、`MODEL_IQ4_NL`、`CODER_MODEL`。复算当时本机没有任何 `.gguf`，所以那一轮**所有与真实权重相关的结论都没有被复测**；CI 的 skipped-tests 报告行存在的意义就是这个。
 
 **2026-11-29 补测了这一点。** 本机凑到六个真实 checkpoint（stories15M-q4_0、`hf_to_gguf.py` 转出的
@@ -6154,3 +6154,42 @@ orbix: healthcheck: --addr is a base URL such as http://127.0.0.1:8080, got
 先想用 `grep -rl "orbix <cmd>" cmd/orbix/*_test.go` 数每个命令的测试覆盖，结果八个里七个是 0。**那个数是假的**：测试把命令名作为字符串参数传给 dispatch 函数，不会出现 `case "<cmd>":` 这种形式。
 
 改成实际运行每个子命令才得到真结果。这与 AGENTS.md 里「数行不是数事件」那条同源——**grep 命中的是某种拼写，不是某种行为**。
+
+### `.cz.toml` 的 version 没人核对，而 `cz bump` 正是从它算下一版的，2026-11-29
+
+`just release-preview` 实跑输出：
+
+```text
+cz bump --dry-run --yes
+bump: version 0.3.0 -> 0.4.0
+tag to create: v0.4.0
+increment detected: MINOR
+```
+
+这次是对的：最新 tag 是 `v0.3.0`，`.cz.toml` 里 `version = "0.3.0"`，两者一致，所以从 0.3.0 出发算出 0.4.0。
+
+**但没有任何东西核对这一致性。** `.cz.toml` 在 `justscripts_test.go:55` 只是作为「配置文件存在」被检查，`version` 字段本身没有守卫。如果它停在 0.2.0，`cz bump` 会算出 0.3.0 而已有的 tag 就是 v0.3.0——预览和实际发布对不上，而全部测试是绿的。
+
+发布号在三个地方各写一份：`.cz.toml` 的 `version`、`CHANGELOG.md` 的标题、README 的容器示例。后两个已有守卫（`TestChangelogHeaderNamesTheNewestRelease`、`TestReadmeContainerTagIsARelease`），第一个没有。
+
+## 顺带守住 `major_version_zero`
+
+同一份配置里 `major_version_zero = true` 决定 0.x 期间 `feat` 只升 MINOR（0.3.0 → 0.4.0，而不是 1.0.0）。翻成 false 会让下一次 `feat` 直接变 v1.0.0，而**没有任何测试会因此失败**——`release-preview` 的输出不对，但它不进门槛。
+
+守卫因此查两件事：
+
+```text
+.cz.toml 的 version == 最新 tag 去掉 v 前缀
+major_version_zero = true 仍然在
+```
+
+## 两次注入，一次改版本一次改语义
+
+```text
+version 改成 0.2.0            → RED「newest tag is v0.3.0」
+major_version_zero = false    → RED「no longer sets major_version_zero」
+```
+
+排序按 semver 而不是字符串，这样 `v0.10.0` 会正确地排在 `v0.9.0` 之后——字符串排序会把 0.10.0 判成更旧。
+
+`internal/arch` 测试行 9009 → 9140，比例 652.86，合计 81826。

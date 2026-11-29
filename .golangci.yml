@@ -11,23 +11,48 @@ linters:
     generated: lax
     rules:
       # Writing a formatted line to a buffered writer is the documented way to
-      # use tabwriter, and the writes cannot fail until Flush. Flush is checked
-      # once per section, which is where a real I/O error actually surfaces.
+      # use tabwriter, and the writes cannot fail until Flush.
+      #
+      # The error is not dropped: every function here takes an *errWriter, which
+      # remembers the first write error, and each one returns ew.err right after its
+      # Flush -- inspect.go:69, :218 and :241. So the check happens once per section,
+      # at the point a real I/O error can surface, and the suppressed Fprintf results
+      # are carried to it rather than discarded.
+      #
+      # The three Flush calls themselves are still unhandled and still matched by this
+      # file's `tw\.Flush` rule, which is the second entry below. Both entries are needed:
+      # removing either one puts errcheck warnings back. Measured 2026-11-29 by deleting
+      # every exclusion in this block -- 15 issues, 14 of them errcheck.
       - linters: [errcheck]
         path: cmd/orbix/inspect\.go
         text: "fmt\\.Fprint"
       - linters: [errcheck]
         path: cmd/orbix/inspect\.go
         text: "tw\\.Flush"
-      # Test helpers read a pipe and close its writer; a failure there means the
-      # test binary itself is broken, not the code under test.
+      # Three different shapes, all in test files, none of them a real I/O path:
+      #
+      #   ReadFrom  -- a helper draining a pipe the test just wrote into
+      #   w.Close   -- that same helper closing the pipe's write end
+      #   rc.Close  -- closing a reader over a file this test opened: the tensor data
+      #               reader returned by File.TensorData, not a pipe, so the reason is
+      #               "the data is already read and the test fails on the next line"
+      #               rather than "the pipe is a test artefact"
+      #
+      # In all three the failure means the test's own fixture is broken, and each test
+      # reports the read error that actually matters. Scoped to _test.go, so this cannot
+      # hide a dropped Close in shipped code.
       - linters: [errcheck]
         path: _test\.go
         text: "(ReadFrom|w\\.Close|rc\\.Close)"
       # The template lexer's outer switch dispatches on a byte classification whose
-      # cases are compound (three whitespace bytes, two quote bytes) and whose bodies
+      # cases are compound (four whitespace bytes, two quote bytes) and whose bodies
       # are unlike. A tagged switch would move those conditions into the case labels,
       # where they are harder to read than the `case c == ' ' || ...` form.
+      #
+      # Rechecked 2026-11-29: the switch is still at lexExpr, still untagged, and the
+      # whitespace case is `c == ' ' || c == '\t' || c == '\r' || c == '\n'` -- four,
+      # not the three this comment said. If the switch is ever rewritten, delete this
+      # exclusion with it rather than leaving a rule that no longer matches anything.
       - linters: [staticcheck]
         path: internal/chat/expr\.go
         text: "QF1002"
@@ -36,11 +61,20 @@ linters:
     depguard:
       # The dependency direction AGENTS.md calls a hard constraint: "dependencies point
       # downward only". Only one class of violation needs a linter: a dependency between two
-      # packages at the same level. Everything else -- llamas importing the server, the engine
+      # packages at the same level. Everything else -- llama importing the server, the engine
       # importing the server -- closes a cycle through the reverse edge and the compiler
-      # rejects it before lint runs. Two leaves have no reverse edge to close, so an import
-      # between them compiles, passes every test, and quietly couples two layers that were
-      # meant to be independent.
+      # rejects it before lint runs.
+      #
+      # Two leaves have no reverse edge to close, so an import between them compiles, passes
+      # every test, and quietly couples two layers that were meant to be independent. Those
+      # are the two denied below: tokenize and quant. Until 2026-11-29 this comment said
+      # "two leaves" beside a `files` list of five, which reads as if chat, kernel, gguf, f16
+      # and otel were all forbidden something; they are listed because they are the packages
+      # from which a sibling leaf must not be reached, not because each needs its own rule.
+      #
+      # chat and otel do already sit in layers_test.go's table (chat at 6, otel at 0), so an
+      # upward import into either is caught there. depguard adds the same-level case that
+      # table cannot express.
       rules:
         leaves-stay-independent:
           files:

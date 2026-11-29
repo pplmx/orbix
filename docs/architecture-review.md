@@ -2741,3 +2741,18 @@ exclude = [
 三个数字（36 / 25 / 11）都在注释里，都实测核对过。
 
 **这一轮的教训是可操作的**：一条排除、一个 `disable`、一处 `skip`，都是「有人判定过某事」，判定本身该留在文件里。仓里其它守卫写得都很细，唯独配置层的这两条只有结论没有依据。
+
+### 配置层的注释可以逐条核对，这本轮做了，两处是错的，2026-11-29
+
+沿用上一轮 `.rumdl.toml` 的做法，把 `.golangci.yml` 里每条抑制逐条核了一遍。先确认四条排除**都不是空操作**——删掉整个 `rules` 块，`just lint` 报 15 个问题（14 个 errcheck + 1 个 staticcheck），四类各有着落。然后读理由。
+
+**两处数字与事实不符：**
+
+1. QF1002 那条说「三个空白字节」。`lexExpr` 的 switch 实际是 `c == ' ' || c == '\t' || c == '\r' || c == '\n'`——**四个**。已改。
+2. `depguard` 那条说「Two leaves have no reverse edge to close」，紧挨着一份列了**五个**包的 `files` 列表。读起来像这五个都需要各自的规则，实际 `deny` 只有两条（`tokenize`、`quant`）；其余三个（`chat`、`kernel`、`otel`、`gguf`、`f16` 里的几个）是因为「从它们出发不能碰到兄弟叶子」，不是因为各自要一条规则。已把两者分开说清，并补上 `chat` 与 `otel` 已经在 `layers_test.go` 的层级表里（`chat` 第 6 层、`otel` 第 0 层），`depguard` 补的是那张表表达不了的同层情况。
+
+顺带发现一处**注释正确、是我查错了**：那两条 `errcheck` 排除说「Flush 每段检查一次」。我先用 `grep 'if err := tw.Flush'` 数出 0 处，几乎要判成「注释声称的错误处理不存在」。实际三个 `tw.Flush()` 后面各有一行 `ew.err` 检查（`inspect.go:69`、`:218`、`:241`），`errWriter` 记住首次写错误，Flush 之后统一返回。**这就是「搜索方法挡住被测对象」的又一例**：`if err := x` 只是错误处理的一种写法。
+
+修正后的注释把这层机制指名到行，并说明两条排除缺一不可。
+
+`depguard` 规则本身也注入验证过：往 `internal/chat` 加一条对 `internal/quant` 的 import 并在代码里真用上，`just lint` 报 `depguard: 1`。**第一次注入失败**——只加 import 不使用时 `go build` 因为未使用 import 先失败，`depguard` 根本没机会跑；补上一行使用才测到目标。这与 `AGENTS.md` 记的「注入之后先 go build」是同一件事的变体：**编译不过时，被测的检查器没有运行，而不是通过了。**

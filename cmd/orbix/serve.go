@@ -298,11 +298,7 @@ func cmdServe(args []string) error {
 		// and zero request records.
 		fmt.Printf("access log: %s (on stderr, not stdout)\n", *logFormat)
 	}
-	if renderer.UsesModelTemplate() {
-		fmt.Println("chat:       model template")
-	} else {
-		fmt.Printf("chat:       neutral transcript (%s)\n", renderer.FallbackReason())
-	}
+	fmt.Println(chatFormatNote(renderer))
 	// The paged cache's lines belong with the contiguous one's, above the address: everything
 	// before "POST" describes what was configured, and that line announces the server is
 	// ready. Printing the pool after it put two configuration figures -- and, worse, the
@@ -474,6 +470,23 @@ func settleHandlers(httpSrv *http.Server) {
 
 // contiguousMemoryNote describes the KV footprint of the contiguous cache, which is the mode
 // where the reservation is not obvious from a flag.
+// chatFormatNote is the banner line saying which chat format requests will use.
+//
+// It is a function rather than two Printf calls in cmdServe for the same reason
+// contiguousMemoryNote is: docs/usage.md quotes this line verbatim, twice, and a quote with no
+// test behind it drifts. It had already drifted -- the page wrote "chat: neutral transcript"
+// with one space where the code emits seven, which is the column the other banner lines line
+// up on. Nothing noticed, because nothing read the output.
+//
+// The parenthesised reason is what makes a fallback actionable: "neutral transcript" alone
+// tells an operator their replies are oddly shaped but not why.
+func chatFormatNote(renderer *engine.ChatRenderer) string {
+	if renderer.UsesModelTemplate() {
+		return "chat:       model template"
+	}
+	return fmt.Sprintf("chat:       neutral transcript (%s)", renderer.FallbackReason())
+}
+
 func contiguousMemoryNote(cfg llama.Config, maxActive, queued int) string {
 	// A sequence reserves its whole context the moment it is accepted, so the worst case is
 	// every slot plus every queued request holding one.

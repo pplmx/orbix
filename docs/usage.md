@@ -600,7 +600,7 @@ chat endpoint are worth knowing before pointing a client at it:
   actually serve needs it.
   Before those it fell back to the neutral transcript, and a two-turn probe answered "What is
   my name?" correctly and then went on inventing further turns. After them `serve` reports
-  `chat: model template`, and a request declaring `tools` comes back with
+  `chat:       model template`, and a request declaring `tools` comes back with
   `finish_reason: "tool_calls"`.
   A template using syntax outside the subset is reported at parse time; one calling a
   function this package does not implement fails at render time instead, because the parser
@@ -610,10 +610,14 @@ chat endpoint are worth knowing before pointing a client at it:
   model's own format.
 
   Both kinds are named in the startup banner, which probes the template with one throwaway
-  conversation before choosing its line: `serve` prints `chat: neutral transcript (reason)`
-  and `chat` prints the same. Measured with a template of `{{ messages[99].content }}`, the
-  banner reads `chat: neutral transcript (chat: render: index 99 outside a sequence of 1)`
-  rather than claiming the model's template is in use.
+  conversation before choosing its line: `serve` prints
+  `chat:       neutral transcript (reason)` -- seven spaces, aligning with the other banner
+  lines -- and `chat` prints its own wording. Measured with a template of
+  `{{ messages[99].content }}`, the banner reads
+  `chat:       neutral transcript (render: chat: index 99 outside a sequence of 1)` rather
+  than claiming the model's template is in use. The reason reads `render:` first because
+  `internal/chat` wraps the evaluator's error, which is already prefixed `chat:`, so the
+  nesting is the package boundary rather than a typo.
 
   A template's own variables are a third case, and they are honoured: `chat_template_kwargs` is
   the vLLM-spelled member that sets them, so a field like Qwen3's `enable_thinking` reaches the

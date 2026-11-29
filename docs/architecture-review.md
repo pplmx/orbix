@@ -11,7 +11,7 @@
 | `internal/server`   | 5640      | 121            | 60       | 14676     | 2.60      |
 | `internal/tokenize` | 4900      | 139            | 110      | 7366      | 1.50      |
 | `internal/llama`    | 5105      | 139            | 42       | 14850     | 2.91      |
-| `cmd/orbix`         | 4078      | 89             | 84       | 9481      | 2.32      |
+| `cmd/orbix`         | 4091      | 90             | 85       | 9530      | 2.33      |
 | `internal/chat`     | 3706      | 89             | 48       | 5867      | 1.58      |
 | `internal/engine`   | 2132      | 48             | 21       | 6382      | 2.99      |
 | `internal/gguf`     | 1499      | 51             | 14       | 3099      | 2.07      |
@@ -21,7 +21,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2219      | 3.01      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 4929      | 352.07    |
-| **合计**            | **30649** | **795**        | **452**  | **76034** | **2.48**  |
+| **合计**            | **30662** | **796**        | **453**  | **76083** | **2.48**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -39,7 +39,7 @@
 
 1. **仓库的重心在 token 与提示词，不在算子。** `tokenize` + `chat` 合计 8606 行，是 `kernel`（737 行）的 11.7 倍；`llama` 里真正属于"数学生成"的部分（attention、feedForward、rope、logprob）约 900 行。这与 README 的自述一致——这是学习工程，难点被有意放在"文件格式与模型格式"上。
 2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（4.48）、`kernel`（3.01）、`engine`（2.99）最高，因为它们和外部参考逐值比对；`tokenize`（1.50）与 `chat`（1.58）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
-3. **`cmd/orbix` 的 84 个顶层函数里只有 8 个是命令入口**，其余是渲染、校验与错误解释。CLI 不是薄壳，它持有真实的业务规则（见第五节）。
+3. **`cmd/orbix` 的 85 个顶层函数里只有 8 个是命令入口**，其余是渲染、校验与错误解释。CLI 不是薄壳，它持有真实的业务规则（见第五节）。
 
 复算命令：
 
@@ -579,7 +579,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 第九节的三项是小时的清理，第三节到第七节是结构问题。这件事两者都不是，却是最影响阅读的：
 **23 个函数在 100 行以上**（2026-11-26 复算；本轮拆分前是 18，详见本节末尾的清单；
 用 AST 按 `FuncDecl` 的起止行数，不用括号计数——注释里的花括号会把
-统计骗成几千行；795 个函数）。本轮按当下代码逐个处理，每改一个都核对错误字符串
+统计骗成几千行；796 个函数）。本轮按当下代码逐个处理，每改一个都核对错误字符串
 与字段赋值是否逐字保留。
 
 | 函数                      | 之前 | 之后 | 拿出来的部分                                                                        |
@@ -587,15 +587,15 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 | `llama.LoadConfig`        | 315  | 45   | 六个阶段方法 + `configParser`（`get` 一个必填正整数读取器）                         |
 | `server.generate`         | 282  | 208  | `resolvePrompt`（预算校验、按端点编码、窗口检查）                                   |
 | `cli.cmdBench`            | 279  | 246  | `validateBenchFlags`（拆分时 59 行，2026-11-29 是 69 行；9 条错误串逐字一致）       |
-| `cli.cmdServe`            | 311  | 279  | `validateServeFlags`（94 行，9 条错误串逐字一致）                                   |
+| `cli.cmdServe`            | 307  | 275  | `validateServeFlags`（94 行，9 条错误串逐字一致）                                   |
 | `server.blockingResponse` | 201  | 141  | `choiceObject`（拆分时 68 行，2026-11-29 是 96 行；两种 schema / echo / stop 截断） |
 | `server.streamResponse`   | 168  | 96   | `eventWriter`（帧头、对象名、usage 标记、编码、flush）                              |
 
 `cmdServe` 与 `cmdBench` 仍在 200 行以上：剩下的部分是"装配 + 运行"，是一条连续流程，再切只会
 把一步拆成两半而不减少读者要在脑中持有的东西。
 
-**现存 23 个 >=100 行函数**（`go run ./scripts/count.go -long` 实测，795 个函数）：`chat.evalExpr`
-316、`cli.cmdServe` 279、`tokenize.preFamilyOf` 277、`cli.cmdBench` 246、`server.streamOneChoice`
+**现存 23 个 >=100 行函数**（`go run ./scripts/count.go -long` 实测，796 个函数）：`chat.evalExpr`
+316、`cli.cmdServe` 275、`tokenize.preFamilyOf` 277、`cli.cmdBench` 246、`server.streamOneChoice`
 333、`server.generate` 208、`cli.runTo` 182、`tokenize.loadPreTokenization` 157、`server.blockingResponse`
 141、`cli.chatSession` 135、`llama.attentionBatch` 127、`tokenize.splitKimiK2` 123、`engine.Submit`
 127、`server.handleChat` 122、`gguftest.kvs` 123、`server.resolvePrompt` 108、`gguf.Read` 107、
@@ -648,7 +648,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
   `parseBracket`——加 `[a:b:c]` 都要落在这里，两个函数各管一段比一个函数管三种形式清楚——
   于是它降回 100 行以下、离开清单，而 `chat.evalExpr` 从 310 涨到 316。**这条值得留着**：它是
   这份清单最常见的一次真实变化，加一个语法形态会长在一个函数上，拆开就消失。
-- `chat.evalExpr` 从 271 涨到 310，`cli.cmdServe` 从 261 涨到 279，`server.generate` 从 192
+- `chat.evalExpr` 从 271 涨到 310，`cli.cmdServe` 从 261 涨到 279（本轮提取 `chatFormatNote` 后回落到 275），`server.generate` 从 192
   涨到 199，`cli.runTo` 从 165 涨到 177，`server.blockingResponse` 从 131 涨到 141；其余几项
   未变。函数总数从 751 涨到 759。
 - 上一版漏过 `server.handleChat`（122 行），它和表里列出的 `engine.Submit` 一样长；
@@ -1842,6 +1842,14 @@ CGO_ENABLED=1 go test -race -count=1 ./internal/engine   ->  ok  34.066s
 **两处怀疑都验伪了。** 实测横幅里 `chat:` 后面是 7 个空格（`serve.go:302` 的格式串如此），而 `docs/models.md:360` 写的是 `orbix serve:        chat: model template`——看起来像把启动行前缀混进来了。读那一段的上下文才明白，那是一个**标签+摘要的汇总块**（左边是命令、右边是结果），`orbix serve:` 是标签不是逐字输出，`/v1/chat/completions:` 那一行同理。块里五行长度 40 到 90 不等，本就不是对齐的输出。
 
 差一点又写出一个「文档写错了」的结论。判据是：**一段文本在文档里扮演什么角色，要先看它的上下文**，而不是拿它跟程序输出逐字比。
+
+**但上一轮漏了一处，这一轮补上了。** 上面那次实测只比了 `docs/models.md` 与横幅，没看 `docs/usage.md`——那份里三条引述全是单空格（`chat: model template` 一处、`chat: neutral transcript` 两处），而且 `neutral transcript` 那条还把原因的前缀顺序写反了。
+
+顺序反的原因查清楚了：`internal/chat/eval.go:546` 产生 `chat: index 99 outside a sequence of 1`，`render.go:176` 用 `fmt.Errorf("render: %w", err)` 再包一层，所以读出来是 **`render: chat: ...`**。文档写的 `chat: render: ...` 是把两层的顺序弄反了，不是笔误——它读起来更自然，而自然顺序恰好是本仓包边界反过来的那个。
+
+**根因是这段文本没有测试。** 横幅原先直接写在 `cmdServe` 里的两个 `fmt.Printf`，测试碰不到它，于是文档可以随便引述。现在提成 `chatFormatNote(renderer)` 并加了 `TestChatFormatNote`：三种状态（有模板、无模板、模板渲染失败）逐个逐字比对。文档里的三条引述现在都对着这个函数写。
+
+这与本文件反复记的那条同型：**没有守卫的稳定事实会静默过期**，而这里的「稳定事实」是一串带空格的界面文本——越像噪音，越没人核对。
 
 （测试用的两个 server 已停，`/tmp/tmpl.gguf` 与生成脚本已删，`ss -ltnp` 确认无 orbix 监听。）
 

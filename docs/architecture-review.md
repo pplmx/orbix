@@ -3170,3 +3170,30 @@ case "trim":
 - **该 filter 的契约本来就是「渲染」** → 让它走已有的 `printErr`，不要在这里重复拒绝（`string` 那处）
 
 三处都在 `internal/chat`，同一行 `v.text` 读法，三种不同处理。把它统一成一种会有一处是错的。
+
+### 差一步把已记录的取舍当成第三个 bug，2026-11-29
+
+前两轮在 `internal/chat` 找到两个同一形状的缺陷（方法调用与 `trim` 都对容器静默取 `v.text`）。这一轮顺手看第三处候选：算术运算。实测：
+
+| 表达式                  | 结果                                |
+| ----------------------- | ----------------------------------- |
+| `{{ messages + 1 }}`    | `"1"`，无错误                       |
+| `{{ messages[0] + 1 }}` | `"1"`，无错误                       |
+| `{{ messages - 1 }}`    | 报错 `arithmetic on non-numeric ""` |
+
+`+` 与 `-` 不一致，看起来是第三个缺口。**它不是。** `parseConcat` 的注释写着：
+
+> Concatenation stays the answer when either side is not a number, because that is what every template in the corpus actually writes... Jinja2 raises a TypeError for "a" + 1 instead; rendering it as text here is the documented divergence and the one real templates depend on, since a prompt half-rendered and then abandoned is worse than one whose parts were simply joined.
+
+`-` 走 `evalArithmetic`（要求两侧都是整数），`+` 走 `concatExpr`（两侧非数字就拼接）——两条不同的路径，各自有理由，而 `+` 那条的分歧是**写下来的**。列表的 `text` 是空串，所以 `messages + 1` 拼成 `"1"`，这与 `"user: " + m.content` 是同一个行为，只是前者的空串部分看不见。
+
+### 判据：缺陷与取舍的分界，是评论区里有没有一个能解释这个行为的理由
+
+三轮里三次遇到「某个值被静默替换或拼接」，两次是缺陷、一次不是。区分方式不是看行为像不像 bug——三次看起来都一样——而是**去读那段代码旁边的注释**：
+
+- `evalStringMethod` 与 `trim`：注释要么没提容器（方法那处只解释了 bool），要么提的是别的概念（`trim` 那段讲 `soft_str` 的返回值）。**没有一句话解释「容器为什么得到空串」。**
+- `parseConcat`：注释直接回答了三件事——Jinja2 怎么做、为什么这么选、哪一个真实模板依赖它。
+
+所以判据可以写成一句：**如果一个行为可以被解释，解释会写在代码里；找不到解释的静默行为，才是缺陷。**
+
+这条也解释了为什么本会话前面几轮反复强调「注释要能被一条命令复现」——注释里的理由如果只是断言而没有依据，它就与「没有注释」一样不能用来区分这两类。

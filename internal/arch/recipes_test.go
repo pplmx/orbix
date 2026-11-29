@@ -286,6 +286,38 @@ func TestAgentDocCLIScaleMatchesTheTree(t *testing.T) {
 		t.Errorf("the dependency table says %d commands; the dispatch in main.go has %d (%v)",
 			got, want, commands)
 	}
+
+	// The third number in that sentence: "`serve` 的 13 个 flag 是单命令最多的一处". Also unguarded
+	// -- `just check-guard` turned it to 14 and the suite stayed green. It is the figure behind
+	// the "a command tree is not worth it yet" argument, so it is checked the way a reader would
+	// reproduce it: the command's own usage text.
+	if flagClaim := serveFlagCount.FindStringSubmatch(string(doc)); flagClaim == nil {
+		t.Errorf("AGENTS.md no longer states serve's flag count as %q; update this pattern or "+
+			"restore the sentence", serveFlagCount)
+	} else if got, want := archAtoi(t, flagClaim[1]), countServeFlags(t, repoRoot(t)); got != want {
+		t.Errorf("AGENTS.md says serve has %d flags; `orbix serve -h` lists %d", got, want)
+	}
+}
+
+// countServeFlags counts the flags in `orbix serve`'s usage output.
+//
+// Run through `go run` rather than the built binary, for the reason TestConfigurationListsEveryFlag
+// gives: a contributor who has not run `just build` should still pass this. The pattern is that
+// test's helpFlag, so the two cannot disagree about what a flag line looks like.
+func countServeFlags(t *testing.T, root string) int {
+	t.Helper()
+	c := exec.Command("go", "run", "./cmd/orbix", "serve", "-h")
+	c.Dir = root
+	help, err := c.CombinedOutput()
+	if err != nil && len(help) == 0 {
+		t.Fatalf("`orbix serve -h` produced nothing: %v", err)
+	}
+	n := len(helpFlag.FindAllStringSubmatch(string(help), -1))
+	if n == 0 {
+		t.Fatalf("found no flag lines in `orbix serve -h`; the usage format changed, so a zero " +
+			"here would match a document that says nothing")
+	}
+	return n
 }
 
 // archAtoi parses a number this file read out of a document.
@@ -306,6 +338,9 @@ var cliScaleSentence = regexp.MustCompile(`\*\*(\d+)\*\* 个命令（[^）]*）�
 // sentence above; the two use different spellings (bold digits there, plain digits here).
 var cliCommandCountElsewhere = regexp.MustCompile(
 	`(\d+) 个命令用 \x60flag\x60 加`)
+
+// serveFlagCount captures the flag count the CLI-scale sentence states for serve.
+var serveFlagCount = regexp.MustCompile(`\x60serve\x60 的 (\d+) 个 flag`)
 
 // dispatchCases returns the command names from the first switch in main.go.
 //

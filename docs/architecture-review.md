@@ -15,13 +15,13 @@
 | `internal/chat`     | 3706      | 89             | 48       | 5849      | 1.58      |
 | `internal/engine`   | 2125      | 48             | 21       | 6279      | 2.95      |
 | `internal/gguf`     | 1499      | 51             | 14       | 3099      | 2.07      |
-| `internal/quant`    | 990       | 28             | 21       | 4279      | 4.32      |
+| `internal/quant`    | 990       | 28             | 21       | 4433      | 4.48      |
 | `internal/gguftest` | 864       | 24             | 14       | 469       | 0.54      |
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 718       | 28             | 20       | 2219      | 3.09      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 3818      | 272.71    |
-| **合计**            | **30552** | **793**        | **452**  | **73740** | **2.41**  |
+| **合计**            | **30552** | **793**        | **452**  | **73894** | **2.42**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -1492,3 +1492,23 @@ SCOPE=all  internal/gguftest/gguftest.go: 2 candidate site(s), tests from ./...
 第三条注入（删掉「没有文件定义这个守卫名」的拒绝）退的也是 2——被 `ran < wanted` 兜住，因为 0 个包、0 次运行。这说明两条防线真的叠在一起：守卫名找不到时，即使前一道被删，运行计数那道仍会拒绝。
 
 **这个配方能担保的范围比它读起来窄。** 拿 `TestRenderChatPrompt` 去验 AGENTS.md 里一句与它无关的话，它报 GREEN「没有牙齿」——那是**正确的**回答（这个守卫确实读不到那次改动），但也是假警报的形状，因为那句话由另一个守卫在读。配方只能担保「这一个具名守卫，对这一次编辑」；分辨该用哪个守卫是调用者的事，测试里写明了这条边界而不是假装能测。
+
+### `just skips` 的门禁计数是第二处没人复算的数，2026-11-29
+
+`docs/models.md` 的阶梯表按「设了几个门禁 → 跳过几个测试」读。那个「几个门禁」由 `just skips` 打印，而配方里的两个事实都是**手写**在 justfile 里的：十四个变量名，和 `printf 'gates set: %d of 14'` 里那个分母。
+
+已有的 `TestModelsDocStatesTheSameGateCount` 只比对 **models.md 引用的那句话**与模块里的 `modelGateEnvVars`，从不看 justfile。两处实测：
+
+```text
+把 justfile 里的 of 14 改成 of 99         -> go test ./... 全绿
+从扫描列表删掉 CODER_MODEL                -> 全套仍绿
+  CODER_MODEL=/tmp/x.gguf just skips      -> gates set: 0 of 14   （正确是 1 of 14）
+```
+
+第二条不是数字不好看，是**静默少算**：一台有 code checkpoint 的机器会报少一个门禁，而它旁边的 `skipped: M` 属于阶梯表的另一行。读者照着选行，正是那张表要防的事。
+
+修法是 `internal/quant/skipsrecipe_test.go` 的 `TestSkipsRecipeScansEveryGateVariable`，复用了同一个包的 `modelGateEnvVars`——两侧用同一个来源，就不会朝两个方向漂。查三件事：扫描列表缺了谁、多了谁、分母与模块读到的个数是否一致。
+
+写这条测试时被自己的正则抓了两次。第一版 `([A-Z][A-Z0-9_]*_MODEL|MODEL_[A-Z0-9_]+)` 漏掉裸 `MODEL`（它不带 `_MODEL` 后缀），守卫立刻报「does not count MODEL」。放宽成 `([A-Z][A-Z0-9_]*)` 后又抓到 `EXIT` 和 `SKIP`——那是 printf 格式串与 `grep '^--- SKIP'` 里的词。最后改成只读 `for v in ... ; do` 之间那段：那段里的每个字段按构造就是变量名，不用猜形状。
+
+三条注入全红：分母改 99、删 `CODER_MODEL`、加 `MADE_UP_MODEL`（第三条同时报「counts MADE_UP_MODEL, which no test reads」与「scans 15 ... reads 14」）。

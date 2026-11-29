@@ -2217,3 +2217,18 @@ method_not_allowed           server.go x1
 这一处不算缺口，判据是**同一个性质在别处有更强的检查**：手工块测试（`TestDecodeQ4_0Layout`、`TestDecodeQ8_0`）验布局，`xcheck-quant` 验与独立实现的逐值一致，两条合起来覆盖了真实权重门禁想覆盖的东西。真实权重门禁能多给的只有「分布形状合理」，而那是 `TestRealWeightMatrixStats` 的判据（std 与 mean 范围），对 Q4_0/Q8_0 各自的 scale 编码没有额外区分力。
 
 写这条是因为**反向核对本身值得做一次**：正向守卫（gate → decoder）存在会让人以为「表是一致的」，而它只保证了一个方向。
+
+### 层级守卫有判别力，`allowed` 表是空的，2026-11-29
+
+AGENTS.md 把「依赖只能向下」列为硬约束，由 `TestInternalPackagesOnlyImportDownward` 强制。`allowed` 表（例外清单）**一条都没有**——`var allowed = map[[2]string]string{}`。零例外意味着每条向上的边都该被抓。
+
+注入一条：让 `internal/f16`（layer 2）import `internal/kernel`（layer 4）。选这一对是因为它向上但**不构成循环**（kernel 不 import f16），所以包能编译，守卫才有机会说话——第一次试的 `kernel` import `llama` 直接撞上 import cycle，`go build` 先失败，测试根本没跑。
+
+```text
+layers_test.go:133: f16 (layer 2) imports kernel (layer 4): dependencies may only point
+down. If this edge is deliberate, add it to the allowed map with the reason.
+```
+
+报出了两侧的层级号和修法。
+
+**顺带记一次方法失误**：第一次注入选错了方向，`go build` 报 import cycle。那时如果只看「测试没红」就下结论，会得出「守卫没有判别力」——而真相是注入的东西根本编译不过。这与 AGENTS.md 里「注入之后先 `go build`，再跑测试」是同一条，只是那次踩的是「编辑让变量未使用」，这次是「编辑造成循环依赖」。两次的共同点是**必须先确认包能构建**。

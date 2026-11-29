@@ -2100,3 +2100,25 @@ ok  github.com/pplmx/orbix/internal/server  1.064s
 这值得记，因为它是 AGENTS.md 那条规则的代码侧样本：「一条对着错误值仍然绿的守卫，必须写清为什么」。这里的写法比「已记录的取舍」更进一步：它不只说明自己没有判别力，还**指名了哪个测试有**（`TestStartPumpIsIdempotent`），所以读的人不会停在「这条没用」，而会去看那条有用的。
 
 注释里「四个 DATA RACE」与本轮实测的 104 个量级不同，但那是同一现象的计数差（并发请求数、调度不同），不是声称被推翻——结论「去掉 once 会产生竞态」成立。
+
+### 同一个「两种写法」陷阱，本轮又踩了一次，2026-11-29
+
+AGENTS.md 记过 `newTestServerConfig` 曾经静默丢字段（`TopP` 与 `ContextLen` 设了不生效），并给出检查方式：把辅助函数处理的字段与被合并类型的字段列表对照一遍。
+
+照做，写了个脚本比对：**第一版报了 `ChatFallbackAnnounced` 未处理**。
+
+```python
+handled = set(re.findall(r'extra\.(\w+)\s*!=', block))   # 只认 extra.X != 0
+```
+
+假阳性。那个字段是布尔，写法是 `if extra.ChatFallbackAnnounced {`，`!=` 根本不出现。把判据放宽成 `extra\.(\w+)` 之后：
+
+```text
+Config fields: 10  handled: 10  MISSING: []
+```
+
+十个字段全处理，零遗漏。
+
+这跟 AGENTS.md 里「`Field:` 和 `x.Field =` 是两种写法」是同一条规则，而本轮是它在**同一次会话里第三次生效**——前两次是查死字段和数 seed 个数。判据：**扫「某字段是否被处理」时，不能只匹配一种语法形态**；`x != 0`、`if x {`、`x: v`、位置初始化 `T{1,2,3}` 都是写入，而位置初始化连字段名都不出现。
+
+顺便确认了这处本身没有缺口：`TopP` 与 `ContextLen` 早就在列表里，`ChatFallbackAnnounced` 也在。上面那次报警是**判据的缺陷，不是代码的缺陷**——这个区别在本会话里已经出现过数次（`minParallelWork` 被算成未声明、文档里的尖括号占位符被当成真测试名），每次的处置都是修判据而不是改代码。

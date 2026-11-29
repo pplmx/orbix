@@ -570,7 +570,18 @@ func TestAgentDocQuantCrossCheckCountMatchesTheCorpus(t *testing.T) {
 		t.Fatalf("parsed %d format rows from qdump_test.go, too few; the table moved or its "+
 			"shape changed", len(rows))
 	}
-	const blocksPerFormat = 2 + 8 // the arithmetic run plus the eight seeded blocks
+	// Read from the dumper rather than written down here. The two corpora are
+	// `make([]byte, f.size*2)` and `make([]byte, f.size*8)`; a literal 2+8 would go on agreeing
+	// with itself after either changed, and the product below would then be wrong in a way that
+	// reads as a documentation error rather than as a stale guard.
+	blocksPerFormat := 0
+	for _, b := range quantBlockCount.FindAllStringSubmatch(string(src), -1) {
+		blocksPerFormat += archAtoi(t, b[1])
+	}
+	if blocksPerFormat < 2 {
+		t.Fatalf("found %d blocks per format in qdump_test.go, too few; quantBlockCount has "+
+			"stopped matching the two corpus allocations", blocksPerFormat)
+	}
 	total := 0
 	for _, r := range rows {
 		total += archAtoi(t, r[1]) * blocksPerFormat
@@ -587,6 +598,10 @@ var quantCrossCheckCount = regexp.MustCompile(`14 种格式、(\d+) 个值`)
 
 // quantFormatRow captures one format's block size from qdump_test.go's table.
 var quantFormatRow = regexp.MustCompile(`\{"[A-Z0-9_]+", gguf\.[A-Z0-9_]+, (\d+), \d+\}`)
+
+// quantBlockCount captures how many blocks each corpus in qdump_test.go allocates: the
+// multiplier in `make([]byte, f.size*N)` for the arithmetic run and the seeded run.
+var quantBlockCount = regexp.MustCompile(`f\.size\*(\d+)`)
 
 // TestAgentDocRopeCrossCheckCountMatchesTheCorpus checks the two figures in AGENTS.md's
 // xcheck-rope recipe line against the table ropedump_test.go actually writes.

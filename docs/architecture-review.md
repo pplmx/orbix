@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 8994      | 642.43    |
-| **合计**            | **30752** | **798**        | **455**  | **81680** | **2.66**  |
+| `internal/arch`     | 14        | 0              | 0        | 9009      | 643.50    |
+| **合计**            | **30752** | **798**        | **455**  | **81695** | **2.66**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -6091,3 +6091,36 @@ building bin/orbix-windows-amd64.exe
 `for f in ...; do ...; done && just clean` 这条链里，`grep -c` 对不存在的文件返回 1，于是整条 `&&` 短路，`just clean` 没跑。`bin/` 于是留着五个交叉编译产物，下一轮 `ls bin/` 才发现。
 
 **判据：清理命令单独一条，不挂在 `for` 循环后面。**
+
+### 14750 这条守卫复算了格式数，但块数是手写的，2026-11-29
+
+`TestAgentDocQuantCrossCheckCountMatchesTheCorpus` 会从 `qdump_test.go` 的表里读每个格式的 `blockSize`，乘以块数得到总值，再和 AGENTS.md 的「14750」比。公式那一半是真复算，另一半不是：
+
+```go
+const blocksPerFormat = 2 + 8 // the arithmetic run plus the eight seeded blocks
+```
+
+`2` 和 `8` 是**写下来的**。对着 `qdump_test.go` 核过，它们确实等于那里两处 `make([]byte, f.size*N)` 的乘数（第 79 行 `*2`、第 86 行 `*8`），所以数没错——但哪天有人把随机语料从八块改成九块，守卫会继续用 10 算，然后报「文档说 14750，14 × 10 = 14750」，**绿着**。
+
+这正是 AGENTS.md 那条「测试和被测代码引同一个常量，把常量改成错误值两边一起变」的变体：这里不是两边一起变，而是一边变了另一边不动，结果**恰好也一致**。
+
+## 改成从代码里读
+
+```go
+blocksPerFormat := 0
+for _, b := range quantBlockCount.FindAllStringSubmatch(string(src), -1) {
+	blocksPerFormat += archAtoi(t, b[1])
+}
+```
+
+`quantBlockCount` 抓 `f\.size\*(\d+)`，把两处乘数相加。加一条下限（`< 2` 就 fatal），否则正则落空时 `blocksPerFormat` 是 0，乘积变成 0，报「文档说 14750，14 × 10 = 0」，看起来像文档错。
+
+## 一次注入，改前改后结果不同
+
+```text
+qdump_test.go 的 f.size*8 改成 *9   → RED「14 formats x 11 blocks gives 16225」
+```
+
+改之前那版对着同一个注入是**绿的**（它仍然用 2+8=10，而 14750/14/10 正好等于表里的 blockSize 和，所以算出来还是 14750）。
+
+`internal/arch` 测试行 8994 → 9009，比例 643.50，合计 81695。

@@ -10259,3 +10259,97 @@ func TestEveryV1RouteIsRegisteredAndReachable(t *testing.T) {
 		}
 	}
 }
+
+// TestDocumentedCapsAreTheOnesEnforced pins the three limits docs/usage.md states as numbers.
+//
+// TestLogprobsCountIsValidated and the n-bound test both build their request from the constant
+// (`maxChatTopLogprobs+1`) and compare the answer against the same constant. That checks the
+// refusal path is wired, and it cannot check the number: change the constant to 47 and both
+// sides move together, so the suite stays green while the documented maximum is now a lie.
+// Measured -- setting the three constants to 9, 47 and 13 leaves the whole repository's `just
+// check` green, docs included.
+//
+// So the literals here are the point of the test. docs/usage.md says "logprobs at most 5 on
+// completions, top_logprobs at most 20 on chat" and "it must be at most 8"; those sentences are
+// what a caller plans against, so the numbers are written out rather than derived, and a
+// constant that drifts from the page fails here instead of silently redefining it.
+//
+// The accept side is checked too: a count equal to the documented bound has to be served, which
+// is what separates "at most N" from "below N".
+func TestDocumentedCapsAreTheOnesEnforced(t *testing.T) {
+	srv, _ := newTestServerModel(t, gguftest.Model{NoEOS: true, ContextLen: 512})
+	h := srv.Handler()
+
+	cases := []struct {
+		name        string
+		atMost      int
+		body        func(n int) string
+		wantServed  bool
+		wantParam   string
+		refusedBody string
+	}{
+		{
+			name:   "completions logprobs",
+			atMost: 5,
+			body: func(n int) string {
+				return fmt.Sprintf(`{"prompt": "hi", "max_tokens": 1, "logprobs": %d}`, n)
+			},
+			wantParam: "logprobs",
+		},
+		{
+			name:   "chat top_logprobs",
+			atMost: 20,
+			body: func(n int) string {
+				return fmt.Sprintf(`{"messages": [{"role": "user", "content": "hi"}], `+
+					`"max_tokens": 1, "logprobs": true, "top_logprobs": %d}`, n)
+			},
+			wantParam: "top_logprobs",
+		},
+		{
+			name:   "n",
+			atMost: 8,
+			body: func(n int) string {
+				return fmt.Sprintf(`{"prompt": "hi", "max_tokens": 1, "n": %d}`, n)
+			},
+			wantParam: "n",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			// At the documented bound the request is served.
+			resp := post(t, h, pathFor(c.name), c.body(c.atMost))
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("at the documented maximum %d the request answered %d, want 200: the "+
+					"page promises that count is accepted", c.atMost, resp.StatusCode)
+			}
+
+			// One past it is refused, with a message naming the documented number.
+			resp = post(t, h, pathFor(c.name), c.body(c.atMost+1))
+			body := decodeBody[errorBody](t, resp)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("%d answered %d, want 400", c.atMost+1, resp.StatusCode)
+			}
+			if body.Error.Code != "invalid_value" {
+				t.Errorf("code = %q, want invalid_value", body.Error.Code)
+			}
+			if body.Error.Param != c.wantParam {
+				t.Errorf("param = %q, want %q", body.Error.Param, c.wantParam)
+			}
+			// The number in the message, not the template around it: "at most 5" is the fact a
+			// caller acts on, and it has to be the same 5 the page prints.
+			if want := fmt.Sprintf("at most %d", c.atMost); !strings.Contains(body.Error.Message, want) {
+				t.Errorf("message %q does not name the documented bound %q", body.Error.Message, want)
+			}
+		})
+	}
+}
+
+// pathFor maps a cap case to the endpoint that enforces it.
+func pathFor(name string) string {
+	if strings.HasPrefix(name, "chat") {
+		return "/v1/chat/completions"
+	}
+	return "/v1/completions"
+}

@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 7428      | 530.57    |
-| **合计**            | **30748** | **798**        | **455**  | **80004** | **2.60**  |
+| `internal/arch`     | 14        | 0              | 0        | 7492      | 535.14    |
+| **合计**            | **30748** | **798**        | **455**  | **80068** | **2.60**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -4972,3 +4972,49 @@ server.go 顶部插一行 → RED，"cites server.go:1936 as where eventEnvelope
 到这一轮为止，「注释里的行号引用」在仓里有四处（`.golangci.yml` 三处 + 这一处），全部有守卫。检查过没有第五处：`grep -rnE "\.go:[0-9]+"` 在非测试与测试文件里只命中这些。
 
 `internal/arch` 测试行 7381 → 7428，比例 527.21 → 530.57，合计 80004。
+
+### 文档符号守卫只认反引号，裸引用是它的盲区，2026-11-29
+
+`TestDocSymbolsExist` 的匹配模式是**反引号包裹**的 `pkg.Symbol`：
+
+```go
+ref := regexp.MustCompile("`(" + strings.Join(names, "|") + `)\.([A-Z][A-Za-z0-9_]*)` + "`")
+```
+
+这个限制是**有意的**：放开之后 `context.Context`、`bytes.Buffer`、`req.Suffix` 都会被读成本仓的包引用。但代价没写在任何地方——实测文档里有 **10 处裸引用**：
+
+```text
+engine.Options（usage.md）、gguf.Open、llama.LoadWeights、quant.OpenLoader、
+tokenize.Tokenizer、engine.New、engine.Engine、gguf.File、llama.ErrPoolExhausted、
+llama.NewWithOptions（均在 architecture-review.md）
+```
+
+逐个核对**全部存在**。但改名之后它们会变成死指针，而**没有东西会报**。
+
+`TestUnbacktickedPackageSymbolsExist` 把它们纳入覆盖，用一条判据保证安全：**包名必须是本仓定义的，且标识符以大写开头**。`context`/`bytes` 不是本仓包名，而大写的结构体字段由变量限定而非包。后一个限制由前一个正则的 `[^`\w]` 前缀再加一层（反引号紧跟的形式已被上面那条守卫覆盖，跳过以免同一次失败报两遍）。
+
+## 用同一条注入证明缺口是真的
+
+```text
+docs/usage.md 把 `engine.Options` 改成一个不存在的符号（追加 Typo）
+  → TestUnbacktickedPackageSymbolsExist: RED
+  → TestDocSymbolsExist:                GREEN
+```
+
+**同一个错误值，旧守卫看不见。** 这比「新守卫能变红」更有说服力——它同时证明了新守卫有效、且旧守卫的盲区确实存在。
+
+## 写完日志之后，守卫把日志本身抓红了
+
+新守卫越过 `go test ./...` 之后立刻红在这一行：
+
+```text
+architecture-review.md cites <package>.<Symbol> without backticks, and internal/<package> does not export it
+```
+
+（真实消息里写的是具体包名与一个不存在的符号名。）**那是我刚写下的日志**——它用「把某个包的一个导出符号改成错名」来说明注入，而守卫把这个示例当成了真实引用。
+
+这是文档里已知的限制（「illustrative reference 不做区分」）的实例，而且**它第一次发作就在写这条限制的那个文件里**。修法是把示例改成不含裸引用的措辞，而不是给守卫开例外：一旦允许「某些位置可以是错的符号」，判据就不再有边界。
+
+顺带把两条校验共用的符号收集逻辑从 `TestDocSymbolsExist` 里提成 `exportedSymbolsByPackage`，否则两处各写一份 `go doc` 解析，迟早对同一个包给出不同的符号表。
+
+`internal/arch` 测试行 7428 → 7492，比例 530.57 → 535.14，合计 80068。

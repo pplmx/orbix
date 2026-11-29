@@ -7010,6 +7010,7 @@ func TestEveryErrorCarriesACode(t *testing.T) {
 			name: "oversized body", method: http.MethodPost, path: "/v1/completions",
 			body:   `{"prompt":"` + strings.Repeat("x", int(limit)) + `","max_tokens":1}`,
 			status: http.StatusRequestEntityTooLarge, code: "body_too_large",
+			message: "request body too large",
 		},
 		{
 			name: "negative budget", method: http.MethodPost, path: "/v1/completions",
@@ -7019,12 +7020,12 @@ func TestEveryErrorCarriesACode(t *testing.T) {
 		{
 			name: "response-shape field", method: http.MethodPost, path: "/v1/completions",
 			body:   `{"prompt":"hi","suffix":"END"}`,
-			status: http.StatusBadRequest, code: "unsupported_parameter",
+			status: http.StatusBadRequest, code: "unsupported_parameter", message: "suffix",
 		},
 		{
 			name: "missing prompt", method: http.MethodPost, path: "/v1/completions",
 			body: `{"prompt":""}`, status: http.StatusBadRequest,
-			code: "missing_required_parameter",
+			code: "missing_required_parameter", message: "prompt is required",
 		},
 		{
 			// 404, not 400: the model is a resource this server does not have, which is the
@@ -7032,7 +7033,7 @@ func TestEveryErrorCarriesACode(t *testing.T) {
 			// model_not_found and its SDKs map it to a not-found error.
 			name: "unknown model", method: http.MethodPost, path: "/v1/completions",
 			body: `{"model":"nope","prompt":"hi"}`, status: http.StatusNotFound,
-			code: "model_not_found",
+			code: "model_not_found", message: "nope",
 		},
 		{
 			name: "unknown endpoint", method: http.MethodGet, path: "/v1/nope",

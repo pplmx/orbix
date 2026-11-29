@@ -3967,6 +3967,11 @@ func TestLengthOfAMappingCountsKeys(t *testing.T) {
 // Each case is one branch of applyNamedTest, including the argument-count refusals, which are the
 // reason the function is a switch rather than a table: a test that takes no argument has to say so
 // instead of ignoring the extra one.
+//
+// All four refusals are cases, not just the two that were there first. The sentence above claimed
+// every branch was covered while only defined and equalto were; boolean and none were reachable
+// and correct, but a template passing them an extra argument ran the test and dropped it. Measured
+// by disabling each check in turn: the matching subtest goes red.
 func TestSelectAttrTestsAreNotTheOnesTheIsOperatorTakes(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -4001,10 +4006,23 @@ func TestSelectAttrTestsAreNotTheOnesTheIsOperatorTakes(t *testing.T) {
 			src:     `{{ messages|selectattr("role", "string")|list|length }}`,
 			wantErr: `unsupported test "string"`,
 		},
+		// Every no-argument test refuses an extra one, not only the two the comment used to
+		// name. The refusals are a switch arm per test rather than shared code, so one of them
+		// being wrong is invisible unless each is driven.
 		{
-			name:    "a test that takes no argument refuses one",
+			name:    "defined takes no argument",
 			src:     `{{ messages|selectattr("role", "defined", "extra")|list|length }}`,
 			wantErr: "the defined test takes no argument",
+		},
+		{
+			name:    "none takes no argument",
+			src:     `{{ messages|selectattr("role", "none", "extra")|list|length }}`,
+			wantErr: "the none test takes no argument",
+		},
+		{
+			name:    "boolean takes no argument",
+			src:     `{{ messages|selectattr("role", "boolean", "extra")|list|length }}`,
+			wantErr: "the boolean test takes no argument",
 		},
 		{
 			name:    "equalto needs its argument",

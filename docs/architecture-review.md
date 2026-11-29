@@ -12,7 +12,7 @@
 | `internal/tokenize` | 4900      | 139            | 110      | 7366      | 1.50      |
 | `internal/llama`    | 5105      | 139            | 42       | 14850     | 2.91      |
 | `cmd/orbix`         | 4078      | 89             | 84       | 9465      | 2.32      |
-| `internal/chat`     | 3706      | 89             | 48       | 5849      | 1.58      |
+| `internal/chat`     | 3706      | 89             | 48       | 5867      | 1.58      |
 | `internal/engine`   | 2125      | 48             | 21       | 6284      | 2.96      |
 | `internal/gguf`     | 1499      | 51             | 14       | 3099      | 2.07      |
 | `internal/quant`    | 990       | 28             | 21       | 4433      | 4.48      |
@@ -21,7 +21,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2219      | 3.01      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 4888      | 349.14    |
-| **合计**            | **30642** | **795**        | **452**  | **75597** | **2.47**  |
+| **合计**            | **30642** | **795**        | **452**  | **75615** | **2.47**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -2629,3 +2629,21 @@ if _, port, err := net.SplitHostPort(v.addr); err == nil {
 第一条正是 `AGENTS.md` 里那条「注入之后先 `go build`」：删掉一个有副作用的 import 会让包编不过，而 `go test` 会跑上一次的二进制报告旧结果。第二条更隐蔽——**注入得太弱**，改了条件但没改到能落进测试覆盖的那一段。
 
 八条拒绝条件全部有判别力：`--max-active`、两种 `--otlp-endpoint`、`--shutdown-grace`、两种 `--addr`、`--max-queued`、`--max-tokens`、`--prefix-cache`。
+
+### 一个测试的注释说「覆盖每个分支」，实际少了两个，2026-11-29
+
+`internal/chat/template_test.go` 里 `TestSelectAttrTestsAreNotTheOnesTheIsOperatorTakes` 的注释写着：
+
+> Each case is one branch of applyNamedTest, including the argument-count refusals, which are the reason the function is a switch rather than a table.
+
+`applyNamedTest` 的四个测试名里，三个不接受参数（`defined`、`none`、`boolean`），一个接受一个（`equalto`/`eq`/`sameas`）。实际覆盖的拒绝只有 `defined` 与 `equalto` 两条——**`boolean` 和 `none` 的参数个数检查没有任何断言**。
+
+这两个分支都可达：实测 `{{ messages|selectattr("role", "boolean", "extra")|list|length }}` 报 `chat: the boolean test takes no argument`，`none` 同理。所以这不是死代码，是没测到的活代码。
+
+补两条子测试后，注释里的说法才成立。同时给注释补了一段，写明「四个拒绝都是用例，不是最先写的那两个」以及注入验证的结果。
+
+逐个注入确认判别力：把 `boolean` 和 `none` 的 `if len(rest) != 0` 分别改成 `&& false`，对应的子测试各自变红。第一次尝试直接删掉整个 `if`，编译失败——`fmt` 变成未使用 import——这正是上一轮记下的同一个坑，改 `&& false` 才编译通过。
+
+**这类「注释宣告的范围大于测试实际覆盖的范围」值得单独记一笔。** 它与「守卫过期」是同一族但方向相反：守卫过期是测试还在跑却不看原来那件事；这一条是注释说了一件测试从没做过的事。两者在 CI 里都表现为绿，区别只在于读注释的人和读测试的人是不同的人。
+
+`internal/chat` 测试行 5849 → 5867，比例仍是 1.58；合计 75597 → 75615。

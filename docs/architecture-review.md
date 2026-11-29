@@ -20,8 +20,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 5457      | 389.79    |
-| **合计**            | **30740** | **798**        | **455**  | **77205** | **2.51**  |
+| `internal/arch`     | 14        | 0              | 0        | 5465      | 390.36    |
+| **合计**            | **30740** | **798**        | **455**  | **77213** | **2.51**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -3882,3 +3882,18 @@ if m, ok := measuredQwenParams(); ok && strings.HasPrefix(...) {
 - 给 `Config` 加一个 `NewKnob` 字段 → 同一句话报 `NewKnob`
 
 `internal/server` 测试行 14715 → 14839，比例 2.61 → 2.63，合计 77205。
+
+### `--policy` 的默认值写在散文里，两个方向都没人查，2026-11-29
+
+`docs/configuration.md` 的 flag 表里 `--policy` 只有一句定义，默认值写在下面第 199 行的散文里：「`fifo`, the default, is submission order」。已有的 `TestConfigurationStatesDefaultsThatTheCommandsUse` 只认四种 flag 的默认值（`shutdown-grace`、`addr`、`max-active`、`timeout`），**`--policy` 不在其中**，而它的默认值就是调度行为。
+
+加进去时发现匹配器的三个句式都吃不到这句话：「`fifo`, the default,」是值在前、`default` 在后，与三种（`X by default`、`default X`、`; X,`）都不同。补了第四个句式。
+
+两个方向都注入验证过：
+
+- 文档改成「`fair`, the default」→ `docs/configuration.md does not state --policy defaults to "fifo"`
+- 代码默认值改成 `shortest` → `serve --policy defaults to "shortest" according to its help text, but docs/configuration.md says "fifo"`
+
+顺带记一笔没做的事：`--top-k` 的帮助文本写 `(default 40)`，而文档表格只写「0 disables it」。文档**没有陈述**默认值，所以不算过期；补一句反而会让这一格再需要一个守卫，而这条的判据是语法糖还是行为——这里它只是默认采样参数，不是安全或兼容契约，先不动。
+
+`internal/arch` 测试行 5457 → 5465，比例 390.36，合计 77213。

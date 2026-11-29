@@ -45,6 +45,11 @@ func TestConfigurationStatesDefaultsThatTheCommandsUse(t *testing.T) {
 		{cmd: "serve", flag: "addr", want: ":8080"},
 		{cmd: "serve", flag: "max-active", want: "8"},
 		{cmd: "healthcheck", flag: "timeout", want: "3s"},
+		// --policy's default is stated in prose rather than in the flag table, with the value
+		// before the word: "`fifo`, the default, is submission order". That is a fourth
+		// phrasing, so it needed a line in docStatesDefault; without the claim, nothing read
+		// either the prose or the help text's (default "fifo").
+		{cmd: "serve", flag: "policy", want: "fifo"},
 	}
 	if len(claims) < 4 {
 		t.Fatalf("only %d default claims listed; the page states more than that", len(claims))
@@ -91,6 +96,9 @@ func docStatesDefault(doc, flag, want string) bool {
 		regexp.MustCompile(`(?:^|[^\w.:/])` + value + `[^\w]*(?:,|;|\))?\s*by default`),
 		regexp.MustCompile(`default[^\w]*` + value + `(?:[^\w]|$)`),
 		regexp.MustCompile(`;\s*` + value + `,`),
+		// Value before the word: "`fifo`, the default,". The comma is optional on both sides
+		// because the sentence that carries it may put the phrase mid-clause.
+		regexp.MustCompile(value + `\x60?,\s*the default`),
 	}
 	for _, line := range strings.Split(doc, "\n") {
 		if !strings.Contains(line, "`--"+flag+"`") {

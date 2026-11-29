@@ -5691,3 +5691,45 @@ if !ok {
 这是本会话第三次同一形状（前两次：变量遮蔽、改错函数）。判据已经写在 AGENTS.md 里，但这次是我在读到自己写的条目之前又犯了一次：**报「注入不生效」时，先确认 `-run` 命中的是刚改的那个测试。**
 
 `internal/gguf` 代码行 1512 → 1516、测试行 3300 → 3307，`internal/arch` 8472，合计 81086。
+
+### 这一轮把服务器真起来打了一遍，边界都对，2026-11-29
+
+前几轮多在读代码和文档。这轮改成跑：`just build` + `just fixture` + 起 `serve`，逐条打边界。
+
+```text
+GET  /healthz                    200  {"model":"tiny","status":"ok"}
+GET  /v1/models                  200  list，一条
+GET  /v1/models/tiny             200  {"id":"tiny","object":"model","owned_by":"orbix"}
+GET  /v1/models/nope             404  「The model "nope" does not exist; this server serves "tiny"」
+GET  /v1/nosuch                  404  「The endpoint GET /v1/nosuch is not implemented by this server」
+POST chat  messages:[]           400  「messages is required」，带 param 与 code
+POST chat  非法 JSON             400  「invalid JSON: invalid character 'n' ...」
+POST comp  max_tokens: 0         200  finish_reason "length"，空文本
+POST comp  max_tokens: -1        400  「max_tokens must not be negative, got -1」
+POST comp  max_tokens: 100000    400  报出需要的 256 个 block 与 4096 位置的窗口
+POST comp  stream:true           SSE，逐块 data: 行，finish_reason 最后才非 null
+```
+
+**全部符合预期，没有找到缺陷。** 三条值得记的：
+
+1. **`max_tokens: 0` 返回空响应而不是服务器默认值**。代码用 `maxTokensGiven` 而不是 `!= 0` 区分「没发这个字段」和「发了 0」，注释里记着曾经量到「max_tokens: 0 came back with a full-length paragraph」。这与本会话反复出现的「零值既表示未设置又表示设置为零」是同一类，这里已经处理对了。
+
+2. **404 的两条消息都带可操作信息**。模型不存在时说出服务器实际提供哪个（`"tiny"`），端点不存在时说出方法加路径。不是一句「not found」。
+
+3. **`created` 与 `date +%s` 逐秒一致**，`id` 前缀就是 `created`（`cmpl-1795981673470103076-2`）。这不是巧合——它是同一个时间戳的两处使用。
+
+## 一个我差点当成缺陷的
+
+`max_tokens: 0` 返回 200 而非 400。OpenAI 的 API 对 0 会拒绝。读代码后确认这是**有意的**：注释说「zero 是唯一可区分的『没发送』」，所以显式 0 表示「不要生成任何 token」，返回空文本加 `length` 是诚实的答复。
+
+这与 AGENTS.md 记的另一条一致：**一个「行为看起来不对」的结论，先读代码看它是不是取舍。**
+
+## 环境清理
+
+`kill $(cat /tmp/orbix.pid)` 之后 `curl /healthz` 仍通——pid 文件里的进程已经不是监听者。改用 AGENTS.md 的做法按端口找：
+
+```bash
+ss -ltnp | grep 19731 | grep -oE 'pid=[0-9]+' | cut -d= -f2 | while read p; do kill "$p"; done
+```
+
+杀掉 4182172 后才真停。**`nohup ... & echo $!` 记下的 pid 不一定是最终监听的那个**，这条值得知道。

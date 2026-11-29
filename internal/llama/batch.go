@@ -559,6 +559,19 @@ func (b *decodeBatch) embed(m *Model, row, token int) error {
 // less than a perfect split would give, which is the expected shape: the projections are
 // ~98% of the work, but only the ones large enough to clear minParallelWork can be split,
 // and 128 workers on a 288-wide row still leaves the reduction serial by design.
+//
+// The 17% is machine-dependent and this paragraph used to give it without saying so. On the
+// 128-core EPYC 7742 (load average 10-33 during the runs) the same command pair gives 64.8
+// and 260.0 tok/s -- about 4x, not 17%. Same model, same 64 tokens, same interleaved median
+// of five, and `--workers 128` there has 128 real cores to spread over rather than a share of
+// them. Both numbers are true of their own machine; the shape of the conclusion survives
+// (much less than the projections' ~98% share) while the size does not. Recompute with
+//
+//	orbix bench --model <stories15M-q4_0.gguf> --max-tokens 64 --workers 1
+//	orbix bench --model <stories15M-q4_0.gguf> --max-tokens 64 --workers 128
+//
+// alternating the two at least five times and taking medians, which is what "interleaved"
+// in the sentence above means.
 func (b *decodeBatch) attention(m *Model, caches []Cache, l int) error {
 	cfg := m.W.Config
 	layer := &m.W.Layers[l]

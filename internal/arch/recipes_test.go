@@ -1400,3 +1400,66 @@ var (
 	raceBuildTag    = regexp.MustCompile(`(?m)^//go:build race$`)
 	notRaceBuildTag = regexp.MustCompile(`(?m)^//go:build !race$`)
 )
+
+// TestLintConfigCommentsCiteTheRealLayerNumbers checks two numbers quoted in .golangci.yml.
+//
+// The depguard comment says "chat and otel do already sit in layers_test.go's table (chat at 6,
+// otel at 0), so an upward import into either is caught there". Those two figures are a
+// cross-file citation written in a YAML comment: renumber the layer table and the comment goes on
+// asserting a fact about a file it no longer describes, and no test reads a YAML comment.
+//
+// Both halves are checked -- the comment still says what it says, and the table still has those
+// numbers -- because fixing only one side would leave the other free to drift.
+func TestLintConfigCommentsCiteTheRealLayerNumbers(t *testing.T) {
+	root := repoRoot(t)
+
+	cfg, err := os.ReadFile(filepath.Join(root, ".golangci.yml"))
+	if err != nil {
+		t.Fatalf("reading .golangci.yml: %v", err)
+	}
+	claims := lintLayerClaim.FindAllStringSubmatch(string(cfg), -1)
+	if len(claims) == 0 {
+		t.Fatalf(".golangci.yml no longer cites the layer table with numbers; update this " +
+			"pattern or restore the sentence")
+	}
+
+	layers, err := os.ReadFile(filepath.Join(root, "internal", "arch", "layers_test.go"))
+	if err != nil {
+		t.Fatalf("reading layers_test.go: %v", err)
+	}
+	byName := map[string]int{}
+	for _, m := range layerEntry.FindAllStringSubmatch(string(layers), -1) {
+		n, err := strconv.Atoi(m[2])
+		if err != nil {
+			t.Fatalf("layer %q has a non-numeric number %q", m[1], m[2])
+		}
+		byName[m[1]] = n
+	}
+	if len(byName) < 8 {
+		t.Fatalf("parsed %d layers from layers_test.go, too few to be the real table", len(byName))
+	}
+
+	for _, c := range claims {
+		name, wantStr := c[1], c[2]
+		want, err := strconv.Atoi(wantStr)
+		if err != nil {
+			t.Fatalf("the comment quotes layer %q as %q, which is not a number", name, wantStr)
+		}
+		got, ok := byName[name]
+		if !ok {
+			t.Errorf(".golangci.yml says %s sits at layer %d; layers_test.go has no %q", name, want, name)
+			continue
+		}
+		if got != want {
+			t.Errorf(".golangci.yml says %s sits at layer %d; layers_test.go puts it at %d",
+				name, want, got)
+		}
+	}
+}
+
+var (
+	// lintLayerClaim captures "(chat at 6" out of the depguard comment.
+	lintLayerClaim = regexp.MustCompile(`\((\w+) at (\d+)`)
+	// layerEntry captures `"otel": 0,` from the layer map.
+	layerEntry = regexp.MustCompile(`(?m)^\t"([a-z0-9]+)":\s*(\d+),`)
+)

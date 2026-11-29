@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 7123      | 508.79    |
-| **合计**            | **30748** | **798**        | **455**  | **79699** | **2.59**  |
+| `internal/arch`     | 14        | 0              | 0        | 7186      | 513.29    |
+| **合计**            | **30748** | **798**        | **455**  | **79762** | **2.59**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -4843,3 +4843,28 @@ touch go.sum                              → a go.sum exists
 **这是「注入必须打到目标」的又一个形态**：改动落在同一个函数里、看着相关，但不是决定分支的那一行。
 
 `internal/tokenize` 测试行 7366 → 7415，比例 1.50 → 1.51（观察 2 跟着改），合计 79699。
+
+### `.golangci.yml` 的注释引用了层表里的两个数字，没人查，2026-11-29
+
+lint 配置的 depguard 一节写着：
+
+> chat and otel do already sit in `layers_test.go`'s table (**chat at 6, otel at 0**), so an upward import into either is caught there. depguard adds the same-level case that table cannot express.
+
+这是**写在 YAML 注释里的跨文件引用**。重排层号之后，注释会继续断言一个它已经不再描述的文件的形状——而**没有测试读 YAML 注释**。
+
+`TestLintConfigCommentsCiteTheRealLayerNumbers` 解析 `(name at N)` 形式的引用，与 `layers_test.go` 里 `"name": N,` 的条目比对。两个方向都注入：
+
+```text
+配置改 chat at 7   → .golangci.yml says chat sits at layer 7; layers_test.go puts it at 6
+层表改 chat 为 9   → .golangci.yml says chat sits at layer 6; layers_test.go puts it at 9
+```
+
+两边都要改才一致，所以两边都要能单独报错。只查一侧的话，另一侧自由漂移。
+
+## 为什么这条值得守
+
+这份配置的注释密度很高，而且每条都带复算日期，说明写的时候是认真的。**认真的注释和过期的事实可以共存**——注释里的数字不会因为写得仔细就自动更新。
+
+仓里其他跨文件引用（`docs/` 引用测试名、路径、符号）都有守卫，YAML 注释一直是空白区。这一条补上之后，配置里其余带数字的注释也值得按同样的方式处理，但本轮只做了这一处：**先确认一个可行，再推广**比一次改五处安全。
+
+`internal/arch` 测试行 7123 → 7186，比例 508.79 → 513.29，合计 79762。

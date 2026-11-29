@@ -3,6 +3,8 @@ package tokenize
 import (
 	"bytes"
 	"encoding/binary"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1214,4 +1216,42 @@ func TestNewValidatesMergeEntries(t *testing.T) {
 			t.Errorf("error %q does not name the entry's position", err)
 		}
 	})
+}
+
+// TestUnescapeBytesAgreesWithUnescape pins the claim bpeUnescapeBytes makes about itself.
+//
+// Its comment says "The two must agree", and nothing tested it: bpeUnescapeBytes had a
+// table-driven case list and bpeUnescape had its own, but no test compared them, so the
+// two could drift apart one case at a time while both stayed green. They are the same
+// algorithm written twice -- one appending bytes into a buffer, one building a string --
+// and the difference in return type is exactly what keeps them from being one function.
+//
+// The input set is every rune bpeBytes knows about, in three shapes: alone, twice, and
+// embedded between ASCII. Alone catches a wrong mapping, twice catches an off-by-one in
+// a buffer that grew wrong, embedded catches a loop that handles only the first rune.
+// The space marker and the empty string are added because they take the other two
+// branches.
+func TestUnescapeBytesAgreesWithUnescape(t *testing.T) {
+	// The first group takes every branch: empty, the space marker, and ordinary text.
+	// The second is runes bpeBytes does not map, which is the fallback branch both
+	// implementations carry -- without one of these the probe set never reaches it, and
+	// a fallback that differed between the two would go unnoticed. "中" is a rune a real
+	// tokenizer emits unmapped; U+FFFD is what a decoder substitutes.
+	probes := []string{"", " ", "\u2581", "hello", "\u00a1", "\u2581the", "\u4e2d", "\ufffd", "a\u4e2db"}
+	runes := slices.Sorted(maps.Keys(bpeBytes))
+	for _, r := range runes {
+		s := string(r)
+		probes = append(probes, s, s+s, "x"+s+"y")
+	}
+	if len(probes) < 100 {
+		t.Fatalf("only %d probes; bpeBytes should cover far more than that", len(probes))
+	}
+	for _, p := range probes {
+		if got, want := string(bpeUnescapeBytes(p)), bpeUnescape(p); got != want {
+			t.Errorf("the two unescapers disagree on %q: bytes form gives %q, string form "+
+				"gives %q. They are documented as equivalent; a caller that took the byte "+
+				"path and one that took the string path would render different text for the "+
+				"same vocabulary piece", p, got, want)
+		}
+	}
 }

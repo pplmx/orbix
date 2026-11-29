@@ -6063,3 +6063,31 @@ AGENTS.md 里「39 个张量全对」说的是后者（`just xcheck`），而 `x
 3. **`sed` 改不动带反引号的文本**：`s/`:2800`/.../` 命不中，改用 python `str.replace` 才生效。前面几轮也踩过这个，**含反引号的注入一律用 python**。
 
 `internal/arch` 测试行 8891 → 8994，比例 642.43，合计 81680。
+
+### `just cross` 五平台实跑通过，2026-11-29
+
+```text
+building bin/orbix-linux-amd64
+building bin/orbix-linux-arm64
+building bin/orbix-darwin-amd64
+building bin/orbix-darwin-arm64
+building bin/orbix-windows-amd64.exe
+```
+
+逐个读回 `CGO_ENABLED=0` 标记，三个抽查目标（linux/amd64、darwin/arm64、windows/amd64）**各命中 2 处**。这与 `TestAgentsDocCrossTargetCountMatchesTheJustfile`、`TestReleaseWorkflowProducesTheTagsReadmePromises` 的名单一致。
+
+「不能运行的目标也能这样查」——标记写在二进制文件里，读得到。这是 cross-build 这个 job 唯一能对 macos/windows 做的事。
+
+## 本轮顺带核对的三处
+
+1. **哨兵错误都有真实返回点。** 全仓 4 个 `errors.New` 哨兵：`gguf.ErrNoTensor`（上一轮补的 `%w`）、`llama.ErrPoolExhausted`、`engine.ErrPoolExhausted`、`engine.ErrQueueFull`。后三个都在生产路径上返回，且都有 `errors.Is` 消费方；`engine.ErrPoolExhausted` 与 `llama.ErrPoolExhausted` 是从两层同名哨兵，`engine.go:694` 让两个都能命中，`engine_test.go:3468` 与 `:3472` 分别断言，这是有意设计而不是漏写。
+
+2. **README 的 `At a glance` 表逐行可核对。** 其中「binary16, every one of the 65,536 patterns」对应 `f16_test.go:234` 的 `for h := range 0x10000`，穷举测试真实存在。
+
+3. **没有 `TODO`/`FIXME`/`XXX`/`HACK` 遗留标记**（唯一命中的是 `render.go:363` 注释正文里的单词）。
+
+## 一次 `&&` 链导致的静默失败
+
+`for f in ...; do ...; done && just clean` 这条链里，`grep -c` 对不存在的文件返回 1，于是整条 `&&` 短路，`just clean` 没跑。`bin/` 于是留着五个交叉编译产物，下一轮 `ls bin/` 才发现。
+
+**判据：清理命令单独一条，不挂在 `for` 循环后面。**

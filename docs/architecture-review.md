@@ -1658,3 +1658,26 @@ release.yml calls `just inspected` <- "not just inspected"
 **这次的判别力证据比前两轮弱，写清楚区别。** 前两轮的改动都有注入对照：注入让条件成立，旧版 SKIP+PASS、新版 FAIL。这三处没有——去掉 `NoEOS` 之后那个 fixture 在预算内依然没命中 EOS，`len(full)` 仍是 3，新版照样通过。所以支持这三处改动的证据是「`NoEOS` ⇒ 跑满预算」这个机制，加上上面两次实测读数，不是一次注入。两者强度不同，混在一起写会让后来的人以为这里也验过。
 
 （写探针时还错了一次：在 `e.Pump()` 之前 `range` 事件 channel，直接死锁，60 秒后被挪到后台。探针文件已删。）
+
+### 五条门槛本轮实跑（2026-11-29）
+
+这几条不并进 `just check`，各自有独立配方，也就最容易长期没人跑。本轮把它们全部执行了一次，输出逐条记在这里：
+
+```text
+just cross          5 targets built: linux/amd64, linux/arm64, darwin/amd64,
+                    darwin/arm64, windows/amd64; each passed the recipe's own
+                    CGO_ENABLED=0 readback. Spot-checked three artifacts with
+                    `go version -m`: linux/amd64, windows/amd64.exe and
+                    darwin/arm64 all report CGO_ENABLED=0 next to their GOOS/GOARCH.
+just xcheck-fixture 18 metadata keys, 21 tensors, 0 differences
+just xcheck-pre     10 families, 1200 inputs, 1200 agree, 0 differ
+just xcheck-quant   14 formats, 14 agree, 0 differ, 14750 values
+just xcheck-rope    8 cases, 8 agree, 0 differ
+just jinja-diff     1016 cases compared, 1003 agree, 4 diverge by design,
+                    9 refused as designed, 1 skipped (Jinja2 itself rejects
+                    gemma2-it.jinja's system role)
+```
+
+每个数字与本节「复算清单」里记的期望值一致，没有一处过期。`jinja-diff` 的那条 skip 值得单独看一眼：它是**对照方**表达不了这个模板，不是本仓渲染出错——Jinja2 自己抛了 `System role not supported`，脚本把它计为 skip 而不是 pass 或 fail，这个区分是对的。
+
+`cross` 的产物留在 `bin/` 下，五个都被 `.gitignore` 的 `/bin/` 覆盖，工作区仍然干净。要做的是「跑过并记录输出」，不是「新增守卫」——这五条的判据都是外部实现给出的数字，本仓写一条测试去复述那些数字只会多一处会过期的地方。

@@ -3561,3 +3561,52 @@ parts=64  n=1 clamp=[[0 1]]              noclamp=[[0 1]]
 后者不是不重要，而是**复核的前提条件比数字本身更容易丢失**——写下的时候知道是在哪台机器、用什么命令测的，过后就只剩一个百分数。所以这一类要么补上前提与复算命令（§并行加速比、§suite 计时这两处已经这么做），要么就别写数字。
 
 **先跑能跑的那一类。** 一个下午能核完所有可执行声称，而不可执行的每一条都要单独重建测量条件。顺序反了，就会把时间花在最难验的几条上，而最容易验的几十条从没跑过。
+
+### 差一步用同一个文件顶六个门禁，去推翻正确的阶梯表，2026-11-29
+
+`AGENTS.md` 说各档 skip 数是「0 个 → 26、4 个 → 17、5 个 → 11、6 个 → 9/10」，`docs/models.md` 的阶梯表只列了 none → 26、six → 10、six → 9、all → 0。两处对不上，于是想实测一遍。
+
+手上只有一个 `/tmp/stories15M-q4_0.gguf`。于是把它赋给每个门禁变量，逐档跑 `just skips`：
+
+| 门禁数 | 实测 skipped |
+| ------ | ------------ |
+| 0      | 26           |
+| 1      | 23           |
+| 2      | 19           |
+| 3      | 19           |
+| 4      | **17**       |
+| 5      | 14           |
+| 6      | 14           |
+
+「4 个 → 17」吻合，5 和 6 不吻合。差一步写成「`AGENTS.md` 的 5→11、6→9/10 是错的」。
+
+**这个读数无效，原因就在 `AGENTS.md` 自己身上**：
+
+> 换一个 checkpoint 顶同一门禁会假红——HF 现成的 Q4_0 当 `QWEN2_MODEL` 会让 `TestMatchesNumPyReferenceOnRealWeights/qwen2` 报 layer 0 分叉。
+
+同一个 stories15M 顶六个门禁，实测确实红：
+
+```text
+--- FAIL: TestGemma3PredictsEnglishPastTheWindowBetterThanTheWrongPattern
+--- FAIL: TestPrefixCacheReuseOfRepeatedContent
+--- FAIL: TestQwen2Config
+--- FAIL: TestQwen2AttentionBiasIsApplied
+--- FAIL: TestQwen2GreedyContinues
+--- FAIL: TestQwen2PrefillMatchesForward
+```
+
+失败计为 fail 不计为 skip，所以 skipped 卡在 14 不动——这就是 5 和 6 出现同一个数的原因。**它是失败的证据，不是文档错的证据。**
+
+### 判据：复算一个数字之前，先复算它的测量条件
+
+上一轮写下「可执行的声称要跑」。这一轮的教训是那条的一半：**跑得起来不等于条件相同**。
+
+这一轮的条件差异有三处，任何一处都足以让数字不可比：
+
+- 六个门禁用的是**同一个**文件，而表中那几档是用六个各自匹配的 checkpoint；
+- 那些 checkpoint 是 2026-11-25 / 11-29 下载的特定文件，不是任意同架构文件；
+- `just skips` 只数 skip，不计 fail；顶错文件时结果是 fail 而非 skip。
+
+所以复算一条数字之前要能回答三个问题：**用什么输入、在什么机器上、跑哪条命令**。答不出来的，实测一个数并不能否定原来那个。
+
+这与前面几轮记的「基线选错」是同一类，只是这次差点自己犯：量化 matvec 把解码算进每次调用、`--block-size` 复用了前一个 prompt 的计数、`-cover` 只看一个包——那三次都是**数字算对了，比错了对象**。这一次也一样。

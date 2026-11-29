@@ -20,8 +20,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 5647      | 403.36    |
-| **合计**            | **30740** | **798**        | **455**  | **77821** | **2.53**  |
+| `internal/arch`     | 14        | 0              | 0        | 5758      | 411.29    |
+| **合计**            | **30740** | **798**        | **455**  | **77932** | **2.54**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -1234,8 +1234,10 @@ uv run --offline --with gguf python3 scripts/fixture_xcheck.py   # 18 keys, 21 t
 ```bash
 # 依赖边
 go list -f '{{.ImportPath}}: {{join .Imports " "}}' ./internal/... ./cmd/...
-# 三份前向
-grep -n "^func (m \*Model) Forward\|^func (m \*Model) Prefill\|^func (m \*Model) DecodeStep\|^func (b \*decodeBatch)" internal/llama/*.go
+# 前向入口：标量四条（Forward / Prefill / PrefillWithPrefix / DecodeStep），批量四条
+# （decodeBatch 的 embed / attention / feedForward / finish）。总数 8，不是早年记的「三份」：
+# PrefillWithPrefix 是 Prefill 的包装，四条 batch 方法是一步批量 decode 的四个阶段。
+grep -nE "^func \(m \*Model\) (Forward|Prefill|PrefillWithPrefix|DecodeStep)\(|^func \(b \*decodeBatch\) (embed|attention|feedForward|finish)\(" internal/llama/*.go
 # 三次打开
 grep -rn "gguf.Open\|OpenLoader" --include=*.go internal cmd | grep -v _test
 # 五个 pump
@@ -4119,3 +4121,32 @@ docker run --rm -p 8080:8080 \
 **明确不守的一条**：「`docker stop` waits ten seconds by default」是 Docker 自己的默认值，本仓没有东西能复算它。写一条测试只会把这句话再抄一遍——`AGENTS.md` 里「守卫只覆盖能机械判定的部分」说的就是这个。这一条写进了测试注释，免得下一个人以为漏了。
 
 `internal/arch` 测试行 5569 → 5647，比例 397.79 → 403.36，合计 77821。
+
+### 复算命令的「三份前向」注释过期了：实际是 4 + 4，2026-11-29
+
+审计页的复算命令块里有这么两行：
+
+```text
+# 三份前向
+grep -n "^func (m \*Model) Forward\|^func (m \*Model) Prefill\|^func (m \*Model) DecodeStep\|^func (b \*decodeBatch)" internal/llama/*.go
+```
+
+**「三份」与实际不符，而且那条 grep 只写了一半的 pattern。** 实测：
+
+- `*Model` 有 **4** 个前向入口：`Forward`、`Prefill`、`PrefillWithPrefix`（`Prefill` 的包装）、`DecodeStep`；
+- `*decodeBatch` 有 **4** 个方法：`embed`、`attention`、`feedForward`、`finish`，是一步批量 decode 的四个阶段；
+- 原 grep 的 `b \*decodeBatch` 分支没有列方法名，会把它自己那一行的所有方法都算进来，而读者看不出「批量几个」。
+
+改成两个数字都写清、pattern 都列全：
+
+```text
+# 前向入口：标量四条（Forward / Prefill / PrefillWithPrefix / DecodeStep），批量四条
+# （decodeBatch 的 embed / attention / feedForward / finish）。总数 8，不是早年记的「三份」
+grep -nE "^func \(m \*Model\) (Forward|Prefill|PrefillWithPrefix|DecodeStep)\(|^func \(b \*decodeBatch\) (embed|attention|feedForward|finish)\(" internal/llama/*.go
+```
+
+`TestArchitectureReviewForwardEntriesMatchTheCode` 守两个数：从 `llama/*.go` 数出这两组声明，与页面上「标量四条」「批量四条」比。两条注入 RED。
+
+**写这条时先写了一个更"聪明"的守卫，然后删掉了。** 想法是：任何名字里带 Forward/Prefill/Decode 的 `*Model` 方法都必须被 pattern 覆盖。跑起来立刻报了五条——`feedForward`、`feedForwardBatch`、`feedForwardMoE`、`feedForwardMoERows`、`feedForwardRows`。它们都是层内的辅助函数，不是前向**入口**。判据写错了会制造一份永远红的守卫，而永远红的守卫和永远绿的守卫同样没用。删掉它，在正文里写清「入口」指的是什么。
+
+`internal/arch` 测试行 5647 → 5758，比例 403.36 → 411.29，合计 77932，总比例 2.54。

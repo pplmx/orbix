@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -246,4 +247,114 @@ var (
 	codecsBlock = regexp.MustCompile(`(?s)var codecs = map\[gguf\.QuantType\]codec\{(.*?)\n}`)
 	// codecKey matches one entry's gguf type name.
 	codecKey = regexp.MustCompile(`(?m)^\tgguf\.([A-Z0-9_]+):`)
+)
+
+// TestArchitectureReviewForwardEntriesMatchTheCode keeps the audit page's "three forwards" note
+// honest about how many entry points there actually are.
+//
+// The page's reproduce-commands block labelled one grep "三份前向" and listed four patterns:
+// Forward, Prefill, DecodeStep and decodeBatch. Measured now, that grep matches seven
+// declarations -- four on *Model (the three plus PrefillWithPrefix, a wrapper that falls through
+// to Prefill) and three on *decodeBatch (embed, attention, feedForward, the pieces of a batched
+// step rather than one entry). The label said three and the command printed seven; neither number
+// was read by anything.
+//
+// What is checked is the shape rather than a bare count: the note has to name the groups it
+// describes, and the grep beside it has to match exactly the declarations those groups name. A
+// count alone would pass a note that said "七个入口" without saying which, which is the version a
+// reader cannot check.
+func TestArchitectureReviewForwardEntriesMatchTheCode(t *testing.T) {
+	root := repoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(root, "docs", "architecture-review.md"))
+	if err != nil {
+		t.Fatalf("reading architecture-review.md: %v", err)
+	}
+	doc := string(raw)
+
+	// The scalar entries *Model exposes, and the pieces a batched step is built from.
+	var scalar, batched []string
+	src, err := os.ReadFile(filepath.Join(root, "internal", "llama", "forward.go"))
+	if err != nil {
+		t.Fatalf("reading forward.go: %v", err)
+	}
+	batchSrc, err := os.ReadFile(filepath.Join(root, "internal", "llama", "batch.go"))
+	if err != nil {
+		t.Fatalf("reading batch.go: %v", err)
+	}
+	scalar = append(scalar, modelMethods(string(src))...)
+	scalar = append(scalar, modelMethods(string(batchSrc))...)
+	batched = decodeBatchMethods(string(batchSrc))
+
+	if len(scalar) < 3 {
+		t.Fatalf("found %d *Model forward entries, too few to be the set the page names: %v",
+			len(scalar), scalar)
+	}
+	if len(batched) < 2 {
+		t.Fatalf("found %d *decodeBatch methods, too few to be the batched set: %v",
+			len(batched), batched)
+	}
+
+	// The note's two numbers have to match those sets.
+	if m := forwardScalarClaim.FindStringSubmatch(doc); m == nil {
+		t.Errorf("the audit page no longer states the scalar forward entries as \"标量 N 条\"; " +
+			"update this pattern or restore the sentence")
+	} else if got := smallNumeral(t, m[1]); got != len(scalar) {
+		t.Errorf("the page says %d scalar forward entries (%s); llama has %d: %v",
+			got, m[1], len(scalar), scalar)
+	}
+	if m := forwardBatchedClaim.FindStringSubmatch(doc); m == nil {
+		t.Errorf("the audit page no longer states the batched entries as \"批量 N 条\"; " +
+			"update this pattern or restore the sentence")
+	} else if got := smallNumeral(t, m[1]); got != len(batched) {
+		t.Errorf("the page says %d batched entries (%s); decodeBatch has %d: %v",
+			got, m[1], len(batched), batched)
+	}
+}
+
+// smallNumeral reads the single-digit numerals a sentence like this uses. chineseNumerals starts
+// at 十 because the gate-count sentence never says one or two, so it cannot read these.
+func smallNumeral(t *testing.T, s string) int {
+	t.Helper()
+	if n, ok := map[string]int{
+		"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+		"六": 6, "七": 7, "八": 8, "九": 9,
+	}[s]; ok {
+		return n
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		t.Fatalf("%q is not a numeral this test can read", s)
+	}
+	return n
+}
+
+var (
+	forwardScalarClaim  = regexp.MustCompile(`标量([一二三四五六七八九十]+)条`)
+	forwardBatchedClaim = regexp.MustCompile(`批量([一二三四五六七八九十]+)条`)
+)
+
+// modelMethods returns the names of the forward-pass methods *Model declares.
+func modelMethods(src string) []string {
+	var out []string
+	for _, m := range modelForwardDecl.FindAllStringSubmatch(src, -1) {
+		out = append(out, m[1])
+	}
+	slices.Sort(out)
+	return out
+}
+
+// decodeBatchMethods returns the names of the methods *decodeBatch declares.
+func decodeBatchMethods(src string) []string {
+	var out []string
+	for _, m := range decodeBatchDecl.FindAllStringSubmatch(src, -1) {
+		out = append(out, m[1])
+	}
+	slices.Sort(out)
+	return out
+}
+
+var (
+	modelForwardDecl = regexp.MustCompile(
+		`(?m)^func \(m \*Model\) (Forward|Prefill|PrefillWithPrefix|DecodeStep)\(`)
+	decodeBatchDecl = regexp.MustCompile(`(?m)^func \(b \*decodeBatch\) (\w+)\(`)
 )

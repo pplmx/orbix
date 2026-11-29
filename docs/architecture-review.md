@@ -10,7 +10,7 @@
 
 | 包                  | 代码行    | 函数（含方法） | 顶层函数 | 测试行    | 测试/代码 |
 | ------------------- | --------- | -------------- | -------- | --------- | --------- |
-| `internal/server`   | 5640      | 121            | 60       | 15211     | 2.70      |
+| `internal/server`   | 5640      | 121            | 60       | 15227     | 2.70      |
 | `internal/tokenize` | 4900      | 139            | 110      | 7415      | 1.51      |
 | `internal/llama`    | 5123      | 139            | 42       | 14853     | 2.90      |
 | `cmd/orbix`         | 4102      | 91             | 86       | 9567      | 2.33      |
@@ -23,7 +23,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 8472      | 605.14    |
-| **合计**            | **30752** | **798**        | **455**  | **81140** | **2.64**  |
+| **合计**            | **30752** | **798**        | **455**  | **81156** | **2.64**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -5764,3 +5764,34 @@ ss -ltnp | grep 19731 | grep -oE 'pid=[0-9]+' | cut -d= -f2 | while read p; do k
 第一次注入还踩了一个必须记的坑：我先把格式串里的 `%q` 删掉，`fmt.Sprintf` 的参数变成多余，**包编译不过**，`go test` 跑的是上一次的二进制，报的是旧结果。改成保留参数个数能编译的版本后才看到真正的 RED。这正是 AGENTS.md 那条「注入之后先 `go build`，再跑测试」。
 
 `internal/server` 测试行 15157 → 15211，比例 2.69 → 2.70，合计 81140。
+
+### 两条有测试但断言太弱的错误消息，2026-11-29
+
+上一轮补了两个 404。这轮看同一片区域的另两条，发现它们**有测试但断言的是模板而不是数据**：
+
+```text
+messages: []          →  if !strings.Contains(msg, "messages")        // 只查单词
+max_tokens: -1        →  code == "invalid_value"                       // 只查错误码
+```
+
+第一条的 `"messages"` 在「part without a type」那条错误里也出现，所以把空消息列表改坏成别的消息**照样绿**。第二条更直接：错误码对了，消息里丢掉了 `-1`，一个客户端看不出自己发的值。
+
+## 改法
+
+- `messages: []` 改成断言完整消息 `"messages is required"`，并加上 `Param == "messages"`——SDK 靠 `param` 指向字段，空着就等于没指。
+- `max_tokens: -1` 所在的那张表加了一个可选 `message` 字段，只有需要的那行填；断言 `Contains(msg, "-1")`。
+
+两条注入 RED：
+
+```text
+消息改成 "max_tokens must not be negative"（丢数字）  → 「does not contain "-1"」
+消息改成 "messages are required"                      → want "messages is required"
+```
+
+## 三次注入尝试才编译过
+
+第一次改 `"max_tokens must not be negative, got %d", p.maxTokens` → 删掉 `%d` 但留着参数，`go vet` 报 `Sprintf call has arguments but no formatting directives`，**包没有编译过**；第二次改成 `Sprintf("...", -1)` 也一样。第三次换成不带 `Sprintf` 的普通字符串才编译通过、看到真正的 RED。
+
+**这是同一个坑在第三轮里第二次踩到**（上一轮删 `%q` 时也编译不过）。两次的表现完全相同：`go test` 输出 `FAIL [build failed]` 而我先去看断言有没有红。判据：注入后先 `go build ./<pkg>`，不通过就说明注入无效，不是测试无效。
+
+`internal/server` 测试行 15211 → 15227，合计 81156。

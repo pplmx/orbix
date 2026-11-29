@@ -6563,8 +6563,15 @@ func TestEmptyPromptIsRefusedAfterEncoding(t *testing.T) {
 		t.Errorf("status = %d, want 400 for an empty message list", resp.StatusCode)
 	}
 	env = decodeBody[errorBody](t, resp)
-	if !strings.Contains(env.Error.Message, "messages") {
-		t.Errorf("message %q does not mention the messages", env.Error.Message)
+	// The exact sentence, not just the word "messages": this body is what a caller sees when
+	// they send the right shape with the wrong content, and "messages" alone would also pass for
+	// a message about message *parts*, which is a different failure with a different fix.
+	if env.Error.Message != "messages is required" {
+		t.Errorf("message = %q, want %q", env.Error.Message, "messages is required")
+	}
+	if env.Error.Param != "messages" {
+		t.Errorf("param = %q, want %q: an SDK that looks up `param` cannot point the caller at "+
+			"the field if it is empty", env.Error.Param, "messages")
 	}
 }
 
@@ -6984,6 +6991,11 @@ func TestEveryErrorCarriesACode(t *testing.T) {
 		body   string
 		status int
 		code   string
+		// message, when set, is a fragment the body has to contain. It exists for the rows where
+		// the actionable part is a value the server had to put there -- the budget that was
+		// refused, the name that is missing -- rather than a fixed phrase. Asserting the code
+		// alone would pass for a message that dropped the number.
+		message string
 	}{
 		{
 			name: "malformed JSON", method: http.MethodPost, path: "/v1/completions",
@@ -7002,7 +7014,7 @@ func TestEveryErrorCarriesACode(t *testing.T) {
 		{
 			name: "negative budget", method: http.MethodPost, path: "/v1/completions",
 			body:   `{"prompt":"hi","max_tokens":-1}`,
-			status: http.StatusBadRequest, code: "invalid_value",
+			status: http.StatusBadRequest, code: "invalid_value", message: "-1",
 		},
 		{
 			name: "response-shape field", method: http.MethodPost, path: "/v1/completions",
@@ -7067,6 +7079,10 @@ func TestEveryErrorCarriesACode(t *testing.T) {
 			// A code without a message is not actionable; the two travel together.
 			if env.Error.Message == "" {
 				t.Error("empty message")
+			}
+			if c.message != "" && !strings.Contains(env.Error.Message, c.message) {
+				t.Errorf("message %q does not contain %q; the row's whole point is the value the "+
+					"server put in it", env.Error.Message, c.message)
 			}
 		})
 	}

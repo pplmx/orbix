@@ -1326,3 +1326,77 @@ var (
 	// token count. The header row says "TOKENS" instead of a number and does not match.
 	benchTableRow = regexp.MustCompile(`(?m)^([a-z][a-z0-9 x]*?)\s{2,}\d+\s+\d+ms`)
 )
+
+// TestRaceRecipePassesTheTagTheSourcesRead keeps `-tags race` in justfile's test-race recipe.
+//
+// internal/chat has two files that set one constant, one under `//go:build race` and one under
+// `//go:build !race`, because the go tool sets no build tag for -race on its own. A timing test
+// reads that constant and skips its wall-clock budget on an instrumented binary. The justfile's
+// `-tags race` is what makes the pair switch.
+//
+// Remove justflags' `-tags race` and nothing fails: `raceBuild` is false in the -race build too, so
+// the budget that CI already saw fail once (76ms against 60ms) comes back, and the constant's
+// comment becomes false. Nothing tied the two files together.
+func TestRaceRecipePassesTheTagTheSourcesRead(t *testing.T) {
+	root := repoRoot(t)
+	just, err := os.ReadFile(filepath.Join(root, "justfile"))
+	if err != nil {
+		t.Fatalf("reading justfile: %v", err)
+	}
+	recipe := raceRecipeBody(t, string(just))
+	if recipe == "" {
+		t.Fatalf("justfile has no test-race recipe; this test reads its command line")
+	}
+	if !raceTagsFlag.MatchString(recipe) {
+		t.Errorf("justfile's test-race recipe runs `go test -race` without `-tags race`; the two " +
+			"chat files that set raceBuild key on that tag, so a race build would see " +
+			"raceBuild == false and a timing budget that fails under instrumentation")
+	}
+
+	// And the pair really is a pair: one file per build condition, both naming raceBuild.
+	enabled, err := os.ReadFile(filepath.Join(root, "internal", "chat", "race_enabled_test.go"))
+	if err != nil {
+		t.Fatalf("reading race_enabled_test.go: %v", err)
+	}
+	disabled, err := os.ReadFile(filepath.Join(root, "internal", "chat", "race_disabled_test.go"))
+	if err != nil {
+		t.Fatalf("reading race_disabled_test.go: %v", err)
+	}
+	if !raceBuildTag.MatchString(string(enabled)) {
+		t.Errorf("race_enabled_test.go no longer carries `//go:build race`")
+	}
+	if !notRaceBuildTag.MatchString(string(disabled)) {
+		t.Errorf("race_disabled_test.go no longer carries `//go:build !race`; the two conditions " +
+			"have to be complementary or the constant is undefined in one of them")
+	}
+}
+
+// raceRecipeBody returns the lines of the test-race recipe.
+func raceRecipeBody(t *testing.T, justfile string) string {
+	t.Helper()
+	var out []string
+	in := false
+	for line := range strings.SplitSeq(justfile, "\n") {
+		if strings.HasPrefix(line, "test-race:") {
+			in = true
+			continue
+		}
+		if !in {
+			continue
+		}
+		// A recipe ends at the first line that is neither indented nor blank.
+		if line != "" && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
+			if line == "" || !strings.HasPrefix(line, "#") {
+				break
+			}
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
+}
+
+var (
+	raceTagsFlag    = regexp.MustCompile(`go test[^\n]*-race[^\n]*-tags race`)
+	raceBuildTag    = regexp.MustCompile(`(?m)^//go:build race$`)
+	notRaceBuildTag = regexp.MustCompile(`(?m)^//go:build !race$`)
+)

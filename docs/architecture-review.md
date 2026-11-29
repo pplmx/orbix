@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 7049      | 503.50    |
-| **合计**            | **30748** | **798**        | **455**  | **79576** | **2.59**  |
+| `internal/arch`     | 14        | 0              | 0        | 7123      | 508.79    |
+| **合计**            | **30748** | **798**        | **455**  | **79650** | **2.59**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -4785,3 +4785,35 @@ touch go.sum                              → a go.sum exists
 报错都指向「重读那张表」而不是「删掉这行」。这条守卫拦的不是错误，是**一个需要重新做判断的时刻**。
 
 `internal/arch` 测试行 7016 → 7049，比例 501.14 → 503.50，合计 79576。
+
+### `-tags race` 与 `raceBuild` 之间没有绑定，2026-11-29
+
+`internal/chat` 有一对文件：
+
+```go
+// race_enabled_test.go:  //go:build race      → const raceBuild = true
+// race_disabled_test.go: //go:build !race     → const raceBuild = false
+```
+
+原因写在注释里：**go 工具不会给 `-race` 自动设 build tag**，而这条时间断言必须知道自己在不在被插桩的二进制里（CI 实测 76ms 对 60ms 预算失败，同一段代码未插桩时 9-12ms）。
+
+`justfile` 的 `test-race` 配方传 `-race -tags race`，两者配合才生效。**但没有任何东西把这两处绑起来**：删掉 `-tags race`，`raceBuild` 在 `-race` 构建里也是 `false`，那条预算就回来了，而所有测试照常绿——常量注释里描述的东西已经不成立了。
+
+`TestRaceRecipePassesTheTagTheSourcesRead` 查三件事：
+
+1. `test-race` 配方里有 `-race` 且紧跟 `-tags race`；
+2. `race_enabled_test.go` 带 `//go:build race`；
+3. `race_disabled_test.go` 带 `//go:build !race`——**两个条件必须互补**，否则常量在其中一种构建下未定义。
+
+两条注入 RED：删掉 `-tags race`、把 `!race` 写成 `!racex`。
+
+## 本轮先排除的几处
+
+按「先查有没有」的顺序排除的，都没写测试：
+
+- `go.mod` 零依赖——上一轮已加守卫；
+- CLI 退出码：`report()` 已有完整测试（`flag.ErrHelp` → 0，普通错误 → 1），`main` 只有一行 `os.Exit(report(...))`；
+- `internal/arch/doc.go` 只有 14 行，但写得完整，短不等于差；
+- 两处绝对时长上限（10s 对历史 19s、2s 对 17s）没查 `raceBuild`，是**回归上限**而非性能断言，余量 2-8 倍，实测 `-race` 下通过。
+
+`internal/arch` 测试行 7049 → 7123，比例 503.50 → 508.79，合计 79650。

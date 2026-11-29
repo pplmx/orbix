@@ -2280,3 +2280,24 @@ layers_test.go:159: internal/engine imports internal/llama but the guard did not
 ### 方法上被反复咬到的
 
 「两种写法」（`x != 0` / `if x {` / `x: v` / 位置初始化）、「搜索范围太窄」、「注入没生效与守卫失效输出相同」、「从一张表构造的探针测不到表查不到时的分支」。每一条在 `AGENTS.md` 里都有条目，而这一轮里它们**各自又生效了两到三次**——说明这类规则写下来之后仍需在读代码时主动想起来，光有文档不够。
+
+### 「只剩六个 0% 函数」这条复算过了，2026-11-29
+
+AGENTS.md 说 `just coverage` 的结果是「引擎各包已无 0% 函数，剩的六个是三个 `main`（测试调不到）和 `count.go` 的另外三个函数（开发工具，不是引擎的一层）」。
+
+跑一遍：
+
+```text
+cmd/orbix/main.go:17        main
+scripts/count.go:29         main
+scripts/count.go:111        printTable
+scripts/count.go:155        printLong
+scripts/count.go:178        relTo
+scripts/genfixture/main.go:22  main
+```
+
+六个，完全吻合：三个 `main`、三个 count.go 的打印辅助。
+
+**这轮里我先用错了两次方法。** 第一次用 `go test ./internal/X -coverpkg=./...`，得到 `engine zero-cov-funcs=413` 之类的数字——那个命令把全仓函数都 instrument 了，单个包的测试当然够不到别的包，数字与「哪些函数没人调用」无关。第二次 grep 用了 `0\.0%`，把 `100.0%` 也数了进去，得出 658。
+
+判据：**复算一条声称时，测法要与声称的测法一致**。AGENTS.md 那条明确写的是 `just coverage`（`-coverpkg=./...` 跑全仓后合并），用别的命令得到的数既不能证实也不能否证它。

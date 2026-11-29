@@ -2122,3 +2122,23 @@ Config fields: 10  handled: 10  MISSING: []
 这跟 AGENTS.md 里「`Field:` 和 `x.Field =` 是两种写法」是同一条规则，而本轮是它在**同一次会话里第三次生效**——前两次是查死字段和数 seed 个数。判据：**扫「某字段是否被处理」时，不能只匹配一种语法形态**；`x != 0`、`if x {`、`x: v`、位置初始化 `T{1,2,3}` 都是写入，而位置初始化连字段名都不出现。
 
 顺便确认了这处本身没有缺口：`TopP` 与 `ContextLen` 早就在列表里，`ChatFallbackAnnounced` 也在。上面那次报警是**判据的缺陷，不是代码的缺陷**——这个区别在本会话里已经出现过数次（`minParallelWork` 被算成未声明、文档里的尖括号占位符被当成真测试名），每次的处置都是修判据而不是改代码。
+
+### 浮点转整数确实拒绝而不是静默截断，2026-11-29
+
+`gguf/scalar.go` 的注释给了一个具体对照：「float32(3) converts to 3 but float32(3.5) is reported as unrepresentable rather than silently truncated」。这类「拒绝而不是静默变形」的声称，最容易在实现里悄悄变成截断而没人发现——因为两边的返回值都是 `ok=false`，不跑一遍看不出来。
+
+用 `scalarAs[int32]` 直接测五种输入：
+
+```text
+3      -> 3 ok
+3.5    -> rejected
+-2     -> -2 ok
++Inf   -> rejected
+NaN    -> rejected
+```
+
+五条都与注释一致。`3.5` 被拒、`+Inf` 与 `NaN` 被拒，都不是截断后的值。
+
+注释里那段还有一个已修的缺陷记录值得一并确认：它说无符号源以前走 int64 中转，导致 `Get[uint64]` 拒绝 `9223372036854775808` 与 `18446744073709551615`，后来改走 `uintAs`。这条属于历史记录，判据是「那段代码现在存在且走对路」——`scalarAs` 里确实有 `if v.Type.isUnsigned() { return uintAs[T](v.Uint) }` 这一支，与注释描述一致。
+
+没有缺口。

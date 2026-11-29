@@ -93,6 +93,19 @@ func (v value) printErr() (string, error) {
 // answer for "a shape with no name" instead of being deleted, because the switch has to return
 // something and an empty string in an error message reads like a formatting bug. Not worth a
 // test: there is no input that produces it.
+// receiverShape names a method call's receiver for its refusal message.
+//
+// It is shapeName plus the one case shapeName does not cover: a string method on none is refused
+// here and should say "none", not "value". Kept separate rather than folded into shapeName because
+// shapeName is also printErr's, and printErr only asks after ruling out isMap || isList -- so
+// "value" is already the right word there.
+func receiverShape(v value) string {
+	if v.isNone {
+		return "none"
+	}
+	return v.shapeName()
+}
+
 func (v value) shapeName() string {
 	switch {
 	case v.isMap:
@@ -1173,23 +1186,6 @@ var stringMethods = map[string]bool{
 	"startswith": true, "endswith": true,
 }
 
-// typeName names a value's kind for an error message.
-func typeName(v value) string {
-	switch {
-	case v.isNone:
-		return "none"
-	case v.isList:
-		return "sequence"
-	case v.isMap:
-		return "mapping"
-	case v.isBool:
-		return "boolean"
-	case v.isNumber:
-		return "number"
-	}
-	return "string"
-}
-
 // evalStringMethod evaluates `s.strip(...)` and its three siblings.
 //
 // The argument semantics are Python's, not Go's, and the difference matters for the templates
@@ -1207,7 +1203,7 @@ func evalStringMethod(t callExpr, recv value, sc *scope) (value, error) {
 	}
 	if stringMethods[t.name] && (recv.isList || recv.isMap || recv.isNone) {
 		return value{}, fmt.Errorf("chat: method %q called on a %s, not a string", t.name,
-			typeName(recv))
+			receiverShape(recv))
 	}
 	// items() is a mapping method, and the only one here that is not about text: it yields one
 	// two-element sequence per field, which a `for key, val in ...` header unpacks. Mistral's

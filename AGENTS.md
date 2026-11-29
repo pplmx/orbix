@@ -293,7 +293,7 @@ HF 的 `models/` 路径会 302 到 `models-moved/` 再到 CDN，`dl` 的重定�
 要否定一句关于上游的话，读上游的源码，不要读本地装的包。反过来，要跑代码验证某个行为，本地那份才是要用的——两者回答的是不同问题。
 
 **调参常量的注释要能被一条 benchmark 复现，而不只是记录一次当时的测量。** 2026-11 连着两轮各找到一处：
-`kernel.minParallelWork` 的注释说「27k multiply-adds 时打平、8k 时慢 1.4x」，而常量是 32768，benchmark 的最小规模是 82944——**它声称的证据覆盖不到自己**；`kernel.workPerWorker` 说「41k 时两个 worker 赢 1.18x、十六个会输」，仓库里没有任何 benchmark 变动过 worker 数。
+`kernel.minParallelWork` 的注释说「27k multiply-adds 时打平、8k 时慢 1.2x」，而常量是 32768，当时 benchmark 的最小规模是 82944——**它声称的证据覆盖不到自己**（2026-11-29 已补 8k/27k 两档，实测 parallel 只慢 1.004x/1.005x，且都在阈值以下、`parts()` 返回 1，量的是那次检查的开销而非并行对比）；`kernel.workPerWorker` 说「41k 时两个 worker 赢 1.18x、十六个会输」，仓库里没有任何 benchmark 变动过 worker 数。
 
 两处都补了 benchmark，实测都对上了（1.18x 分毫不差），但补的过程中发现更值得记的事：`parts()` 的守卫让 41k 永远只分 2 份，所以「十六个会输」在新代码里**无法复现**——它是这个常量存在的理由，不是它的当前行为。benchmark 名字里写 `workers=16` 而实际跑 2 份，读的人会以为那是 fan-out 对比。
 

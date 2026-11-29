@@ -2232,3 +2232,21 @@ down. If this edge is deliberate, add it to the allowed map with the reason.
 报出了两侧的层级号和修法。
 
 **顺带记一次方法失误**：第一次注入选错了方向，`go build` 报 import cycle。那时如果只看「测试没红」就下结论，会得出「守卫没有判别力」——而真相是注入的东西根本编译不过。这与 AGENTS.md 里「注入之后先 `go build`，再跑测试」是同一条，只是那次踩的是「编辑让变量未使用」，这次是「编辑造成循环依赖」。两次的共同点是**必须先确认包能构建**。
+
+### 层级守卫的三件套：主守卫、元守卫、文档一致性，2026-11-29
+
+上一轮验了主守卫 `TestInternalPackagesOnlyImportDownward` 有判别力。同一文件里还有两条，这轮一并验完。
+
+**元守卫 `TestTheGuardSeesRealImports`**——它拿 `internal/engine` 当探针，要求解析器看见 `llama`/`chat`/`gguf` 三条真实 import，并且**看不见** `server` 那条不存在的。正例防「解析器什么都没看到」，反例防「解析器什么都报看见」。把 `packageImports` 改成返回空 map：
+
+```text
+layers_test.go:159: internal/engine imports internal/llama but the guard did not see it;
+    the checker is broken, not the code
+（同样两行 for chat 与 gguf）
+```
+
+消息里那句「the checker is broken, not the code」是关键——它把「守卫失效」和「代码违规」两种失败区分开了，读者不需要自己判断是哪一种。
+
+**文档一致性守卫 `TestArchitectureDocAgreesWithTheLayerTable`** 的注释记着一个真实历史缺陷：`docs/architecture.md` 曾把 engine 排在 chat 之前，而 engine 依赖 chat，读者按列表走会先看到调度器再看到它调用的渲染器。注释还说明了为什么只查相对顺序不查编号——文档把 f16 与 quant 放在同一行，要求每个包一个独立编号会否掉一张正确的表。
+
+**三条各有分工**：主守卫查代码，元守卫查守卫，文档守卫查「两处副本是否一致」。只做第一条会漏掉后两种失效，而这两种失效的共同点都是**主守卫还在、还绿、已经不看那件事了**——正是 AGENTS.md 「守卫自己会失效」那一节的主题。

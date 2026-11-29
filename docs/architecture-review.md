@@ -8,7 +8,7 @@
 
 | 包                  | 代码行    | 函数（含方法） | 顶层函数 | 测试行    | 测试/代码 |
 | ------------------- | --------- | -------------- | -------- | --------- | --------- |
-| `internal/server`   | 5640      | 121            | 60       | 15095     | 2.68      |
+| `internal/server`   | 5640      | 121            | 60       | 15138     | 2.68      |
 | `internal/tokenize` | 4900      | 139            | 110      | 7366      | 1.50      |
 | `internal/llama`    | 5118      | 139            | 42       | 14850     | 2.90      |
 | `cmd/orbix`         | 4102      | 91             | 86       | 9549      | 2.33      |
@@ -21,7 +21,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 5532      | 395.14    |
-| **合计**            | **30740** | **798**        | **455**  | **77663** | **2.53**  |
+| **合计**            | **30740** | **798**        | **455**  | **77706** | **2.53**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -4068,3 +4068,16 @@ load 170 在 128 核上意味着 CPU 已饱和。`AGENTS.md` 里那条「跑 ben
 三条注入全 RED：`6 MiB` → `7 MiB`、`1 MiB floor` → `2 MiB floor`、`x 48 bytes` → `x 64 bytes`。
 
 `internal/server` 测试行 15016 → 15095，比例 2.66 → 2.68，合计 77663，总比例 2.53。
+
+### metrics 表的行数：「seventeen rows」没人读，2026-11-29
+
+`docs/cli.md` 的指标表有 **17 行**，正文说「the table above lists seventeen rows」。守卫 `TestMetricsDocStatesTheCountsAScrapeProduces` 读了三处数——paged 的 16 families / 52 行、contiguous 的 12 families——**但没有读这一句**。`just check-guard` 把 seventeen 改成 eighteen，报 GREEN。
+
+这一格和旁边三格不同类：那三个是**从一次真实 scrape 数出来的**，这一格是**数文档自己的表格**。文档自己解释了为什么不是 16：「the table above lists seventeen rows because it also covers the one family that only a traced deployment has」——多出来的那行是 `--otlp-endpoint` 才有用的。两者可以各自正确却互相对不上，所以两种都查：
+
+- 改数字 → 红（`seventeen` → `eighteen`）
+- 删一行 → 红（`says the table lists 17 rows; it has 16`）
+
+第二条是这条守卫真正的价值：只守数字时，删掉一行而数字不动照样绿；只守行数时会漏掉句子被改写。**两种注入都跑过才算守住了**，这跟尺寸表「逐行 + 合计」是同一个理由。
+
+`internal/server` 测试行 15095 → 15138，合计 77706。

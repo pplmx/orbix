@@ -1259,6 +1259,49 @@ func TestMetricsDocStatesTheCountsAScrapeProduces(t *testing.T) {
 			t.Errorf("docs/cli.md says %d %s, but the scrape gives %d", want, c.what, c.got)
 		}
 	}
+
+	// The table's own row count. It is not the same number as "Sixteen families": the document
+	// says the table lists one more row than a paged server exports, because it also covers the
+	// family only a traced deployment has. `just check-guard` turning seventeen into eighteen
+	// left this test green, and so would deleting a row and leaving the sentence alone.
+	if m := tableRowCountClaim.FindStringSubmatch(doc); m == nil {
+		t.Errorf("docs/cli.md no longer says \"the table above lists N rows\"; update this " +
+			"pattern or restore the sentence")
+	} else if got, ok := docNumber(m[1]); !ok {
+		t.Errorf("docs/cli.md states the table's row count as %q, which this test cannot read as "+
+			"a number", m[1])
+	} else if want := metricsTableRows(doc); got != want {
+		t.Errorf("docs/cli.md says the table lists %d rows; it has %d", got, want)
+	}
+}
+
+// tableRowCountClaim captures the sentence that states how many rows the metrics table has.
+var tableRowCountClaim = regexp.MustCompile(`the table above lists (\w+) rows`)
+
+// metricsTableRows counts the data rows of the metrics table in docs/cli.md.
+//
+// Anchored on the Family header and stopped at the first blank line: the document has several
+// tables, and this one is identified by that header rather than by position.
+func metricsTableRows(doc string) int {
+	n := 0
+	in := false
+	for line := range strings.SplitSeq(doc, "\n") {
+		if !strings.HasPrefix(line, "|") {
+			if in {
+				break
+			}
+			continue
+		}
+		if strings.Contains(line, "| Family ") {
+			in = true
+			continue
+		}
+		if !in || strings.Contains(line, "---") || strings.Contains(line, "| Type ") {
+			continue
+		}
+		n++
+	}
+	return n
 }
 
 // submatchNumber is the captured number from a claim's match, or the whole match when the

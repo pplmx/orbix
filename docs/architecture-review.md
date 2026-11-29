@@ -20,8 +20,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 4960      | 354.29    |
-| **合计**            | **30733** | **798**        | **455**  | **76420** | **2.49**  |
+| `internal/arch`     | 14        | 0              | 0        | 4979      | 355.64    |
+| **合计**            | **30733** | **798**        | **455**  | **76439** | **2.49**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -3733,3 +3733,13 @@ e=-11: after shift mant=0 round=0 rem=16777215
 修正后四条注入全 RED，而且确认红的是**数字比较**而不是 pattern 落空——把标题改成「十五个」时，报出的是 `docs/architecture-review.md says 十五 jobs; ci.yml defines 13`。
 
 代价照例记一下：`internal/arch` 的测试行 4929 → 4960，比例 352.07 → 354.29，合计 76389 → 76420。三处都由尺寸表自己的守卫先红、后复算、再改。
+
+### CLI 的命令数也有两份副本，2026-11-29
+
+上一条的同一形状：`TestAgentDocCLIScaleMatchesTheTree` 读 `AGENTS.md` 里「**8** 个命令（…）、**4096** 行非测试代码」那一句，而同一个数字在**依赖表**里又写了一遍——`cobra` / `urfave/cli` / `kong` 那一行的理由是「8 个命令用 `flag` 加 `cmd/orbix/flags.go` 的共用注册已经够」。用 `just check-guard` 把后者改成 9，套件**全绿**。
+
+那一行不是闲话：一个人要不要引入命令树框架，是照那一行判断的，而它引用的数字没人复算。守卫现在读两处，两个 pattern 分别锚在各自的措辞上（正文是 `**8** 个命令（`，依赖表是 `8 个命令用 \`flag\` 加`），所以改一处不会盖住另一处。
+
+注入确认两处都红：正文改 9 报 `AGENTS.md says 9 commands; the dispatch in main.go has 8 (…)`，依赖表改 9 报 `the dependency table says 9 commands; the dispatch in main.go has 8 (…)`。两条都是数字比较，不是 pattern 落空。
+
+`internal/arch` 测试行再涨 19 行（4960 → 4979，比例 355.64，合计 76439），照例由尺寸表守卫先红、复算、再改。

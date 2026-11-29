@@ -273,6 +273,19 @@ func TestAgentDocCLIScaleMatchesTheTree(t *testing.T) {
 		t.Errorf("AGENTS.md says %d lines of non-test CLI code across %d files; measured %d",
 			got, files, want)
 	}
+
+	// The same command count appears a second time, in the dependency table's reason for not
+	// adopting a CLI framework: "8 个命令用 `flag` 加 ... 的共用注册已经够". Breaking that copy to
+	// nine left the suite green -- measured with `just check-guard`, which is how it was found.
+	// It matters because that row is the argument for the decision, and a reader weighing the
+	// decision reads the number there, not in the paragraph above.
+	if other := cliCommandCountElsewhere.FindStringSubmatch(string(doc)); other == nil {
+		t.Errorf("AGENTS.md's dependency table no longer states the command count as "+
+			"%q; update this pattern or restore the sentence", cliCommandCountElsewhere)
+	} else if got, want := archAtoi(t, other[1]), len(commands); got != want {
+		t.Errorf("the dependency table says %d commands; the dispatch in main.go has %d (%v)",
+			got, want, commands)
+	}
 }
 
 // archAtoi parses a number this file read out of a document.
@@ -287,6 +300,12 @@ func archAtoi(t *testing.T, s string) int {
 
 // cliScaleSentence captures the command count and the line count from the AGENTS.md sentence.
 var cliScaleSentence = regexp.MustCompile(`\*\*(\d+)\*\* 个命令（[^）]*）、\*\*(\d+)\*\* 行非测试代码`)
+
+// cliCommandCountElsewhere captures the second copy of the command count, in the dependency
+// table's row for CLI frameworks. Anchored on that row's own wording so it cannot match the
+// sentence above; the two use different spellings (bold digits there, plain digits here).
+var cliCommandCountElsewhere = regexp.MustCompile(
+	`(\d+) 个命令用 \x60flag\x60 加`)
 
 // dispatchCases returns the command names from the first switch in main.go.
 //

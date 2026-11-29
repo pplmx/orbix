@@ -3254,3 +3254,36 @@ engine 96.5  gguf 96.0  otel 95.3  chat 94.2  llama 91.0  gguftest 89.5
 - 注释里的数字**方向对、量级错**比全错更难发现——读者会用「大概是机器不同」把它滑过去，而这句话正是注释应该自己说的。
 - 复算这类数字需要真实 checkpoint，这次本机刚好有，所以能做。没有 checkpoint 时至少可以核对**注释有没有标机器**，那是纯文本检查。
 - 「五次交错中位数」这种做法是可复现的，我照它的做法测出了自己的数——**测量方法被写下来之后才会被重复**。如果注释只写「快 17%」，我只能猜它怎么测的。
+
+### 记录五次没有阻止第六、第七次，但注入阻止了，2026-11-29
+
+这一轮想核对 `config.go` 里三处「非有限值必须拒绝」的守卫有没有测试。三处的形状完全一样：
+
+```go
+if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) || v <= 0 {
+```
+
+`rope.freq_base`、`rope.freq_base_swa`、`attention.layer_norm_rms_epsilon`。
+
+`grep -c 'freq_base_swa' config_test.go` 得 **0**，据此判断 `freq_base_swa` 与 `rms_epsilon` 的非有限检查都没有测试。于是先去改代码验证——把 `math.IsNaN || math.IsInf` 从这两处删掉——**两处都立刻变红**：
+
+```text
+--- FAIL: TestRopeFreqBaseSWAIsRefusedWhenNotFinite
+--- FAIL: TestLoadConfigRejects/NaN_epsilon
+```
+
+两处都有测试。`grep` 数到 0 的原因是测试名与错误消息不共享字面量：`TestRopeFreqBaseSWAIsRefusedWhenNotFinite` 定义在 **`gemma2_test.go`**（不在我 grep 的 `config_test.go` 里），而 epsilon 那条是 `TestLoadConfigRejects` 表格里的一个子测试，名字写在 `t.Run` 的参数里。
+
+**本文件先前已经记过五次同一条教训**（「判定这里没有测试之前先 `grep -rn "func Test" <包>` 把测试名列全」）。这是第六次和第七次。记录没有起作用。
+
+起作用的是一分钟都不到的注入。两次注入既给出了结论，也给出了证据——而两次 grep 都给出了错的结论，且看不出错。
+
+**所以这条要从「记住一个教训」改成「执行一个动作」：**
+
+> 想断言「这里没有测试」时，不要先搜，先删掉被测代码那一行、`go build`、跑包内测试。
+>
+> 绿了才是缺测试。红了就有测试，测试名是什么已经不重要。
+
+理由是两者失败时的表现不同：搜错了一个字面量，输出是「零命中」，与「确实没有」完全一样；而注入错了，测试会红，你看得见。**能失败的动作才会给你信息。**
+
+顺带一句：`docs/architecture-review.md` 里同一个教训记五遍这件事本身，是这条判据最有说服力的证据——**写下来的规则不改变行为，改变行为的是一次会失败的检查。**

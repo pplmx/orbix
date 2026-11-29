@@ -11,7 +11,7 @@
 | `internal/server`   | 5588      | 119            | 60       | 14100     | 2.52      |
 | `internal/tokenize` | 4897      | 139            | 110      | 7270      | 1.48      |
 | `internal/llama`    | 5105      | 139            | 42       | 14844     | 2.91      |
-| `cmd/orbix`         | 4062      | 89             | 84       | 9251      | 2.28      |
+| `cmd/orbix`         | 4062      | 89             | 84       | 9258      | 2.28      |
 | `internal/chat`     | 3706      | 89             | 48       | 5849      | 1.58      |
 | `internal/engine`   | 2125      | 48             | 21       | 6279      | 2.95      |
 | `internal/gguf`     | 1499      | 51             | 14       | 3099      | 2.07      |
@@ -21,7 +21,7 @@
 | `internal/kernel`   | 718       | 28             | 20       | 2219      | 3.09      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 4313      | 308.07    |
-| **合计**            | **30552** | **793**        | **452**  | **74389** | **2.43**  |
+| **合计**            | **30552** | **793**        | **452**  | **74396** | **2.44**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -381,7 +381,7 @@ fuzz 的 seed 语料只有两个**文件**，都在 `internal/gguf/testdata/fuzz
 
    真正修掉这一点的是给新构造逐个补上语料条目，并各做一次注入。四种改动当时**全都不让门槛变红**：`<` 改成 `<=`、切片的负起点当成 0、`split` 按首字符切、`namespace` 写回当前帧。原因是旧语料里没有相等边界、负索引、多字符分隔符，也没有 loop 之外的字段赋值。补上这些用例后再注入，四种都被抓住。语料条目是对照的判别力所在，不是例数。
 
-覆盖率与 checkpoint 门禁：74 处 `t.Skip` 分布在 26 个测试文件里（2026-11-28 复算；此前的读数依次是 75/27、76/28、77/29、76/29、75/28、74/28、73 和 28，写下时是 65 和 24），由 **14** 个环境变量控制——`MODEL`、`QWEN2_MODEL`、`QWEN3_MODEL`、`GEMMA_MODEL`、`GEMMA2_MODEL`、`GEMMA3_MODEL`、`MISTRAL_MODEL`、`MIXTRAL_MODEL`、`MODEL_KQUANT`、`MODEL_Q4_1`、`MODEL_Q5_0`、`MODEL_Q5_1`、`MODEL_IQ4_NL`、`CODER_MODEL`。复算当时本机没有任何 `.gguf`，所以那一轮**所有与真实权重相关的结论都没有被复测**；CI 的 skipped-tests 报告行存在的意义就是这个。
+覆盖率与 checkpoint 门禁：73 处 `t.Skip` 分布在 25 个测试文件里（2026-11-29 复算；此前的读数依次是 75/27、76/28、77/29、76/29、75/28、74/28、73 和 28，写下时是 65 和 24），由 **14** 个环境变量控制——`MODEL`、`QWEN2_MODEL`、`QWEN3_MODEL`、`GEMMA_MODEL`、`GEMMA2_MODEL`、`GEMMA3_MODEL`、`MISTRAL_MODEL`、`MIXTRAL_MODEL`、`MODEL_KQUANT`、`MODEL_Q4_1`、`MODEL_Q5_0`、`MODEL_Q5_1`、`MODEL_IQ4_NL`、`CODER_MODEL`。复算当时本机没有任何 `.gguf`，所以那一轮**所有与真实权重相关的结论都没有被复测**；CI 的 skipped-tests 报告行存在的意义就是这个。
 
 **2026-11-29 补测了这一点。** 本机凑到六个真实 checkpoint（stories15M-q4_0、`hf_to_gguf.py` 转出的
 Qwen2 F32、gemma-2-2b、gemma-3-270m-it-Q8_0、同 gemma-2 作 `MODEL_KQUANT`、一份真 Q4_1），六个门禁
@@ -1577,3 +1577,27 @@ release.yml calls `just inspected` <- "not just inspected"
 参数不做检查，理由写在测试里：workflow 传的参数含 `${{ github.base_ref }}`，那个表达式在 GitHub 替换之前不是合法 just 语法，钉住它换不到多少东西。
 
 两处注入：`ci.yml` 的命令替换里改成 `skips-typo`、`release.yml` 的 `run: just check` 改成 `check-release`，都红。
+
+### 一条注释说「该报警」，代码却在跳过它，2026-11-29
+
+`cmd/orbix/cli_test.go` 的 `TestVersionJSONReportsCgoConsistently` 比对 `version -json` 里的两个 cgo 字段。注释写得很明确：
+
+> The test binary is built the same way the package is, so build info is present; if it ever is not, the assertion below should say so rather than pass vacuously.
+
+而代码是 `t.Skip("this build carries no CGO_ENABLED setting, ...")`。**skip 就是它自己说的那种 vacuous pass**：`go test` 报运行成功，那一行只是被列进跳过清单，没有人读。
+
+改成 `t.Fatalf`，与 AGENTS.md 里 `TestEveryRecipeIsDocumented` 从 skip 改成 fatal 的先例同一个理由——一个在不该跳过时闭嘴的守卫，等于没有守卫。
+
+判别力用对照实验证明。在 `version.go` 里把设置 `CgoEnabled` 的那段删掉（字段带 `omitempty`，于是它回到 nil），同一个注入分别跑新旧两版：
+
+```text
+旧版（t.Skip）  --- SKIP: TestVersionJSONReportsCgoConsistently   PASS
+新版（t.Fatalf） --- FAIL: ... FAIL
+```
+
+一红一绿，说明改动的确改变了这件事的结论，而不是把一条一直绿的测试改写成另一条一直绿的测试。
+
+这条是这一轮唯一站得住的发现。另外两条被证伪，都记下来，因为它们看起来同样像缺口：
+
+- **CI 的「verify no CGo」循环在 `bin/orbix-*` 无匹配时会静默退 0？** 不会。bash 默认把未匹配的 glob 留作字面量，所以循环执行一次、`f="bin/orbix-*"`、`go version -m` 失败、`failed=1`、退 1。我在 `/tmp` 里空目录复现，`::error::bin/orbix-* was not built with CGO_ENABLED=0` 加退出码 1。**先怀疑自己推的机制，再怀疑配方**——这条与 AGENTS.md 里「先怀疑检查工具本身」同一类，只是这次被怀疑的是我的推理。
+- **十个 shebang 配方里有缺 `set -euo pipefail` 的？** 没有，实测十个全有。

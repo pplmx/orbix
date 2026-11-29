@@ -2508,8 +2508,15 @@ func TestVersionJSONReportsCgoConsistently(t *testing.T) {
 	// The test binary is built the same way the package is, so build info is present; if it
 	// ever is not, the assertion below should say so rather than pass vacuously.
 	if got.CgoEnabled == nil {
-		t.Skip("this build carries no CGO_ENABLED setting, so the agreement cannot be checked " +
-			"here; the field was omitted as its omitempty tag intends")
+		// A failure rather than a skip. The comment above says the absence "should say so rather
+		// than pass vacuously", and a skip is the vacuous pass it describes: `go test` reports the
+		// run as successful and lists the test as skipped, which nobody reads. The test binary is
+		// built the same way the package is, so build info is present under every configuration
+		// this repository's gates use; if it ever is not, that is news.
+		t.Fatalf("this build carries no CGO_ENABLED setting, so the two cgo fields cannot be "+
+			"compared; the test binary is built like the package, so this means the build "+
+			"information was stripped rather than that the assertion does not apply. Output:\n%s",
+			out)
 	}
 	switch *got.CgoEnabled {
 	case "1":

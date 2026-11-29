@@ -35,6 +35,12 @@ RANGE := env("RANGE", "origin/main..HEAD")
 MODEL := env("MODEL", "")
 FIXTURE := env("FIXTURE", ".cache/stress.gguf")
 
+# Which tests `just mutate` runs against each flip: `pkg` for the package named on the command
+# line, `all` for the whole repository. Declared here because just rejects a command-line override
+# of a variable the file never mentions, so the assignment has to exist even though the recipe
+# reads it through the environment.
+SCOPE := env("SCOPE", "pkg")
+
 # The local gate. `just` with no arguments runs this.
 default: check
 
@@ -550,11 +556,47 @@ coverage:
 #
 # PKG and FILE pick the target. PKG is the import path used for the test run and FILE the source
 # file, which are not derivable from each other for the top-level cmd package.
+#
+# SCOPE decides which tests run against the flip. `pkg` is the package named by PKG, `all` is
+# everything.
+#
+# The narrow default reports false survivors, and that is not a corner case -- it is what a
+# fixture package looks like. internal/gguftest builds the GGUF files that llama, engine and server
+# test against, and almost nothing in gguftest's own tests reads the weights those fixtures carry:
+# flipping `return true` inside `isNorm` (which decides whether a tensor gets 1s or pseudo-random
+# values) left `go test ./internal/gguftest` green while `go test ./...` failed in internal/llama
+# and internal/server. So both of that function's sites read as survivors under SCOPE=pkg, and a
+# reader would have written them down as a gap in the repository's tests. Measured 2026-11-29.
+#
+# The same applies in reverse: a survivor in internal/llama may be caught by internal/engine's
+# tests, which drive the model end to end. Prefer SCOPE=all when the site is in a package other
+# packages build on, and treat the narrower run as the quick pass rather than the verdict.
+#
+# One caveat about SCOPE=all: it runs internal/arch, whose guards compare documents against line
+# counts. A flip that changes the number of lines in a file -- which is not the flip's point, but is
+# what happens when a `return true` becomes `return false` on a line of its own and stays on one
+# line -- can then be reported as `caught` by a size-table guard rather than by a test of the
+# behaviour. That is a false "caught", the mirror of the false "survived" above, and it cost a
+# round here: a flip in internal/server/server.go read as caught because internal/arch failed with
+# "the document says 3536 test lines, measured 3694" -- a figure that was already stale from an
+# unrelated new test file, not from the flip. Check that the package that failed is the one whose
+# behaviour you meant to test before believing a `caught`, and make sure the tree is green before
+# starting: `just mutate` has no way to tell a pre-existing failure from a flip it caused.
 mutate file pkg:
     #!/usr/bin/env bash
     set -euo pipefail
     src="{{file}}"
     test_pkg="{{pkg}}"
+    # Interpolated by just rather than read from the environment: SCOPE is a justfile variable
+    # declared with env(), and a recipe's script does not inherit that assignment as an exported
+    # shell variable. `SCOPE=all just mutate ...` therefore reached this line as an empty string,
+    # and the recipe silently ran the narrow scope while the caller believed otherwise.
+    scope="{{SCOPE}}"
+    case "$scope" in
+        pkg) test_args="./$test_pkg"; build_args="./$test_pkg" ;;
+        all) test_args="./..."; build_args="./..." ;;
+        *) printf 'unknown SCOPE %s: use pkg or all\n' "$scope" >&2; exit 2 ;;
+    esac
     [ -f "$src" ] || { echo "no such file: $src" >&2; exit 1; }
     sites=$(grep -nE '^\s*return (true|false)$' "$src" | cut -d: -f1 || true)
     if [ -z "$sites" ]; then
@@ -565,7 +607,7 @@ mutate file pkg:
     cp "$src" "$backup"
     trap 'cp "$backup" "$src"; rm -f "$backup"' EXIT
     total=$(printf '%s\n' "$sites" | wc -l)
-    printf '%s: %d candidate site(s)\n' "$src" "$total"
+    printf '%s: %d candidate site(s), tests from %s\n' "$src" "$total" "$test_args"
     survived=0
     for line in $sites; do
         cp "$backup" "$src"
@@ -573,11 +615,11 @@ mutate file pkg:
         # second << inside a shebang recipe is parsed as justfile text.
         awk -v n="$line" 'NR == n { if ($0 ~ /true/) sub(/true/, "false"); else sub(/false/, "true") } { print }' \
             "$backup" > "$src"
-        if ! go build "./$test_pkg" 2>/dev/null; then
+        if ! go build "$build_args" 2>/dev/null; then
             printf '  line %s: build failed after the flip\n' "$line"
             continue
         fi
-        if go test "./$test_pkg" -count=1 >/dev/null 2>&1; then
+        if go test "$test_args" -count=1 >/dev/null 2>&1; then
             printf '  line %s: SURVIVED -- no test notices this flip\n' "$line"
             survived=$((survived + 1))
         else

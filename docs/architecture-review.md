@@ -20,8 +20,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 718       | 28             | 20       | 2219      | 3.09      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 3536      | 252.57    |
-| **合计**            | **30552** | **793**        | **452**  | **73458** | **2.40**  |
+| `internal/arch`     | 14        | 0              | 0        | 3694      | 263.86    |
+| **合计**            | **30552** | **793**        | **452**  | **73616** | **2.41**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -1446,3 +1446,26 @@ justfile   four -> five -> the justfile names 2 and 5 functions; that is 7, not 
 顺带把这一节的尺寸表更新了一次：新增的测试文件让 `internal/arch` 的测试行从 3183 到 3536，
 合计从 73105 到 73458，试/代比从 227.36 到 252.57。**这次更新是 `TestArchitectureReviewSizeTableMatchesTheCode`
 自己报出来的**，不是有人记得去改——那正是那张表该有的样子。
+
+### `just mutate` 的判定范围，2026-11-29
+
+`just mutate` 原本只跑 `go test ./<pkg>`，并把「套件绿」读成「没有测试察觉这个翻转」。对一个被下游包依赖的包，这句话是错的，而且不是边角情形：
+
+`internal/gguftest` 生成 llama、engine、server 测试所用的 GGUF 文件，而它自己的测试几乎不读那些权重的值。把 `isNorm` 里的 `return true` 翻成 `false`（这个函数决定一个张量拿到 1 还是伪随机值）之后，`go test ./internal/gguftest` 仍是绿的，而 `go test ./...` 在 `internal/llama` 与 `internal/server` 都失败。于是该函数两个位点都读作存活，读的人会把它记成「仓库测试的缺口」。
+
+recipe 现在有 `SCOPE`：`pkg`（默认，快）与 `all`（全仓）。同一文件实测：
+
+```text
+SCOPE=pkg  internal/gguftest/gguftest.go: 2 candidate site(s), tests from ./internal/gguftest
+  line 484: SURVIVED / line 487: SURVIVED    -> 2 of 2 survived
+SCOPE=all  internal/gguftest/gguftest.go: 2 candidate site(s), tests from ./...
+  line 484: caught   / line 487: caught      -> 0 of 2 survived
+```
+
+**全仓范围有它自己的假象。** `SCOPE=all` 会跑 `internal/arch`，那里的观众守卫按行数比对文档，而 `return true` 与 `return false` 字符数不同——一次翻转若改变了文件里某些被统计的量，就能让尺寸表守卫失败，报出 `caught`。这一轮踩了一次：`internal/server/server.go` 的一个翻转读作 caught，失败的却是 `internal/arch` 说「the document says 3536 test lines, measured 3694」，而那个数是我新增一个测试文件造成的、与翻转无关。基线先绿、再看失败的包是哪个，才能把 `caught` 读成「这个翻转被抓住了」。
+
+修好尺寸表后串行复验：`server.go` 的 2028 与 3574 两条在全仓范围下**确实存活**，与文档原有记载一致。这也说明上一轮「跨包测试能抓 gguftest」不能推广到 server.go——那是 fixture 包的特性，不是通则。
+
+另一个坑：**`just mutate` 不能并发跑。** 它临时改写源码并跑全套测试，两个实例同时跑会互相看到对方的注入。这一轮先并行跑了两个 mutate，那批 `caught` 全部作废，重做了一遍。
+
+守卫是 `internal/arch/mutatescope_test.go` 的两条：一条读 recipe 文本，确认 `SCOPE` 走的是 `{{SCOPE}}` 插值而不是 `${SCOPE}`（`env()` 声明不会导出成 shell 变量，实测 `SCOPE=all` 因此静默退回窄范围）、`all` 分支同时指向 build 与 test、非法值 `exit 2`；另一条真的用 `SCOPE=not-a-scope` 跑配方并断言退出码是 2。三条注入（改回 `${SCOPE:-pkg}`、删掉 `all` 分支、把兜底改成静默回退）分别变红，其中第三条正是静态读文本会漏掉的那种——文本在、但不生效。

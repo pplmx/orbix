@@ -62,21 +62,16 @@ just coverage # 按函数看覆盖率，每个包都被 instrumented——这是
              # 比裸的 -cover 慢（约 50s vs 35s），所以不进 check。
 just mutate file pkg # 把一个文件里的 `return true`/`return false` 逐个翻过来、重编、重跑，
              # 报出哪些翻转测试察觉不到。与 `just coverage` 回答的是两个问题：那条只说明某行
-             # 没跑到，这条说明跑到的时候测试能不能分辨对错。本会话用它找到过一个真缺陷——
-             # checkModel 的 `return false` 有覆盖，翻成 true 之后套件仍全绿，而响应体变成了
-             # 错误信封后接一个完整 model 对象。存活不等于缺陷：拒绝路径的返回值常在写出响应
-             # 之后才被读（变异等价），注释里写明不可达的分支是已记录的取舍。
-             # 扫过的文件与存活数（2026-11-29 复算）：`server.go` 20 个位点 **2 个**存活
-             # （此前记 7，中途改动补上三条），`engine/engine.go` 12 个里 5 个，
-             # `llama/prefix.go` 6 个里 1 个；`server/logprobs.go`、`gguf/scalar.go`、
-             # `chat/parse.go`、`chat/expr.go`、`tokenize/tokenize.go` 全捕获，
-             # `tokenize/pre.go` 14/14。存活的逐个读过，都在拒绝路径或不可达分支上：
-             # `server.go` 剩的两个是 `streamOneChoice` 被忽略的返回值和 `send` 里
-             # `json.Marshal` 失败；后者可疑（payload 有 `any` 的 `logprobs`，JSON 编不了
-             # NaN），查过 `-Inf` 只在 `score()` 里排序、不进响应体，所以不可达成立。
-             # **捕获率不是质量分**：`isIdentifier` 4/4 捕获，而我读它时两次以为 `default:
-             # return true` 是 bug（它其实是「前面都合法，到此可以收尾了」），实测返回才对。
-             # 变异只回答「改动会被发现吗」，不回答「当前值对不对」。
+             # 没跑到，这条说明跑到的时候测试能不能分辨对错。
+             # 它找到过真缺陷：checkModel 的 `return false` 有覆盖，翻成 true 后套件仍全绿，
+             # 而响应体成了错误信封接一个完整 model 对象。存活不等于缺陷：拒绝路径的返回值
+             # 常在写出响应之后才被读，注释写明不可达的分支是已记录的取舍。
+             # **默认只跑同包测试，会误报存活**：`SCOPE=all just mutate file pkg` 跑全仓，实测
+             # `gguftest/isNorm` 包内 2/2 存活、全仓 0/2，因为 fixture 的权重由下游包检验。
+             # 但全仓会跑 internal/arch，它的尺寸表守卫按行数比对文档，能把翻转报成 caught；
+             # 先确认基线是绿的、且失败的是测行为的那个包。
+             # 各文件的存活数（2026-11-29，SCOPE=pkg）：`server.go` 20 个位点 2 个、
+             # `engine/engine.go` 12 个里 5 个、`llama/prefix.go` 6 个里 1 个，其余全捕获。
 just check-guard doc pattern with guard # 把文档里的一处说法改错，报出守护它的测试红不红。
              # 与 `just mutate` 是一对：那条问测试能不能分辨代码改动，这条问守卫能不能分辨
              # 文档写错。守卫可以还在、还绿、却已不看原来那件事——本会话出现六次，全是靠手工

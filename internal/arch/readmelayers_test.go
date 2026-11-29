@@ -421,3 +421,106 @@ var (
 	openModelDecl = regexp.MustCompile(`(?m)^func openModel\(`)
 	ggufOpenCall  = regexp.MustCompile(`gguf\.Open\(`)
 )
+
+// TestExportedLlamaMethodsWithNoProductionCallerSaySo keeps the four such methods from looking
+// like ordinary API.
+//
+// The repository's rule (AGENTS.md) is that "zero production callers" is a question rather than
+// a conclusion: an exported method may be a serial reference for a test, marked for tests, or
+// called only from a test helper. What it must not be is silent -- a reader who greps for callers,
+// finds none, and deletes the method loses whatever the tests were asserting through it.
+//
+// Measured this round: Model.Logits, BlockPool.Positions, BlockPool.RefCount and
+// PagedKVCache.BlocksHeld have no production caller. Positions, RefCount and BlocksHeld each said
+// so in a comment; Logits did not, and its comment described the buffer's ownership rules as
+// though production code read it.
+func TestExportedLlamaMethodsWithNoProductionCallerSaySo(t *testing.T) {
+	root := repoRoot(t)
+	var prod strings.Builder
+	for _, pat := range []string{
+		filepath.Join(root, "internal", "*", "*.go"),
+		filepath.Join(root, "cmd", "*", "*.go"),
+	} {
+		files, err := filepath.Glob(pat)
+		if err != nil {
+			t.Fatalf("globbing %s: %v", pat, err)
+		}
+		for _, f := range files {
+			if strings.HasSuffix(f, "_test.go") {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Clean(f))
+			if err != nil {
+				t.Fatalf("reading %s: %v", f, err)
+			}
+			prod.Write(raw)
+			prod.WriteByte('\n')
+		}
+	}
+	production := prod.String()
+
+	llamaFiles, err := filepath.Glob(filepath.Join(root, "internal", "llama", "*.go"))
+	if err != nil {
+		t.Fatalf("globbing llama: %v", err)
+	}
+	declared := 0
+	documented := 0
+	for _, f := range llamaFiles {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Clean(f))
+		if err != nil {
+			t.Fatalf("reading %s: %v", f, err)
+		}
+		src := string(raw)
+		for _, m := range exportedMethodDecl.FindAllStringSubmatchIndex(src, -1) {
+			name := src[m[2]:m[3]]
+			declared++
+			if strings.Contains(production, "."+name+"(") {
+				continue
+			}
+			// The comment immediately above the declaration has to say what the method is for.
+			comment := precedingComment(src, m[0])
+			if !noProductionCallerClaim.MatchString(comment) {
+				t.Errorf("%s.%s has no production caller and its comment does not say so; "+
+					"AGENTS.md asks for one of the three explanations in writing, not silence",
+					filepath.Base(f), name)
+				continue
+			}
+			documented++
+		}
+	}
+	if declared < 20 {
+		t.Fatalf("found %d exported llama methods, too few to be scanning the package", declared)
+	}
+	if documented == 0 {
+		t.Fatal("no method was reported as having no production caller, which cannot be true for " +
+			"a package this size; the scan is looking at the wrong text")
+	}
+}
+
+// precedingComment returns the contiguous // block immediately above a declaration.
+func precedingComment(src string, declStart int) string {
+	before := src[:declStart]
+	lines := strings.Split(before, "\n")
+	var block []string
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(line, "//") {
+			block = append([]string{line}, block...)
+			continue
+		}
+		if line == "" && len(block) == 0 {
+			continue
+		}
+		break
+	}
+	return strings.Join(block, "\n")
+}
+
+var (
+	exportedMethodDecl      = regexp.MustCompile(`(?m)^func \([a-z] \*?\w+\) ([A-Z]\w*)\(`)
+	noProductionCallerClaim = regexp.MustCompile(
+		`No production code calls this|for tests and diagnostics`)
+)

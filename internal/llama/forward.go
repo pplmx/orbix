@@ -160,6 +160,11 @@ func (m *Model) Runner() *kernel.Runner { return m.run }
 // happened -- sampling those zeroes would return token 0, which is a valid-looking id --
 // so anything that must not run before a forward pass should be ordered by its own state
 // rather than by inspecting this slice.
+//
+// No production code calls this: every caller inside the package reads the field directly, and
+// the engines above it read the return value of Forward/Prefill/DecodeStep instead. It is kept
+// because the tests compare a batched pass against a serial one through it, and because a future
+// caller outside this package would otherwise have to take the field's ownership rules on trust.
 func (m *Model) Logits() []float32 { return m.logits }
 
 // Forward runs one token through the model at the given position and returns

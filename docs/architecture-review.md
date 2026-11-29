@@ -10,7 +10,7 @@
 | ------------------- | --------- | -------------- | -------- | --------- | --------- |
 | `internal/server`   | 5640      | 121            | 60       | 15138     | 2.68      |
 | `internal/tokenize` | 4900      | 139            | 110      | 7366      | 1.50      |
-| `internal/llama`    | 5118      | 139            | 42       | 14850     | 2.90      |
+| `internal/llama`    | 5123      | 139            | 42       | 14850     | 2.90      |
 | `cmd/orbix`         | 4102      | 91             | 86       | 9549      | 2.33      |
 | `internal/chat`     | 3747      | 90             | 49       | 5904      | 1.58      |
 | `internal/engine`   | 2132      | 48             | 21       | 6593      | 3.09      |
@@ -20,8 +20,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 5821      | 415.79    |
-| **合计**            | **30740** | **798**        | **455**  | **77995** | **2.54**  |
+| `internal/arch`     | 14        | 0              | 0        | 5924      | 423.14    |
+| **合计**            | **30745** | **798**        | **455**  | **78098** | **2.54**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -4173,3 +4173,26 @@ grep -rn "gguf.Open\|OpenLoader" --include=*.go internal cmd | grep -v _test
 注入一次多余的 `gguf.Open` → 红：`openModel calls gguf.Open 2 times; modelFiles exists so that every command parses the metadata once...`。
 
 `internal/arch` 测试行 5758 → 5821，比例 411.29 → 415.79，合计 77995。
+
+### 零生产调用的导出方法里，有一个没说自己零调用，2026-11-29
+
+`AGENTS.md` 有条判据：「零生产调用」是问题而不是结论，先查三种解释——测试对拍基准、注释写明 for tests、被测试辅助调用。这一轮把它当扫描跑了一遍：`internal/llama` 有 35 个导出方法，**4 个没有生产调用方**：
+
+| 方法                      | 注释怎么说                                                                                 |
+| ------------------------- | ------------------------------------------------------------------------------------------ |
+| `BlockPool.Positions`     | 「No production code calls this: /metrics reports Free...」                                |
+| `BlockPool.RefCount`      | 「for tests and diagnostics」                                                              |
+| `PagedKVCache.BlocksHeld` | 「No production code calls this. It exists for the tests that assert block accounting...」 |
+| `Model.Logits`            | **没说**                                                                                   |
+
+前三个都把「谁在用」写清楚了。`Logits` 的注释解释的是缓冲区的所有权规则（「the slice is owned by the model and is overwritten by the next forward pass」）——读起来像生产代码在用它，实际只有 `batch_test.go` 的两处调用。
+
+补上那句声明，并说明为什么留着：包内调用方直接读字段，上面的 engine 读的是 `Forward`/`Prefill`/`DecodeStep` 的返回值；留着是因为批量路径要靠它跟串行路径比，也因为包外将来的调用方不该自己去猜所有权规则。
+
+新增 `TestExportedLlamaMethodsWithNoProductionCallerSaySo`：扫 `internal/` 与 `cmd/` 的**非测试**文件拼成一份文本，对 `llama` 的每个导出方法数 `.Name(` 的出现次数；零次的方法，它紧邻上方的注释必须匹配 `No production code calls this` 或 `for tests and diagnostics`。
+
+注入：把 `Logits` 新加的那段删掉 → 红，报 `forward.go.Logits has no production caller and its comment does not say so`。
+
+判据里有一处值得记：守卫要求**至少报出一个**这样的方法（`documented == 0` 就 `t.Fatal`）。否则一次重构把方法名都改了、扫描文本对不上时，它会以「没有方法缺声明」的样子通过——这正是本会话反复遇到的「失败长得像成功」。
+
+`internal/llama` 代码行 5118 → 5123（那条声明），`internal/arch` 测试行 5821 → 5924，合计 30745 / 78098。

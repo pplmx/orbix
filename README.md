@@ -35,7 +35,8 @@ cache, and the 19 MB stories model peaks at 136 MiB. [Configuration](docs/config
 has the measured figures and says why every quantized file grows by a different factor.
 
 The server implements `/v1/chat/completions`, `/v1/completions` (streaming and not),
-`/v1/models`, `/healthz` and `/metrics`, and any OpenAI client library works against it.
+`/v1/models` plus `/v1/models/{id}` for `models.retrieve`, `/healthz` and `/metrics`, and any
+OpenAI client library works against it.
 
 ## Container
 

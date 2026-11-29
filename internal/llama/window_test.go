@@ -275,15 +275,17 @@ func TestMistralPromptWithinWindowMatchesLlama(t *testing.T) {
 
 // TestSlidingWindowOnThePagedPath covers attentionCached's window trim.
 //
-// There are two attention implementations that each trim for a window: forward.go's attention
-// serves Model.Forward and a contiguous cache, and attention.go's attentionCached serves
-// PrefillWithPrefix through a PagedKVCache. TestSlidingWindowChangesAttention exercises the
-// first; the second requires a paged pool with a prefix index and a prompt the index matches in
-// full, because logitsForCached only runs when every position is already cached.
+// Two of the four window-bearing attention paths are compared here and in
+// TestSlidingWindowChangesAttention: forward.go's attention serves Model.Forward over a
+// contiguous cache, and attention.go's attentionCached serves PrefillWithPrefix through a
+// PagedKVCache. TestSlidingWindowChangesAttention exercises the first; the second requires a
+// paged pool with a prefix index and a prompt the index matches in full, because logitsForCached
+// only runs when every position is already cached.
 //
 // Worth its own test rather than trusting the pair to stay in step: the two functions are
 // near-identical copies, and a window applied on one path but not the other means the same
-// prompt attends differently depending on whether --blocks is set.
+// prompt attends differently depending on whether --blocks is set. The batch paths beside them
+// carry the same risk and are covered by TestSlidingWindowOnTheBatchPaths.
 func TestSlidingWindowOnThePagedPath(t *testing.T) {
 	c := defaultTiny()
 	c.ctx = 32
@@ -338,8 +340,9 @@ func TestSlidingWindowOnThePagedPath(t *testing.T) {
 //
 // A window has to be applied in four places, one per attention implementation: forward.go's
 // attention (covered by TestSlidingWindowChangesAttention), attention.go's attentionCached
-// (covered by TestSlidingWindowOnThePagedPath), and batch.go's attentionBatch and its decode
-// sibling, which serve Prefill and DecodeStep. The last two had no test with a window at all.
+// (covered by TestSlidingWindowOnThePagedPath), and batch.go's attentionBatch and
+// decodeBatch.attention, which serve Prefill and DecodeStep respectively. The last two had no
+// test with a window at all.
 //
 // The batch versions matter because the engine always goes through them: every server request
 // and every bench run prefills and decodes in batches, so a window applied on the single-sequence

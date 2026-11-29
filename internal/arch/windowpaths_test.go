@@ -54,6 +54,21 @@ func TestEveryAttentionPathReadsTheWindowFromOnePlace(t *testing.T) {
 				"that is how two of the four paths would come to compute different windows", fn)
 		}
 	}
+
+	// The prose in window_test.go has to name all four. It did not: decodeBatch's attention was
+	// exercised through DecodeStep but never mentioned, so a reader of that file could not tell
+	// the decode path was covered at all -- and its comment said "there are two attention
+	// implementations that each trim for a window" from a time when that was true.
+	windowTest, err := os.ReadFile(filepath.Join(root, "internal", "llama", "window_test.go"))
+	if err != nil {
+		t.Fatalf("reading window_test.go: %v", err)
+	}
+	for _, fn := range []string{"attention", "attentionCached", "attentionBatch", "decodeBatch"} {
+		if !strings.Contains(string(windowTest), fn) {
+			t.Errorf("window_test.go never names %s; the path may be covered, but a reader cannot "+
+				"tell which of the four the tests reach without the name", fn)
+		}
+	}
 }
 
 // splitMethod turns "batch.go:decodeBatch.attention" into its file and function name.

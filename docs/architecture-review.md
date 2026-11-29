@@ -12,7 +12,7 @@
 | ------------------- | --------- | -------------- | -------- | --------- | --------- |
 | `internal/server`   | 5640      | 121            | 60       | 15157     | 2.69      |
 | `internal/tokenize` | 4900      | 139            | 110      | 7415      | 1.51      |
-| `internal/llama`    | 5123      | 139            | 42       | 14850     | 2.90      |
+| `internal/llama`    | 5123      | 139            | 42       | 14853     | 2.90      |
 | `cmd/orbix`         | 4102      | 91             | 86       | 9567      | 2.33      |
 | `internal/chat`     | 3747      | 90             | 49       | 5904      | 1.58      |
 | `internal/engine`   | 2135      | 48             | 21       | 6708      | 3.14      |
@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 8457      | 604.07    |
-| **合计**            | **30748** | **798**        | **455**  | **81061** | **2.64**  |
+| `internal/arch`     | 14        | 0              | 0        | 8472      | 605.14    |
+| **合计**            | **30748** | **798**        | **455**  | **81079** | **2.64**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -5629,3 +5629,36 @@ attentionCached 改名                                → "no longer exists in a
 **这正是 AGENTS.md 要求的「注入后立刻复原并跑 `git status --short`」存在的理由**，而我第一次跑时确实看到了它、却先去看测试结果了。
 
 `internal/arch` 测试行 8373 → 8457，比例 598.07 → 604.07，合计 81061。
+
+### 同一份测试文件里的两句话互相矛盾，2026-11-29
+
+`window_test.go` 有两段注释，写于不同时候：
+
+```text
+第 278 行  There are two attention implementations that each trim for a window: forward.go's
+           attention ... and attention.go's attentionCached ...
+第 339 行  A window has to be applied in four places, one per attention implementation: ...
+           and batch.go's attentionBatch and its decode sibling ...
+```
+
+第 278 行写于 batch 路径还没有窗口测试的时候，第 339 行是后来补上的。**两句话都还在，而第一句读起来像一个总数断言。**
+
+更实际的问题在别处：`decodeBatch` 这个名字在 `window_test.go` 里出现 **0 次**。测试确实走到了它（`DecodeStep` 会进 `decodeBatch.attention`），但**从文件里看不出来**——读者想确认 decode 路径有没有窗口测试，只能去读 `batch.go`。
+
+## 守卫从「数对」改成「点得出名」
+
+上一轮那条守卫查「四个实现都调 `attentionParams`」，是行为性质的。这轮补的是另一半：**`window_test.go` 里必须出现这四个名字**。
+
+注入验证：
+
+```text
+把注释里的 `decodeBatch.attention` 改回「the decode sibling」 → RED, "never names decodeBatch"
+```
+
+这条判据有意写得宽——**名字出现在注释里就够**。理由是这条守卫回答的问题是「读者能不能从测试文件看出哪条路径被覆盖」，而读者看的是注释；要求代码里出现名字会变成另一件事（断言测试直接调用了那个函数），而那已经被 `DecodeStep` 的行为测试覆盖。
+
+第 278 行改成「Two of the four window-bearing attention paths are compared here and in ...」，并补一句指向 `TestSlidingWindowOnTheBatchPaths`，让两段注释不再像在互相否定。
+
+## 尺寸表连带
+
+`internal/llama` 的测试行 14850 → 14853（注释改长），`internal/arch` 8457 → 8472，合计 81079。改这张表时我先只更新了 `internal/arch` 一行，`TotalsAreSummed` 立刻红——**它守的正是「改了行忘了合计」这件事**。

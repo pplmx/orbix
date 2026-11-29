@@ -202,3 +202,36 @@ var workflowGoVersion = regexp.MustCompile(`go-version:\s*"(\d+\.\d+(?:\.\d+)?)"
 // The version has to end at the tag or at the first variant suffix, so `golang:1.27-alpine` reads
 // as 1.27 rather than as a string this test cannot parse.
 var dockerGoImage = regexp.MustCompile(`FROM(?:\s+--platform=\S+)?\s+golang:(\d+\.\d+(?:\.\d+)?)`)
+
+// TestGoModStaysDependencyFree holds the premise of AGENTS.md's whole dependency section.
+//
+// That section's table opens with a "（无）" row and continues "go.mod 目前没有 require 行，这是结论
+// 不是前提" -- every library below it was rejected on the grounds that the standard library
+// covers the need. If a require line ever appeared, every one of those rejections would have to be
+// re-read, and nothing would say so.
+//
+// Two signals, because either alone is enough to mean a dependency exists: a require line in
+// go.mod, and a go.sum file (which the toolchain creates as soon as a module is downloaded).
+func TestGoModStaysDependencyFree(t *testing.T) {
+	root := repoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatalf("reading go.mod: %v", err)
+	}
+	if m := requireLine.FindString(string(raw)); m != "" {
+		t.Errorf("go.mod has a require line (%q); AGENTS.md's dependency table says there are none, "+
+			"and each rejection in it was argued from that -- re-read the table and update it",
+			strings.TrimSpace(m))
+	}
+	// A go.sum with no require lines in go.mod would be a leftover, not a dependency; either way
+	// it is a fact the document does not describe.
+	if _, err := os.Stat(filepath.Join(root, "go.sum")); err == nil {
+		t.Errorf("a go.sum exists; the document says this module has no dependencies, so either " +
+			"one was added or a stray sum is being shipped")
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("stat go.sum: %v", err)
+	}
+}
+
+// requireLine matches a require directive at the start of a line, single or block form.
+var requireLine = regexp.MustCompile(`(?m)^require\b.*$`)

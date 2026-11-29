@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 7814      | 558.14    |
-| **合计**            | **30748** | **798**        | **455**  | **80390** | **2.61**  |
+| `internal/arch`     | 14        | 0              | 0        | 7890      | 563.57    |
+| **合计**            | **30748** | **798**        | **455**  | **80466** | **2.62**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -5138,3 +5138,30 @@ paged, per sequence at 34 positions   1.3 MB
 - worker 表：已有 `TestPerformanceWorkerTableIsArithmeticallyConsistent`，注入验证仍有效。
 
 `internal/arch` 测试行 7760 → 7814，比例 554.29 → 558.14，合计 80390。
+
+### `just check` 到底跑哪四步，没有守卫，2026-11-29
+
+`AGENTS.md` 用一行描述本地门槛：
+
+```bash
+just check   # 本地门槛：vet + test + lint + gofmt
+```
+
+**贡献者靠这一行判断「绿了」意味着什么。** 如果哪天有人从配方里删掉 `lint`，这句话就开始承诺命令没做的事——和「守卫停止看原来那件事」是同一个失败，只是上升了一层。
+
+`TestCheckRecipeStillRunsTheFourStepsAgentsDocNames` 两侧都查：配方的依赖列表（`check: vet test lint`）与体内的 `gofmt` 调用，以及文档那四项的名字。
+
+两条注入 RED：
+
+```text
+配方改成 check: vet test   → `just check` no longer depends on "lint"
+文档改成 vet + test + lint → RED
+```
+
+删掉了一个步骤时，报错误的是**文档那句话**，不是配方——配方删了照样能跑，只是少做一件事。这类「命令变弱但不出错」的改动，只有文档侧能发现。
+
+## 顺带核对的
+
+`just coverage` 的 0% 函数仍是四个（`scripts/count.go` 的 `printTable`、`printLong`、`relTo` 和 `genfixture` 的 `main`），与前几轮记录一致——这些是开发工具与被 `os.Exit` 包裹的 `main`，测试到不了。
+
+`internal/arch` 测试行 7814 → 7890，比例 558.14 → 563.57，合计 80466，总比例 2.61 → 2.62。

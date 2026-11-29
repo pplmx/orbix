@@ -1932,3 +1932,79 @@ func TestBenchTableRateColumnRecomputes(t *testing.T) {
 
 // benchTableNumbers captures one data row of the bench example: scenario, tokens, elapsed, rate.
 var benchTableNumbers = regexp.MustCompile(`(?m)^([a-z][a-z0-9 ]*?)\s{2,}(\d+)\s+(\d+)ms\s+([\d.]+)`)
+
+// TestCheckRecipeStillRunsTheFourStepsAgentsDocNames checks the composition of `just check`.
+//
+// AGENTS.md describes it in one line: "本地门槛：vet + test + lint + gofmt". Four steps. A
+// contributor reads that line to know what a green `just check` has actually verified, and a
+// step silently dropped from the recipe makes the sentence claim more than the command does --
+// the same failure as a guard that stopped looking, one level up.
+//
+// Both halves are checked: the recipe's dependency list and its gofmt call, and the document's
+// four names. Adding a step means updating the sentence; removing one means the same.
+func TestCheckRecipeStillRunsTheFourStepsAgentsDocNames(t *testing.T) {
+	root := repoRoot(t)
+	justfile, err := os.ReadFile(filepath.Join(root, "justfile"))
+	if err != nil {
+		t.Fatalf("reading justfile: %v", err)
+	}
+
+	body := recipeBody(t, string(justfile), "check")
+	if body == "" {
+		t.Fatalf("justfile has no check recipe")
+	}
+
+	// The dependency list is the line that starts the recipe; the gofmt call is in its body.
+	header := checkHeader.FindStringSubmatch(body)
+	if header == nil {
+		t.Fatalf("the check recipe has no dependency list this test can read")
+	}
+	deps := map[string]bool{}
+	for _, d := range strings.Fields(header[1]) {
+		deps[d] = true
+	}
+	for _, want := range []string{"vet", "test", "lint"} {
+		if !deps[want] {
+			t.Errorf("`just check` no longer depends on %q; AGENTS.md says it runs vet + test + "+
+				"lint + gofmt, and a reader relies on that list", want)
+		}
+	}
+	if !strings.Contains(body, "gofmt") {
+		t.Errorf("`just check` no longer runs gofmt; AGENTS.md says it is one of the four steps")
+	}
+
+	// And the sentence itself, so a rename of the recipe or a rewritten description is noticed.
+	doc, err := os.ReadFile(filepath.Join(root, "AGENTS.md"))
+	if err != nil {
+		t.Fatalf("reading AGENTS.md: %v", err)
+	}
+	if !strings.Contains(string(doc), "vet + test + lint + gofmt") {
+		t.Errorf("AGENTS.md no longer describes `just check` as vet + test + lint + gofmt; update " +
+			"this test with the new wording")
+	}
+}
+
+// recipeBody returns a recipe's header line and body, or "" when there is no such recipe.
+func recipeBody(t *testing.T, justfile, name string) string {
+	t.Helper()
+	var out []string
+	in := false
+	for line := range strings.SplitSeq(justfile, "\n") {
+		if strings.HasPrefix(line, name+":") {
+			in = true
+			out = append(out, line)
+			continue
+		}
+		if !in {
+			continue
+		}
+		if line != "" && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
+			break
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
+}
+
+// checkHeader captures the dependency list on the check recipe's own line.
+var checkHeader = regexp.MustCompile(`(?m)^check:\s*(.+)$`)

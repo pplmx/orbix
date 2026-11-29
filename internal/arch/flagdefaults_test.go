@@ -79,6 +79,73 @@ func TestConfigurationStatesDefaultsThatTheCommandsUse(t *testing.T) {
 	}
 }
 
+// TestConfigurationStatesTheBacklogMultiplier checks the one default that is a rule rather than a
+// value.
+//
+// configuration.md's --max-queued row says "0 means 8x max-active", and the row above it says
+// "--max-active ... 8 by default, so --max-queued starts at 64" -- the same multiplication stated
+// twice. Neither was read: `just check-guard` turning "8x" into "9x" left the suite green. The
+// code's own test does exist (cmd/orbix's TestDefaultQueued) but it asserts `8*active` against a
+// literal 8 in the same package, so it and the constant move together; what no test read is the
+// figure a reader is told.
+func TestConfigurationStatesTheBacklogMultiplier(t *testing.T) {
+	root := repoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(root, "docs", "configuration.md"))
+	if err != nil {
+		t.Fatalf("read configuration.md: %v", err)
+	}
+	doc := string(raw)
+
+	// The multiplier, from the source that applies it.
+	src, err := os.ReadFile(filepath.Join(root, "cmd", "orbix", "serve.go"))
+	if err != nil {
+		t.Fatalf("read serve.go: %v", err)
+	}
+	m := defaultQueuedMultiplier.FindStringSubmatch(string(src))
+	if m == nil {
+		t.Fatalf("serve.go's defaultQueued no longer multiplies by a literal; this test reads " +
+			"that multiplication to compare against the document")
+	}
+
+	for _, c := range []struct {
+		pattern *regexp.Regexp
+		why     string
+	}{
+		{backlogMultiplierClaim, `the --max-queued row's "0 means Nx max-active"`},
+		{backlogDerivedClaim, `the --max-active row's "N by default, so --max-queued starts at M"`},
+	} {
+		claim := c.pattern.FindStringSubmatch(doc)
+		if claim == nil {
+			t.Errorf("docs/configuration.md no longer states %s; update this pattern or restore "+
+				"the sentence", c.why)
+			continue
+		}
+		if claim[1] != m[1] {
+			t.Errorf("docs/configuration.md states %s as %sx; defaultQueued multiplies by %s",
+				c.why, claim[1], m[1])
+		}
+	}
+
+	// And the derived figure: 8 active x the multiplier must be the 64 the page prints, so the two
+	// rows cannot drift apart while each matching the code.
+	if d := backlogDerivedClaim.FindStringSubmatch(doc); d != nil {
+		active := archAtoi(t, d[1])
+		backlog := archAtoi(t, d[2])
+		mult := archAtoi(t, m[1])
+		if want := active * mult; backlog != want {
+			t.Errorf("docs/configuration.md says --max-active defaults to %d so --max-queued "+
+				"starts at %d, but %d x %d is %d", active, backlog, active, mult, want)
+		}
+	}
+}
+
+// The two spellings of the backlog rule, and the multiplication in defaultQueued.
+var (
+	backlogMultiplierClaim  = regexp.MustCompile(`0 means (\d+)x max-active`)
+	backlogDerivedClaim     = regexp.MustCompile(`(\d+) by default, so \x60--max-queued\x60 starts at (\d+)`)
+	defaultQueuedMultiplier = regexp.MustCompile(`return (\d+) \* maxActive`)
+)
+
 // docStatesDefault reports whether the document, in one table row, names flag and states want as
 // that flag's default.
 //

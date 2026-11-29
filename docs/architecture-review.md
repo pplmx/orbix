@@ -20,8 +20,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 5465      | 390.36    |
-| **合计**            | **30740** | **798**        | **455**  | **77517** | **2.52**  |
+| `internal/arch`     | 14        | 0              | 0        | 5532      | 395.14    |
+| **合计**            | **30740** | **798**        | **455**  | **77584** | **2.52**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -4018,3 +4018,26 @@ load 170 在 128 核上意味着 CPU 已饱和。`AGENTS.md` 里那条「跑 ben
 第四条是这三条契约里最容易被破坏的一条：把计数挪出守卫，403/400 就会开始计入告警指标，而文档说只有 503 该计。
 
 `internal/server` 测试行 14839 → 15016，比例 2.63 → 2.66，合计 77517，总比例 2.52。
+
+### 「0 表示 8x max-active」这条规则写了两遍，两遍都没人读，2026-11-29
+
+`docs/configuration.md` 的 flag 表相邻两行各写了同一个乘法：
+
+```text
+| `--max-active` | ... 8 by default, so `--max-queued` starts at 64 |
+| `--max-queued` | ... 0 means 8x max-active                       |
+```
+
+代码里是 `cmd/orbix/serve.go` 的 `return 8 * maxActive`。**这一处代码有测试**（`TestDefaultQueued` 断言 `defaultQueued(0, active) == 8*active`），但那条断言两边都引同一个字面量 `8`——把常量改成 9，测试和实现一起变，照常通过。没人读的是**读者被告知的那个数**：`just check-guard` 把「8x」改成「9x」，套件全绿。
+
+补 `TestConfigurationStatesTheBacklogMultiplier`，同时守三件事：
+
+1. `--max-queued` 行的「Nx」必须等于 `defaultQueued` 里那个乘数（从源码正则取，不是抄一份）；
+2. `--max-active` 行的「N by default, so --max-queued starts at M」；
+3. **第三件事是前两条守不住的**：两行可以各自对上代码，却互相对不上——比如把「starts at 64」改成「72」而「8x」保持不变。所以按同行两数相乘复算 `M = N × 乘数`。
+
+三条注入全 RED：`8x` → `9x`、`starts at 64` → `72`、以及把 64 改成一个不构成乘积的数。
+
+这一条是尺寸表那条「最后一列由旁边两格重算」的又一个形态：**同一页上两个数互相约束时，只守各自与代码的一致性还不够**。
+
+`internal/arch` 测试行 5465 → 5532，比例 390.36 → 395.14，合计 77584。

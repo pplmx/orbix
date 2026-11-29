@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -1161,4 +1162,131 @@ func TestMetricsDocListsEveryMetric(t *testing.T) {
 			t.Errorf("docs/cli.md lists %s, which no scrape emits", name)
 		}
 	}
+}
+
+// TestMetricsDocStatesTheCountsAScrapeProduces pins the three figures the exposition paragraph
+// gives for its own size.
+//
+// docs/cli.md says "Sixteen families come to 52 lines on a paged server", and that "a contiguous
+// server exports twelve families". TestMetricsDocListsEveryMetric compares the *names* in the
+// table against a live scrape, so a family added or removed fails there -- but nothing read these
+// three numbers. Measured: changing 52 to 53, Sixteen to Fifteen and twelve to eleven each leaves
+// the whole internal/server suite green.
+//
+// The counts are properties of the encoder rather than of the model, so they are stable; what
+// makes them worth guarding is that a reader uses them to size a dashboard or to check a scrape
+// was not truncated, and a family with a new label would change all three at once.
+func TestMetricsDocStatesTheCountsAScrapeProduces(t *testing.T) {
+	// Families and lines, counted the same way the document counts them: one "# TYPE" line per
+	// family, and every line of the exposition including "# HELP" and "# TYPE".
+	count := func(t *testing.T, h http.Handler) (families, lines int) {
+		t.Helper()
+		for _, line := range strings.Split(strings.TrimRight(scrape(t, h), "\n"), "\n") {
+			if strings.HasPrefix(line, "# TYPE ") {
+				families++
+			}
+			lines++
+		}
+		return families, lines
+	}
+
+	path := gguftest.Model{NoEOS: true, ContextLen: 512}.Write(t, t.TempDir())
+	pagedFams, pagedLines := count(t, serverWithPagedEngine(t, path).Handler())
+
+	// A contiguous server, built here rather than through a helper because this is the only
+	// test that needs one: no BlockSize or Blocks in Options means the request reserves its
+	// whole context, which is the configuration the four kv_pool_* gauges are omitted for.
+	gf, err := gguf.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	tok, err := tokenize.New(gf)
+	if err != nil {
+		t.Fatalf("tokenize: %v", err)
+	}
+	eng, err := engine.New(path, engine.Options{MaxActive: 1})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	cfg := eng.Model().Config()
+	contigSrv, err := New(eng, tok, Config{ModelName: cfg.Name, ContextLen: cfg.ContextLen})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	contigSrv.StartPump(ctx)
+	contigFams, _ := count(t, contigSrv.Handler())
+
+	raw, err := os.ReadFile("../../docs/cli.md")
+	if err != nil {
+		t.Fatalf("reading docs/cli.md: %v", err)
+	}
+	doc := string(raw)
+
+	// The phrase is what locates the claim in a document this long, and the number is read back
+	// out of it, so the two are separate fields. An earlier version wrote the figure into the
+	// phrase ("52 lines") and then compared the two -- so a wrong figure failed as "the phrase
+	// is gone" and the number comparison never ran. Two different failures with one message is
+	// how a guard stops discriminating without anyone noticing.
+	for _, c := range []struct {
+		phrase string
+		re     *regexp.Regexp
+		got    int
+		what   string
+	}{
+		{phrase: "Sixteen families", re: regexp.MustCompile(`(\w+) families come to`),
+			got: pagedFams, what: "families on a paged server"},
+		{phrase: "come to N lines", re: regexp.MustCompile(`come to (\d+) lines`),
+			got: pagedLines, what: "exposition lines on a paged server"},
+		{phrase: "twelve families", re: regexp.MustCompile(`exports (\w+) families`),
+			got: contigFams, what: "families on a contiguous server"},
+	} {
+		m := c.re.FindStringSubmatch(doc)
+		if m == nil {
+			t.Errorf("docs/cli.md no longer contains %q; this test locates the figure through "+
+				"that text, so restore it or update the pattern here", c.phrase)
+			continue
+		}
+		// A numeral or a written-out number: the paragraph uses both ("52 lines" and
+		// "Sixteen families"), so one parser handles either.
+		want, ok := docNumber(submatchNumber(m))
+		if !ok {
+			t.Errorf("docs/cli.md states %q in a form this test cannot read as a number", m[0])
+			continue
+		}
+		if want != c.got {
+			t.Errorf("docs/cli.md says %d %s, but the scrape gives %d", want, c.what, c.got)
+		}
+	}
+}
+
+// submatchNumber is the captured number from a claim's match, or the whole match when the
+// pattern captures nothing.
+func submatchNumber(m []string) string {
+	if len(m) > 1 {
+		return m[1]
+	}
+	return m[0]
+}
+
+// docNumber reads a numeral or one of the written-out English numbers this paragraph uses.
+//
+// Chinese numerals are not handled: internal/arch owns that table for the documents written in
+// Chinese, and docs/cli.md writes its counts in English, so a shared table here would be a
+// dependency in the wrong direction for no benefit.
+func docNumber(s string) (int, bool) {
+	if n, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
+		return n, true
+	}
+	english := map[string]int{"eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+		"fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+		"twenty": 20}
+	lower := strings.ToLower(s)
+	for word, n := range english {
+		if strings.Contains(lower, word) {
+			return n, true
+		}
+	}
+	return 0, false
 }

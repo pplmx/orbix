@@ -10353,3 +10353,50 @@ func pathFor(name string) string {
 	}
 	return "/v1/completions"
 }
+
+// TestJSONFieldNamesMatchCaseInsensitively pins the decoder behaviour the request structs
+// depend on, and says why it matters at Go 1.27 rather than at any earlier version.
+//
+// encoding/json is now implemented on top of encoding/json/v2, but the v1 API runs it with
+// DefaultOptionsV1, which preserves v1's field matching: a JSON key matches a struct field
+// when it agrees on letters and ignores case, so `max_tokens`, `Max_Tokens` and `MAX_TOKENS`
+// all reach the same field. Measured through the handler, not through json.Unmarshal alone:
+// each spelling of `max_tokens: 1` yields usage.completion_tokens == 1, and omitting the field
+// falls back to the 256-token default, so the assertion can tell "read" from "ignored".
+//
+// This is worth a test because migrating to `encoding/json/v2` for its stricter defaults --
+// which looks like a free improvement, since the release notes advertise rejecting duplicate
+// names and invalid UTF-8 -- silently changes this. v2 matches names exactly: measured, the
+// same request with `Max_Tokens` decodes to MaxTokens == 0 and returns no error at all, so a
+// client that varies its capitalisation would get 256 tokens instead of 1 with nothing said.
+// A request that still succeeds with a field quietly dropped is the kind of breakage that
+// only shows up as "the parameter stopped working".
+func TestJSONFieldNamesMatchCaseInsensitively(t *testing.T) {
+	s, _ := newTestServerModel(t, gguftest.Model{NoEOS: true, ContextLen: 512})
+
+	for _, spelling := range []string{"max_tokens", "Max_Tokens", "MAX_TOKENS", "mAx_ToKeNs"} {
+		t.Run(spelling, func(t *testing.T) {
+			body := `{"prompt": "hi", "` + spelling + `": 1}`
+			resp := post(t, s.Handler(), "/v1/completions", body)
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("%s: status %d, want 200", spelling, resp.StatusCode)
+			}
+			var out struct {
+				Usage struct {
+					Completion int `json:"completion_tokens"`
+				} `json:"usage"`
+			}
+			if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+				t.Fatalf("%s: decode: %v", spelling, err)
+			}
+			// 1 is the requested budget; anything else means the key did not reach the field.
+			// The default is 256, so a miss shows up as 256 rather than as an error.
+			if out.Usage.Completion != 1 {
+				t.Errorf("%s: completion_tokens = %d, want 1; the key did not match any field, "+
+					"so the request ran with the default budget instead",
+					spelling, out.Usage.Completion)
+			}
+		})
+	}
+}

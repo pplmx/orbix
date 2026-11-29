@@ -1978,3 +1978,29 @@ invalid_type              server_test.go:246, 1236, 1342
 两个来源合起来把生产代码里出现的每个码都覆盖到了。**这一处没有缺口。**
 
 （批量注入后立刻 `cp` 复原并确认 `git status --short` 干净。要注意的是全量替换会同时改到注释里引用的同名字符串——这次 `server.go` 的注释里没有，但 `grep -c` 显示 15 处与 `newParamError` 的调用数一致，不是 26，说明 26 那个计数里含注释与文档。）
+
+### `finishReasonFor` 的两个映射方向都有测试盯着，2026-11-29
+
+`finishReasonFor` 是引擎的五种结束原因（`stop`/`length`/`cancel`/`abandoned`/`error`）到 OpenAI 三值 schema 的映射。它的注释末尾写着这条函数存在的理由：
+
+> One function rather than two copies, which is what the duplicated expression had become: the streaming and non-streaming paths must agree, and a mapping written twice is a mapping that can disagree.
+
+从「有没有缺口」的角度看，这正是我在找的那类位置的**已修复版本**。于是验它的判别力，两个方向各一次。
+
+**整体映射错位**（`length, cancel` 一起返回 `stop`）：
+
+```text
+--- FAIL: TestStreamingEndsWithFinishReason
+--- FAIL: TestMaxTokensZeroGeneratesNothing
+--- FAIL: TestFinishReasonMapping
+--- FAIL: TestChoiceObjectShapes/chat_schema
+--- FAIL: TestChatHonoursStop
+```
+
+六个测试变红。
+
+**只错 `cancel` 那一条**（把 `cancel` 从 `length` 里拆出来映射到 `stop`，`length` 不动）：只有 `TestFinishReasonMapping` 变红。
+
+第二个注入比第一个有信息量。注释特意论证了 `cancel` 为什么映射到 `length` 而不是 `stop`（「the generation did not complete on its own ... any choice is wrong about the cause」），这是一条会被「看起来更自然」的直觉改掉的规则。**有专门的测试只盯这一条**，说明它不是只靠在六个测试的总体覆盖里顺便得到保护。
+
+两个方向都验过，这一处没有缺口。

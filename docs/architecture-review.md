@@ -8,7 +8,7 @@
 
 | 包                  | 代码行    | 函数（含方法） | 顶层函数 | 测试行    | 测试/代码 |
 | ------------------- | --------- | -------------- | -------- | --------- | --------- |
-| `internal/server`   | 5640      | 121            | 60       | 14839     | 2.63      |
+| `internal/server`   | 5640      | 121            | 60       | 15016     | 2.66      |
 | `internal/tokenize` | 4900      | 139            | 110      | 7366      | 1.50      |
 | `internal/llama`    | 5118      | 139            | 42       | 14850     | 2.90      |
 | `cmd/orbix`         | 4102      | 91             | 86       | 9549      | 2.33      |
@@ -21,7 +21,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 5465      | 390.36    |
-| **合计**            | **30740** | **798**        | **455**  | **77340** | **2.52**  |
+| **合计**            | **30740** | **798**        | **455**  | **77517** | **2.52**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -3989,3 +3989,32 @@ load 170 在 128 核上意味着 CPU 已饱和。`AGENTS.md` 里那条「跑 ben
 所以这一轮**不跑 bench，也不引用任何历史数字**。`docs/performance.md` 的数是快照，`just bench` 会在当前负载下产出另一组快照，两者都说明不了引擎的性能。等机器空闲时重跑并记录当时的 `uptime`，才是有意义的读数。
 
 这条记在审计页而不是悄悄跳过：一轮「没跑某个门槛」如果不写下来，下一轮读的人会以为它跑过且通过。
+
+### `docs/usage.md` 的三条错误信封承诺，一条都没人读，2026-11-29
+
+`usage.md` 有三段相邻的文字，各给客户端一条可以据此分支的契约：
+
+1. 一个不会被展开的 `Content-Encoding` 答 **415 + `code: unsupported_encoding`**；
+2. 因容量被拒的请求答 **503 + `type: service_unavailable_error` 且没有 `code`**，缺 `code` 本身就是「该重试而不是改请求」的信号；
+3. **只有 503 计入** `orbix_requests_refused_pool_total`，那个永远装不下的 400 不计。
+
+三条都没有测试读。`just check-guard` 把第一段的 `unsupported_encoding` 改成 `unsupported_codec`，套件全绿——`TestEveryErrorCodeIsDocumented` 查的是**码的集合**对不对得上 `doc.go`，不是 `usage.md` 承诺的状态码、也不是「`code` 为空」这件事。
+
+新增 `TestUsageDocStatesTheErrorShapesItPromises` 三个子测试，各自用不同的方式核对：
+
+- **415 那条读代码**：从 `writeDecodeError` 的 `errUnsupportedEncoding` 分支正则取出它赋的码与状态常量，与文档里的字面值比。
+- **503 那条真的发一个**：`writeError(rec, 503, ...)` 之后读响应体，确认有 `"type":"service_unavailable_error"` 且 `"code"` 为空。这是写入器的性质，不是常量的性质，所以只能用真实输出验。
+- **计数那条读两处增量**：`refusedPool.Add(1)` 一共两处（阻塞路径、流中路径），每处前面 600 字节内必须有 `errors.Is(`。
+
+四条注入全 RED：
+
+| 注入                                               | 结果                                                         |
+| -------------------------------------------------- | ------------------------------------------------------------ |
+| `unsupported_encoding` → `unsupported_codec`       | **RED**                                                      |
+| `type: service_unavailable_error` → `server_error` | **RED**                                                      |
+| `and no \`code\`` → `and a \`code\``               | **RED**                                                      |
+| 把 `refusedPool.Add(1)` 移到 `errors.Is` 外面      | **RED**（报「no errors.Is within the preceding 600 bytes」） |
+
+第四条是这三条契约里最容易被破坏的一条：把计数挪出守卫，403/400 就会开始计入告警指标，而文档说只有 503 该计。
+
+`internal/server` 测试行 14839 → 15016，比例 2.63 → 2.66，合计 77517，总比例 2.52。

@@ -771,3 +771,57 @@ func helpCommands(t *testing.T, src string) []string {
 	}
 	return out
 }
+
+// TestUsageDocHealthcheckExamplesCarryAScheme keeps the runnable examples in usage.md runnable.
+//
+// `orbix healthcheck --addr` requires a URL scheme and refuses a bare host:port, with a message
+// that says so -- the flag is named like serve's, whose value is the opposite shape, so the two
+// are easy to confuse. docs/usage.md shows the command twice, in a block a reader copies:
+//
+//	orbix healthcheck --addr http://127.0.0.1:8080          # prints ok and the model name
+//	orbix healthcheck --addr http://127.0.0.1:8080 --quiet  # exit status only
+//
+// Both carry the scheme today. Nothing checked that: `just check-guard` removing it from the
+// first left the suite green, and a reader who copies a scheme-less line gets a refusal whose
+// whole point was to explain a mistake they did not make.
+//
+// Only the flag's value is checked, not that the command succeeds -- running it would need a
+// server, and the property at stake is the shape of the argument rather than its reachability.
+func TestUsageDocHealthcheckExamplesCarryAScheme(t *testing.T) {
+	root := repoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(root, "docs", "usage.md"))
+	if err != nil {
+		t.Fatalf("reading docs/usage.md: %v", err)
+	}
+	examples := usageHealthcheckAddr.FindAllStringSubmatch(string(raw), -1)
+	if len(examples) < 2 {
+		t.Fatalf("found %d `healthcheck --addr` examples in docs/usage.md, want the two the "+
+			"probe section shows", len(examples))
+	}
+	for _, m := range examples {
+		if !strings.HasPrefix(m[1], "http://") && !strings.HasPrefix(m[1], "https://") {
+			t.Errorf("docs/usage.md shows `orbix healthcheck --addr %s`, which the command refuses "+
+				"for having no scheme; the reader copied a line that cannot work", m[1])
+		}
+	}
+
+	// And the command really does refuse the bare form, so the sentence above stays true.
+	cmd := exec.Command("go", "run", "./cmd/orbix", "healthcheck", "--addr", "127.0.0.1:8080")
+	cmd.Dir = root
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Errorf("healthcheck --addr 127.0.0.1:8080 succeeded, so the examples' scheme is not "+
+			"required after all; this test's premise is wrong: %s", out)
+	}
+	// The message names the shape it wants rather than the word "scheme": it says the bare
+	// host:port serve accepts is not a URL, which is the confusion this flag actually causes.
+	if !strings.Contains(string(out), "http://") {
+		t.Errorf("healthcheck refuses a scheme-less --addr with %q, which does not show the "+
+			"reader what a valid value looks like", strings.TrimSpace(string(out)))
+	}
+}
+
+// usageHealthcheckAddr captures the value of --addr in a usage.md example.
+var usageHealthcheckAddr = regexp.MustCompile(`orbix healthcheck --addr (\S+)`)
+
+// TestHelpTextListsEveryDispatchedCommand keeps the usage text and the dispatch in step.

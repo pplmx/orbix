@@ -20,8 +20,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 6010      | 429.29    |
-| **合计**            | **30745** | **798**        | **455**  | **78184** | **2.54**  |
+| `internal/arch`     | 14        | 0              | 0        | 6064      | 433.14    |
+| **合计**            | **30745** | **798**        | **455**  | **78238** | **2.54**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -4223,3 +4223,27 @@ help 加一行 embeddings    → `orbix help` lists "embeddings" and main.go doe
 第二条是单向守卫会漏掉的那半：只查「分发的都在帮助里」时，一段保留了已删除命令的帮助文本照样通过。
 
 `internal/arch` 测试行 5924 → 6010，比例 423.14 → 429.29，合计 78184。
+
+### `usage.md` 里的 `healthcheck --addr` 示例，带不带 scheme 没人查，2026-11-29
+
+`usage.md` 的探测一节有两条读者会复制的命令：
+
+```bash
+orbix healthcheck --addr http://127.0.0.1:8080          # prints ok and the model name
+orbix healthcheck --addr http://127.0.0.1:8080 --quiet  # exit status only
+```
+
+两条都带 `http://`。**这个 scheme 是必需的**：`--addr` 与 `serve` 同名而值形状相反，`healthcheck` 拒绝裸 `host:port` 并给出 `--addr is a base URL such as http://127.0.0.1:8080, got "..."; the bare host:port that serve accepts is not a URL`。`just check-guard` 把第一条的 scheme 去掉，套件全绿——读者复制那一行会拿到一个正好在解释他没犯的错的拒绝。
+
+`TestUsageDocHealthcheckExamplesCarryAScheme` 做两件事：
+
+1. 抓出 `usage.md` 里所有 `orbix healthcheck --addr <值>`，每个值都必须以 `http://` 或 `https://` 开头；
+2. **再跑一次裸形式**，确认它真的失败、且消息里带着一个可照抄的正确形状。
+
+第 2 步是必要的：如果哪天 `healthcheck` 改成接受裸 `host:port`，第 1 步会变成一条没有理由的约束——守卫会继续绿，而它在守的那件事已经不存在了。
+
+写的时候第一版断言错误消息里有 `"scheme"`，实测那句话里没这个词（它说的是 `base URL`）。改成断言消息里出现了 `http://`——**判据要断言消息里的具体内容，不是我以为消息里会有的词**，这是 `AGENTS.md` 那条「断言错误消息时，断言消息里的数据」。
+
+注入去掉第一条的 scheme → RED。
+
+`internal/arch` 测试行 6010 → 6064，比例 429.29 → 433.14，合计 78238。

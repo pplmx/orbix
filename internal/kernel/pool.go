@@ -153,9 +153,14 @@ const (
 	// 2026-11-29 re-measured on an idle 128-core host (load 4.5, 94.6% idle) with
 	// `go test -run '^$' -bench BenchmarkWorkPerWorker -benchtime=2s -count=3 ./internal/kernel/`:
 	// workers=1 was 33520, 33464, 33366 ns/op and workers=2 was 27455, 27934, 28719, so the
-	// speed-up is 1.16x to 1.22x with 1.20x at the median -- 1.7% from the 1.18x above. The
-	// direction and the magnitude both reproduce; the exact figure was never the constant's
-	// claim, which is why it stayed "1.18x" rather than being rewritten to the new median.
+	// speed-up is 1.16x to 1.22x with 1.20x at the median.
+	//
+	// The same command on the same class of host later that day gave workers=1 at 33519, 33415,
+	// 33341 and workers=2 at 26737, 26380, 27473 -- 1.25x at the median, range 1.21x to 1.27x.
+	// Two clean runs of one command 4% apart is the spread this measurement has, so the figure
+	// above stays "1.18x" and no later single run gets written in as the corrected value. What
+	// reproduces is the direction and the rough size; the constant's claim is "two workers win
+	// at 41k", not a specific ratio.
 	workPerWorker = 1 << 14
 )
 

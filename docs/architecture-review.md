@@ -1913,3 +1913,25 @@ server.go:3189  checkPenalty       v==nil      -> 用默认值
 另外核了一处：`errorTypeFor` 的注释说「No request path does this today: every writeRequestError call site passes 400」。实测 `writeRequestError` 的调用确实全部传 `http.StatusBadRequest`，且 `server_test.go:10106` 有测试直接断言三个 `type` 字符串，所以这个函数被改坏会被发现。
 
 三个判据都没有产出。**这一轮的价值是把它们排除掉**——下一个读这份记录的人不必再试同三条。顺带说明这轮没做任何计时测量：`uptime` 显示 load average 16.96（前一分钟 60.13），任何计时读数都不可信。
+
+### `just stress` 本轮实跑，2026-11-29
+
+这条门槛需要竞态版二进制 + 一个能生成足够久的模型，本会话此前没跑过。用 `just fixture` 造的 scaled checkpoint：
+
+```text
+$ just MODEL=.cache/stress.gguf stress
+stress: model tiny
+stress: plain requests
+stress: streams
+stress: one long request holds the engine
+stress: queued clients that hang up
+stress: ok -- no races, no 5xx, active returned to 0, 3 cancelled
+```
+
+四条判据全部满足：无 `DATA RACE`、无 5xx、`orbix_requests_active` 归零、**取消数为 3（非零）**。最后一条是脚本特意设的——小 fixture 生成只要几毫秒，取消窗口容易错过，脚本没有取消计数会「在什么都没测到的情况下报 ok」。
+
+它覆盖的是 `test-race` 覆盖不到的部分：单元测试只能 race 它们自己写出来的并发，而这条把部署时真正会混在一起的三条路径——普通请求、SSE 流、中途挂断的客户端——压到同一个引擎上，KV 块回收和 goroutine 拆卸正是在那里相撞。
+
+跑完之后 `ss -ltnp` 无 orbix 监听，`.cache/` 里只有 `orbix-race` 与 `stress.gguf`，两者都被 `.gitignore` 的 `/.cache/` 覆盖，工作区干净。
+
+**性能那几条这轮没复核。** 机器负载降到了可以计时的水平（`load average` 4.52 / 128 核），但 `docs/performance.md` 里两个主要结论都要求真实 checkpoint：`BenchmarkPrefillByLength` 要 gemma-3-270m-it-Q8_0，6.30x 那条要 `MODEL` 指向的任意真实权重。本机没有这些文件，而用 fixture 代跑会得到一个**shape 不同、不可比**的数字——那比不跑更糟，因为结果看起来像复核过了。

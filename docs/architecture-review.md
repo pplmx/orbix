@@ -10,7 +10,7 @@
 | ------------------- | --------- | -------------- | -------- | --------- | --------- |
 | `internal/server`   | 5588      | 119            | 60       | 14100     | 2.52      |
 | `internal/tokenize` | 4897      | 139            | 110      | 7279      | 1.49      |
-| `internal/llama`    | 5105      | 139            | 42       | 14844     | 2.91      |
+| `internal/llama`    | 5105      | 139            | 42       | 14848     | 2.91      |
 | `cmd/orbix`         | 4062      | 89             | 84       | 9258      | 2.28      |
 | `internal/chat`     | 3706      | 89             | 48       | 5849      | 1.58      |
 | `internal/engine`   | 2125      | 48             | 21       | 6284      | 2.96      |
@@ -21,7 +21,7 @@
 | `internal/kernel`   | 718       | 28             | 20       | 2219      | 3.09      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 4441      | 317.21    |
-| **合计**            | **30552** | **793**        | **452**  | **74538** | **2.44**  |
+| **合计**            | **30552** | **793**        | **452**  | **74542** | **2.44**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -112,7 +112,7 @@ MatMulTransposed(gate, xn, wGate) → MatMulTransposed(up, xn, wUp)
 → postNormRows(attnOut, ffnPostNorm) → AddInPlace(x, attnOut)
 ```
 
-差别只有两点：单 token 版用 `MatVec`，两个批量版用 `MatMulTransposed`；归一化一个走 `kernel.RMSNorm` 循环、一个走 `normRows`。`moeRowsFromBatch` 与 `moeRowsFromDecode` 也是逐字相同的两个适配函数（各 8 行）。
+差别只有两点：单 token 版用 `MatVec`，两个批量版用 `MatMulTransposed`；归一化一个走 `kernel.RMSNorm` 循环、一个走 `normRows`。（这一句原来说 `moeRowsFromBatch` 与 `moeRowsFromDecode` 是逐字相同的两个 8 行适配函数。它们后来并进了一个 `ffnRows` 接口，`feedForwardMoERows` 直接吃它，两个名字在源码里已经不存在——2026-11-29 核对。）
 
 代价不是行数，是**改一处必须记得改三处**，而仓库的文档已经记录了被这件事咬过的证据：
 

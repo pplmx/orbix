@@ -400,18 +400,22 @@ func TestMoEReachesTheExpertsOnARealModel(t *testing.T) {
 
 // TestMoEDecodeMatchesPrefill checks the second adapter over the expert path.
 //
-// The expert feed-forward is reached through two shims: moeRowsFromBatch for a prefill, where a
-// row is a prompt position, and moeRowsFromDecode for a decode step, where a row is a sequence.
-// Both hand the same moeRows struct to feedForwardMoERows, so the two differ only in which batch
-// they read -- and that is exactly the kind of difference that survives a finite-logit check while
-// being wrong.
+// A prefill and a decode step reach the expert feed-forward through different ffnRows
+// implementations: a prefill row is a prompt position, a decode row is a sequence. Both feed the
+// same feedForwardMoERows, so the two differ only in which batch they read -- and that is exactly
+// the kind of difference that survives a finite-logit check while being wrong.
+//
+// (This comment used to name two shims, moeRowsFromBatch and moeRowsFromDecode. They were merged
+// into the ffnRows interface and no longer exist in the source; the test below is unchanged,
+// because what it compares -- decode logits against a full prefill of the same tokens -- was never
+// about the shims.)
 //
 // This compares the logits a decode step produces against a full prefill of the same tokens. A
 // shim that copied the wrong field would route the wrong row to the experts, and routing is
 // data-dependent, so the difference shows up in the numbers rather than as an error.
 //
-// Nothing covered the decode shim before: the four MoE tests all go through Prefill, so
-// moeRowsFromDecode sat at 0% while being on the path of every generated token.
+// Nothing covered the decode path before: the four MoE tests all go through Prefill, so the
+// decode row adapter sat at 0% while being on the path of every generated token.
 func TestMoEDecodeMatchesPrefill(t *testing.T) {
 	path := gguftest.Model{
 		Experts:    4,
@@ -438,8 +442,8 @@ func TestMoEDecodeMatchesPrefill(t *testing.T) {
 	want := append([]float32(nil), wantLogits...)
 
 	// Same cache, built by prefilling all but the last token and then decoding it through
-	// DecodeStep. That is the call that reads moeRowsFromDecode; Forward has its own single-sequence
-	// expert path and would not exercise the shim this test is about.
+	// DecodeStep. That is the call that reaches the experts through the decode row adapter;
+	// Forward has its own single-sequence expert path and would not exercise it.
 	split, err := NewKVCache(cfg, cfg.ContextLen)
 	if err != nil {
 		t.Fatalf("NewKVCache: %v", err)

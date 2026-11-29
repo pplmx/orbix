@@ -156,7 +156,7 @@ README 承诺每层都有 `doc.go` 解释概念和设计取舍。新增包时必
 - 盯覆盖率之前先跑一遍上面这条对照：这个包的数字可能是低在没设 checkpoint 上，也可能只是防御性分支。两边都对不上时，先找有没有生产调用方，再决定要不要补测试。
 - 剩下那些设了 checkpoint 仍不着陆的行，多半是**防御性分支**：`engine.finish` 里 `cache.Reset()` 失败那条只在引用计数被破坏时触发，注释自己写着「a pool bug」。不为它伪造内部状态去凑覆盖率——不可达的错误路径正说明它所在的层是对的。
 - 判定「不可达」之前先看**函数的参数**，而不是凭调用链推断。2026-11 有两处被判死、后来又测通了：`PagedKVCache.rememberFullBlock` 的 token 切片和 `sequence.remaining()` 的预算都是从参数算的，同包测试直接构造就能触发。真正够不到的是**只从内部状态派生**的条件（`cache.Reset()` 的失败、`paramError.Error()` 这种没有调用方的接口方法），不是「正常路径不会传这种值」。
-- 验证一条回归测试有没有判别力，要靠改动被测代码后重跑，不是靠读代码推断。改动时注意**同文本多处出现**：`moeRowsFromBatch` 和 `moeRowsFromDecode` 的构造体逐字相同，用 Python `str.replace` 不加限定会打到第一个，于是测出来「注入不生效」而实际是没打到目标。改完用 `git diff` 确认命中位置。
+- 验证一条回归测试有没有判别力，要靠改动被测代码后重跑，不是靠读代码推断。改动时注意**同文本多处出现**：`moeRowsFromBatch` 和 `moeRowsFromDecode`（现已并为 `ffnRows` 接口，此例保留因为它是最清楚的）的构造体逐字相同，用 Python `str.replace` 不加限定会打到第一个，于是测出来「注入不生效」而实际是没打到目标。改完用 `git diff` 确认命中位置。
 - **注入之后先 `go build`，再跑测试。** 2026-11 两次给 `validateBenchFlags` 注入 `if false`，都得出「测试没抓住」的结论，实际上那次编辑让 `ignored` 成了未使用变量，**包没有编译过**，`go test` 跑的是上一次的二进制，报的是旧结果。改成能编译的 `if !usedBySuite[f.Name] && false` 后测试立刻变红。一次注入的可信度不超过它的构建结果。
 - **有些改动在测试层面根本不可观测，这时不要写一条「通过但无判别力」的测试。** `server.generate` 里把预算截到窗口那行（`ContextLen - len(promptTokens)`）就是：改成 `ContextLen` 后响应完全不变，实测两种实现都返回 `completion=253`、`finish_reason="length"`，因为 `engine.decode` 自己也在窗口处停——这行改变的是 `usage` 报告的数字，不是模型生成的东西。先写了 `completion_tokens == 253` 的断言，注入后照样通过，于是删掉它，改为在代码注释里写清这行为什么存在、为什么没有测试。留一条为错的理由通过的测试比没有更糟。
 - 统计结构体字段的使用率时，`Field:` 和 `x.Field =` 是两种写法，只 grep 前一种会漏掉用赋值写入的地方。2026-11 查 `tinyConfig` 的死字段时，`ropeFreqs` 和 `tied` 都显示 0，实际各有 4 处和 1 处赋值。同理，字段也可能通过位置初始化写入（`T{1, 2, 3}`），那时连名字都不出现。

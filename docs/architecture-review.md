@@ -5560,3 +5560,37 @@ just docker       docker not found：本机装不了，条件不足
 加测试让 `internal/quant` 的测试行 4715 → 4743，比例 4.76 → 4.79，于是 observation 2 里那个 `quant（4.76）` 也过期了，一并更新。**一个测试行数变了，会同时打到尺寸表和三条 observation**，这是它们有用的地方。
 
 `internal/quant` 测试行 4715 → 4743，比例 4.76 → 4.79，合计 80977。
+
+### 这一轮量了一次守卫的判别力，2026-11-29
+
+前几轮补的都是文档守卫。这轮换问题：**测试本身能不能分辨代码改动**。`just mutate` 回答这个，而它此前只在少数文件上跑过。
+
+抽查三个本轮之前没测过的：
+
+```text
+internal/kernel/pool.go        2 处布尔翻转，2 caught
+internal/tokenize/pre.go      14 处布尔翻转，14 caught
+internal/llama/forward.go      用 TestExportedLlamaMethodsWithNoProductionCallerSaySo 反验
+```
+
+`pre.go` 是 34 个预分词族的实现、271 行 `preFamilyOf`，此前只靠 xcheck-pre 对着上游正则比。**14 处全捕**说明那个对照确实在起作用，不是摆设。
+
+`forward.go` 那条不是 mutate 测的：把 `Model.Logits` 注释里的「No production code calls this」删掉，`TestExportedLlamaMethodsWithNoProductionCallerSaySo` 立刻红，报出方法名与 AGENTS.md 的那条规矩。这条守卫**自动扫描**——不是硬编码清单，所以新增一个无调用方的导出方法时它也会管。
+
+## 为什么这一轮不提交守卫
+
+也查了两侧的数字：AGENTS.md 的「8 个命令」「5 个平台」「39 个张量」「34 个预分词族」「798 个函数」逐个用 `check-guard` 注入，**全部变红**——都有守卫。`docs/models.md` 的 26 个 skip 站点按 AGENTS.md 自己的判据属于快照，不设守卫是对的。
+
+唯一还没有守卫的一处是 `window_test.go` 注释里的「four places, one per attention implementation」。它可数，但「一处」的定义需要判断（`attention.go` 有三处 `reach(cfg.WindowLen)`，`batch.go` 两处，而注释说的是四个实现而非五处调用点）。**硬写一条只会把「实现」编码成「调用点计数」，读的人反而更糊涂。**
+
+按 AGENTS.md 记过的规矩——「留一条为错的理由通过的测试比没有更糟」——这一轮不交守卫，交一次测量。
+
+## 三次注入的结论
+
+```text
+Model.Logits 注释去掉说明      → RED，点名 forward.go.Logits
+kernel/pool.go   2 处翻转      → 2/2 caught
+tokenize/pre.go 14 处翻转      → 14/14 caught
+```
+
+**0 of 14 survived 与 0 of 2 survived 都是好消息**，但它们说的是「这个文件里的布尔判断被测试覆盖」，不是「这个文件对」。前几轮记过 mutate 的局限：拒绝路径的返回值常在写出响应之后才被读，存活的未必是缺陷，全捕的也未必没缺陷。

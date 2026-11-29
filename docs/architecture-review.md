@@ -9,7 +9,7 @@
 | 包                  | 代码行    | 函数（含方法） | 顶层函数 | 测试行    | 测试/代码 |
 | ------------------- | --------- | -------------- | -------- | --------- | --------- |
 | `internal/server`   | 5588      | 119            | 60       | 14100     | 2.52      |
-| `internal/tokenize` | 4897      | 139            | 110      | 7273      | 1.49      |
+| `internal/tokenize` | 4897      | 139            | 110      | 7279      | 1.49      |
 | `internal/llama`    | 5105      | 139            | 42       | 14844     | 2.91      |
 | `cmd/orbix`         | 4062      | 89             | 84       | 9258      | 2.28      |
 | `internal/chat`     | 3706      | 89             | 48       | 5849      | 1.58      |
@@ -21,7 +21,7 @@
 | `internal/kernel`   | 718       | 28             | 20       | 2219      | 3.09      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 4313      | 308.07    |
-| **合计**            | **30552** | **793**        | **452**  | **74399** | **2.44**  |
+| **合计**            | **30552** | **793**        | **452**  | **74405** | **2.44**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -381,7 +381,7 @@ fuzz 的 seed 语料只有两个**文件**，都在 `internal/gguf/testdata/fuzz
 
    真正修掉这一点的是给新构造逐个补上语料条目，并各做一次注入。四种改动当时**全都不让门槛变红**：`<` 改成 `<=`、切片的负起点当成 0、`split` 按首字符切、`namespace` 写回当前帧。原因是旧语料里没有相等边界、负索引、多字符分隔符，也没有 loop 之外的字段赋值。补上这些用例后再注入，四种都被抓住。语料条目是对照的判别力所在，不是例数。
 
-覆盖率与 checkpoint 门禁：70 处 `t.Skip` 分布在 25 个测试文件里（2026-11-29 复算；此前的读数依次是 75/27、76/28、77/29、76/29、75/28、74/28、73 和 28，写下时是 65 和 24），由 **14** 个环境变量控制——`MODEL`、`QWEN2_MODEL`、`QWEN3_MODEL`、`GEMMA_MODEL`、`GEMMA2_MODEL`、`GEMMA3_MODEL`、`MISTRAL_MODEL`、`MIXTRAL_MODEL`、`MODEL_KQUANT`、`MODEL_Q4_1`、`MODEL_Q5_0`、`MODEL_Q5_1`、`MODEL_IQ4_NL`、`CODER_MODEL`。复算当时本机没有任何 `.gguf`，所以那一轮**所有与真实权重相关的结论都没有被复测**；CI 的 skipped-tests 报告行存在的意义就是这个。
+覆盖率与 checkpoint 门禁：67 处 `t.Skip` 分布在 24 个测试文件里（2026-11-29 复算；此前的读数依次是 75/27、76/28、77/29、76/29、75/28、74/28、73 和 28，写下时是 65 和 24），由 **14** 个环境变量控制——`MODEL`、`QWEN2_MODEL`、`QWEN3_MODEL`、`GEMMA_MODEL`、`GEMMA2_MODEL`、`GEMMA3_MODEL`、`MISTRAL_MODEL`、`MIXTRAL_MODEL`、`MODEL_KQUANT`、`MODEL_Q4_1`、`MODEL_Q5_0`、`MODEL_Q5_1`、`MODEL_IQ4_NL`、`CODER_MODEL`。复算当时本机没有任何 `.gguf`，所以那一轮**所有与真实权重相关的结论都没有被复测**；CI 的 skipped-tests 报告行存在的意义就是这个。
 
 **2026-11-29 补测了这一点。** 本机凑到六个真实 checkpoint（stories15M-q4_0、`hf_to_gguf.py` 转出的
 Qwen2 F32、gemma-2-2b、gemma-3-270m-it-Q8_0、同 gemma-2 作 `MODEL_KQUANT`、一份真 Q4_1），六个门禁
@@ -1620,3 +1620,24 @@ release.yml calls `just inspected` <- "not just inspected"
 数字随之变化：树里的 `t.Skip` 站点从 73 降到 70，仍是 25 个文件。`TestArchitectureReviewStatesTheSkipCounts` 报出来的。
 
 **剩下六处这类 skip 是正当的。** `roundtrip_test.go` 里还有 `is not a byte-level vocabulary` 与 `MODEL and QWEN2_MODEL are the same file` 两种，它们看的是**环境变量指向的 checkpoint 的属性**，不是本仓 fixture 的常量——一台机器上的 `MODEL` 是不是 byte-level 词表，这里决定不了。判据是「这个条件能不能由本仓的代码决定」：能，就该失败；不能，才该跳过。
+
+### 又三处 `t.Skip` 是死代码，2026-11-29（第二轮）
+
+上一轮清掉 `roundtrip_test.go` 的三处之后，把剩下的 skip 按理由分了类，另有三处同样看的是**本仓 fixture 的属性**：
+
+| 位置                                                             | skip 理由                                            | 实测                                                |
+| ---------------------------------------------------------------- | ---------------------------------------------------- | --------------------------------------------------- |
+| `stream_test.go` `TestStreamDecoderSingleToken`                  | the fixture has no piece for `▁the`                  | `gguftest.DefaultVocab` 里就有这一项                |
+| `tokenize_test.go` `TestEncodeAddsTheDummyPrefixUnconditionally` | this fixture does not use a SentencePiece vocabulary | `newTestTokenizer` 建的词表 `addSpacePrefix = true` |
+| `tokenize_test.go` 控制标记那个测试                              | the fixture vocabulary has no control pieces         | 实测 2 个                                           |
+
+三处都改成 `t.Fatalf`。前两处的判别力用注入各自验过：
+
+```text
+从 DefaultVocab 删掉 ▁the          -> FAIL: the fixture has no piece for "▁the"
+把 newTestTokenizer 的 addSpacePrefix 置 false -> FAIL: built a vocabulary without add_space_prefix
+```
+
+第三处**没能**用同样的方式单独验证：把 `tok.types[1] = Control` 那两行删掉之后，同一个测试先红在另一条断言上（`Decode of two adjacent markers = "<s><s>", want empty`），所以那次注入证明不了 skip 分支的判别力。它仍然算有据可依——`controls == 2` 是实测的，而这个测试与 `newTestTokenizer` 之间没有别的输入——但这两件事的强度不同，写在这里而不是混为一谈。
+
+数字：skip 站点 70 → 67，测试文件 25 → 24（`roundtrip_test.go` 之外，`tokenize_test.go` 仍在这个计数里，只是站点少了）。由 `TestArchitectureReviewStatesTheSkipCounts` 报出。

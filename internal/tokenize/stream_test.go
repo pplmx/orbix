@@ -115,7 +115,9 @@ func TestStreamDecoderSingleToken(t *testing.T) {
 	tok := fixtureTokenizer(t)
 	id, ok := tok.index["\u2581the"]
 	if !ok {
-		t.Skip("the fixture has no piece for \"\u2581the\"")
+		t.Fatalf("the fixture has no piece for %q; gguftest.DefaultVocab carries it, so a "+
+			"missing one means the fixture is broken rather than that this case does not apply",
+			"\u2581the")
 	}
 	ids := []int32{id}
 

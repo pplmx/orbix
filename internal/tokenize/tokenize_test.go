@@ -778,7 +778,9 @@ func TestNewRejectsParallelArraysOfTheWrongLength(t *testing.T) {
 func TestEncodeAddsTheDummyPrefixUnconditionally(t *testing.T) {
 	tok := newTestTokenizer(t)
 	if !tok.addSpacePrefix {
-		t.Skip("this fixture does not use a SentencePiece vocabulary")
+		t.Fatalf("newTestTokenizer built a vocabulary without add_space_prefix; the helper " +
+			"constructs a SentencePiece tokenizer, so this is a broken fixture rather than a " +
+			"case that does not apply")
 	}
 
 	// One token per character of "hello" plus the prefix.
@@ -909,7 +911,9 @@ func TestChatEncodingResolvesControlPiecesInMessageText(t *testing.T) {
 		}
 	}
 	if len(controls) == 0 {
-		t.Skip("the fixture vocabulary has no control pieces")
+		t.Fatalf("the fixture vocabulary has no control pieces; it is built from spmTokens, " +
+			"which carries them, so a zero here means the fixture is broken rather than that " +
+			"this case does not apply")
 	}
 
 	for _, c := range controls {

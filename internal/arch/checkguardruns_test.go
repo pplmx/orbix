@@ -1,0 +1,124 @@
+package arch
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// TestCheckGuardRecipeReportsBothVerdicts runs `just check-guard` instead of reading it.
+//
+// The other guard in this file holds the recipe's discovery pattern to the declarations in the
+// tree, which is a fact about the text. It cannot see whether the recipe's four exit codes still
+// mean what the documents say they mean, and until this test nothing ever ran the recipe: every
+// claim about its behaviour was checked by hand, once, in a session nobody can re-run.
+//
+// Three outcomes are exercised here, and they are the three a caller acts on:
+//
+//   - RED (exit 0) when the guard really does notice the broken claim.
+//   - GREEN (exit 1) when the claim the pattern breaks is not the one that guard reads.
+//   - refusal (exit 2) when the pattern matches nothing, so the edit would be a no-op and a green
+//     result would be a verdict on an unchanged document.
+//
+// The pair used is AGENTS.md's xcheck-quant count and TestAgentDocQuantCrossCheckCountMatchesTheCorpus.
+// It is a good subject because the sentence and the guard are both small and fast: measured
+// 2026-11-29 at 0.38 s for a full RED run, so this can live in the ordinary suite rather than
+// behind a gate. A guard with a slow subject would have to be skipped, and a skipped guard is the
+// failure mode this file is about.
+//
+// The second case is the interesting one. Breaking a sentence that the named guard does not read
+// reports GREEN -- "has no teeth" -- and that is the correct verdict for that question: the guard
+// really cannot see the change. It is also the shape of a false alarm, because the sentence broken
+// there is one another guard does read. What the recipe can vouch for is only ever "this named
+// guard, against this edit"; the test pins that boundary rather than pretending the recipe detects
+// which guard is the right one.
+func TestCheckGuardRecipeReportsBothVerdicts(t *testing.T) {
+	root := repoRoot(t)
+	const (
+		doc    = "AGENTS.md"
+		intact = "14 种格式、14750 个值"
+		broken = "14 种格式、14751 个值"
+		guard  = "TestAgentDocQuantCrossCheckCountMatchesTheCorpus"
+	)
+	// An untouched copy, restored after each case. The recipe restores the document itself through
+	// its trap, but this test asserts the repository is clean afterwards rather than trusting it.
+	path := filepath.Join(root, doc)
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", doc, err)
+	}
+
+	run := func(args ...string) (int, string) {
+		t.Helper()
+		cmd := exec.Command("just", args...)
+		cmd.Dir = root
+		out, err := cmd.CombinedOutput()
+		code := 0
+		if err != nil {
+			var exit *exec.ExitError
+			if !asExitError(err, &exit) {
+				t.Fatalf("just %s failed for a reason other than its exit code: %v",
+					strings.Join(args, " "), err)
+			}
+			code = exit.ExitCode()
+		}
+		if after, rerr := os.ReadFile(path); rerr == nil && string(after) != string(before) {
+			t.Fatalf("`just check-guard` left %s modified; its trap restores the file, so a "+
+				"changed document means the next case runs against a broken one", doc)
+		}
+		return code, string(out)
+	}
+
+	t.Run("RED when the guard notices", func(t *testing.T) {
+		code, out := run("check-guard", doc, intact, broken, guard)
+		if code != 0 {
+			t.Fatalf("breaking a claim this guard reads exited %d, want 0 (RED); output:\n%s",
+				code, out)
+		}
+		if !strings.Contains(out, "RED after breaking it") {
+			t.Errorf("exit 0 without the RED line reads as a pass to anyone skimming:\n%s", out)
+		}
+		if !strings.Contains(out, guard) {
+			t.Errorf("the verdict does not name the guard that was run:\n%s", out)
+		}
+	})
+
+	t.Run("GREEN when the guard does not read that claim", func(t *testing.T) {
+		// The rope count is in AGENTS.md too, and the quant guard does not read it. GREEN here is
+		// the recipe telling the truth about a mismatch between the edit and the guard named.
+		code, out := run("check-guard", doc, "8 组参数", "9 组参数", guard)
+		if code != 1 {
+			t.Fatalf("a guard that cannot see the edit exited %d, want 1 (GREEN); output:\n%s",
+				code, out)
+		}
+		if !strings.Contains(out, "GREEN after breaking it") {
+			t.Errorf("exit 1 without the GREEN line does not say which way it went:\n%s", out)
+		}
+	})
+
+	t.Run("refuses a pattern the document does not contain", func(t *testing.T) {
+		code, out := run("check-guard", doc, "这段文本在 AGENTS.md 里不存在ZYQ", "x", guard)
+		if code != 2 {
+			t.Fatalf("a pattern that matches nothing exited %d, want 2; a no-op edit that "+
+				"still reports a verdict is the failure the refusal exists to prevent. "+
+				"Output:\n%s", code, out)
+		}
+		if !strings.Contains(out, "no-op") && !strings.Contains(out, "changed nothing") {
+			t.Errorf("the refusal does not explain that the edit changed nothing:\n%s", out)
+		}
+	})
+
+	t.Run("refuses a guard no file defines", func(t *testing.T) {
+		code, out := run("check-guard", doc, intact, broken, "TestNoSuchGuardNamedZYQ")
+		if code != 2 {
+			t.Fatalf("a name nothing matches exited %d, want 2; `go test -run` exits 0 on no "+
+				"match, so any other verdict describes a test that never ran. Output:\n%s",
+				code, out)
+		}
+		if !strings.Contains(out, "defines") {
+			t.Errorf("the refusal does not say the name was not found:\n%s", out)
+		}
+	})
+}

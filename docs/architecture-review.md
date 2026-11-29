@@ -20,8 +20,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 718       | 28             | 20       | 2219      | 3.09      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 3694      | 263.86    |
-| **合计**            | **30552** | **793**        | **452**  | **73616** | **2.41**  |
+| `internal/arch`     | 14        | 0              | 0        | 3818      | 272.71    |
+| **合计**            | **30552** | **793**        | **452**  | **73740** | **2.41**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -1469,3 +1469,26 @@ SCOPE=all  internal/gguftest/gguftest.go: 2 candidate site(s), tests from ./...
 另一个坑：**`just mutate` 不能并发跑。** 它临时改写源码并跑全套测试，两个实例同时跑会互相看到对方的注入。这一轮先并行跑了两个 mutate，那批 `caught` 全部作废，重做了一遍。
 
 守卫是 `internal/arch/mutatescope_test.go` 的两条：一条读 recipe 文本，确认 `SCOPE` 走的是 `{{SCOPE}}` 插值而不是 `${SCOPE}`（`env()` 声明不会导出成 shell 变量，实测 `SCOPE=all` 因此静默退回窄范围）、`all` 分支同时指向 build 与 test、非法值 `exit 2`；另一条真的用 `SCOPE=not-a-scope` 跑配方并断言退出码是 2。三条注入（改回 `${SCOPE:-pkg}`、删掉 `all` 分支、把兜底改成静默回退）分别变红，其中第三条正是静态读文本会漏掉的那种——文本在、但不生效。
+
+### `just check-guard` 从没被真正跑过，2026-11-29
+
+`internal/arch/checkguard_test.go` 把那个配方守得很细：不写死包路径、不插值 `{{...}}`、`grep -cF "=== RUN   ${guard}"` 的确切形态、`set positional-arguments` 在场、以及发现用的正则能匹配树里每一条测试声明。全是**读文本**。没有任何一条测试执行过这个配方。
+
+先把四个退出码分支手工验了一遍，都对：
+
+| 场景                           | 退出码 | 输出                                      |
+| ------------------------------ | ------ | ----------------------------------------- |
+| 守卫真的察觉（改坏它会读的数） | 0      | `RED after breaking it -- <name> notices` |
+| 守卫读不到这次改动             | 1      | `GREEN ... has no teeth`                  |
+| pattern 在文档里落空           | 2      | `the substitution would be a no-op`       |
+| 守卫名没有任何文件定义         | 2      | `no _test.go file ... defines <name>`     |
+
+`ran < wanted`（编辑已做、但有包没执行到）那条也实测可达：`TestRenderChatPrompt` 同时定义在 `cmd/orbix` 与 `internal/engine`，给 `internal/engine` 塞一个未定义符号后，配方报 `the guard ran 1 time(s) across 2 package(s)` 并退 2——**编译失败不会被读成 RED**。
+
+然后补了 `TestCheckGuardRecipeReportsBothVerdicts`，真的调用 `just` 并断言四个退出码。选 `AGENTS.md` 的 xcheck-quant 计数句配 `TestAgentDocQuantCrossCheckCountMatchesTheCorpus`，因为一次完整 RED 实测 0.38 s，能进普通套件；慢的主体就只好加门禁，而加门禁的守卫等于不跑。
+
+**注入时发现自己的断言过窄。** 先把 `if [ "$before" -eq 0 ]` 那段 no-op 拒绝删掉，测试红了，但报的是措辞不符——因为后面 `if cmp -s "$doc" "$backup"` 也拦得住，退出码仍是 2。把两处拒绝全部删掉后才是真红：配方对一份**根本没被改动**的文档报 `GREEN ... has no teeth`。所以这两处保护缺一不可，而只断言退出码 + 一条宽容的措辞检查（`no-op` 或 `changed nothing`）才既抓得住又不误报。
+
+第三条注入（删掉「没有文件定义这个守卫名」的拒绝）退的也是 2——被 `ran < wanted` 兜住，因为 0 个包、0 次运行。这说明两条防线真的叠在一起：守卫名找不到时，即使前一道被删，运行计数那道仍会拒绝。
+
+**这个配方能担保的范围比它读起来窄。** 拿 `TestRenderChatPrompt` 去验 AGENTS.md 里一句与它无关的话，它报 GREEN「没有牙齿」——那是**正确的**回答（这个守卫确实读不到那次改动），但也是假警报的形状，因为那句话由另一个守卫在读。配方只能担保「这一个具名守卫，对这一次编辑」；分辨该用哪个守卫是调用者的事，测试里写明了这条边界而不是假装能测。

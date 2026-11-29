@@ -20,8 +20,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 718       | 28             | 20       | 2219      | 3.09      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 3818      | 272.71    |
-| **合计**            | **30552** | **793**        | **452**  | **73894** | **2.42**  |
+| `internal/arch`     | 14        | 0              | 0        | 4013      | 286.64    |
+| **合计**            | **30552** | **793**        | **452**  | **74089** | **2.43**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -1512,3 +1512,27 @@ SCOPE=all  internal/gguftest/gguftest.go: 2 candidate site(s), tests from ./...
 写这条测试时被自己的正则抓了两次。第一版 `([A-Z][A-Z0-9_]*_MODEL|MODEL_[A-Z0-9_]+)` 漏掉裸 `MODEL`（它不带 `_MODEL` 后缀），守卫立刻报「does not count MODEL」。放宽成 `([A-Z][A-Z0-9_]*)` 后又抓到 `EXIT` 和 `SKIP`——那是 printf 格式串与 `grep '^--- SKIP'` 里的词。最后改成只读 `for v in ... ; do` 之间那段：那段里的每个字段按构造就是变量名，不用猜形状。
 
 三条注入全红：分母改 99、删 `CODER_MODEL`、加 `MADE_UP_MODEL`（第三条同时报「counts MADE_UP_MODEL, which no test reads」与「scans 15 ... reads 14」）。
+
+### `just clean` 与 `.gitignore` 是同一份清单写两遍，2026-11-29
+
+配方自己的注释说「this list mirrors that one」。没有任何东西比对它们，所以往 `.gitignore` 加一个产物模式而不加对应的删除行，结果是那个文件被 git 忽略、永远留在磁盘上——正是 `.gitignore` 本来要避免的结局。
+
+注释里已经记过一次同类事故：`coverage.html` / `coverage.txt` 被 `.gitignore` 的 `coverage.*` 忽略，而配方只删 `*.out`，于是可浏览的覆盖率报告留在了树里。实测 2026-11-29：把配方里 `find . -name 'coverage.*'` 那行删掉，全套测试仍绿，而仓库根的 `coverage.html` 能活过 `just clean`。
+
+`internal/arch/cleanrecipe_test.go` 的 `TestCleanRecipeCoversEveryIgnoredArtifact` 按 `.gitignore` 的产物段逐条要求配方里有一条对应的删除。
+
+**写这条守卫时，解析器自己错了两次。** 第一版按段头注释跟踪「当前是否在产物段」，而 `.gitignore` 的 `# Build output` 段被四行解释性注释劈开：
+
+```text
+# Build output
+/bin/
+# `go build ./...` writes the command's binary ... so it is
+# ignored by name rather than left to be noticed.
+/orbix
+```
+
+于是 `/orbix` 被算成不在产物段。注入「删掉 `@rm -f orbix`」时守卫**通过**了，我差点把它当成「这条已覆盖」记下来。改成按名字排除（模型文件、编辑器状态、`*.swp` 那些），其余全收——这个读法挺得住重新注释。
+
+两处设计上的取舍写在测试里：它查的是**模式覆盖**，不是删除本身（`find` 跑错目录、`-delete` 失败的守卫它看不见，真正跑一遍配方会删掉工作区里的东西，不适合放进普通套件）；另外 `*.out` 不算覆盖 `coverage.*`，这个区分正是配方注释花了整段解释的那件事，当成更宽的扩展名去覆盖更窄的名字，就恰好会放过产生这条测试的那个案例。
+
+三条注入全红：删 `coverage.*` 行、删 `@rm -f orbix`、往 `.gitignore` 加 `*.log` 而不加删除行。

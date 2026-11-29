@@ -20,8 +20,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 718       | 28             | 20       | 2219      | 3.09      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 3183      | 227.36    |
-| **合计**            | **30552** | **793**        | **452**  | **73105** | **2.39**  |
+| `internal/arch`     | 14        | 0              | 0        | 3536      | 252.57    |
+| **合计**            | **30552** | **793**        | **452**  | **73458** | **2.40**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -1412,3 +1412,37 @@ grep -rn "does not carry it\|past this model's trained" --include=*_test.go .   
 判据：**"这条消息没有测试"要先搜它的关键名词**，`rope scaling`、`--ctx`、`rotation table` 这类
 会出现在断言里的词。搜整句只在你记得写这一句的人怎么拼时才管用，而断言通常是别人后加的、
 按片段写的。
+
+### 覆盖率清单的两份分解加起来不等于总数，2026-11-29
+
+`just coverage` 的注释和 `AGENTS.md` 的 `just coverage` 一行都在讲"还剩哪些函数是 0%"，而且讲法不同：
+
+- `AGENTS.md` 说「剩的六个是三个 `main`（测试调不到）和 scripts/count.go 的四个辅助函数」；
+- justfile 的注释说「Two of the six remaining are `main` in cmd/orbix and scripts/genfixture」，
+  下一句又说「The other four are scripts/count.go's own helpers」。
+
+第二份加起来是 2 + 4 = 6，第一份是 3 + 4 = 7，而它自己写的总数是六。
+`count.go` 自己的 `main` 同时落进了两个分组——`just coverage` 印出来的清单是
+`cmd/orbix/main.go:main`、`scripts/count.go:main`、`scripts/genfixture/main.go:main`
+以及 `count.go` 的 `printTable`、`printLong`、`relTo`，六个。所以 AGENTS.md 那半句是错的，
+justfile 那半句是对的，而**没有任何东西读过其中任何一份**。
+
+修的是 AGENTS.md 那一句（改成「三个 `main`」+「count.go 的另外三个函数」），并补上
+`internal/arch/coverageclaim_test.go` 的 `TestCoverageClaimsMatchTheUncallableFunctions`：
+它不跑覆盖率，而是从树里数出**测试够不到**的函数——`main`，加上没有 `_test.go` 的包里的每一个函数——
+再把两份文档的三个数和这个集合对账，外加"两份加起来的和等于它们各自写的总数"。
+
+两处注入，都 RED：
+
+```text
+AGENTS.md  三 -> 四   -> splits 6 functions into 3 `main` and 4 more in count.go; that is 7, not the 6
+justfile   four -> five -> the justfile names 2 and 5 functions; that is 7, not the 6 it says remain
+```
+
+两条限制写在该测试的注释里：这条守卫只看能从树里静态判定的那部分，所以它是 `just coverage`
+输出清单的**子集**——一个有测试的包里没人调用的函数仍是 0%，它不会发现；另外它读的是两份文档的
+措辞，改写句子会让它报"读不出那个数了"而不是"数字不符"，这是有意的，因为后者会被误读成算术错。
+
+顺带把这一节的尺寸表更新了一次：新增的测试文件让 `internal/arch` 的测试行从 3183 到 3536，
+合计从 73105 到 73458，试/代比从 227.36 到 252.57。**这次更新是 `TestArchitectureReviewSizeTableMatchesTheCode`
+自己报出来的**，不是有人记得去改——那正是那张表该有的样子。

@@ -58,7 +58,7 @@ just skips   # 数一次运行里实际跳过了多少个测试，CI 每轮打�
 just coverage # 按函数看覆盖率，每个包都被 instrumented——这是回答「这段代码没人用吗」的那条。
              # `go test -cover ./pkg` 只 instrument 自己，被别的包的测试调用的函数会显示 0%；
              # 这条配方给出另一个数。实测引擎各包已无 0% 函数，剩的六个是三个 `main`（测试
-             # 调不到）和 scripts/count.go 的四个辅助函数（开发工具，不是引擎的一层）。
+             # 调不到）和 count.go 的另外三个函数（开发工具，不是引擎的一层）。
              # 比裸的 -cover 慢（约 50s vs 35s），所以不进 check。
 just mutate file pkg # 把一个文件里的 `return true`/`return false` 逐个翻过来、重编、重跑，
              # 报出哪些翻转测试察觉不到。与 `just coverage` 回答的是两个问题：那条只说明某行

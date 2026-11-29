@@ -404,11 +404,13 @@ func TestInvalidByteRunsBecomeReplacementRunes(t *testing.T) {
 	// 0xEF starts a three-byte character; 0x4D cannot continue it.
 	lead, ok := tok.index[string(bpeRunes[0xEF])]
 	if !ok {
-		t.Skip("the fixture has no piece for byte 0xEF")
+		t.Fatalf("the fixture has no piece for byte 0xEF; bpeFixture writes all 256 byte pieces, " +
+			"so this is a broken fixture rather than a case that does not apply")
 	}
 	cont, ok := tok.index[string(bpeRunes[0x4D])]
 	if !ok {
-		t.Skip("the fixture has no piece for byte 0x4D")
+		t.Fatalf("the fixture has no piece for byte 0x4D; bpeFixture writes all 256 byte pieces, " +
+			"so this is a broken fixture rather than a case that does not apply")
 	}
 	got := tok.Decode([]int32{lead, cont})
 	want := "\uFFFD" + "M"
@@ -425,7 +427,8 @@ func TestInvalidByteRunsBecomeReplacementRunes(t *testing.T) {
 	for _, b := range []byte("中") {
 		id, ok := tok.index[string(bpeRunes[b])]
 		if !ok {
-			t.Skipf("the fixture has no piece for byte 0x%02X", b)
+			t.Fatalf("the fixture has no piece for byte 0x%02X; bpeFixture writes all 256 byte "+
+				"pieces, so this is a broken fixture rather than a case that does not apply", b)
 		}
 		ids = append(ids, id)
 	}

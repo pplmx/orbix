@@ -9,7 +9,7 @@
 | 包                  | 代码行    | 函数（含方法） | 顶层函数 | 测试行    | 测试/代码 |
 | ------------------- | --------- | -------------- | -------- | --------- | --------- |
 | `internal/server`   | 5588      | 119            | 60       | 14100     | 2.52      |
-| `internal/tokenize` | 4897      | 139            | 110      | 7270      | 1.48      |
+| `internal/tokenize` | 4897      | 139            | 110      | 7273      | 1.49      |
 | `internal/llama`    | 5105      | 139            | 42       | 14844     | 2.91      |
 | `cmd/orbix`         | 4062      | 89             | 84       | 9258      | 2.28      |
 | `internal/chat`     | 3706      | 89             | 48       | 5849      | 1.58      |
@@ -21,7 +21,7 @@
 | `internal/kernel`   | 718       | 28             | 20       | 2219      | 3.09      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 4313      | 308.07    |
-| **合计**            | **30552** | **793**        | **452**  | **74396** | **2.44**  |
+| **合计**            | **30552** | **793**        | **452**  | **74399** | **2.44**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -381,7 +381,7 @@ fuzz 的 seed 语料只有两个**文件**，都在 `internal/gguf/testdata/fuzz
 
    真正修掉这一点的是给新构造逐个补上语料条目，并各做一次注入。四种改动当时**全都不让门槛变红**：`<` 改成 `<=`、切片的负起点当成 0、`split` 按首字符切、`namespace` 写回当前帧。原因是旧语料里没有相等边界、负索引、多字符分隔符，也没有 loop 之外的字段赋值。补上这些用例后再注入，四种都被抓住。语料条目是对照的判别力所在，不是例数。
 
-覆盖率与 checkpoint 门禁：73 处 `t.Skip` 分布在 25 个测试文件里（2026-11-29 复算；此前的读数依次是 75/27、76/28、77/29、76/29、75/28、74/28、73 和 28，写下时是 65 和 24），由 **14** 个环境变量控制——`MODEL`、`QWEN2_MODEL`、`QWEN3_MODEL`、`GEMMA_MODEL`、`GEMMA2_MODEL`、`GEMMA3_MODEL`、`MISTRAL_MODEL`、`MIXTRAL_MODEL`、`MODEL_KQUANT`、`MODEL_Q4_1`、`MODEL_Q5_0`、`MODEL_Q5_1`、`MODEL_IQ4_NL`、`CODER_MODEL`。复算当时本机没有任何 `.gguf`，所以那一轮**所有与真实权重相关的结论都没有被复测**；CI 的 skipped-tests 报告行存在的意义就是这个。
+覆盖率与 checkpoint 门禁：70 处 `t.Skip` 分布在 25 个测试文件里（2026-11-29 复算；此前的读数依次是 75/27、76/28、77/29、76/29、75/28、74/28、73 和 28，写下时是 65 和 24），由 **14** 个环境变量控制——`MODEL`、`QWEN2_MODEL`、`QWEN3_MODEL`、`GEMMA_MODEL`、`GEMMA2_MODEL`、`GEMMA3_MODEL`、`MISTRAL_MODEL`、`MIXTRAL_MODEL`、`MODEL_KQUANT`、`MODEL_Q4_1`、`MODEL_Q5_0`、`MODEL_Q5_1`、`MODEL_IQ4_NL`、`CODER_MODEL`。复算当时本机没有任何 `.gguf`，所以那一轮**所有与真实权重相关的结论都没有被复测**；CI 的 skipped-tests 报告行存在的意义就是这个。
 
 **2026-11-29 补测了这一点。** 本机凑到六个真实 checkpoint（stories15M-q4_0、`hf_to_gguf.py` 转出的
 Qwen2 F32、gemma-2-2b、gemma-3-270m-it-Q8_0、同 gemma-2 作 `MODEL_KQUANT`、一份真 Q4_1），六个门禁
@@ -1601,3 +1601,22 @@ release.yml calls `just inspected` <- "not just inspected"
 
 - **CI 的「verify no CGo」循环在 `bin/orbix-*` 无匹配时会静默退 0？** 不会。bash 默认把未匹配的 glob 留作字面量，所以循环执行一次、`f="bin/orbix-*"`、`go version -m` 失败、`failed=1`、退 1。我在 `/tmp` 里空目录复现，`::error::bin/orbix-* was not built with CGO_ENABLED=0` 加退出码 1。**先怀疑自己推的机制，再怀疑配方**——这条与 AGENTS.md 里「先怀疑检查工具本身」同一类，只是这次被怀疑的是我的推理。
 - **十个 shebang 配方里有缺 `set -euo pipefail` 的？** 没有，实测十个全有。
+
+### 三处 `t.Skip` 是死代码，2026-11-29
+
+`internal/tokenize/roundtrip_test.go` 的 `TestInvalidByteRunsBecomeReplacementRunes` 里有三处 `t.Skip`，理由都是「the fixture has no piece for byte 0xXX」。这个理由不成立：`bpeFixture` 用 `gguftest.Model{TokenizerModel: "gpt2"}`，而 `gguftest` 除非显式设 `NoBytes`，否则一定写出全部 256 个 byte piece。实测确认 0xEF、0x4D、0xE4、0xB8、0xAD 全在。
+
+所以那三处是真死代码——但「不可达」不等于「无害」。它们把「fixture 坏了」这件明确的事，写成了「这个用例不适用」。上一轮那条 `TestVersionJSONReportsCgoConsistently` 是同一形态，这轮换了个理由继续出现。
+
+改成 `t.Fatalf`，判别力做了一次对照实验。往 `bytePieces()` 里把 0xEF 那一项换成 0x00 的副本（于是 0xEF 没有 piece），同一注入跑新旧两版：
+
+```text
+旧版（t.Skip）   --- SKIP: TestInvalidByteRunsBecomeReplacementRunes   PASS
+新版（t.Fatalf） --- FAIL: ... the fixture has no piece for byte 0xEF   FAIL
+```
+
+第一次注入写错了：`ps[:255]` 去掉的是 index 255（0xFF），不是 0xEF，于是新旧两版都 PASS，看起来像「改动没有判别力」。`bytePieces` 按 index 顺序生成，要删哪个 byte 得按它的 index 删。
+
+数字随之变化：树里的 `t.Skip` 站点从 73 降到 70，仍是 25 个文件。`TestArchitectureReviewStatesTheSkipCounts` 报出来的。
+
+**剩下六处这类 skip 是正当的。** `roundtrip_test.go` 里还有 `is not a byte-level vocabulary` 与 `MODEL and QWEN2_MODEL are the same file` 两种，它们看的是**环境变量指向的 checkpoint 的属性**，不是本仓 fixture 的常量——一台机器上的 `MODEL` 是不是 byte-level 词表，这里决定不了。判据是「这个条件能不能由本仓的代码决定」：能，就该失败；不能，才该跳过。

@@ -13,7 +13,7 @@
 | `internal/server`   | 5640      | 121            | 60       | 15157     | 2.69      |
 | `internal/tokenize` | 4900      | 139            | 110      | 7366      | 1.50      |
 | `internal/llama`    | 5123      | 139            | 42       | 14850     | 2.90      |
-| `cmd/orbix`         | 4102      | 91             | 86       | 9549      | 2.33      |
+| `cmd/orbix`         | 4102      | 91             | 86       | 9567      | 2.33      |
 | `internal/chat`     | 3747      | 90             | 49       | 5904      | 1.58      |
 | `internal/engine`   | 2132      | 48             | 21       | 6708      | 3.15      |
 | `internal/gguf`     | 1512      | 51             | 14       | 3300      | 2.18      |
@@ -23,7 +23,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 6724      | 480.29    |
-| **合计**            | **30745** | **798**        | **455**  | **79032** | **2.57**  |
+| **合计**            | **30745** | **798**        | **455**  | **79050** | **2.57**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -4557,3 +4557,33 @@ type=semver,pattern={{major}}.{{minor}}
 三条注入 RED：README 去掉 `0.3`、`platforms` 改成单个、`release.yml` 删掉 `{{major}}.{{minor}}` 那行（报「so the tags README lists cannot all exist」）。
 
 `internal/arch` 测试行 6617 → 6724，比例 472.64 → 480.29，合计 79032。
+
+### `--shutdown-grace 0` 是文档推荐的配置，但没有测试说它被接受，2026-11-29
+
+`docs/usage.md` 给出两个方向明确的选择：
+
+```bash
+# A service whose clients retry: restart fast and let them.
+orbix serve --model ./model.gguf --shutdown-grace 0
+
+# A batch service that would rather finish the reply than restart promptly.
+orbix serve --model ./model.gguf --shutdown-grace 60s
+```
+
+`validateServeFlags` 有八条例外的表驱动测试，其中一条是「negative `--shutdown-grace`」，断言消息里含 `"must not be negative"` 和 `"0 means do not wait"`。
+
+**但没有任何测试断言 `shutdownGrace = 0` 被接受。** 断言的只是那句拒绝消息里**出现了「0」这个字**——这与「零是合法的」是两件事。
+
+补一个子测试。注入 `v.shutdownGrace <= 0` 之后测试确实会红，但**红在基线检查上**：
+
+```text
+serve_test.go:1206: the baseline is rejected, so every case below would be measuring it
+```
+
+因为基线本来就把 `shutdownGrace` 留成零值，把边界改成 `<= 0` 会直接打掉基线。这说明零值**间接**被覆盖了，新子测试在这一点上重复。
+
+仍然保留它，并在注释里写明这层关系：基线失败的消息说的是「测试自己的前置状态坏了」，而不是「文档里那条配置被拒了」。两者都红，但读者看到的是不同的话。
+
+顺带记一个自己的搜索错误：一开始用 `grep "must not be negative" --include=*_test.go` 找负值检查的测试，没找到 `--shutdown-grace` 的，据此准备补一条——实际它就在 `serve_test.go:1227`，只是那条 case 的 `want` 里写的是 flag 名而不是完整消息的前缀。**按错误消息搜索会漏掉任何测试，只要它断言的是消息的另一部分。**
+
+`cmd/orbix` 测试行 9549 → 9567，合计 79050。

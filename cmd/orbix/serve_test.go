@@ -1246,6 +1246,24 @@ func TestValidateServeFlagsRefusesEachBadValue(t *testing.T) {
 			why:  "a contiguous cache has no block index to attach a prefix to"},
 	}
 
+	// The one value that must be *accepted* on this axis. docs/usage.md offers it as a
+	// configuration -- "A service whose clients retry: restart fast and let them. orbix serve
+	// --shutdown-grace 0" -- and the message above promises it ("0 means do not wait"). The table
+	// above only proves the word "0" appears in the refusal.
+	//
+	// The baseline already supplies a zero grace, so a `<= 0` bound fails this test at the
+	// baseline check rather than here. That check's message reads "the baseline is rejected, so
+	// every case below would be measuring it", which describes the test's own setup rather than
+	// the documented configuration being refused. This subtest says which promise was broken.
+	t.Run("zero --shutdown-grace is accepted", func(t *testing.T) {
+		f := base()
+		f.shutdownGrace = 0
+		if err := validateServeFlags(f); err != nil {
+			t.Fatalf("--shutdown-grace 0 is refused with %q; docs/usage.md offers it as \"restart "+
+				"fast and let them\"", err)
+		}
+	})
+
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			f := base()

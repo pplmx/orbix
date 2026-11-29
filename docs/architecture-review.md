@@ -2717,3 +2717,27 @@ out := captureStdout(t, func() {
 
 - `FUZZTIME=5s just fuzz`：十个 target 全部 PASS。注意配方参数写法——`just fuzz FUZZTIME=5s` 会报 `justfile does not contain recipe FUZZTIME=5s`，因为 `FUZZTIME` 是 `env()` 读的，要作为环境变量传。`TestFuzzRecipeFindsEveryFuzzTarget` 守的是「配方能找到每个 target」，比守数量更强。
 - `just jinja-diff` 的四个数字没有任何测试读取（`just check-guard` 查一个不存在的守卫名时退出 2，说明该名字没有测试）。它们靠人实跑更新，这次核对了，与记录一致。
+
+### 排除项没有理由时，它不是配置，是谜，2026-11-29
+
+`.rumdl.toml` 的 `exclude` 从初始提交起就有两条，没有一行注释说明理由：
+
+```toml
+exclude = [
+    "CLAUDE.md",
+    "AGENTS.md",
+]
+```
+
+后果是每轮核对都要重新调查一次。本轮实际走的弯路：`just docs` 报 `12 files`，`git ls-files '*.md'` 数出 13 个，`git check-ignore` 说没被忽略，我以为找到 bug 了。逐个文件单独 lint，13 个每个都报 `1 file`；合起来仍是 12。把 `USAGE-VALIDATION.md` 改坏，它**会被报错**——所以不是漏扫，只是计数口径不同。最后才发现是这两条排除：13 减 AGENTS.md 等于 12。
+
+两条排除的实情不同，写进注释时才分清楚：
+
+- `CLAUDE.md` **不在仓库里**。这条是给「把个人 agent 指令软链进来」的贡献者用的，对自己目录下不存在的文件排除。
+- `AGENTS.md` 在仓库里，但**过不了 Markdown 规则也不该硬过**。实测 `rumdl check --no-exclude AGENTS.md`：36 个问题，其中 25 个是外观（表格对齐、列表项间空行），11 个是 `MD013` 超长行。那些长行每一条都是**一段完整的论证**，为满足 512 字符上限而折行会把一个论证拆到两行，在指令文件里换不到什么。
+
+`rumdl fmt` 能修掉那 25 个。我试过：它不仅改表格对齐，还重排了列表空行，然后在 11 个 `MD013` 上停住。**净结果是留下一份半自动半手工的差异，而门槛仍然是红的**，所以我回滚了格式改动，改为把取舍写进配置。代价明确：改 AGENTS.md 不会有 Markdown 检查。这个代价写在注释里，而不是留成一个需要每轮重新调查的谜。
+
+三个数字（36 / 25 / 11）都在注释里，都实测核对过。
+
+**这一轮的教训是可操作的**：一条排除、一个 `disable`、一处 `skip`，都是「有人判定过某事」，判定本身该留在文件里。仓里其它守卫写得都很细，唯独配置层的这两条只有结论没有依据。

@@ -1213,14 +1213,29 @@ func TestIntAsEveryTargetWidth(t *testing.T) {
 		{"uint8 max ok", func() bool { _, ok := intAs[uint8](math.MaxUint8); return ok }},
 		{"uint8 over", func() bool { _, ok := intAs[uint8](math.MaxUint8 + 1); return !ok }},
 		{"uint8 negative", func() bool { _, ok := intAs[uint8](-1); return !ok }},
+		{"uint8 zero ok", func() bool { got, ok := intAs[uint8](0); return ok && got == 0 }},
 		{"int16 max ok", func() bool { _, ok := intAs[int16](math.MaxInt16); return ok }},
 		{"int16 over", func() bool { _, ok := intAs[int16](math.MaxInt16 + 1); return !ok }},
+		// int16 and int32 were tested only on the upper side, and the lower side is the one
+		// that wraps into a plausible number rather than an obviously wrong one: with the
+		// `n < min` half removed, int16(-32769) came through as 32767 and int32(-2147483649)
+		// as 2147483647. Measured by deleting the half -- the whole table stayed green.
+		{"int16 min ok", func() bool { _, ok := intAs[int16](math.MinInt16); return ok }},
+		{"int16 under", func() bool { _, ok := intAs[int16](math.MinInt16 - 1); return !ok }},
 		{"uint16 max ok", func() bool { _, ok := intAs[uint16](math.MaxUint16); return ok }},
 		{"uint16 over", func() bool { _, ok := intAs[uint16](math.MaxUint16 + 1); return !ok }},
+		// -1 alone proves `< 0` fires somewhere, not that it fires at zero. Weakening the
+		// check to `n < -1` accepts -1 and uint16(-1) arrives as 65535 -- measured, and the
+		// table stayed green until this case existed.
+		{"uint16 negative", func() bool { _, ok := intAs[uint16](-1); return !ok }},
+		{"uint16 zero ok", func() bool { got, ok := intAs[uint16](0); return ok && got == 0 }},
 		{"int32 max ok", func() bool { _, ok := intAs[int32](math.MaxInt32); return ok }},
 		{"int32 over", func() bool { _, ok := intAs[int32](math.MaxInt32 + 1); return !ok }},
+		{"int32 min ok", func() bool { _, ok := intAs[int32](math.MinInt32); return ok }},
+		{"int32 under", func() bool { _, ok := intAs[int32](math.MinInt32 - 1); return !ok }},
 		{"uint32 max ok", func() bool { _, ok := intAs[uint32](math.MaxUint32); return ok }},
 		{"uint32 over", func() bool { _, ok := intAs[uint32](math.MaxUint32 + 1); return !ok }},
+		{"uint32 zero ok", func() bool { got, ok := intAs[uint32](0); return ok && got == 0 }},
 		{"uint32 negative", func() bool { _, ok := intAs[uint32](-1); return !ok }},
 		{"int64 any", func() bool { _, ok := intAs[int64](math.MinInt64); return ok }},
 		{"uint64 negative", func() bool { _, ok := intAs[uint64](-1); return !ok }},
@@ -1228,6 +1243,19 @@ func TestIntAsEveryTargetWidth(t *testing.T) {
 		{"float32 target", func() bool { got, ok := intAs[float32](7); return ok && got == 7 }},
 		{"float64 target", func() bool { got, ok := intAs[float64](7); return ok && got == 7 }},
 		{"int target", func() bool { got, ok := intAs[int](7); return ok && got == 7 }},
+		// The int arm checks round-tripping rather than a width, so its behaviour depends on
+		// the platform: on 64-bit every int64 fits and the check never fires, on 32-bit
+		// MaxInt32+1 must be refused or the conversion wraps to MinInt32. Asserting only a
+		// small value leaves both arms untested, and the arm that matters is the one this
+		// machine cannot reach.
+		{"int target at the platform width", func() bool {
+			const over = int64(math.MaxInt32) + 1
+			got, ok := intAs[int](over)
+			if strconv.IntSize == 64 {
+				return ok && int64(got) == over
+			}
+			return !ok
+		}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

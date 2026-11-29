@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 8601      | 614.36    |
-| **合计**            | **30752** | **798**        | **455**  | **81287** | **2.64**  |
+| `internal/arch`     | 14        | 0              | 0        | 8738      | 624.14    |
+| **合计**            | **30752** | **798**        | **455**  | **81424** | **2.65**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -5831,3 +5831,37 @@ case errors.Is(err, errBodyTooLarge):         code = "body_too_large"
 第二次第一次没红，因为 `sed` 的 pattern `unsupported_parameter,` 在文档里不存在（实际是 `missing_required_parameter, unsupported_parameter,`），改动等于没做——`check-guard` 的退出码 2 就是为这种静默空操作设的，手工 sed 时得自己数命中行数（`grep -c` 确认是 1 才叫打到了）。
 
 `internal/arch` 测试行 8548 → 8601，比例 614.36，合计 81287。
+
+### `tokenize/doc.go` 那段有四个手写数字，一个都没被复算，2026-11-29
+
+```text
+Thirty-four families are implemented here, covering all hundred names ...
+Sixteen of the thirty-four have a reference table (pre_reference_cases.go, 126 cases)
+```
+
+审计里记过「34」被手工核过一次——那次只是因为有人发现它没守卫。另外三个**从没被任何东西算过**。
+
+四个数全部正确（34 / 100 / 16 / 126），守卫现在钉住它们。
+
+## 写这条守卫时数错了三次，每次都是我的正则，不是文档
+
+**一、「16 个族有参考表」量成 14。** 我用的族名正则 `[a-z0-9-]` 不允许下划线，而 `spark2_5` 和 `tiny_aya` 是真实族名。文档对，量错了。
+
+**二、「34 个族」量成 21。** 用 `grep -c` 数 `case pre...:` 的行数。而有些臂写在一行里（`case preA, preB:`），`grep -c` 数的是**行**不是匹配。换成 `grep -o` 立刻得到 34——这就是 AGENTS.md 里「`grep -c` 数的是行数，不是执行次数」那条，换个场景我又踩了一次。
+
+**三、同一个数又量成 79。** 正则改成在整个 `preFamilyOf` 函数体里抓 `pre[A-Z]\w*`，把参数类型 `preType` 和返回的 `preRule` 值也算进去了。改成只扫 **case 标签**才回到 34。
+
+三次的共同点：**被测对象没错，测量方法错了，而错的测量和「确实不符」长得一模一样。** floor check（`families < 30` 就 fail）挡住了前两次，第三次靠读输出里那个 79 发现的。
+
+## 四次注入
+
+```text
+Thirty-four → Thirty-five   RED  "not a word this test knows"（wordNumbers 查不到，先报这个）
+hundred     → sixty         RED  同上
+Sixteen     → Fifteen       RED  同上
+126 cases   → 127 cases     RED  "doc.go says 127 reference cases; the code has 126"
+```
+
+前三个走的是 `t.Fatalf`「短语不认识」分支而不是「数字不符」分支——守卫仍然红，但**报的是另一件事**。这意味着把 `wordNumbers` 里的映射改错会让这三个数字**完全不被检查**，而不是报错。这是个已知弱点：数字用英文单词写，就没法同时做到「改错时报数字不符」和「改措辞时报读不出来」。
+
+`internal/arch` 测试行 8601 → 8738，比例 624.14，合计 81424。

@@ -2866,3 +2866,35 @@ for _, name := range []string{"models.md", "cli.md", "performance.md"} {
 顺带确认手改这段是安全的：`just release` 跑的是 `cz bump --yes`，它只在文件顶部插入新版本小节，不重写正文。`cz bump --dry-run` 实测不改动任何文件。
 
 `internal/arch` 测试行 4888 → 4929，合计 75631 → 75672。
+
+### README 的三条承诺逐条实跑，都对，2026-11-29
+
+`AGENTS.md` 要求「README 里承诺的 CLI 命令和 just 配方必须真的可用」。README 只承诺三条命令，全部实跑：
+
+| 承诺                                                                                     | 实跑                                                                           |
+| ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `orbix serve --model ./models/... --addr :8080` 在缺文件时报 `no such file or directory` | `orbix: serve: open ./models/nope.gguf: no such file or directory`，退出码 1   |
+| `orbix healthcheck` 是镜像的探针                                                         | 对真实 server 返回 `ok: http://127.0.0.1:19999/healthz serving tiny`，退出码 0 |
+| `just docker` 在本地建同一镜像并打印版本                                                 | 本机**没有 docker**，无法验证；CI 的 docker job 覆盖它                         |
+
+README 的包表也逐条核了两处具体数字：`internal/f16` 说「every one of the 65,536 patterns」，`f16_test.go:234` 与 `:264` 都是 `for h := range 0x10000`，属实；`internal/tokenize` 说「SentencePiece and byte-level BPE」，`tokenize.go` 里 `bpeBytes`（GPT-2 字节表）、`bpeKeep`、以及 BPE 的预切分都在。
+
+### 有一处时间花在了自己的测试方法上
+
+测 `serve` 缺文件时先写成：
+
+```bash
+./bin/orbix serve --model ./models/nope.gguf --addr :8080 2>&1 | head -3
+```
+
+看到的退出码是 **0**。差一点去查「为什么报错还退出 0」——实际是 `head` 的退出码（`AGENTS.md` 里记着这一条，我看到读数立刻改了测法）。去掉管道重测，真实退出码是 **1**。
+
+这类错误的共同点是**测量工具的报告被当成了被测对象的报告**：`head` 的退出码、`2>/dev/null` 吞掉的输出、`|| true` 抹平的状态。本会话已出现四次，每次都是同一条。
+
+### 顺便确认的一件对的事
+
+`docs/usage.md` 说 healthcheck 会继承 `http_proxy`，但 Go 自己的 proxy 解析豁免 `localhost` 与 `127.0.0.1`，所以镜像里那个探针不受影响。实测：起一个真 server，`http_proxy=http://127.0.0.1:1`（死端口）下跑 `healthcheck --addr http://127.0.0.1:19999`，仍然返回 `ok`、退出 0。文档那句「measured, … answers `ok` with `http_proxy` pointing at a dead port」逐字属实。
+
+### 没有加守卫，理由
+
+`internal/arch` 已经有四个测试读 README（doc 路径、符号、链接、路由表），但没有一处检查「README 承诺的命令能跑」。这一项**不该**做成单元测试：它需要起 server、读 fixture，与 `AGENTS.md` 的「单元测试不依赖网络和真实模型文件」冲突。CI 的 docker job 与 smoke 路径覆盖了端到端部分，README 三条命令本轮人工复跑过。

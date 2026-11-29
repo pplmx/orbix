@@ -1,6 +1,7 @@
 package tokenize
 
 import (
+	"bytes"
 	"os"
 	"strings"
 	"testing"
@@ -340,10 +341,13 @@ func TestStreamDecoderMatchesDecodeOnSplitBytes(t *testing.T) {
 // 中's first byte -- instead of as U+FFFD. That is invalid UTF-8 in a JSON body.
 // TestRenderPieceIsUnreachableForByteLevel pins why bpeUnescape has no production caller.
 //
-// renderPiece has a byte-level branch, but both of its callers -- Decode and
-// StreamDecoder.Token -- route a byte-level piece to bpeUnescapeBytes first, because a
+// renderPiece has a byte-level branch, but every caller -- Decode, PieceBytes and
+// StreamDecoder.Token -- routes a byte-level piece to bpeUnescapeBytes first, because a
 // character split across tokens has to be held back rather than emitted as bytes. So the
 // branch is correct and unreachable, and coverage reports the function below at 0%.
+//
+// Three callers, not two: this comment used to say "both of its callers" while PieceBytes
+// was already calling renderPiece, and nothing checked the number.
 //
 // The test states both halves: production code never reaches bpeUnescape, and renderPiece
 // still answers correctly if it ever did. Without the second claim the branch looks like
@@ -458,6 +462,49 @@ func TestTokenTypeOutOfRange(t *testing.T) {
 	if len(tok.types) > 0 {
 		if got := tok.TokenType(0); got != tok.types[0] {
 			t.Errorf("TokenType(0) = %v, want the table's %v", got, tok.types[0])
+		}
+	}
+}
+
+// TestPieceBytesFastPathAgreesWithRendering pins the substitution PieceBytes and Decode rely on.
+//
+// Both short-circuit a byte-level piece into bpeUnescapeBytes instead of going through
+// renderPiece, which is an allocation saving rather than a behaviour change -- and "rather than"
+// is the part worth checking. If the two ever disagreed, the fast path would be the one shipping
+// and the slow one the only one tested.
+//
+// Measured on a byte-level fixture: removing `if t.byteLevel { return bpeUnescapeBytes(...) }`
+// from PieceBytes changes nothing observable -- every id 0..11 still returns the same bytes --
+// because renderPiece's byte-level branch calls bpeUnescape and converts the result. So the
+// suite cannot tell the two apart, which is exactly why the equivalence is asserted here instead
+// of left to the callers' shared behaviour.
+func TestPieceBytesFastPathAgreesWithRendering(t *testing.T) {
+	path := gguftest.Model{
+		Vocab:          []string{"<unk>", "<s>", "</s>", "ä", "¸", "Ń"},
+		TokenizerModel: "gpt2",
+	}.Write(t, t.TempDir())
+	f, err := gguf.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	tok, err := New(f)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if !tok.byteLevel {
+		t.Fatal("the fixture is not byte-level, so the branch under test never runs")
+	}
+
+	for id := int32(0); id < int32(len(tok.tokens)); id++ {
+		// The control tokens are PieceBytes' own case and renderPiece does not describe them,
+		// so they are excluded rather than papered over with an exception list.
+		if tok.types[id] == Control {
+			continue
+		}
+		want := []byte(tok.renderPiece(tok.tokens[id]))
+		if got := tok.PieceBytes(id); !bytes.Equal(got, want) {
+			t.Errorf("id %d (%q): PieceBytes = %q but renderPiece gives %q: the fast path and "+
+				"the slow one have diverged", id, tok.tokens[id], got, want)
 		}
 	}
 }

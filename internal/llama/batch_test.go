@@ -1260,10 +1260,12 @@ func TestPrefillRejectsATokenOutsideTheVocabulary(t *testing.T) {
 // offset. Relaxing it to "n < 0" is not enough -- zero is exactly the value that slips through --
 // which is why the test exists.
 //
-// The engine refuses an empty prompt before this layer, so the case is reachable only through
-// PrefillWithPrefix directly; both callers that share the paged path are library users, and a
-// negative offset on a shared cache is not a failure worth leaving to a bounds check three frames
-// deeper.
+// The engine refuses an empty prompt before this layer (engine.Submit, "engine: empty prompt"),
+// so the case is reachable only through PrefillWithPrefix directly. That function has one
+// production caller -- engine.go's prefill -- which never passes an empty slice; the rest are
+// tests and a fork that calls into this package. A negative offset on a shared cache is still not
+// a failure worth leaving to a bounds check three frames deeper, which is why the guard is here
+// rather than in the callers.
 func TestEmptyPromptThroughThePagedPathIsRefused(t *testing.T) {
 	c := defaultTiny()
 	c.ctx = 32

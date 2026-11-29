@@ -9,8 +9,8 @@
 | 包                  | 代码行    | 函数（含方法） | 顶层函数 | 测试行    | 测试/代码 |
 | ------------------- | --------- | -------------- | -------- | --------- | --------- |
 | `internal/server`   | 5633      | 121            | 60       | 14284     | 2.54      |
-| `internal/tokenize` | 4897      | 139            | 110      | 7319      | 1.49      |
-| `internal/llama`    | 5105      | 139            | 42       | 14848     | 2.91      |
+| `internal/tokenize` | 4900      | 139            | 110      | 7366      | 1.50      |
+| `internal/llama`    | 5105      | 139            | 42       | 14850     | 2.91      |
 | `cmd/orbix`         | 4074      | 89             | 84       | 9337      | 2.29      |
 | `internal/chat`     | 3706      | 89             | 48       | 5849      | 1.58      |
 | `internal/engine`   | 2125      | 48             | 21       | 6284      | 2.96      |
@@ -21,7 +21,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2219      | 3.01      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 4725      | 337.50    |
-| **合计**            | **30628** | **795**        | **452**  | **75129** | **2.45**  |
+| **合计**            | **30631** | **795**        | **452**  | **75178** | **2.45**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -37,8 +37,8 @@
 
 三个观察：
 
-1. **仓库的重心在 token 与提示词，不在算子。** `tokenize` + `chat` 合计 8603 行，是 `kernel`（737 行）的 11.7 倍；`llama` 里真正属于"数学生成"的部分（attention、feedForward、rope、logprob）约 900 行。这与 README 的自述一致——这是学习工程，难点被有意放在"文件格式与模型格式"上。
-2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（4.48）、`kernel`（3.01）、`engine`（2.96）最高，因为它们和外部参考逐值比对；`tokenize`（1.49）与 `chat`（1.58）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
+1. **仓库的重心在 token 与提示词，不在算子。** `tokenize` + `chat` 合计 8606 行，是 `kernel`（737 行）的 11.7 倍；`llama` 里真正属于"数学生成"的部分（attention、feedForward、rope、logprob）约 900 行。这与 README 的自述一致——这是学习工程，难点被有意放在"文件格式与模型格式"上。
+2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（4.48）、`kernel`（3.01）、`engine`（2.96）最高，因为它们和外部参考逐值比对；`tokenize`（1.50）与 `chat`（1.58）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
 3. **`cmd/orbix` 的 84 个顶层函数里只有 8 个是命令入口**，其余是渲染、校验与错误解释。CLI 不是薄壳，它持有真实的业务规则（见第五节）。
 
 复算命令：
@@ -2420,3 +2420,27 @@ scripts/genfixture/main.go:22  main
 **一个试过又放弃的方向也记在这里**：注释被空行与声明分开时，`go doc` 会丢弃前面那一组、只渲染最后一组。这是同一个笔误的另一种形状，也值得查。试过按「注释组结束行与声明行的距离」定位孤儿注释组，注入复现后没有变红，于是删掉了那条分支，把这种形状写进测试注释里说明不覆盖。**一条对注入无反应的检查比没有更糟——它会让人以为这一类已经守住了。**
 
 两个被守卫挡下的数字：`internal/server` 代码行 5634 → 5633、`internal/arch` 测试行 4561 → 4725，连同合计一起复算。
+
+### 「两个调用点」是三个，两处注释都写错，2026-11-29
+
+`renderPiece` 的注释说「Both callers test byteLevel before they get here -- Decode and StreamDecoder.Token」，`stream_test.go` 里也重复了这句。实际调用点是**三个**：`Decode`、`PieceBytes`、`StreamDecoder.Token`。`PieceBytes` 是后来加的，加它的时候没人回去改那两句话。
+
+`grep -n 'renderPiece(' internal/tokenize/*.go | grep -v _test` 直接给出四个匹配，其中一个是定义本身。这是「数调用次数要看代码结构」那一条的又一例：句子里的数字没人复算，就会停在它被写下时的状态。
+
+改法是把两处都改成三个，并写明这句为什么值得写准确——读者按它去核对会立刻发现不成立。
+
+**顺带发现一件更要紧的事：那个 byte-level 分支其实与 `bpeUnescapeBytes` 等价。** 先写的守卫要求「每个调用点必须测 byteLevel」，注入第四个不测的调用点后确实变红。但再往里走一步，把 `PieceBytes` 的分流整个去掉，`TestPieceBytesConcatenateToDecode` 与全套 4.5 s 的测试**一个都不红**——因为 `renderPiece` 的 byte-level 分支返回的就是同一个字节串（`renderPiece("ä")` = `"\xe4"` = `bpeUnescapeBytes("ä")`），分流省下的是分配而不是行为。
+
+所以那条守卫是错的：它把**性能优化**写成了正确性约束，会让未来一个合理的简化（去掉重复实现）变成红灯。删掉，换成 `TestPieceBytesFastPathAgreesWithRendering`——断言快路径与慢路径对每个 id 给出相同字节。注入「让 `renderPiece` 的 byte 分支直接返回 piece」后它立刻红，报出 id 3 到 11 逐个分叉。
+
+这条的教训与 `settleHandlers` 那条相反：那条是「有覆盖没判别力」，这条是「有判别力但守错了东西」。**注入变红只证明测试能分辨变化，不证明它拦的是缺陷。**
+
+### `PrefillWithPrefix` 也写着「both callers」，实际是一个，2026-11-29
+
+`internal/llama/batch_test.go` 的注释说「both callers that share the paged path are library users」。生产代码里 `PrefillWithPrefix` 只有**一个**调用点：`engine.go:724`。其余全在测试里。
+
+同一条注释的另一半「The engine refuses an empty prompt before this layer」是真的，已核对：`engine.Submit` 里有 `if len(req.Prompt) == 0 { return nil, fmt.Errorf("engine: empty prompt") }`。
+
+两处数字已改，并把「空 prompt 由谁拒绝」写成可查的事实（函数名加错误串），而不是「这一层之前」。
+
+这次改动带出四处守卫读数：`internal/llama` 测试行 14848 → 14850、`internal/tokenize` 4897 → 4900 与 7319 → 7366、比例 1.49 → 1.50，以及尺寸表下的两条编号观察（合计 8603 → 8606、同一比例）。**四条守卫全部先红、后复算、再改**——一处注释改动牵出五处数字，正是「同一事实写在几处就守几处」那条在起作用。

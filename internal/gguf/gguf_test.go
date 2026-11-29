@@ -257,6 +257,22 @@ func TestTensorDataRejectsOutOfRange(t *testing.T) {
 // paths: nothing else tells the caller which tensor or key was wrong.
 func TestParserRejectsStructuralCorruption(t *testing.T) {
 	t.Run("impossible dimension count", func(t *testing.T) {
+		// The accept side first: 8 is the largest count the reader allows, and flipping the
+		// check from `> 8` to `>= 8` left the package green -- so a legal tensor at the limit
+		// would have been refused with nothing to notice it. Only 9 was tested.
+		eight := make([]uint64, 8)
+		for i := range eight {
+			eight[i] = 1
+		}
+		if f, err := Read(bytes.NewReader(
+			buildFile(nil, []TensorInfo{{Name: "w", Type: F32, Dims: eight}}, 32, make([]byte, 32))),
+		); err != nil {
+			t.Errorf("Read refused an 8-dimensional tensor: %v; 8 is the limit, not the first "+
+				"count rejected", err)
+		} else if got := len(f.TensorInfos[0].Dims); got != 8 {
+			t.Errorf("an 8-dimensional tensor parsed with %d dimensions", got)
+		}
+
 		// A GGUF tensor is at most 4-dimensional in ggml; the reader allows up to 8 and
 		// rejects beyond that rather than allocating a dims slice from the file's word.
 		tooMany := make([]uint64, 9)

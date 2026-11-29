@@ -1794,8 +1794,14 @@ func TestQueueFullReturns503(t *testing.T) {
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Errorf("status = %d with a full queue, want 503", resp.StatusCode)
 	}
-	if got := resp.Header.Get("Retry-After"); got == "" {
-		t.Error("no Retry-After on a 503: a client has nothing to back off on")
+	// The value, not just the presence. A client obeys this header literally -- curl's
+	// --retry-delay and most SDK retry policies read it -- so "there is some Retry-After" is a
+	// weaker claim than the one the server is making. One second is the server's advice; a
+	// header that said 0 would invite an immediate retry storm and a header that said 60 would
+	// make a queue drained in milliseconds look like an outage.
+	if got := resp.Header.Get("Retry-After"); got != "1" {
+		t.Errorf("Retry-After = %q on a queue-full 503, want \"1\"; a client backs off by "+
+			"exactly what this says", got)
 	}
 	// The message has to say what the caller can change. "engine: too many requests waiting
 	// (2 queued for 1 active slots)" names the state and stops, so a caller who has read the
@@ -1855,6 +1861,10 @@ func TestPoolExhaustionReturns503(t *testing.T) {
 	// doubling the concurrent requests changed the timing enough that no request succeeded, so
 	// the test could no longer tell a refusal from a broken setup.
 	refusals := make(chan string, 16)
+	// The header on this path too. A pool refusal and a queue refusal both answer 503, and the
+	// document tells a client to back off on either -- so both have to carry the advice. Only the
+	// queue path's value was asserted before.
+	retryAfter := make(chan string, 16)
 	for range 16 {
 		go func() {
 			resp := post(t, srv.Handler(), "/v1/completions", body)
@@ -1862,21 +1872,30 @@ func TestPoolExhaustionReturns503(t *testing.T) {
 			if resp.StatusCode == http.StatusServiceUnavailable {
 				_ = json.NewDecoder(resp.Body).Decode(&got)
 			}
+			retryAfter <- resp.Header.Get("Retry-After")
 			refusals <- got.Error.Message
 			codes <- resp.StatusCode
 			_ = resp.Body.Close()
 		}()
 	}
 	var sawOK, sawUnavailable, sawServerError bool
+	var badRetryAfter []string
 	for range 16 {
 		switch code := <-codes; {
 		case code == http.StatusOK:
 			sawOK = true
 		case code == http.StatusServiceUnavailable:
 			sawUnavailable = true
+			if got := <-retryAfter; got != "1" {
+				badRetryAfter = append(badRetryAfter, got)
+			}
 		case code >= 500:
 			sawServerError = true
 		}
+	}
+	if len(badRetryAfter) > 0 {
+		t.Errorf("a pool refusal answered with Retry-After %q on %d of the 503s, want \"1\": "+
+			"the document tells a client to back off on this path", badRetryAfter, len(badRetryAfter))
 	}
 	if !sawOK {
 		t.Error("no request succeeded; the pool was too small to test anything")

@@ -567,6 +567,87 @@ func countFuzzTargets(t *testing.T) (targets, packages int) {
 	return targets, packages
 }
 
+// TestArchitectureReviewStatesTheFuzzTargetDistribution checks the parenthetical beside the
+// fuzz total.
+//
+// The row says "10 个 target 无崩溃（…3 个在 tokenize，server 两个，其余 chat、gguf、kernel、
+// llama、quant 各一）". The total was guarded and the distribution was not: rewriting it to
+// "5 个在 tokenize，server 零个" kept the total at 10 and left the suite green. Measured.
+//
+// The distribution is a stable fact in the same sense the total is -- it follows from which
+// packages declare fuzz targets, and nothing but adding or moving one changes it. So it gets the
+// same treatment: compare each named package's count against the tree, and compare the set of
+// packages named against the set that actually declares targets, so a whole package cannot drop
+// out of the sentence unnoticed.
+func TestArchitectureReviewStatesTheFuzzTargetDistribution(t *testing.T) {
+	review, err := os.ReadFile(filepath.Clean(filepath.Join("..", "..", "docs", "architecture-review.md")))
+	if err != nil {
+		t.Fatalf("read architecture-review.md: %v", err)
+	}
+	claim := regexp.MustCompile(`(\d+) 个 target 无崩溃（[^）]*?(\d+) 个在 tokenize，server 两个，` +
+		`其余 ([a-z、]+) 各一）`)
+	m := claim.FindStringSubmatch(string(review))
+	if m == nil {
+		t.Fatalf("architecture-review.md no longer states the fuzz distribution as " +
+			`"N 个 target 无崩溃（…K 个在 tokenize，server 两个，其余 a、b 各一）"; update this pattern`)
+	}
+
+	per := fuzzTargetsPerPackage(t)
+	want := map[string]int{"tokenize": 1, "server": 2}
+	if n, err := strconv.Atoi(m[2]); err != nil {
+		t.Fatalf("parsing the tokenize count %q: %v", m[2], err)
+	} else {
+		want["tokenize"] = n
+	}
+	for _, name := range strings.Split(m[3], "、") {
+		want[strings.TrimSpace(name)] = 1
+	}
+
+	for name, n := range per {
+		if want[name] == 0 {
+			t.Errorf("%s declares %d fuzz target(s) and the row's parenthetical does not name it; "+
+				"a package that declares targets has to appear there", name, n)
+		}
+	}
+	for name, n := range want {
+		if per[name] != n {
+			t.Errorf("the row says %d fuzz target(s) in %s; the tree declares %d", n, name, per[name])
+		}
+	}
+}
+
+// fuzzTargetsPerPackage counts fuzz declarations per directory under internal/.
+func fuzzTargetsPerPackage(t *testing.T) map[string]int {
+	t.Helper()
+	fuzzDecl := regexp.MustCompile(`(?m)^func Fuzz[A-Z]\w*\(f \*testing\.F\)`)
+	root := filepath.Join("..", "..", "internal")
+	out := map[string]int{}
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(path, "_test.go") {
+			return err
+		}
+		src, rerr := os.ReadFile(filepath.Clean(path))
+		if rerr != nil {
+			return rerr
+		}
+		if n := len(fuzzDecl.FindAllString(string(src), -1)); n > 0 {
+			rel, rerr := filepath.Rel(root, filepath.Dir(path))
+			if rerr != nil {
+				return rerr
+			}
+			out[filepath.ToSlash(rel)] += n
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walking %s: %v", root, err)
+	}
+	if len(out) == 0 {
+		t.Fatal("found no fuzz targets; the walk probably failed rather than the tree having none")
+	}
+	return out
+}
+
 // TestArchitectureReviewStatesTheMarkdownFileCount checks the rumdl row's figure.
 //
 // "12 个文件" is how many Markdown files the docs gate reads, which is a stable fact about the

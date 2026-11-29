@@ -3928,3 +3928,28 @@ internal/engine/engine.go: 12 candidate site(s)
 这一处的价值不在于覆盖率数字，而在于原来那 3 个存活位点**全都是「把成功报成失败」或「把已结束的序列当成还活着」**——前者会截断每一条遇到突发负载的流，后者会让 token 在终止事件之后继续涌入。
 
 `internal/engine` 测试行 6466 → 6593，比例 3.03 → 3.09，观察 2 跟着改，合计 77340，总比例 2.52。
+
+### `just mutate` 扫六个文件：3 个存活，三处都是缺用例，2026-11-29
+
+逐个跑（`SCOPE=pkg`）：
+
+| 文件                 | 位点 | 存活  | 判读                                  |
+| -------------------- | ---- | ----- | ------------------------------------- |
+| `engine/engine.go`   | 12   | **0** | 曾记 5 个；这一轮补了三条用例（见上） |
+| `server/server.go`   | 20   | 2     | 都不是缺用例                          |
+| `llama/prefix.go`    | 6    | 1     | 不是缺用例                            |
+| `gguf/scalar.go`     | 4    | 0     | —                                     |
+| `kernel/pool.go`     | 2    | 0     | —                                     |
+| `chat/render.go`     | 1    | 0     | —                                     |
+| `chat/eval.go`       | 2    | 0     | —                                     |
+| `server/logprobs.go` | 4    | 0     | —                                     |
+
+三处存活的判读，逐个说明为什么不是缺口：
+
+- **`server.go:2071`**——`select { case items <- it: return true; case <-done: return false }` 的闭包返回值，而调用点是 `g, c, _ := s.streamOneChoice(...)`，**用 `_` 接住**。翻成 false 没有观察者。
+- **`server.go:3626`**——`json.Marshal(payload)` 失败后的 `return false`。代码注释自己写着「Unreachable with the payloads built here」，payload 是字符串/整数/嵌套 map，编不出错。
+- **`prefix.go:248`**——`evictTail` 里 `entry, ok := x.entries[key]; if !ok { return false }`。键刚从 `x.order` 里取出来，两处由同一把锁维护，这个 ok 为 false 只在结构被破坏时成立。
+
+**这张表本身没有守卫**，也没有必要有：位点随代码变动，守卫会在无关提交上变红。但它应当被**复算**，所以 `AGENTS.md` 那句「谁在哪存活」改成了指向本节，避免两份数字各自过期。
+
+判据仍然成立：**没读过的存活位点**一定是没查过的角落；读过之后写清「为什么不可测」，才把它关掉。

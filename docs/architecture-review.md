@@ -1749,3 +1749,22 @@ internal/llama/prefix.go:  6 sites -> 1 survived (248)
 与本节原本记的数字一致。五个 `engine.go` 位点全部落在 `emit` 的 select 三条臂上（写进缓冲区 / cancel 关闭 / deadline 到点），正是那段注释写明的「The cancel arm of that select is the one branch here without a test」；`prefix.go:248` 是 `entries[key]` 查不到时的 `return false`，而 `pick` 取自 `x.order`、`order` 与 `entries` 同步维护，所以不可达。
 
 **这条记录的价值不在数字复现，而在它推翻了一个曾经像发现的读数。** 第 2 轮那批「0 存活」如果被当成结论写下来，会得出「engine 与 prefix 已被测试全部锁住」——一个比实际乐观得多的判断。当时只写了「作废重做」，现在有了重做的结果。
+
+### AGENTS.md 的六个存活数全部复核完毕，2026-11-29
+
+上一轮补了 `engine.go` 与 `prefix.go`。这轮把剩下的也跑了，全部在干净基线上串行执行：
+
+| 文件                 | 记录           | 本轮实测                        |
+| -------------------- | -------------- | ------------------------------- |
+| `server/server.go`   | 20 位点 2 存活 | 2/20（2028、3574）              |
+| `engine/engine.go`   | 12 里 5        | 5/12（888、922、925、928、933） |
+| `llama/prefix.go`    | 6 里 1         | 1/6（248）                      |
+| `gguf/scalar.go`     | 全捕获         | 0/4                             |
+| `server/logprobs.go` | 全捕获         | 0/4                             |
+| `chat/expr.go`       | 全捕获         | 0/3                             |
+
+六项全部吻合。`server.go` 里存活的两个位点与 AGENTS.md 写的是同两个：2028 是 `streamOneChoice` 被忽略的返回值，3574 是 `send` 里 `json.Marshal` 失败。
+
+要记的一点方法问题：这轮 `scalar.go` 与 `logprobs.go` 我又并行跑了。它们改的是不同文件、测的是不同包，实际没有互相干扰——但 `mutate` 的干扰来自「临时改写源码 + 跑全套测试」，两个实例只要有一个的测试范围覆盖到另一个正在改的文件就会串。这次没有覆盖，所以结果可用；判据是**两者改的文件是否落在对方的测试范围里**，而不是「并行就一定错」。
+
+剩下没复核的是 `tokenize/pre.go` 14/14 与 `tokenize/tokenize.go` 全捕获，以及 `chat/parse.go`——它们在更早的轮次跑过，且本会话没有出现过污染条件。

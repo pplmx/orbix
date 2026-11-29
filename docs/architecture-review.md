@@ -13,7 +13,7 @@
 | `internal/llama`    | 5123      | 139            | 42       | 14850     | 2.90      |
 | `cmd/orbix`         | 4102      | 91             | 86       | 9549      | 2.33      |
 | `internal/chat`     | 3747      | 90             | 49       | 5904      | 1.58      |
-| `internal/engine`   | 2132      | 48             | 21       | 6593      | 3.09      |
+| `internal/engine`   | 2132      | 48             | 21       | 6651      | 3.12      |
 | `internal/gguf`     | 1512      | 51             | 14       | 3300      | 2.18      |
 | `internal/quant`    | 990       | 28             | 21       | 4514      | 4.56      |
 | `internal/gguftest` | 864       | 24             | 14       | 469       | 0.54      |
@@ -21,7 +21,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 6064      | 433.14    |
-| **合计**            | **30745** | **798**        | **455**  | **78238** | **2.54**  |
+| **合计**            | **30745** | **798**        | **455**  | **78296** | **2.55**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -38,7 +38,7 @@
 三个观察：
 
 1. **仓库的重心在 token 与提示词，不在算子。** `tokenize` + `chat` 合计 8647 行，是 `kernel`（737 行）的 11.7 倍；`llama` 里真正属于"数学生成"的部分（attention、feedForward、rope、logprob）约 900 行。这与 README 的自述一致——这是学习工程，难点被有意放在"文件格式与模型格式"上。
-2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（4.56）、`kernel`（3.02）、`engine`（3.09）最高，因为它们和外部参考逐值比对；`tokenize`（1.50）与 `chat`（1.58）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
+2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（4.56）、`kernel`（3.02）、`engine`（3.12）最高，因为它们和外部参考逐值比对；`tokenize`（1.50）与 `chat`（1.58）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
 3. **`cmd/orbix` 的 86 个顶层函数里只有 8 个是命令入口**，其余是渲染、校验与错误解释。CLI 不是薄壳，它持有真实的业务规则（见第五节）。
 
 复算命令：
@@ -4247,3 +4247,24 @@ orbix healthcheck --addr http://127.0.0.1:8080 --quiet  # exit status only
 注入去掉第一条的 scheme → RED。
 
 `internal/arch` 测试行 6010 → 6064，比例 429.29 → 433.14，合计 78238。
+
+### `fair` 的「约 len(active)/MaxActive 轮」这个界，只被说、没被量，2026-11-29
+
+`docs/configuration.md` 说：
+
+> `fair` takes whichever sequence has gone longest without a turn, and is the one with a bound to quote: no sequence waits more than about `len(active)/MaxActive` rounds in a row.
+
+`policy.go` 的注释说同一件事。而 `policy_test.go` 里已有的三条 `fair` 测试都只查**单轮挑选**：谁先、谁没跑过先、全都装得下时不动。**没有一条量过多轮之后的等待界**——也就是读者被邀请去规划的那个数。
+
+补 `TestFairBoundsHowLongASequenceWaits`：模拟引擎的轮循环（`admit` `MaxActive` 个 → 推进 → 打上本轮编号 → 再来），逐序列记录「连续被跳过的回合数」，断言最大值不超过 `ceil(ready/MaxActive)`。
+
+这一条**必须双向断言**：
+
+- 上界：没人等超过 4 轮（7 个就绪、`MaxActive 2`）；
+- **下界**：最长等待至少 2 轮——否则一个「每轮把所有序列都推进」的模拟会让上界平凡成立，测试看起来在测界，实际什么都没测。
+
+第二点是这类仿真测试最常见的坏法：只写上界时，被测函数退化成「全都返回」也能过。
+
+判别力验证：把 `fair` 的比较分支退化掉（`lastServed` 不再参与排序）→ 立刻报 `sequence 2 was passed over 100 rounds in a row; with 7 ready and --max-active 2 no sequence should wait more than 4`。
+
+`internal/engine` 测试行 6593 → 6651，比例 3.09 → 3.12，观察 2 跟着改，合计 78296，总比例 2.54 → 2.55。

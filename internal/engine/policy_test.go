@@ -1738,3 +1738,61 @@ func TestAdmitFairBoundsEveryWait(t *testing.T) {
 		})
 	}
 }
+
+// TestFairBoundsHowLongASequenceWaits measures the property docs/configuration.md quotes.
+//
+// The document says fair is "the one with a bound to quote: no sequence waits more than about
+// len(active)/MaxActive rounds in a row", and policy.go's comment says the same. The tests above
+// check which sequences one round picks -- ordering, not the bound over many rounds -- so the
+// number a reader is invited to plan with was never measured.
+//
+// The simulation is the round loop the engine runs: admit MaxActive sequences, advance each,
+// stamp it with the round it ran in, repeat. What is recorded per sequence is the longest run of
+// consecutive rounds it was passed over. The bound in the document is an approximation ("about"),
+// so the assertion is the exact statement that implies it: a sequence cannot be skipped more than
+// ceil(len(ready)/MaxActive) rounds in a row when the queue is larger than one round.
+func TestFairBoundsHowLongASequenceWaits(t *testing.T) {
+	const (
+		n     = 7 // ready sequences, not a multiple of the round size
+		limit = 2 // MaxActive
+	)
+	seqs := make([]*sequence, n)
+	for i := range seqs {
+		seqs[i] = fakeSeq(i, 5, 0, -1)
+	}
+
+	waited := make([]int, n)  // current run of missed rounds
+	longest := make([]int, n) // longest such run seen
+	for round := range 100 {
+		chosen := map[int]bool{}
+		for _, s := range admit(seqs, limit, PriorityFair) {
+			chosen[s.id] = true
+			// The engine stamps the sequence with the round it advanced in; that stamp is
+			// what makes the next round pick a different set.
+			s.lastServed = round
+		}
+		for _, s := range seqs {
+			if chosen[s.id] {
+				waited[s.id] = 0
+				continue
+			}
+			waited[s.id]++
+			longest[s.id] = max(longest[s.id], waited[s.id])
+		}
+	}
+
+	// ceil(n/limit): with 7 sequences and a round of 2, nobody waits more than 4 rounds.
+	want := (n + limit - 1) / limit
+	for id, w := range longest {
+		if w > want {
+			t.Errorf("sequence %d was passed over %d rounds in a row; with %d ready and "+
+				"--max-active %d no sequence should wait more than %d", id, w, n, limit, want)
+		}
+	}
+	// And it does wait: a simulation that admitted everything every round would satisfy the
+	// bound vacuously, which is the failure mode a one-sided assertion cannot see.
+	if got := slices.Max(longest); got < 2 {
+		t.Errorf("the longest wait was %d rounds, so this simulation never made a sequence wait "+
+			"and proves nothing about the bound", got)
+	}
+}

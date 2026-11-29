@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -119,6 +120,84 @@ func TestUsageDocStatesTheErrorShapesItPromises(t *testing.T) {
 		}
 	})
 }
+
+// TestUsageDocStatesTheBodyBound checks the three figures usage.md gives for the request-body
+// limit: ContextLen x 48 bytes, a 1 MiB floor, and "6 MiB at 128k context".
+//
+// The code has a thorough table test for the derivation (TestMaxBodyBytesScalesWithContext,
+// including the int64 overflow), but nothing read the document: `just check-guard` turning "6 MiB
+// at 128k" into 7 left the suite green. The document is where a caller learns whether their
+// request will be refused, so its figures get the same treatment as the code's.
+//
+// The per-token allowance is taken from the function's own source rather than restated, and the
+// derived figure is recomputed from the two others -- 131072 x 48 is the 6 MiB the sentence prints,
+// so the three numbers cannot drift apart while each matching on its own.
+func TestUsageDocStatesTheBodyBound(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "usage.md"))
+	if err != nil {
+		t.Fatalf("reading docs/usage.md: %v", err)
+	}
+	m := bodyBoundClaim.FindStringSubmatch(string(raw))
+	if m == nil {
+		t.Fatalf("docs/usage.md no longer states the body bound as \"`ContextLen` x N bytes with a " +
+			"M MiB floor -- K MiB at P context\"; update this pattern or restore the sentence")
+	}
+	perToken := docAtoi(t, m[1])
+	floorMiB := docAtoi(t, m[2])
+	atMiB := docAtoi(t, m[3])
+	// The sentence writes "128k", which in this document means 2^17 positions -- the same
+	// 131072 that TestMaxBodyBytesScalesWithContext uses for its 6 MiB row.
+	atCtx := docAtoi(t, m[4]) * 1024
+
+	src, err := os.ReadFile("server.go")
+	if err != nil {
+		t.Fatalf("reading server.go: %v", err)
+	}
+	impl := bytesPerTokenConst.FindStringSubmatch(string(src))
+	if impl == nil {
+		t.Fatalf("server.go's maxBodyBytes no longer declares bytesPerToken as a literal; this " +
+			"test reads that constant to compare against the document")
+	}
+	if got := docAtoi(t, impl[1]); got != perToken {
+		t.Errorf("docs/usage.md says the body is bounded to ContextLen x %d bytes; maxBodyBytes "+
+			"uses %d", perToken, got)
+	}
+
+	// The derived example, from the two figures beside it.
+	if want := atCtx * perToken / (1 << 20); atMiB != want {
+		t.Errorf("docs/usage.md says a %d context allows %d MiB; %d x %d bytes is %d MiB",
+			atCtx, atMiB, atCtx, perToken, want)
+	}
+	// And that the floor the sentence quotes is the floor the code applies.
+	floor := minLimitConst.FindStringSubmatch(string(src))
+	if floor == nil {
+		t.Fatalf("server.go's maxBodyBytes no longer declares minLimit as a literal; this test " +
+			"reads it to compare against the document")
+	}
+	// minLimit is written as a shift, so 20 means 1 << 20 bytes.
+	if got := 1 << docAtoi(t, floor[1]); got>>20 != floorMiB {
+		t.Errorf("docs/usage.md says the floor is %d MiB; maxBodyBytes floors at %d MiB",
+			floorMiB, 1<<docAtoi(t, floor[1])>>20)
+	}
+}
+
+// docAtoi parses a number this file read out of a document or a source literal.
+func docAtoi(t *testing.T, s string) int {
+	t.Helper()
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		t.Fatalf("%q is not a number: %v", s, err)
+	}
+	return n
+}
+
+// The body-bound sentence and the two constants it describes.
+var (
+	bodyBoundClaim = regexp.MustCompile(
+		"`ContextLen` x (\\d+) bytes with a (\\d+) MiB floor -- (\\d+) MiB at (\\d+)k")
+	bytesPerTokenConst = regexp.MustCompile(`bytesPerToken = (\d+)`)
+	minLimitConst      = regexp.MustCompile(`minLimit\s+= 1 << (\d+)`)
+)
 
 // The three sentences this test reads, anchored on their own wording so a rewrite is reported as
 // "update the pattern" rather than as a wrong value.

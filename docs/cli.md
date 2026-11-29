@@ -5,6 +5,14 @@ previous one computed instead of prefilling them. Reuse is whole-block only, so 
 shorter than one block has nothing to attach -- `/stats` reports the positions actually reused,
 which is 0 until the history outgrows a block.
 
+**Figures marked "measured" in this document are snapshots, not thresholds.** They came from one
+machine at one time and move with the checkpoint, the host's load and the allocator. What does not
+move -- a status code, a header, a bound, an arithmetic relation -- is stated as such and has a
+test; the snapshots do not, and deliberately so: a guard that reddened when a latency changed
+would redden on unrelated commits and then be skipped out of habit. To reproduce one, run the
+command the paragraph names, with the flags and checkpoint it names; where a paragraph gives a
+figure without a command, treat it as the shape to expect rather than a target.
+
 Measured 2026-11-29 on gemma-3-270m with `--max-tokens 6` and two turns: an opening message of
 one word reports `reused: 0`, while a twenty-word opening reports `reused: 16` -- one block of
 16 positions, which is the block size. A `--system` prompt has the same effect, since it is

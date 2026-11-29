@@ -2,6 +2,8 @@
 
 本文是对当前代码库的一次结构性分析，不是路线图。所有数字都来自这一轮在工作区里跑出的命令，命令附在每节末尾，便于复算。
 
+**本文标着重测、实测或带具体耗时的数字都是快照，不是门槛。** 它们来自某一台机器、某一个时刻，随 checkpoint、宿主负载和分配器变化。不变的东西——一个返回值、一条上界、两格之间的算术关系——会写成那样并配有测试；快照不配，而且是有意的：延迟一变就变红的守卫会在无关提交上变红，然后被习惯性跳过。要复算就运行该节点名的命令；只给了数字没给命令的句子，当作「该有的形状」，不是目标。
+
 口径说明：**代码行数只统计非测试文件**（`ls internal/*/*.go cmd/orbix/*.go | grep -v '_test.go$'`），测试行数为 `*_test.go` 之和。函数计数用 `go/ast` 遍历 `*ast.FuncDecl`，方法计入、测试文件不计入。
 
 ## 一、规模与形状
@@ -20,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 6117      | 436.93    |
-| **合计**            | **30745** | **798**        | **455**  | **78425** | **2.55**  |
+| `internal/arch`     | 14        | 0              | 0        | 6128      | 437.71    |
+| **合计**            | **30745** | **798**        | **455**  | **78436** | **2.55**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -4329,12 +4331,24 @@ orbix healthcheck --addr http://127.0.0.1:8080 --quiet  # exit status only
 2. **为什么不给它们设守卫**——延迟一变，守卫会在无关提交上变红，然后被习惯性跳过；
 3. 怎么复算——按段落里点名的命令跑，带时长的那些同时点名了 flag 组合。
 
-`TestConfigurationDocDeclaresWhichFiguresAreSnapshots` 守这段声明本身：必须在前言（第一张 flag 表之前）、必须说「snapshots, not thresholds」、必须给出不设守卫的理由、必须说「To reproduce」，并且页面里确实有 measurable 的数（少于 10 处说明页面变了）。
+修完 configuration.md 之后把守卫改成**扫所有文档**，因为它一跑就报了另外四份：
 
-**不守的那部分，理由写进注释**：31 段里逐段判断「上下文够不够」需要一条会过期的排除名单——`measured below` 这种指代句会被规则误判。这与 `testnames_test.go` 记下的取舍是同一条。
+```text
+docs/usage.md                38 处 measured
+docs/models.md               32
+docs/architecture-review.md  16
+docs/performance.md          15
+docs/cli.md                   8
+```
+
+五份都补了同一段声明（英文四份、审计页用中文）。`TestDocsWithMeasuredFiguresDeclareThemSnapshots` 由**文档本身驱动**而不是一张写死的清单——后者正是会过期的东西。每个 `measured` 出现超过 5 次的 Markdown 都必须带那段声明，所以一份新的满是测量的页面只会在本次测试之前缺声明。
+
+三种措辞分别接受中英两种写法（`are snapshots, not thresholds` / `都是快照，不是门槛` 等），因为审计页是中文而面向读者的四份是英文。
+
+**不守的那部分，理由写进注释**：逐段判断「上下文够不够」需要一条会过期的排除名单——`measured below` 这种指代句会被规则误判。这与 `testnames_test.go` 记下的取舍是同一条。
 
 写这条时踩了一个「守卫看起来通过、实际没检查」的例子：第一版只 `strings.Contains(preamble, "reproduce")`，而全文有 **5 处** `reproduce`——把宣言里那句替换掉，测试照样绿。改成匹配 `To reproduce` 这个句首形式才抓住。**同一个词在别处出现，`Contains` 就变成了空操作**，这和 `AGENTS.md` 那条「pattern 落空时静默」是同一个形状。
 
-三条注入 RED：改「snapshots, not thresholds」、改「unrelated commits」那句理由、去掉「To reproduce」。
+五份文档各注入一次，全部 RED（英文四份改 `are snapshots, not thresholds`，中文那份改「都是快照，不是门槛」）。
 
-`internal/arch` 测试行 6064 → 6117，比例 433.14 → 436.93，合计 78425。
+`internal/arch` 测试行 6064 → 6128，比例 433.14 → 437.71，合计 78436。

@@ -4,6 +4,14 @@ Orbix is a learning project, and these are the shapes to expect:
 
 - **CPU-only.** No GPU support. For GPU throughput, use vLLM, SGLang, or TensorRT-LLM.
 
+**Figures marked "measured" in this document are snapshots, not thresholds.** They came from one
+machine at one time and move with the checkpoint, the host's load and the allocator. What does not
+move -- a status code, a header, a bound, an arithmetic relation -- is stated as such and has a
+test; the snapshots do not, and deliberately so: a guard that reddened when a latency changed
+would redden on unrelated commits and then be skipped out of habit. To reproduce one, run the
+command the paragraph names, with the flags and checkpoint it names; where a paragraph gives a
+figure without a command, treat it as the shape to expect rather than a target.
+
 - **Prefill throughput improves with prompt length, within the window.** Attention is O(n^2) but
   parallelises over positions, while the projections are O(n) over columns that do not grow, so
   the growing term is the one that gains workers.

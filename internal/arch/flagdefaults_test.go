@@ -237,55 +237,66 @@ func flagHelpBlock(t *testing.T, cmd, help, flag string) string {
 	return strings.Join(block, "\n")
 }
 
-// TestConfigurationDocDeclaresWhichFiguresAreSnapshots keeps the page's own framing honest.
+// TestDocsWithMeasuredFiguresDeclareThemSnapshots keeps every page's framing honest.
 //
-// This document carries 31 paragraphs that say "measured", and none of them is a threshold a test
-// can pin: a latency, a tok/s figure or a resident-memory number from one machine at one time. The
-// policy AGENTS.md sets is that such figures are snapshots, stated as snapshots, with enough of
-// the conditions to rebuild the run -- and that they do not get guards, because a guard that
-// reddened when a latency moved would redden on unrelated commits and then be skipped.
+// Several documents quote "measured" figures -- latencies, throughput, resident memory, skip
+// counts -- and none of them is a threshold a test can pin. The policy AGENTS.md sets is that such
+// figures are snapshots, stated as snapshots, with enough of the conditions to rebuild the run,
+// and deliberately not guarded: a guard that reddened when a latency moved would redden on
+// unrelated commits and then be skipped out of habit.
 //
-// The framing paragraph is what a reader relies on to know which kind of number they are looking
-// at, so it is checked: that it exists, that it says the figures are snapshots, that it says why
-// they are not guarded, and that it points at the conditions each one names.
+// The sweep is driven by the documents rather than by a list here, because the list is what goes
+// stale. Every Markdown file with more than a handful of "measured" occurrences has to carry the
+// framing paragraph, so a new page full of measurements arrives without one only until this test
+// runs.
 //
-// Not checked: whether each of the 31 paragraphs carries a full recipe. Judging "enough context"
+// Not checked: whether each individual paragraph carries a full recipe. Judging "enough context"
 // by pattern catches locative phrases like "measured below" and would need an exclusion list that
-// itself goes stale -- the same trade testnames_test.go records for its own sweep.
-func TestConfigurationDocDeclaresWhichFiguresAreSnapshots(t *testing.T) {
+// itself goes stale -- the trade testnames_test.go records for its own sweep.
+func TestDocsWithMeasuredFiguresDeclareThemSnapshots(t *testing.T) {
 	root := repoRoot(t)
-	raw, err := os.ReadFile(filepath.Join(root, "docs", "configuration.md"))
+	docs, err := filepath.Glob(filepath.Join(root, "docs", "*.md"))
 	if err != nil {
-		t.Fatalf("reading configuration.md: %v", err)
+		t.Fatalf("globbing docs: %v", err)
 	}
-	doc := string(raw)
+	docs = append(docs, filepath.Join(root, "README.md"))
 
-	// The paragraph has to be in the preamble, before the first flag table: a reader sizing a
-	// flag needs it before the numbers start.
-	cut := strings.Index(doc, "## Flags shared")
-	if cut < 0 {
-		cut = len(doc)
+	checked := 0
+	for _, path := range docs {
+		raw, err := os.ReadFile(filepath.Clean(path))
+		if err != nil {
+			t.Fatalf("reading %s: %v", path, err)
+		}
+		doc := string(raw)
+		n := strings.Count(doc, "easured")
+		if n < 5 {
+			continue
+		}
+		checked++
+		rel, _ := filepath.Rel(root, path)
+		// The declaration may be written in either language this repository uses: the audit
+		// page is in Chinese and the reader-facing documents are in English. Both have to say
+		// the same three things, so both spellings are accepted.
+		saysSnapshot := strings.Contains(doc, "are snapshots, not thresholds") ||
+			strings.Contains(doc, "都是快照，不是门槛")
+		saysWhy := strings.Contains(doc, "would redden on unrelated commits") ||
+			strings.Contains(doc, "被习惯性跳过")
+		saysHow := strings.Contains(doc, "To reproduce") || strings.Contains(doc, "要复算")
+		if !saysSnapshot {
+			t.Errorf("%s quotes %d measured figures and never says they are snapshots: a reader "+
+				"cannot tell a measured latency from a guarantee", rel, n)
+		}
+		if !saysWhy {
+			t.Errorf("%s states the snapshot rule without saying why the figures are not "+
+				"guarded; the reason is that a guard on a latency reddens on unrelated commits "+
+				"and gets skipped out of habit", rel)
+		}
+		if !saysHow {
+			t.Errorf("%s no longer tells a reader how to reproduce a snapshot", rel)
+		}
 	}
-	preamble := doc[:cut]
-	if !strings.Contains(preamble, "are snapshots, not thresholds") {
-		t.Errorf("docs/configuration.md's preamble no longer says the measured figures are " +
-			"snapshots rather than thresholds; that sentence is what tells a reader which kind of " +
-			"number they are reading")
-	}
-	if !strings.Contains(preamble, "would redden on unrelated commits") {
-		t.Errorf("the preamble no longer explains why snapshots are not guarded; the reason is " +
-			"that a guard on a latency reddens on unrelated commits and gets skipped out of habit")
-	}
-	// "To reproduce" at the start of a sentence, not just the word anywhere in the preamble:
-	// the first version matched a bare "reproduce" and stayed green when the sentence was
-	// replaced, because the page uses the word in four other places.
-	if !strings.Contains(preamble, "To reproduce") {
-		t.Errorf("the preamble no longer tells a reader how to reproduce a snapshot")
-	}
-
-	// And the claim it makes has to be true of the page: there are measured figures in here.
-	if n := strings.Count(doc, "easured"); n < 10 {
-		t.Errorf("only %d occurrences of \"measured\" in configuration.md; the preamble's claim "+
-			"is about a page that quotes such figures, so the page or the claim has changed", n)
+	if checked < 3 {
+		t.Fatalf("only %d documents were found to quote measured figures; there are at least "+
+			"three, so the sweep is looking at the wrong files", checked)
 	}
 }

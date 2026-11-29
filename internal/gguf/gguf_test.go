@@ -2168,6 +2168,15 @@ func TestAlignmentMustBeAWholeNumberInRange(t *testing.T) {
 		{"NaN", Value{Type: TypeFloat32, Float: math.NaN()},
 			"a NaN alignment is not a number at all"},
 		{"zero", Value{Type: TypeUint32, Uint: 0}, "zero is not an alignment"},
+		// The lower bound was tested at exactly one point, which is the shape where a
+		// `<= 0` narrowing to `== 0` stays green: every negative value is then accepted.
+		// Measured -- with that narrowing the whole alignment test still passed, and a
+		// float32 -32 loaded with Alignment=-32. A negative alignment is not a smaller
+		// alignment; align() against it produces something the header never described.
+		{"a negative whole number", Value{Type: TypeFloat32, Float: -32},
+			"a negative alignment is not an alignment at all"},
+		{"a negative fraction", Value{Type: TypeFloat32, Float: -0.5},
+			"refused by both the whole-number check and the sign check"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if _, err := read(t, c.v); err == nil {

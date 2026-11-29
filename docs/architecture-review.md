@@ -14,14 +14,14 @@
 | `cmd/orbix`         | 4102      | 91             | 86       | 9549      | 2.33      |
 | `internal/chat`     | 3706      | 89             | 48       | 5867      | 1.58      |
 | `internal/engine`   | 2132      | 48             | 21       | 6382      | 2.99      |
-| `internal/gguf`     | 1499      | 51             | 14       | 3099      | 2.07      |
+| `internal/gguf`     | 1499      | 51             | 14       | 3108      | 2.07      |
 | `internal/quant`    | 990       | 28             | 21       | 4433      | 4.48      |
 | `internal/gguftest` | 864       | 24             | 14       | 469       | 0.54      |
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2219      | 3.01      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 4929      | 352.07    |
-| **合计**            | **30673** | **797**        | **454**  | **76102** | **2.48**  |
+| **合计**            | **30673** | **797**        | **454**  | **76111** | **2.48**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -2991,3 +2991,30 @@ n=4 reported completion_tokens 6, want 24 (6 per choice)
 - 这一轮：断言 `total == prompt + completion`，但这个等式对「漏数 choice」的实现同样成立。
 
 共同点是**断言挑了一个能过的关系，而不是文档承诺的那个关系**。前者通常更容易写——内部一致性、恒等式、邻近字段的比较——正因为容易，它容易被误当成覆盖。判据是：写完一条断言，问它「如果实现按最典型的那种偷懒改坏了，这条会红吗」，答不出来就换一个对着文档措辞的关系。
+
+### 只测一点的边界，让 `<=` 收窄成 `==` 活了下来，2026-11-29
+
+上一轮补了 `reservationWarning` 的 1 GiB 边界，顺手把同一条判据（**断言能不能失败、在哪个输入上失败**）套到其他数值阈值上。
+
+`general.alignment` 的校验是三个条件合取：
+
+```go
+if raw != math.Trunc(raw) || raw <= 0 || raw > maxAlignment {
+```
+
+上界守得很严：`maxAlignment` 本身必须被接受（`uint32 at the limit` 走的是接受分支），`maxAlignment + 1` 与 `uint32 max` 都断言被拒。注入 `>` 改 `>=` 立刻红。
+
+**下界只有一个点**：`zero`。注入把 `raw <= 0` 收窄成 `raw == 0` 之后，整套对齐测试**仍然全绿**——而负数对齐会被接受。实测 `float32 -32` 加载出 `Alignment=-32`、`TensorDataLoc=64`。负对齐不是“更小的对齐”，拿它做 `align()` 得到的偏移文件头从未描述过。
+
+补两个用例（`-32` 的整数、`-0.5` 的负小数）。`-0.5` 有价值是因为它同时踩中 `raw != math.Trunc(raw)` 与 `raw <= 0`，能区分“哪个条件在起作用”。补完再注入 `== 0`，报：
+
+```text
+--- FAIL: TestAlignmentMustBeAWholeNumberInRange/a_negative_whole_number
+    alignment -32 was accepted; a negative alignment is not an alignment at all
+```
+
+三个条件现在都有注入证据：去掉 `math.Trunc` 一项，`a fraction` 与 `NaN` 都红。
+
+**判据的措辞可以收紧了。** 前面几轮写的是「断言要能失败」；这一轮说明不够——`zero` 这个用例**能**失败，它只是在负方向上不失败。要问的是「**这个条件的每个方向都有用例落在边界上吗**」，而不是「这个条件有没有用例」。
+
+顺带核对过、结论是不用动的两处：`kernel` 的 `minParallelWork` / `workPerWorker` 有一份专门的 `BenchmarkRunnerCrossover`，注释还写明前两个尺寸低于阈值、`parts()` 返回 1，「读成并行与串行对比是错的」——那是本文件另一条经验（注释里的证据要覆盖到常量自身）已经处理过的结果。`humanBytes` 的三个刻度与两个边界也都已覆盖。

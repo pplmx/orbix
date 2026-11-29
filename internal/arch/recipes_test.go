@@ -1266,3 +1266,63 @@ var (
 	// purpose: a 0.y.z line may change incompatibly.
 	bareMajorPattern = regexp.MustCompile(`pattern=\{\{major\}\}\s*$`)
 )
+
+// TestCLIDocBenchExampleNamesEveryScenarioInOrder checks the scenario column of the bench table in
+// docs/cli.md against the suite that produces it.
+//
+// The table is a snapshot -- its timings are from one host on one day, and the page says so. What
+// is not a snapshot is the first column: the suite runs a fixed list of scenarios in a fixed
+// order, and a reader comparing their own run against this table matches rows by name. A scenario
+// renamed or reordered in bench_suite.go leaves the table describing a suite that no longer runs,
+// and nothing read it.
+//
+// Only the names and their order are compared. The numbers beside them are snapshot figures with
+// no guard, by the rule this repository applies to every measurement.
+func TestCLIDocBenchExampleNamesEveryScenarioInOrder(t *testing.T) {
+	root := repoRoot(t)
+
+	suite, err := os.ReadFile(filepath.Join(root, "cmd", "orbix", "bench_suite.go"))
+	if err != nil {
+		t.Fatalf("reading bench_suite.go: %v", err)
+	}
+	var want []string
+	for _, m := range benchScenarioName.FindAllStringSubmatch(string(suite), -1) {
+		want = append(want, m[1])
+	}
+	if len(want) < 5 {
+		t.Fatalf("found %d scenario names in bench_suite.go, too few: %v", len(want), want)
+	}
+
+	doc, err := os.ReadFile(filepath.Join(root, "docs", "cli.md"))
+	if err != nil {
+		t.Fatalf("reading cli.md: %v", err)
+	}
+	var got []string
+	for _, m := range benchTableRow.FindAllStringSubmatch(string(doc), -1) {
+		got = append(got, strings.TrimSpace(m[1]))
+	}
+	if len(got) < 5 {
+		t.Fatalf("found %d rows in docs/cli.md's bench table, too few: %v", len(got), got)
+	}
+
+	// The header row is not a scenario; the regex above skips it by requiring a digit after the
+	// name's padding, so anything left over here is a real row.
+	for i := range max(len(want), len(got)) {
+		switch {
+		case i >= len(want):
+			t.Errorf("docs/cli.md's bench table has a row %q that bench_suite.go does not run", got[i])
+		case i >= len(got):
+			t.Errorf("bench_suite.go runs %q and docs/cli.md's table has no row for it", want[i])
+		case want[i] != got[i]:
+			t.Errorf("row %d: docs/cli.md says %q, bench_suite.go runs %q (the order matters: a "+
+				"reader matches rows by position as well as name)", i+1, got[i], want[i])
+		}
+	}
+}
+
+var (
+	benchScenarioName = regexp.MustCompile(`name:\s+"([^"]+)"`)
+	// benchTableRow matches a data row of the bench example: a scenario name, padded, then the
+	// token count. The header row says "TOKENS" instead of a number and does not match.
+	benchTableRow = regexp.MustCompile(`(?m)^([a-z][a-z0-9 x]*?)\s{2,}\d+\s+\d+ms`)
+)

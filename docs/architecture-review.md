@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 6835      | 488.21    |
-| **合计**            | **30745** | **798**        | **455**  | **79279** | **2.58**  |
+| `internal/arch`     | 14        | 0              | 0        | 6895      | 492.50    |
+| **合计**            | **30745** | **798**        | **455**  | **79339** | **2.58**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -4646,3 +4646,31 @@ the comment says "and seventeen others"; 34 named minus 14 decoded is 20
 三条注入最终都 RED。
 
 `internal/quant` 测试行 4514 → 4632，比例 4.56 → 4.68，合计 79279，总比例 2.57 → 2.58。
+
+### bench 示例表的场景名与顺序，没人查，2026-11-29
+
+`docs/cli.md` 的 bench 一节贴了一段真实输出：
+
+```text
+SCENARIO         TOKENS  ELAPSED  TOK/S  FIRST  NOTE
+single stream    8       78ms     102.3  41ms   baseline: one request, contiguous cache
+batch x4         32      266ms    ...
+```
+
+**时序是快照**（页面明写了来源与日期），但**第一列不是**：`bench_suite.go` 跑一份固定顺序的场景清单，读者拿自己的运行结果按名字与位置对行。改一个场景名、换一个次序，这张表就在描述一个不再存在的套件。
+
+`TestCLIDocBenchExampleNamesEveryScenarioInOrder` 只比名字与次序，不比任何耗时——这正是本仓对「测得的数字」与「固定结构」的分界。
+
+三条注入：
+
+```text
+文档改 policy fifo → policy lifo   → RED
+代码改 policy fifo → policy lifo   → RED，报 row 8
+文档把两行对调                    → RED，报 row 7 与 row 8 两处
+```
+
+第三条是关键：对调后**名字集合完全相同**，只有按位置比较才抓得住。这也是为什么守卫比的是有序切片而不是集合。
+
+顺带一个判据边界：把 `single stream 8` 改成 `9` 不报红，因为守卫不看数字。这是设计，不是遗漏——如果哪天要守 `TOKENS` 那一列，它同样是套件的固定属性（每个场景的请求数 × `max-tokens`），可以另加，但 `ELAPSED`/`TOK/S` 永远不该守。
+
+`internal/arch` 测试行 6835 → 6895，比例 488.21 → 492.50，合计 79339。

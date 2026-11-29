@@ -8,7 +8,7 @@
 
 | 包                  | 代码行    | 函数（含方法） | 顶层函数 | 测试行    | 测试/代码 |
 | ------------------- | --------- | -------------- | -------- | --------- | --------- |
-| `internal/server`   | 5633      | 121            | 60       | 14412     | 2.56      |
+| `internal/server`   | 5640      | 121            | 60       | 14412     | 2.56      |
 | `internal/tokenize` | 4900      | 139            | 110      | 7366      | 1.50      |
 | `internal/llama`    | 5105      | 139            | 42       | 14850     | 2.91      |
 | `cmd/orbix`         | 4074      | 89             | 84       | 9337      | 2.29      |
@@ -21,7 +21,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2219      | 3.01      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 4888      | 349.14    |
-| **合计**            | **30631** | **795**        | **452**  | **75469** | **2.46**  |
+| **合计**            | **30638** | **795**        | **452**  | **75469** | **2.46**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -2534,3 +2534,37 @@ and searching the package for what it described turned up none」——是已记
 写成正文里的引用**——改成描述而不点名之后才通过。
 
 所以「注释里的测试名会失效」这个担心，在产品代码与文档这一半**已经守住了**，不需要扩范围。真要扩到测试文件，得先处理那 5 处故意引用，而那正是 `TestDocsCiteRealTestNames` 的注释里说的「an exclusion list that would itself go stale」。
+
+### 差分探测扫流式路径，四处等式都在，第五处是一条注释，2026-11-29
+
+按 `AGENTS.md` 那条「差分探测的判据要写成等式」重新扫了一遍流式路径，想找**没有测试的数得出的不一致**。
+
+四处都已有等式断言，且都有判别力：
+
+| 不变量                                                       | 守卫                                                        |
+| ------------------------------------------------------------ | ----------------------------------------------------------- |
+| 流式累积的 logprob 条目描述客户端累积的文本                  | `TestStreamedLogprobsCoverExactlyTheStreamedText`，七个用例 |
+| 流式与非流式对同一 seed 请求给出相同文本、相同偏移、相同概率 | `TestStreamingLogprobsMatchBlocking`                        |
+| `n > 1` 时按 index 重组等于非流式的对应 choice               | `TestStreamingSeveralChoices` 及其 stop 变体，两个端点      |
+| `best_of` 的选择 = 按响应里报告的那些 token 的均值排序       | `TestBestOfReturnsTheBestCandidates` 独立算一遍再比         |
+
+`n > 1` 那条专门注入了一次：把 `streamOneChoice` 的 index 参数固定为 0，三条测试同时变红（`TestStreamingSeveralChoices`、`TestStreamingSeveralChoicesWithStop`、`TestFeatureInteractions`）。所以这一侧不是「有覆盖没判别力」。
+
+**第五处不是一个缺失的等式，而是一条读起来像一件事的注释。** `scoreShown` 的重心判定是
+
+```go
+if shown <= 0 || shown > len(c.samples) {
+    return math.Inf(-1)
+}
+```
+
+两个条件共用一个返回值，注释只用一句话解释了「没有每 token 分数的候选排最后」。核对之后：
+
+- `shown <= 0` 可达——stop 字符串吃掉整段文本时 `keptTokens` 返回 0，`TestShownTokensAppliesTheStopCut` 已经断言过。
+- `shown > len(c.samples)` 不可达——`shown` 只来自 `shownTokens`，它是 `keptTokens` 的 `keep`，循环上界就是 `len(described)`，而 `described` 由 `c.samples` 派生。
+
+这条分支保留是对的（去掉之后越界的切片表达式会 panic，而不是让候选排最后），但注释里没写明哪个可达哪个不可达，而两者的返回值相同，读的人会以为它们是同一类情况。补了四行说明，并写清「保留是因为它把 panic 换成排最后」。
+
+这条按 `AGENTS.md` 的约定处理：**不可达的错误路径说明它所在的层是对的，不为它伪造内部状态去凑覆盖率**，但要说清楚是哪一半不可达。
+
+顺带一个探测脚本的错误值得记：我自己构造 `choiceResult{out: [...]}` 而不填 `samples` 的 id，`shownTokens` 返回 0，看起来像「`shown <= 0` 才对」。实际是 entries 没有字节可数，与判定无关。现成的 `TestShownTokensAppliesTheStopCut` 注释里正好写着这个坑：「a zero id is outside the vocabulary, so the described entries would have no bytes and the count would be zero for a reason that has nothing to do with the cut」。

@@ -3292,6 +3292,13 @@ func checkResponseFormat(raw json.RawMessage) error {
 // The same correction score makes -- mean rather than sum -- applied to the run after a stop string
 // has cut it. A candidate that generated a hundred tokens past its stop is not a better answer than
 // one that stopped on the same string after two, and the caller can only see the two.
+//
+// Two conditions share the negative-infinity return, and only the first is reachable. shown is
+// always what shownTokens returns, which is keptTokens' keep -- bounded above by the length of the
+// described entries, itself the length of c.samples. So shown > len(c.samples) would need
+// keptTokens to report more entries than it was given. The bound is kept anyway because it also
+// stops a negative shown arriving from a caller that computes it some other way, and because
+// dropping it would leave a slice expression that panics rather than a candidate that sorts last.
 func (c *choiceResult) scoreShown(shown int) float64 {
 	if shown <= 0 || shown > len(c.samples) {
 		return math.Inf(-1)

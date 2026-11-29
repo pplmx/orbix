@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 6288      | 449.14    |
-| **合计**            | **30745** | **798**        | **455**  | **78596** | **2.56**  |
+| `internal/arch`     | 14        | 0              | 0        | 6364      | 454.57    |
+| **合计**            | **30745** | **798**        | **455**  | **78672** | **2.56**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -4404,3 +4404,35 @@ justfile 加一个 probe-recipe → AGENTS.md says 17 auxiliary recipes (十七)
 第二条同时验证了判据的分解是自洽的——报错里把 32、13、default 三个数都写出来，读者不用重算。
 
 `internal/arch` 测试行 6217 → 6288，比例 444.07 → 449.14，合计 78596，总比例 2.55 → 2.56。
+
+### AGENTS.md 里的 CLI 体量，四个数靠手算且自己承认没守卫，2026-11-29
+
+依赖一节用 CLI 的体量论证「不引入命令树框架」：
+
+> **8** 个命令……**4096** 行非测试代码的 CLI 不需要命令树框架；`serve` 的 13 个 flag 是单命令最多的一处。
+
+后面那串历史记录里明写着「**这两个数都没有守卫**，靠人复算」。本轮实测四者全对：
+
+| 数                                | 文档 | 实测                              |
+| --------------------------------- | ---- | --------------------------------- |
+| 命令数                            | 8    | 8（`orbix help` 的 Commands 块）  |
+| CLI 行数（不含 `cgo_enabled.go`） | 4096 | 4096                              |
+| CLI 非测试文件数                  | 14   | 14（排除 `cgo_enabled.go` 是 13） |
+| `serve` 的 flag 数                | 13   | 13                                |
+
+**前三格里两格已经有守卫**（命令数由 `TestHelpTextListsEveryDispatchedCommand`、flag 数由 `flagdocs_test.go`），所以新守卫只查行数与文件数——再查一遍只会让三处由构造而一致。
+
+`TestAgentsDocCLISizeFiguresMatchTheTree` 直接扫 `cmd/orbix/*.go` 并 `strings.Count(src, "\n")` 数行。用 `wc -l` 的口径（数换行）而不是 `len(split)`，这样读者手工复算得到同一个数。
+
+三条注入 RED，第三条最值得看——**真的往 `cmd/orbix` 加一个文件**：
+
+```text
+AGENTS.md says the CLI is 4096 lines without cgo_enabled.go; the tree has 4099
+AGENTS.md says cmd/orbix has 14 non-test files; the tree has 15
+```
+
+两条消息同时报出，说明这两个数虽然共用一个扫描，判断是独立的。
+
+写这条时踩了两个小错，都是 Go 与 Python 的转义差异：`strings.Count(src, "\n")` 经 Python heredoc 变成了真实换行（Go 报 `string literal not terminated`）；`strconv.Atoi` 返回的是 `error` 不是 `bool`（报 `operator ! not defined on ok`）。两处都是构建期失败，不是守卫语义问题。
+
+`internal/arch` 测试行 6288 → 6364，比例 449.14 → 454.57，合计 78672。

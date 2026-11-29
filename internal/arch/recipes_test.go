@@ -79,6 +79,82 @@ func TestAgentsDocStatesTheRealRecipeCounts(t *testing.T) {
 	}
 }
 
+// TestAgentsDocCLISizeFiguresMatchTheTree keeps the CLI size sentence honest.
+//
+// AGENTS.md's dependency section justifies having no command-tree library by quoting the size of
+// the CLI: "8 commands ... 4096 lines of non-test CLI code", and its history paragraph quotes the
+// file count with and without cgo_enabled.go (14 and 13). Every one of those figures was arrived
+// at by hand, and the parenthetical says so in as many words: "这两个数都没有守卫".
+//
+// They are cheap to compute, and two of them are wrong in a way nobody would notice: the file
+// count changes when a file is added, and the line count changes on every edit to the CLI. So the
+// figure the sentence argues from -- 4096, the count excluding cgo_enabled.go, which is what the
+// toolchain actually compiles -- is now recomputed here.
+//
+// Only the line figure and the file counts are checked. The command count and serve's flag count
+// have their own guards (TestHelpTextListsEveryDispatchedCommand, flagdocs_test.go), and this
+// test reading them again would only make three places agree by construction.
+func TestAgentsDocCLISizeFiguresMatchTheTree(t *testing.T) {
+	root := repoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(root, "AGENTS.md"))
+	if err != nil {
+		t.Fatalf("reading AGENTS.md: %v", err)
+	}
+	text := string(raw)
+
+	// Every non-test file the CLI is built from, and the two counts the document quotes.
+	all, err := filepath.Glob(filepath.Join(root, "cmd", "orbix", "*.go"))
+	if err != nil {
+		t.Fatalf("globbing cmd/orbix: %v", err)
+	}
+	withCgo := 0
+	lines := 0
+	for _, f := range all {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		withCgo++
+		if filepath.Base(f) == "cgo_enabled.go" {
+			continue
+		}
+		src, err := os.ReadFile(filepath.Clean(f))
+		if err != nil {
+			t.Fatalf("reading %s: %v", f, err)
+		}
+		// A trailing newline does not begin a line; the count is the same one `cat ... | wc -l`
+		// gives, so the number a reader recomputes matches.
+		lines += strings.Count(string(src), "\n")
+	}
+	if withCgo < 5 {
+		t.Fatalf("found %d non-test CLI files, too few to be scanning the real tree", withCgo)
+	}
+
+	if m := cliLineClaim.FindStringSubmatch(text); m == nil {
+		t.Errorf("AGENTS.md no longer states the CLI's line count; update this pattern or " +
+			"restore the sentence")
+	} else if got, err := strconv.Atoi(m[1]); err != nil {
+		t.Errorf("AGENTS.md states the CLI line count as %q, which is not a number", m[1])
+	} else if got != lines {
+		t.Errorf("AGENTS.md says the CLI is %d lines without cgo_enabled.go; the tree has %d",
+			got, lines)
+	}
+
+	if m := cliFileClaim.FindStringSubmatch(text); m != nil {
+		// "grep -v _test has **14** files ... excluding cgo_enabled.go leaves 13"
+		if got, err := strconv.Atoi(m[1]); err == nil && got != withCgo {
+			t.Errorf("AGENTS.md says cmd/orbix has %d non-test files; the tree has %d",
+				got, withCgo)
+		}
+	}
+}
+
+var (
+	// cliLineClaim captures "**4096** 行非测试代码的 CLI 不需要命令树框架".
+	cliLineClaim = regexp.MustCompile(`\*\*(\d+)\*\* 行非测试代码的 CLI`)
+	// cliFileClaim captures "有 **14** 个文件".
+	cliFileClaim = regexp.MustCompile(`有 \*\*(\d+)\*\* 个文件`)
+)
+
 // justRecipeMention matches a `just <recipe>` reference in the prose.
 var justRecipeMention = regexp.MustCompile(`just ([a-z][a-z0-9-]*)`)
 

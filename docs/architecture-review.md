@@ -1825,3 +1825,22 @@ CGO_ENABLED=1 go test -race -count=1 ./internal/engine   ->  ok  34.066s
 所以这条不做。替代做法是上一轮那种：发现一处就修一处，并在 `docs/architecture-review.md` 里记下「注释与文档里的函数名没有守卫」这件事，让下一个人知道这是已知缺口而不是没想到。
 
 （另有两条门槛这轮顺手跑了：`just release-preview` 报 `version 0.3.0 → 0.4.0`、`increment detected: MINOR`，因为区间里有 `feat(just)` 那条提交；它只是 `cz bump --dry-run`，不写任何东西。）
+
+### 启动横幅的文本实测过了，2026-11-29
+
+`chat: model template` 这串文本在文档里出现四次（本节一处、`docs/models.md` 两处、`docs/usage.md` 一处），作为「模板是真的在用」的证据。它从没被实测过——之前每一次都是引述，不是读数。
+
+用两个 fixture 起服务实测：
+
+```text
+无 chat_template 的模型：chat:       neutral transcript (the model declares no tokenizer.chat_template)
+带 chat_template 的模型：chat:       model template
+```
+
+第二种是文档声称的那一条，逐字相符。第一种给出的是 `serve.go:304` 的另一条分支，顺带确认了「模型没声明模板」时的措辞。
+
+**两处怀疑都验伪了。** 实测横幅里 `chat:` 后面是 7 个空格（`serve.go:302` 的格式串如此），而 `docs/models.md:360` 写的是 `orbix serve:        chat: model template`——看起来像把启动行前缀混进来了。读那一段的上下文才明白，那是一个**标签+摘要的汇总块**（左边是命令、右边是结果），`orbix serve:` 是标签不是逐字输出，`/v1/chat/completions:` 那一行同理。块里五行长度 40 到 90 不等，本就不是对齐的输出。
+
+差一点又写出一个「文档写错了」的结论。判据是：**一段文本在文档里扮演什么角色，要先看它的上下文**，而不是拿它跟程序输出逐字比。
+
+（测试用的两个 server 已停，`/tmp/tmpl.gguf` 与生成脚本已删，`ss -ltnp` 确认无 orbix 监听。）

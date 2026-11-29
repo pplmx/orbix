@@ -138,6 +138,84 @@ func TestReadmeContainerTagIsARelease(t *testing.T) {
 	}
 }
 
+// TestReadmeContainerFactsMatchTheImageTheyDescribe checks two more figures in README's
+// container section: the uid the image runs as, and the shutdown grace a reader is told about.
+//
+// Both are stated as facts about what the image does, both propagate to commands a reader copies
+// (`chown` to that uid, `docker stop -t` above that many seconds), and neither was read:
+// `just check-guard` turning 65534 into 65535, or "default five seconds" into six, left the suite
+// green.
+//
+// The uid is read from the Dockerfile, which is what actually builds the image, rather than from
+// a literal restated here. The grace is read from cmd/orbix's own constant, which is what `serve
+// --shutdown-grace` defaults to.
+//
+// Not checked: "docker stop waits ten seconds by default". That figure is Docker's, not this
+// repository's -- nothing here can recompute it, and a test would only be restating the sentence.
+func TestReadmeContainerFactsMatchTheImageTheyDescribe(t *testing.T) {
+	root := repoRoot(t)
+	readme, err := os.ReadFile(filepath.Join(root, "README.md"))
+	if err != nil {
+		t.Fatalf("reading README.md: %v", err)
+	}
+
+	dockerfile, err := os.ReadFile(filepath.Join(root, "Dockerfile"))
+	if err != nil {
+		t.Fatalf("reading Dockerfile: %v", err)
+	}
+	uid := dockerfileUID.FindStringSubmatch(string(dockerfile))
+	if uid == nil {
+		t.Fatalf("Dockerfile no longer declares ARG UID=<n>; this test reads it to compare " +
+			"against README")
+	}
+	if m := readmeUID.FindStringSubmatch(string(readme)); m == nil {
+		t.Errorf("README.md no longer states the process uid; update this pattern or restore " +
+			"the sentence")
+	} else if m[1] != uid[1] {
+		t.Errorf("README.md says the process runs as uid %s; the Dockerfile builds it with "+
+			"ARG UID=%s", m[1], uid[1])
+	}
+
+	serveSrc, err := os.ReadFile(filepath.Join(root, "cmd", "orbix", "serve.go"))
+	if err != nil {
+		t.Fatalf("reading serve.go: %v", err)
+	}
+	grace := shutdownGraceConst.FindStringSubmatch(string(serveSrc))
+	if grace == nil {
+		t.Fatalf("serve.go no longer declares shutdownGrace as a literal; this test reads it " +
+			"to compare against README")
+	}
+	if m := readmeGrace.FindStringSubmatch(string(readme)); m == nil {
+		t.Errorf("README.md no longer states the shutdown grace as \"default N seconds\"; " +
+			"update this pattern or restore the sentence")
+	} else if got, ok := archNumber(m[1]); !ok {
+		t.Errorf("README.md states the grace as %q, which this test cannot read as a number", m[1])
+	} else if want := archAtoi(t, grace[1]); got != want {
+		t.Errorf("README.md says --shutdown-grace defaults to %s seconds; serve.go declares %d",
+			m[1], want)
+	}
+}
+
+// archNumber reads a small written-out number. README spells the grace out ("five seconds") while
+// the constant is a digit, and the map stops where README would stop spelling it out.
+func archNumber(s string) (int, bool) {
+	if n, err := strconv.Atoi(s); err == nil {
+		return n, true
+	}
+	n, ok := map[string]int{
+		"one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+		"six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+	}[strings.ToLower(s)]
+	return n, ok
+}
+
+var (
+	dockerfileUID      = regexp.MustCompile(`ARG UID=(\d+)`)
+	readmeUID          = regexp.MustCompile(`The process is uid (\d+)`)
+	shutdownGraceConst = regexp.MustCompile(`const shutdownGrace = (\d+) \* time\.Second`)
+	readmeGrace        = regexp.MustCompile(`default (\w+) seconds`)
+)
+
 // readmeImageTag captures the image reference in README's docker run example.
 var readmeImageTag = regexp.MustCompile(`ghcr\.io/pplmx/orbix:(\d+\.\d+\.\d+)`)
 

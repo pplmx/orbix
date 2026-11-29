@@ -20,8 +20,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 5569      | 397.79    |
-| **合计**            | **30740** | **798**        | **455**  | **77743** | **2.53**  |
+| `internal/arch`     | 14        | 0              | 0        | 5647      | 403.36    |
+| **合计**            | **30740** | **798**        | **455**  | **77821** | **2.53**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -4102,3 +4102,20 @@ docker run --rm -p 8080:8080 \
 注入 `0.3.9` → 红，报 `pulls ghcr.io/pplmx/orbix:0.3.9, and no git tag v0.3.9 exists; a reader copying that line gets "manifest unknown". Tags present: [v0.1.0 v0.2.0 v0.3.0]`——把现有 tag 一起打出来，读者不用再查。
 
 `internal/arch` 测试行 5532 → 5569，比例 395.14 → 397.79，合计 77743。
+
+### README 容器一节另外两个数：uid 与 grace，也都无人读，2026-11-29
+
+上一节补了镜像 tag 的守卫，同一段里还有两个可复算的事实：
+
+- **「The process is uid 65534」**——来源是 `Dockerfile` 的 `ARG UID=65534`。读者照这句话 `chown` 一个 checkpoint，uid 写错就等于挂载读不到。
+- **「`serve` holds in-flight responses for `--shutdown-grace`, default five seconds」**——来源是 `cmd/orbix/serve.go` 的 `const shutdownGrace = 5 * time.Second`。读者照这句话调 `docker stop -t`，秒数错就等于进程在响应中途被 KILL。
+
+两个都报 GREEN（`just check-guard` 改成 65535 / six seconds）。`TestReadmeContainerFactsMatchTheImageTheyDescribe` 现在从**两个方向**核：uid 与 `Dockerfile` 的 `ARG UID=` 比、grace 与 serve 的常量比。
+
+写这条时踩了一个措辞问题：README 把 5 写成英文单词 `five`，而常量是数字 `5`，第一次跑报 `says ... defaults to five seconds; serve.go declares 5`——**这是守卫在告诉我它读不懂，不是文档错了**。加了一个小词表（one..ten），并在注释里写明它到哪儿为止。
+
+四条注入全 RED：README 的 uid、README 的 grace、Dockerfile 的 `ARG UID`、以及 serve 的常量。
+
+**明确不守的一条**：「`docker stop` waits ten seconds by default」是 Docker 自己的默认值，本仓没有东西能复算它。写一条测试只会把这句话再抄一遍——`AGENTS.md` 里「守卫只覆盖能机械判定的部分」说的就是这个。这一条写进了测试注释，免得下一个人以为漏了。
+
+`internal/arch` 测试行 5569 → 5647，比例 397.79 → 403.36，合计 77821。

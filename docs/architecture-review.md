@@ -2034,3 +2034,25 @@ invalid_type              server_test.go:246, 1236, 1342
 两个方向都红，且 `TestCodecsMatchGGUF` 每次都在里面——注释点名的那个测试确实在做它说的事。
 
 顺带记一次自己的失误：第一次注入用 `{32, 18` 两个空格去匹配源码里的三个空格，`assert` 挡住了，但**如果没挡住**，`go build` 与 `go test` 会因为「什么都没改」而全绿，读起来正好是「守卫没有判别力」。这跟 AGENTS.md 里「一次注入的可信度不超过它的构建结果」是同一件事的另一面：**注入没生效和守卫没判别力，输出完全一样**。判据是替换后先用 `git diff` 或 `grep` 确认文件真的变了，再跑测试。
+
+### Qwen3 的 QK norm 四处确实各有测试，2026-11-29
+
+`llama/doc.go` 说这件事应用在四处，且每一处都有对照测试：
+
+> The norm is applied in four places -- the single-token pass, the batched prefill, the batched decode, and the cached query a reused prompt recomputes -- and each has a test that compares that path against a reference it must agree with.
+
+四条路径对照现有测试：
+
+| 声称的位置        | 测试                                     |
+| ----------------- | ---------------------------------------- |
+| single-token pass | `TestQwen3PrefillMatchesPerTokenForward` |
+| batched prefill   | `TestQwen3CachedPrefillMatchesAFreshOne` |
+| batched decode    | `TestQwen3DecodeStepMatchesForward`      |
+| norm 本身         | `TestNormQKNormalisesEachHead`           |
+| （参考值）        | `TestQwen3MatchesReferenceLogprobs`      |
+
+第四处「the cached query a reused prompt recomputes」最容易变成只有名字没有内容——缓存路径的测试可以跑一遍却根本不走缓存。这一条不是：`TestQwen3CachedPrefillMatchesAFreshOne` 断言 `second.ReusedPositions() == len(prompt)`，**先证明缓存路径真的被走了**，再比 logits。少了这个断言，一个从不复用的实现也能让「fresh 与 cached 相同」通过。
+
+声称成立，没有缺口。
+
+（这一处的记账方式和前几处不同：那几处是注入改代码看测试红不红，这处是读测试确认它断言的是不是它名字说的事。前者验判别力，后者验「测试跑到的地方是不是它声称的地方」。两种都需要——上一轮的 `bpeUnescapeBytes` 守卫就是被后者救回来的。）

@@ -11,7 +11,7 @@
 | 包                  | 代码行    | 函数（含方法） | 顶层函数 | 测试行    | 测试/代码 |
 | ------------------- | --------- | -------------- | -------- | --------- | --------- |
 | `internal/server`   | 5640      | 121            | 60       | 15157     | 2.69      |
-| `internal/tokenize` | 4900      | 139            | 110      | 7366      | 1.50      |
+| `internal/tokenize` | 4900      | 139            | 110      | 7415      | 1.51      |
 | `internal/llama`    | 5123      | 139            | 42       | 14850     | 2.90      |
 | `cmd/orbix`         | 4102      | 91             | 86       | 9567      | 2.33      |
 | `internal/chat`     | 3747      | 90             | 49       | 5904      | 1.58      |
@@ -23,7 +23,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 7123      | 508.79    |
-| **合计**            | **30748** | **798**        | **455**  | **79650** | **2.59**  |
+| **合计**            | **30748** | **798**        | **455**  | **79699** | **2.59**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -40,7 +40,7 @@
 三个观察：
 
 1. **仓库的重心在 token 与提示词，不在算子。** `tokenize` + `chat` 合计 8647 行，是 `kernel`（737 行）的 11.7 倍；`llama` 里真正属于"数学生成"的部分（attention、feedForward、rope、logprob）约 900 行。这与 README 的自述一致——这是学习工程，难点被有意放在"文件格式与模型格式"上。
-2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（4.76）、`kernel`（3.02）、`engine`（3.14）最高，因为它们和外部参考逐值比对；`tokenize`（1.50）与 `chat`（1.58）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
+2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（4.76）、`kernel`（3.02）、`engine`（3.14）最高，因为它们和外部参考逐值比对；`tokenize`（1.51）与 `chat`（1.58）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
 3. **`cmd/orbix` 的 86 个顶层函数里只有 8 个是命令入口**，其余是渲染、校验与错误解释。CLI 不是薄壳，它持有真实的业务规则（见第五节）。
 
 复算命令：
@@ -4817,3 +4817,29 @@ touch go.sum                              → a go.sum exists
 - 两处绝对时长上限（10s 对历史 19s、2s 对 17s）没查 `raceBuild`，是**回归上限**而非性能断言，余量 2-8 倍，实测 `-race` 下通过。
 
 `internal/arch` 测试行 7049 → 7123，比例 503.50 → 508.79，合计 79650。
+
+### 「没有 merges 的文件会 tokenize 出不同结果」这句，没有测试，2026-11-29
+
+`internal/tokenize/doc.go` 有一段解释一种真实状态：
+
+> `scripts/hf_to_gguf.py` produces exactly such a file, because it exists to cross-check forward passes over known token ids rather than to be served. The cost is that a file like that **tokenizes text differently from the model it was converted from**, and nothing reports it: `tokenize.New` cannot fail on it...
+
+三个主张：能加载（不报错）、能 round-trip、**结果与有 merges 时不同**。前两个已有测试（`TestNoMergeListFallsBackToScores`），第三个没有——而第三个才是读者需要据此行动的那一条。
+
+`TestNoMergeListTokenizesDifferentlyFromAMergeList` 用同一个词表造两个 tokenizer，只有 merges 有无之别，断言 `Encode` 结果不同，再各自 round-trip（证明差异是**分段不同**而不是某一条路坏了）。
+
+## 两次才选对被测串
+
+第一版用 `"abcd"`，测试报「两条路径都编码成 `[12]`」。原因是 `abcd` 本身就在词表里，两条路径都直接命中，没有任何分歧。
+
+换成 `"bcd"`——它在词表里，但**没有任何单字符 piece 能拼出它**，所以只有走 merge 表才能一步到达。这才是有差异的串。
+
+## 注入也要打到对的分支
+
+第一次注入把 `rank, ok := t.merges[key]` 后面加 `ok = false`，测试**仍然通过**。因为那个 `ok` 只影响当前这一对，外层还有 `if t.merges != nil` 决定走哪条路。
+
+改成 `if false && t.merges != nil` 才真正让有 merges 的 tokenizer 走分数路径，测试立刻红：`both paths encoded "bcd" as [11]`。
+
+**这是「注入必须打到目标」的又一个形态**：改动落在同一个函数里、看着相关，但不是决定分支的那一行。
+
+`internal/tokenize` 测试行 7366 → 7415，比例 1.50 → 1.51（观察 2 跟着改），合计 79699。

@@ -1255,3 +1255,52 @@ func TestUnescapeBytesAgreesWithUnescape(t *testing.T) {
 		}
 	}
 }
+
+// TestNoMergeListTokenizesDifferentlyFromAMergeList pins the consequence docs/tokenize's doc.go
+// states in prose.
+//
+// The paragraph explains that scripts/hf_to_gguf.py writes a file with no merges key, that
+// tokenize.New cannot fail on it, and that "a file like that tokenizes text differently from the
+// model it was converted from". The existing test above checks the first two facts -- the load
+// succeeds and the round trip works. Nothing checked the third, which is the one a reader has to
+// act on.
+//
+// A difference is asserted rather than a specific token list: the exact ids depend on the score
+// ordering this fixture uses, and a test that pinned them would fail on a scoring change that
+// left the claim true. What matters is that the two paths do not agree, and it says so in a way
+// that fails if the score fallback ever grew into something that matches rank-order BPE.
+func TestNoMergeListTokenizesDifferentlyFromAMergeList(t *testing.T) {
+	// The same vocabulary twice, once with the merges that make ab/abc/abcd reachable and once
+	// without. mergeFixture builds both from the same piece list, so a difference cannot come
+	// from the vocabulary.
+	withMerges := mergeFixture(t, []string{"a b", "ab c", "abc d"})
+	without := mergeFixture(t, nil)
+	if without.merges != nil {
+		t.Fatal("the no-merge fixture has a merge table; this test compares the two paths")
+	}
+
+	// "bcd" is reachable only through the merge list -- it is in the vocabulary, and no single
+	// character piece spells it -- so a rank-order BPE reaches it in one step. "abcd" would not
+	// do: it too is a whole piece, so both paths find it directly and the two agree. Measured,
+	// that is how this test first reported no difference.
+	const text = "bcd"
+	withIDs := withMerges.Encode(text, false)
+	withoutIDs := without.Encode(text, false)
+	if len(withoutIDs) == 0 {
+		t.Fatalf("encoding %q without a merge list produced nothing", text)
+	}
+
+	if slices.Equal(withIDs, withoutIDs) {
+		t.Fatalf("both paths encoded %q as %v; docs' doc.go says a file with no merges tokenizes "+
+			"text differently from the model it was converted from, and this is the difference it "+
+			"describes", text, withIDs)
+	}
+
+	// And each path round-trips on its own, so the difference is a segmentation difference
+	// rather than one path being broken.
+	for name, tok := range map[string]*Tokenizer{"with merges": withMerges, "without": without} {
+		if got := tok.Decode(tok.Encode(text, false)); got != text {
+			t.Errorf("%s: round trip of %q = %q", name, text, got)
+		}
+	}
+}

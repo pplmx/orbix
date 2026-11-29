@@ -2250,3 +2250,33 @@ layers_test.go:159: internal/engine imports internal/llama but the guard did not
 **文档一致性守卫 `TestArchitectureDocAgreesWithTheLayerTable`** 的注释记着一个真实历史缺陷：`docs/architecture.md` 曾把 engine 排在 chat 之前，而 engine 依赖 chat，读者按列表走会先看到调度器再看到它调用的渲染器。注释还说明了为什么只查相对顺序不查编号——文档把 f16 与 quant 放在同一行，要求每个包一个独立编号会否掉一张正确的表。
 
 **三条各有分工**：主守卫查代码，元守卫查守卫，文档守卫查「两处副本是否一致」。只做第一条会漏掉后两种失效，而这两种失效的共同点都是**主守卫还在、还绿、已经不看那件事了**——正是 AGENTS.md 「守卫自己会失效」那一节的主题。
+
+## 2026-11-29 一轮长会话的小结
+
+这一轮从「找一处可验证的缺口」开始，做了 145 次提交。这里的合计数字本身有守卫（尺寸表、skip 计数、job 数），但**哪些工作真正改了代码、哪些只是验证过**需要人读，所以写在下面。
+
+### 真正改了代码或测试的
+
+二十处，按性质分四类：
+
+**补上缺失的守卫**（原本没有任何测试盯着的事）：CI 的 `just` 调用对 justfile、十三个 Go 版本声明对 `go.mod`、`clean` 与 `.gitignore` 的两份清单、`skips` 打印的门禁清单、`check-guard` 的四个退出码、覆盖率清单的两处分类、CLI 横幅与分发表、`gguf` 的 `MaxInt64` 偏移守卫、`chat` 的计数断言、`llama` 的 `DecodeStep` 用例，以及 `bpeUnescape`/`bpeUnescapeBytes` 两个实现必须一致这条声明。
+
+**删掉静默失效的 `t.Skip`**：九处，全部是「拿本仓 fixture 的属性当『这个用例不适用』用」。`internal/tokenize` 六处、`internal/engine` 三处。判据是：**这个条件本仓的代码能否决定**——能，就该 `t.Fatalf`；只有 checkpoint 属性这类环境决定的条件才留 `t.Skip`。
+
+**修掉过期的注释与文档**：`moeRowsFromBatch`/`moeRowsFromDecode` 三处描述已删函数；`--workers` 那段「The numbers below」指向了没有数字的帮助文本；`minParallelWork` 的「8k 时慢 1.2x」与 `MatMulTransposed` 的「2.2x」都缺可复现条件。
+
+**修一份错了 16 个数的文档**：尺寸表下三段编号观察里的九个数字**全错**，最离谱的 `cmd/orbix` 顶层函数写 100、实际 84。补了 `TestArchitectureReviewObservationsMatchTheTable`。
+
+### 验证过但没有改动的
+
+包括：十个 fuzz target、`just stress`、`just test-race`、`just isolate`、六条不并入 `check` 的对照门槛、九项 mutate 存活数（含一次推翻旧读数的重测）、五种错误码的批量注入（52 处全部有断言）、`finishReasonFor` 两个方向的映射、Qwen3 的四处 QK norm、层级守卫三件套、`mem_other.go` 的交叉编译。这些的价值在于**把「猜」换成「测过」**，而下一步不需要再验一遍。
+
+### 三次否定的结论，也值得留
+
+- 给「注释点名的函数」做守卫：三种判据的误报率都太高（最高 7/9），**不做**。
+- `server.go:532` 的注入跑绿：那是不可达兜底，注释早写明了理由。
+- `TestStartPumpAfterShutdownDoesNothing` 在去掉 `sync.Once` 后仍通过：它自己的注释就写着没有判别力，并指名了哪个测试有。
+
+### 方法上被反复咬到的
+
+「两种写法」（`x != 0` / `if x {` / `x: v` / 位置初始化）、「搜索范围太窄」、「注入没生效与守卫失效输出相同」、「从一张表构造的探针测不到表查不到时的分支」。每一条在 `AGENTS.md` 里都有条目，而这一轮里它们**各自又生效了两到三次**——说明这类规则写下来之后仍需在读代码时主动想起来，光有文档不够。

@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 6364      | 454.57    |
-| **合计**            | **30745** | **798**        | **455**  | **78672** | **2.56**  |
+| `internal/arch`     | 14        | 0              | 0        | 6430      | 459.29    |
+| **合计**            | **30745** | **798**        | **455**  | **78738** | **2.56**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -4436,3 +4436,33 @@ AGENTS.md says cmd/orbix has 14 non-test files; the tree has 15
 写这条时踩了两个小错，都是 Go 与 Python 的转义差异：`strings.Count(src, "\n")` 经 Python heredoc 变成了真实换行（Go 报 `string literal not terminated`）；`strconv.Atoi` 返回的是 `error` 不是 `bool`（报 `operator ! not defined on ok`）。两处都是构建期失败，不是守卫语义问题。
 
 `internal/arch` 测试行 6288 → 6364，比例 449.14 → 454.57，合计 78672。
+
+### `go-version` 的**数量**没人守，只有每个值被守，2026-11-29
+
+`TestEveryGoVersionDeclarationAgreesWithGoMod` 检查每个 `go-version: "1.27"` 的值不低于 `go.mod`，但它不数**有几个**。所以「`ci.yml` 十个 job 各一个 `go-version`，`release.yml` 两个」这句话没有守卫：新增一个 job 却漏写 pin 时，剩下十个值全对，那句话静默过期。
+
+补上计数，**数字从审计页读**——那句话是读者能核对的原文，在测试里再抄一份就成了第三处会过期的地方。
+
+count 检查直接抓出一个真问题：
+
+```text
+ci.yml declares 11 Go versions; the document says 10.
+```
+
+查下去发现是**我的新代码**把 `ci.yml` 里 docker job 的一条注释当成了声明：
+
+```yaml
+# whether the image builds at all: `FROM golang:1.27` names a tag, and a tag either resolves on
+```
+
+那行是解释用的散文，不是构建指令。修法不是加注释剥除器，而是**只在 `Dockerfile` 里查 `FROM golang:` 形式**——那里它总在行首。两处限定都必要：不加文件名限定，`ci.yml` 的注释会被算成第十一个；不加行首限定，任何引用了这句的注释都会被算上。
+
+## 一个字符类少了一个字
+
+`release.yml` 那半边一直报「states no pin count」，而文档里明明写着「`release.yml` 两个」。原因是字符类 `[一二三四五六七八九十]` **不含「两」**——口语里说「两个」，表格里写「二」。补进字符类，并在 `chineseNumerals` 里补 `"两": 2`。
+
+这条值得记：**中文数字的字符类不能只照数字表抄**，「两」和「二」是同一个数的两种写法，而「十」开头的表根本没列个位数。
+
+三条注入 RED：文档改「九个」、删掉一个 job 的 `go-version` 行（报 `declares 9 Go versions; the document says 10`）、以及上面那条注释误报（修之前）。
+
+`internal/arch` 测试行 6364 → 6430，比例 454.57 → 459.29，合计 78738。

@@ -246,7 +246,7 @@ func oneMatch(t *testing.T, re *regexp.Regexp, body, what string) int {
 // It stops at 29 because that is above anything this list has reached; a larger count has to
 // be written as digits, which is the form the tool prints and the form the check prefers.
 var chineseNumerals = map[string]int{
-	"十": 10, "十一": 11, "十二": 12, "十三": 13, "十四": 14, "十五": 15,
+	"一": 1, "两": 2, "二": 2, "十": 10, "十一": 11, "十二": 12, "十三": 13, "十四": 14, "十五": 15,
 	"十六": 16, "十七": 17, "十八": 18, "十九": 19, "二十": 20,
 	"二十一": 21, "二十二": 22, "二十三": 23, "二十四": 24, "二十五": 25,
 	"二十六": 26, "二十七": 27, "二十八": 28, "二十九": 29,

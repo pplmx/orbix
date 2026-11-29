@@ -47,13 +47,30 @@ func TestEveryGoVersionDeclarationAgreesWithGoMod(t *testing.T) {
 			found++
 			checkVersionAtLeast(t, name, m[1], want)
 		}
-		for _, m := range dockerGoImage.FindAllStringSubmatch(string(raw), -1) {
-			found++
-			checkVersionAtLeast(t, name, m[1], want)
+		// The `FROM golang:` form only in the Dockerfile, and only as a real instruction.
+		//
+		// Both qualifiers are load-bearing. ci.yml's docker job has a comment that quotes
+		// "`FROM golang:1.27` names a tag" while explaining itself, so scanning this file for
+		// the image pattern counted a comment as a declaration and reported eleven pins where
+		// there are ten. The pinned form in a Dockerfile always starts the line, so requiring
+		// that is enough and does not need a comment stripper.
+		if name == "Dockerfile" {
+			for _, m := range dockerGoImage.FindAllStringSubmatch(string(raw), -1) {
+				found++
+				checkVersionAtLeast(t, name, m[1], want)
+			}
 		}
 		if found == 0 {
 			t.Errorf("%s declares no Go version this test can read; if the pin moved to another "+
 				"form, add it here rather than deleting the check", name)
+		}
+		// The count, not only the values. The numbers "ten in ci.yml, two in release.yml" are
+		// quoted above and in docs/architecture-review.md, and a job added without a go-version
+		// line leaves every remaining value correct while the quoted count goes stale. Both
+		// spellings are counted together, which is what the sentence means by "declarations".
+		if want := quotedPinCount(t, name, root); want > 0 && found != want {
+			t.Errorf("%s declares %d Go versions; the document says %d. A job added without a "+
+				"go-version line, or one added with, is the usual cause", name, found, want)
 		}
 	}
 }
@@ -110,6 +127,55 @@ func atoiOrZero(s string) int {
 	}
 	return n
 }
+
+// pinnedPinCount reads the count each workflow is documented to pin in
+// docs/architecture-review.md's paragraph about go-version drift.
+//
+// The source of truth for "how many" is the audit page, because that is where the claim a reader
+// can check lives; keeping a copy here would be a third place to go stale. The paragraphs read
+// "`ci.yml` 十个 job 各一个 `go-version: "1.27"`" and "`release.yml` 两个".
+func quotedPinCount(t *testing.T, name, root string) int {
+	t.Helper()
+	// The pattern captures the stem (`ci`, `release`) because the sentence writes the file as
+	// `ci.yml`; compare stems rather than file names.
+	stem := strings.TrimSuffix(name, ".yml")
+	if stem != "ci" && stem != "release" {
+		return 0 // the Dockerfile's one FROM line has no quoted count
+	}
+	raw, err := os.ReadFile(filepath.Join(root, "docs", "architecture-review.md"))
+	if err != nil {
+		t.Fatalf("reading the audit page: %v", err)
+	}
+	// The sentence names the file, the count and the word job in that order.
+	want := 0
+	for _, hit := range pinCountClaim.FindAllStringSubmatch(string(raw), -1) {
+		if hit[1] != stem {
+			continue
+		}
+		n, ok := chineseNumerals[hit[2]]
+		if !ok {
+			t.Fatalf("the audit page states the %s pin count as %q, which this test cannot read",
+				name, hit[2])
+		}
+		if want != 0 && want != n {
+			t.Fatalf("the audit page gives two different pin counts for %s: %d and %d",
+				name, want, n)
+		}
+		want = n
+	}
+	if want == 0 {
+		t.Fatalf("the audit page states no pin count for %s; the sentence naming it was "+
+			"rewritten or removed", name)
+	}
+	return want
+}
+
+// pinCountClaim captures "`ci.yml` 十个 job" and "`release.yml` 两个". Two shapes, because the
+// sentence names the second file by ellipsis: "…`ci.yml` 十个 job 各一个…，`release.yml` 两个".
+// One pattern with an optional "个 job" would be one pattern whose two arms the test cannot tell
+// apart when it fails.
+var pinCountClaim = regexp.MustCompile(
+	"`(ci|release)\\.yml` ([一二两三四五六七八九十]+)(?: 个 job)?")
 
 // goModVersion returns the language version declared by go.mod.
 func goModVersion(t *testing.T, root string) string {

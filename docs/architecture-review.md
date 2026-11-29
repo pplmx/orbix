@@ -1935,3 +1935,22 @@ stress: ok -- no races, no 5xx, active returned to 0, 3 cancelled
 跑完之后 `ss -ltnp` 无 orbix 监听，`.cache/` 里只有 `orbix-race` 与 `stress.gguf`，两者都被 `.gitignore` 的 `/.cache/` 覆盖，工作区干净。
 
 **性能那几条这轮没复核。** 机器负载降到了可以计时的水平（`load average` 4.52 / 128 核），但 `docs/performance.md` 里两个主要结论都要求真实 checkpoint：`BenchmarkPrefillByLength` 要 gemma-3-270m-it-Q8_0，6.30x 那条要 `MODEL` 指向的任意真实权重。本机没有这些文件，而用 fixture 代跑会得到一个**shape 不同、不可比**的数字——那比不跑更糟，因为结果看起来像复核过了。
+
+### 一次跑绿的注入，注释早就写了原因，2026-11-29
+
+`internal/server` 的错误码是散落的字符串字面量（`invalid_value` 26 处、`unsupported_parameter` 12 处），没有常量。测试也写字面量断言（`server_test.go` 里 27 处 `"invalid_value"`），这本身是对的——AGENTS.md 要求断言写字面值，否则被测代码和测试引同一个常量时拼错两边一起变。
+
+于是想做一次注入验证判别力：把 `server.go:532` 的 `"invalid_value"` 改成 `"invalid_val"`，看套件红不红。**结果全绿**：
+
+```text
+$ go build ./... && go test ./internal/server -count=1
+ok  github.com/pplmx/orbix/internal/server  7.843s
+```
+
+第一反应是缺口。读那行上方的注释才明白不是：
+
+> Every value here arrives already parsed by the outer decoder, so the bytes are valid JSON and the only failure either branch can actually see is a type error. The bare `return err` arms are the honest fallback for a decoder that grew another failure mode, not a case this server can reach; **they are left uncovered rather than forced**.
+
+`chatContentPart` 只有两个 `string` 字段，`b[0] == '['` 且 JSON 已由外层校验过时，`json.Unmarshal` 到 `[]chatContentPart` 的唯一失败形态就是 `*json.UnmarshalTypeError`，而上一行已经用 `errors.As` 把它接走了。所以 532 行确实是不可达的兜底，**跑绿是对的**。
+
+这条记下来，是因为它和「注入跑绿 = 没判别力」那条规则正面冲突，而区分二者的判据只看一个：**那行代码能不能被任何输入执行到**。注释在这里写清了不能，并且给出了理由（字段全 string、JSON 已合法），不是一句「这行大概进不去」。

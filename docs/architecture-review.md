@@ -8,7 +8,7 @@
 
 | 包                  | 代码行    | 函数（含方法） | 顶层函数 | 测试行    | 测试/代码 |
 | ------------------- | --------- | -------------- | -------- | --------- | --------- |
-| `internal/server`   | 5640      | 121            | 60       | 14715     | 2.61      |
+| `internal/server`   | 5640      | 121            | 60       | 14839     | 2.63      |
 | `internal/tokenize` | 4900      | 139            | 110      | 7366      | 1.50      |
 | `internal/llama`    | 5118      | 139            | 42       | 14850     | 2.90      |
 | `cmd/orbix`         | 4102      | 91             | 86       | 9549      | 2.33      |
@@ -21,7 +21,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 5457      | 389.79    |
-| **合计**            | **30740** | **798**        | **455**  | **77081** | **2.51**  |
+| **合计**            | **30740** | **798**        | **455**  | **77205** | **2.51**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -3865,3 +3865,20 @@ if m, ok := measuredQwenParams(); ok && strings.HasPrefix(...) {
 两条注入都 RED：把两处都改名 → 报「records a `params <n>` figure 0 time(s)」；只改第二处 → 报「states the parameter count twice and the copies disagree: 4.94032768e+08 and 4.94032769e+08」。
 
 `internal/arch` 测试行 5435 → 5457，比例 389.79，合计 77081。
+
+### `newTestServerConfig` 现在覆盖全部字段，而这件事没有守卫，2026-11-29
+
+`AGENTS.md` 记着一个真缺陷：`newTestServerConfig` 用一串 `if extra.X != 0 { conf.X = extra.X }` 合并调用方的 `Config`，而列表漏了 `TopP` 和 `ContextLen`——设了这两个字段的测试拿到的是零值，没有任何提示。
+
+核对当前状态：`Config` 有 10 个字段，helper 逐个读了 10 个，**没有遗漏**。也就是那个缺陷已经修好了。
+
+但**没有任何东西保证它下次不复发**。这个形状的失败天生安静：少一行 `if`，测试照跑，断言的是默认值产出的结果。读代码也看不出来——列表要么对要么不对，两种样子一样。加一个 `Config` 字段而忘了加合并，同样静默。
+
+新增 `TestNewTestServerConfigMergesEveryField`：反射出 `Config` 的字段名，用 `go/ast` 解析 `newTestServerConfig` 的函数体，取出所有 `extra.<Field>` 选择器，两边比对。解析而不是 grep，因为 grep 分不清一次读取和一句提到字段名的注释。
+
+两条注入都 RED，第一条正是 `AGENTS.md` 记的那个原始缺陷：
+
+- 删掉 `TopP` 的合并 → `Config has the field TopP and newTestServerConfig never reads extra.TopP: a test that sets it gets the zero value with nothing reporting it`
+- 给 `Config` 加一个 `NewKnob` 字段 → 同一句话报 `NewKnob`
+
+`internal/server` 测试行 14715 → 14839，比例 2.61 → 2.63，合计 77205。

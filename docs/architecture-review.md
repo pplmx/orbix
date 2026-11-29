@@ -1844,3 +1844,26 @@ CGO_ENABLED=1 go test -race -count=1 ./internal/engine   ->  ok  34.066s
 差一点又写出一个「文档写错了」的结论。判据是：**一段文本在文档里扮演什么角色，要先看它的上下文**，而不是拿它跟程序输出逐字比。
 
 （测试用的两个 server 已停，`/tmp/tmpl.gguf` 与生成脚本已删，`ss -ltnp` 确认无 orbix 监听。）
+
+### 十个 fuzz target 本轮实跑，2026-11-29
+
+`just fuzz` 按时间跑、默认 30 秒一个，不并入 `check`，本会话此前没跑过。这轮用 `FUZZTIME=15s` 跑了一轮（约 2.5 分钟），**10 个 target 全部 PASS，`fuzz: ok`，无崩溃、无新语料落盘**：
+
+```text
+==> internal/chat      FuzzParse
+==> internal/gguf      FuzzRead
+==> internal/kernel    FuzzMatVecShapes
+==> internal/llama     FuzzLoadConfig
+==> internal/quant     FuzzDecode
+==> internal/server    FuzzChatContentUnmarshal
+==> internal/server    FuzzDecodeJSON
+==> internal/tokenize  FuzzDecode
+==> internal/tokenize  FuzzEncodeDecodeRoundTrip
+==> internal/tokenize  FuzzPreSplit
+```
+
+顺带核了两个数。`testdata/fuzz/` 下只有 2 个文件，都在 `internal/gguf/testdata/fuzz/FuzzRead/`——与文档一致，其余 target 的种子全部来自 `f.Add`。用 `go test -run <Fuzz> -v` 数重放的种子，`FuzzParse` 35 条、`FuzzChatContentUnmarshal` 15 条，也与文档记的 35 一致。
+
+**15 秒这个值的取舍写清楚**：默认 30 秒跑全套要 5 分钟以上，15 秒能覆盖 seed 重放加相当一段变异，代价是变异深度减半。它不是「跑过 fuzz」的证明——真出问题的那次运行可能比这更长。要更强的保证把 `FUZZTIME` 调回去。
+
+另外看了 `internal/server` 的错误体：`errorBody` 的四个字段（`message`/`type`/`param`/`code`）各有注释说明理由，`writeErrorParam` 与 `writeError` 分开是因为前者要带字段名。这一处没有缺口。

@@ -2056,3 +2056,21 @@ invalid_type              server_test.go:246, 1236, 1342
 声称成立，没有缺口。
 
 （这一处的记账方式和前几处不同：那几处是注入改代码看测试红不红，这处是读测试确认它断言的是不是它名字说的事。前者验判别力，后者验「测试跑到的地方是不是它声称的地方」。两种都需要——上一轮的 `bpeUnescapeBytes` 守卫就是被后者救回来的。）
+
+### `splitDigitsFromRight` 的两个死参数：注释的每一条都属实，2026-11-29
+
+`internal/tokenize/pre.go` 的 `splitDigitsFromRight(text, needWordBoundary, decimalOnly)` 带两个参数，注释说它们「both false at every call site, and the branches behind them are unreachable」，并给出保留而不是删除的理由。这类注释值得核，因为「不可达」是最容易只说了没做的一类声称。
+
+三条逐一实测：
+
+| 声称                   | 实测                                                                                     |
+| ---------------------- | ---------------------------------------------------------------------------------------- |
+| 每个调用点都传 `false` | 只有两处，`pre.go:75` 与 `pre.go:90`，都是 `(text, false, false)`                        |
+| 没有测试构造过它       | `grep splitDigitsFromRight internal/tokenize/*_test.go` 零命中                           |
+| 分支确实不可达         | 由上两条推出：参数是编译期常量，`decimalOnly` 与 `needWordBoundary` 的选择永远走默认分支 |
+
+三条都成立。
+
+**这一处没有缺口，但它和本轮之前几处的区别值得写下来。** 前几处是「注释声称有测试，去数测试确实在」，这一处是「注释声称没测试，去确认真没有」——方向相反，而后者同样需要核：一条写着「这里没人测」的注释，如果其实有人测，会把下一个人从该看的测试处引开。
+
+保留这两个参数的理由也检查了：注释说它们携带的测量（`"123a"` 保持一块、`\p{N}` 而非 `\d` 的字符不结束空隙）描述了原表达式的真实行为，且「the next family with a \b will want them」。这不是「以后可能有用」的空泛理由——它指名了具体行为，删除会一并删掉那两条测量。按 AGENTS.md「注释写明不可达的分支是已记录的取舍」这条，它是合规的。

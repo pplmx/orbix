@@ -2006,5 +2006,80 @@ func recipeBody(t *testing.T, justfile, name string) string {
 	return strings.Join(out, "\n")
 }
 
+// recipeCommands returns a recipe body with its comment lines removed.
+//
+// A recipe here documents itself with `@#` lines, and those lines name the very flags the command
+// passes. Matching over the whole body therefore cannot tell "the command passes it" from "the
+// comment explains it".
+func recipeCommands(recipe string) string {
+	var out []string
+	for line := range strings.SplitSeq(recipe, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "@#") {
+			continue
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
+}
+
 // checkHeader captures the dependency list on the check recipe's own line.
 var checkHeader = regexp.MustCompile(`(?m)^check:\s*(.+)$`)
+
+// TestGateRecipesKeepTheFlagsTheirDescriptionsName checks the flags each justfile recipe passes.
+//
+// AGENTS.md describes four of them in terms of their flags: `just test` is "go test -count=1 ./...",
+// `just test-race` covers CGO_ENABLED=1 for tests, `just isolate` is "-count=2 -shuffle=on", and
+// `just fuzz` takes FUZZTIME. A recipe that loses one of those flags still runs and still passes --
+// it just stops testing the property the document says it tests. `-count=1` dropped from `test`
+// makes a run reuse cached results; `-shuffle=on` dropped from `isolate` makes it a slow `test`.
+//
+// The expected flags are read from the document's own descriptions where they are quoted, and the
+// couple the prose states without quoting are asserted literally with the reason beside them.
+func TestGateRecipesKeepTheFlagsTheirDescriptionsName(t *testing.T) {
+	root := repoRoot(t)
+	justfile, err := os.ReadFile(filepath.Join(root, "justfile"))
+	if err != nil {
+		t.Fatalf("reading justfile: %v", err)
+	}
+	body := string(justfile)
+
+	cases := []struct {
+		recipe string
+		flags  []string
+		why    string
+	}{
+		// The document quotes this one in full: "just test # go test -count=1 ./...".
+		{"test", []string{"-count=1"},
+			"a cached result would report a pass that never ran"},
+		// -race needs cgo, and the tag is what lets a test tell it is instrumented; the
+		// race_enabled/race_disabled pair in internal/chat keys on it.
+		{"test-race", []string{"-count=1", "-race", "-tags race"},
+			"the tag is how a timing test knows its budget does not apply"},
+		// The document's description of just isolate quotes both.
+		{"isolate", []string{"-count=2", "-shuffle=on"},
+			"without shuffle it is a slower test, not an isolation check"},
+		// FUZZTIME is the parameter the document names.
+		{"fuzz", []string{"-fuzztime {{FUZZTIME}}"},
+			"a fuzz target without a duration either runs forever or not at all"},
+	}
+
+	for _, c := range cases {
+		recipe := recipeBody(t, body, c.recipe)
+		if recipe == "" {
+			t.Errorf("justfile has no %s recipe; AGENTS.md documents it", c.recipe)
+			continue
+		}
+		// Command lines only. A recipe's comments explain the flags it passes, so a bare
+		// strings.Contains over the whole body matched "-shuffle=on" in the paragraph above the
+		// command and reported the flag as present after it had been removed -- measured by
+		// injecting exactly that removal.
+		commands := recipeCommands(recipe)
+		for _, f := range c.flags {
+			if !strings.Contains(commands, f) {
+				t.Errorf("`just %s` no longer passes %q, so it stops testing what AGENTS.md says it "+
+					"does (%s)", c.recipe, f, c.why)
+			}
+		}
+	}
+}

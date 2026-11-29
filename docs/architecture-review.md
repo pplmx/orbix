@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 7890      | 563.57    |
-| **合计**            | **30748** | **798**        | **455**  | **80466** | **2.62**  |
+| `internal/arch`     | 14        | 0              | 0        | 7965      | 568.93    |
+| **合计**            | **30748** | **798**        | **455**  | **80541** | **2.62**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -5165,3 +5165,40 @@ just check   # 本地门槛：vet + test + lint + gofmt
 `just coverage` 的 0% 函数仍是四个（`scripts/count.go` 的 `printTable`、`printLong`、`relTo` 和 `genfixture` 的 `main`），与前几轮记录一致——这些是开发工具与被 `os.Exit` 包裹的 `main`，测试到不了。
 
 `internal/arch` 测试行 7814 → 7890，比例 558.14 → 563.57，合计 80466，总比例 2.61 → 2.62。
+
+### 四个门槛配方的参数，也没有守卫，2026-11-29
+
+上一轮守了 `just check` 的四步组成。同一类事实还有四个：
+
+| 配方        | 关键参数                 | 丢了会怎样                     |
+| ----------- | ------------------------ | ------------------------------ |
+| `test`      | `-count=1`               | 命中缓存，报一个没真跑过的通过 |
+| `test-race` | `-race -tags race`       | tag 是 `raceBuild` 判断依据    |
+| `isolate`   | `-count=2 -shuffle=on`   | 退化成更慢的 `test`            |
+| `fuzz`      | `-fuzztime {{FUZZTIME}}` | 要么跑不停，要么不跑           |
+
+`TestGateRecipesKeepTheFlagsTheirDescriptionsName` 四条都守。三条注入 RED。
+
+## 写这条时踩了两个坑，都是本会话记过的类型
+
+**1. 变量遮蔽。** 第一版写成
+
+```go
+body := recipeBody(t, body, c.recipe)   // body 被自己覆盖
+```
+
+Go 先求值右侧再赋值，所以第一轮用的是正确值、之后每轮用的是上一轮返回的配方体。表现是「测试一直绿，注入不生效」——**看起来像注入没打到，实际是测试自己坏了**。改名成 `recipe` 后正常。
+
+**2. `Contains` 命中了注释。** 修好遮蔽后注入仍然全绿。查下去发现 `isolate` 的配方里有这一行注释：
+
+```text
+@# -shuffle=on runs each package's tests in a different order. ...
+```
+
+我删掉的是命令行里的 `-shuffle=on`，而 `strings.Contains(body, "-shuffle=on")` 命中了**注释里解释它**的那一处。
+
+这是本会话第四次遇到同一个形状（前面分别是跨文档、同文件注释、`reproduce` 五个出现处）。修法是加 `recipeCommands`，剥掉注释行再匹配，并把原因写在函数注释里。
+
+两次失败都指向同一条：**「注入不生效」的第一嫌疑应当是检查工具，而不是被测对象。**
+
+`internal/arch` 测试行 7890 → 7965，比例 563.57 → 568.93，合计 80541。

@@ -1767,4 +1767,23 @@ internal/llama/prefix.go:  6 sites -> 1 survived (248)
 
 要记的一点方法问题：这轮 `scalar.go` 与 `logprobs.go` 我又并行跑了。它们改的是不同文件、测的是不同包，实际没有互相干扰——但 `mutate` 的干扰来自「临时改写源码 + 跑全套测试」，两个实例只要有一个的测试范围覆盖到另一个正在改的文件就会串。这次没有覆盖，所以结果可用；判据是**两者改的文件是否落在对方的测试范围里**，而不是「并行就一定错」。
 
-剩下没复核的是 `tokenize/pre.go` 14/14 与 `tokenize/tokenize.go` 全捕获，以及 `chat/parse.go`——它们在更早的轮次跑过，且本会话没有出现过污染条件。
+下一轮把最后三项也跑了：`chat/parse.go` 0/4、`tokenize/tokenize.go` 0/3、`tokenize/pre.go` 0/14，全部与记录一致。**AGENTS.md 里那九个存活数至此全部在干净基线上复核完毕，无一偏离。**
+
+### 两项顺带验证，2026-11-29
+
+复核存活数之外，这轮还验了两处一直没人碰的：
+
+**1. 文档里的 `go test -run` 示例真的能匹配到测试。** `TestDocsCiteRealTestNames` 守的是名字在树里存在，而它注释里描述的那种失败是「`-run` 匹配不到任何测试，`go test` 仍然退出 0 并打印 ok」。两件事不同：名字存在不等于那条命令会跑到它。实测 `docs/models.md` 里的两条：
+
+```text
+go test -run '^TestGenerateReferenceInputs$' -v ./internal/llama/
+  === RUN   TestGenerateReferenceInputs
+  --- SKIP: TestGenerateReferenceInputs        (ORBIX_REFERENCE_DIR 门禁，文档有说明)
+go test -run '^TestMatchesNumPyReferenceOnRealWeights$' -v ./internal/llama/
+  === RUN   TestMatchesNumPyReferenceOnRealWeights
+  === RUN   TestMatchesNumPyReferenceOnRealWeights/gemma3-270m
+```
+
+两条都跑到了。这一条不设守卫：要把每条文档命令都执行一遍，代价是跑整个套件，而能被 `-run` 匹配到这件事已经由名字存在性守卫间接保证了大半——一个真存在且有 `func TestX(t *testing.T)` 签名的名字，`-run` 不会匹配不到。
+
+**2. `docs/configuration.md` 的默认值与代码一致。** `--addr` 那条写「`:8080` by default」，实测 `orbix serve -h` 报 `address to listen on (default ":8080")`。`--timeout` 的 3s 与 `--max-queued` 的 8x 没有逐条核对——它们是这一轮没扫到的部分，不写成「都验过了」。

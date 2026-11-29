@@ -2160,3 +2160,19 @@ NaN    -> rejected
 五个测试变红，其中三个名字直接点名 calls。协议值被充分覆盖。
 
 两个协议关键值至此都验过：`invalid_value` 15 处、`tool_calls` 9 处，批量注入都变红。这类值的共同点是**改错了不报错**——错误码错一个字符客户端分支失效，`tool_calls` 错一个字符工具不被执行——所以它们值得单独确认断言存在，而不是靠「套件绿」推断。
+
+### `unsupported_parameter` 的 12 处也全有断言，2026-11-29
+
+前两轮批量注入了 `invalid_value`（15 处）与 `tool_calls`（9 处），都对。这一轮补第三个：`unsupported_parameter`，分布在 `server.go`（10 处）与 `tools.go`（2 处）。
+
+两个文件一起改（`"unsupported_parameter"` → `"unsupported_param"`）后：
+
+```text
+29 个测试 FAIL
+```
+
+包括 `TestChatAcceptsContentParts/image_part`、`TestSuffixWithoutMarkersIsRefused`、`TestSuffixAndEchoAreRefusedTogether`、`TestBestOfIsValidated/stream_is_refused_with_the_way_out` 等。
+
+**值得注意的是这次要改两个文件才覆盖全。** 只改 `server.go` 时那 10 处已经变红一片，看起来就够了；`tools.go` 那 2 处如果换成别的值、且无人断言，是查不出来的。判据：***同一个契约值分布在几个文件里，就得把几个文件都算进去***——按文件切分的搜索会漏，这与 AGENTS.md 里「范围太窄」那几条同类。
+
+三个错误码至此全部验证：`invalid_value` 15 处、`unsupported_parameter` 12 处、`tool_calls` 9 处，批量注入都变红。

@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 6430      | 459.29    |
-| **合计**            | **30745** | **798**        | **455**  | **78738** | **2.56**  |
+| `internal/arch`     | 14        | 0              | 0        | 6533      | 466.64    |
+| **合计**            | **30745** | **798**        | **455**  | **78841** | **2.56**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -4466,3 +4466,25 @@ ci.yml declares 11 Go versions; the document says 10.
 三条注入 RED：文档改「九个」、删掉一个 job 的 `go-version` 行（报 `declares 9 Go versions; the document says 10`）、以及上面那条注释误报（修之前）。
 
 `internal/arch` 测试行 6364 → 6430，比例 454.57 → 459.29，合计 78738。
+
+### 模板资产的字节精确性，靠两个配置文件维持，两个都没守卫，2026-11-29
+
+`internal/chat/testdata/*.jinja` 是 checkpoint 里 `tokenizer.chat_template` 的**逐字节副本**。`real_templates_test.go` 的注释写明靠两处维持：
+
+> `.gitattributes` marks them `-text` so a checkout does not rewrite line endings, and `.pre-commit-config.yaml` excludes them from end-of-file-fixer, trailing-whitespace and mixed-line-ending. Both were needed: restoring the gemma 2 asset to the checkpoint's 591 bytes and running `just hooks` rewrote it to 592.
+
+**两个配置文件都没有守卫。**
+
+`TestTemplateAssetsAreExact` 用 SHA-256 兜底，所以文件被改坏**最终**会被发现——但报的是「资产不对」，修的人会去更新哈希，而真正该做的是把排除项恢复回来。两者报错的样子差得很远，而测试跑的时候根本不执行钩子：实测去掉 `end-of-file-fixer` 的排除项，整套测试全绿。
+
+`TestTemplateAssetsAreExcludedFromEveryWhitespaceHook` 查三件事：
+
+1. `.gitattributes` 里 `internal/chat/testdata/*.jinja -text` 还在；
+2. 三个空白钩子（`end-of-file-fixer`、`trailing-whitespace`、`mixed-line-ending`）的 `exclude` 里都有这个路径；
+3. `rumdl` 与 `rumdl-fmt` 两个钩子还在。
+
+第 3 条是从注释里读出来的**依赖关系**：`trailing-whitespace` 的排除项顺带覆盖了所有 `.md`，而注释明说「Excluding every .md here does not leave Markdown unchecked; the rumdl hook below covers it」。所以 rumdl 被删掉时，那个排除项就从「有替代」变成「有缺口」——两条事实分别在两个文件里，任一条单独看都合理。
+
+三条注入 RED：改 `-text`、删 `end-of-file-fixer` 的排除项（报 `exclude: ""`）、把 `rumdl` 改名（报「那个排除项靠 rumdl 覆盖」）。
+
+`internal/arch` 测试行 6430 → 6533，比例 459.29 → 466.64，合计 78841。

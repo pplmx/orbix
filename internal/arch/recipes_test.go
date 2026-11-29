@@ -972,3 +972,106 @@ func TestUsageDocHealthcheckExamplesCarryAScheme(t *testing.T) {
 var usageHealthcheckAddr = regexp.MustCompile(`orbix healthcheck --addr (\S+)`)
 
 // TestHelpTextListsEveryDispatchedCommand keeps the usage text and the dispatch in step.
+
+// TestTemplateAssetsAreExcludedFromEveryWhitespaceHook checks the two configuration files that
+// keep internal/chat/testdata/*.jinja byte-exact.
+//
+// The assets are copies of what a checkpoint holds in tokenizer.chat_template. A byte gained on
+// the way into the repository becomes part of the prompt, so three things have to stay true, and
+// a comment in real_templates_test.go says so:
+//
+//   - .gitattributes marks the path `-text`, so a checkout does not rewrite line endings;
+//   - .pre-commit-config.yaml excludes it from end-of-file-fixer, trailing-whitespace and
+//     mixed-line-ending, whose `--fix` would otherwise append or rewrite;
+//   - the rumdl hooks are still present, because the trailing-whitespace exclusion covers every
+//     .md too, and that comment says the exclusion depends on rumdl covering what it drops.
+//
+// TestTemplateAssetsAreExact would catch a file that these let through -- its hash changes the
+// moment a byte does -- but it would report the asset as wrong rather than the exclusion as
+// missing, and the fix would look like "update the hash" instead of "restore the exclusion".
+// Measured: removing the end-of-file-fixer exclusion leaves the whole suite green, because
+// nothing runs the hooks during a test run.
+func TestTemplateAssetsAreExcludedFromEveryWhitespaceHook(t *testing.T) {
+	root := repoRoot(t)
+
+	attrs, err := os.ReadFile(filepath.Join(root, ".gitattributes"))
+	if err != nil {
+		t.Fatalf("reading .gitattributes: %v", err)
+	}
+	if !gitattributesMarksText.MatchString(string(attrs)) {
+		t.Errorf(".gitattributes no longer marks internal/chat/testdata/*.jinja as `-text`; a " +
+			"checkout would rewrite the line endings of a byte-exact template")
+	}
+
+	raw, err := os.ReadFile(filepath.Join(root, ".pre-commit-config.yaml"))
+	if err != nil {
+		t.Fatalf("reading .pre-commit-config.yaml: %v", err)
+	}
+	hooks := parsePreCommitHooks(t, string(raw))
+
+	for _, id := range []string{"end-of-file-fixer", "trailing-whitespace", "mixed-line-ending"} {
+		h, ok := hooks[id]
+		if !ok {
+			t.Errorf("the %s hook is gone from .pre-commit-config.yaml; if the hook set changed, "+
+				"the exclusion paragraph in real_templates_test.go has to change with it", id)
+			continue
+		}
+		if !strings.Contains(h.exclude, "internal/chat/testdata") &&
+			!strings.Contains(h.exclude, `\.jinja`) {
+			t.Errorf("the %s hook no longer excludes the template assets (exclude: %q); its fix "+
+				"mode would rewrite a byte-exact template", id, h.exclude)
+		}
+	}
+
+	// The trailing-whitespace exclusion covers .md as well, which is only safe while rumdl is
+	// installed and covers the same properties. The comment above it says this in as many words.
+	for _, id := range []string{"rumdl", "rumdl-fmt"} {
+		if _, ok := hooks[id]; !ok {
+			t.Errorf("the %s hook is gone; the trailing-whitespace exclusion drops every .md, and "+
+				"its comment says rumdl is what covers them instead", id)
+		}
+	}
+}
+
+// preCommitHook is the part of a hook entry this file reads.
+type preCommitHook struct {
+	id      string
+	exclude string
+}
+
+// parsePreCommitHooks collects `- id:` entries and their following `exclude:` line.
+//
+// A line scanner rather than a YAML dependency: the repository has none in go.mod, and the two
+// fields wanted are single lines at a known indent. An `exclude:` that wraps onto a second line
+// would be read as missing, which fails loudly rather than silently.
+func parsePreCommitHooks(t *testing.T, src string) map[string]preCommitHook {
+	t.Helper()
+	out := map[string]preCommitHook{}
+	var cur *preCommitHook
+	for _, line := range strings.Split(src, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if rest, ok := strings.CutPrefix(trimmed, "- id: "); ok {
+			if cur != nil {
+				out[cur.id] = *cur
+			}
+			cur = &preCommitHook{id: strings.TrimSpace(rest)}
+			continue
+		}
+		if cur == nil {
+			continue
+		}
+		if rest, ok := strings.CutPrefix(trimmed, "exclude: "); ok {
+			cur.exclude = strings.TrimSpace(rest)
+		}
+	}
+	if cur != nil {
+		out[cur.id] = *cur
+	}
+	if len(out) < 3 {
+		t.Fatalf("parsed %d hooks from .pre-commit-config.yaml, too few to be the real file; its "+
+			"shape changed", len(out))
+	}
+	return out
+}
+
+var gitattributesMarksText = regexp.MustCompile(`(?m)^internal/chat/testdata/\*\.jinja\s+-text\s*$`)

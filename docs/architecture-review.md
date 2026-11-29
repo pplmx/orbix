@@ -1787,3 +1787,23 @@ go test -run '^TestMatchesNumPyReferenceOnRealWeights$' -v ./internal/llama/
 两条都跑到了。这一条不设守卫：要把每条文档命令都执行一遍，代价是跑整个套件，而能被 `-run` 匹配到这件事已经由名字存在性守卫间接保证了大半——一个真存在且有 `func TestX(t *testing.T)` 签名的名字，`-run` 不会匹配不到。
 
 **2. `docs/configuration.md` 的默认值与代码一致。** `--addr` 那条写「`:8080` by default」，实测 `orbix serve -h` 报 `address to listen on (default ":8080")`。`--timeout` 的 3s 与 `--max-queued` 的 8x 没有逐条核对——它们是这一轮没扫到的部分，不写成「都验过了」。
+
+### 代码侧这轮也扫了，四项都正常，2026-11-29
+
+前几轮大多在文档与配方之间找缺口。这轮转去看引擎代码本身。
+
+**1. `internal/engine` 在竞态检测下干净。** 覆盖率 96.5% 不说明并发正确，所以单独跑了一次：
+
+```text
+CGO_ENABLED=1 go test -race -count=1 ./internal/engine   ->  ok  34.066s
+```
+
+它已有 71 个测试，其中八个直接针对取消/并发（`TestCancelStopsASequence`、`TestQueueFullHoldsUnderConcurrentSubmit`、`TestPrefixCacheSharedWhileConcurrent`、`TestCancellationLeavesThePoolWhole` 等）。无竞态。
+
+**2. `feedForward` 的 66.7% 仍是错误分支。** 那 33.3% 是四个 `MatVec`/`kernel` 调用的错误返回，与本节早已写下的判断一致（「那是它的错误分支，属于算术而不是信息」）。这轮读过代码确认没有新的可达分支被漏掉。
+
+**3. `MaxTokens` 的两个边界都有处理。** `0` 被接受（`engine_test.go:215` 有测试，且注释解释了为什么三次拒绝里只有它通过）；负数在 `engine.go:418` 被拒。没有未定义行为。
+
+**4. 三条文档↔代码守卫都是双向的。** `TestDocsCiteRealPaths`（路径）、`TestModelsDocListsEveryArchitecture`（架构表，代码→文档与文档→代码两个方向）、`TestDocsCiteRealTestNames`（测试名）——都是「两边任一侧改了另一侧会红」，不是只比一边。
+
+这轮没找到新缺口。**把它写下来，是因为「这一轮验证了哪些方向、结论是什么」本身是下一轮的起点**——否则同样的四处会被再验一遍。

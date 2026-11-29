@@ -1711,3 +1711,26 @@ just isolate     46s, 13 packages ok, -shuffle=on -count=2
 ```
 
 两条都退出 0。`test-race` 慢在 `internal/server`（53 秒）与 `internal/tokenize`（19 秒），与文档里记的量级一致。
+
+### 本轮没找到缺口，验过四件事，2026-11-29
+
+前几轮每次都能找到一处无守卫的事实。这一轮扫了 `docs/` 里剩余的可复算数字和几条既有守卫，四处都验完了，没有发现新的：
+
+**1. `pre.go` 的「34 个预分词族」。** 上一轮补的三段观察守卫没有覆盖这个数，所以它看起来是同一类缺口。实测 `preFamilyOf` 有 34 个 `case pre*`，正确。
+
+**2. `docs/cli.md` / `configuration.md` / `usage.md` 里的数字。** 用 `[0-9]+ 个 (flag|命令|参数|子命令|endpoint|行)` 扫，三份文件零命中——它们的数字是计时、内存这类**快照**，按 AGENTS.md 「快照不设守卫」的规则本就不该有一条。
+
+**3. `AGENTS.md` 里「6 个命令」与「8 个命令」并存。** 前者在引号内，是引用改之前的旧文本（同一句里解释了为什么改），不是自相矛盾。`4056` 行非测试代码实测仍是 4056，`TestAgentDocCLIScaleMatchesTheTree` 有效。
+
+**4. 守卫被改写时报什么。** AGENTS.md 要求守卫「在文档被改写时报『读不出那个数了』，而不只是报数字不符」。把 `**8** 个命令（` 改成 `**8** 条命令（` 之后：
+
+```text
+recipes_test.go:234: AGENTS.md no longer states the CLI scale as
+"**N** 个命令（…）、**M** 行非测试代码"; restore that shape or update this pattern
+```
+
+报的正是那一条，不是「数字不符」。
+
+顺带核对的两项：`internal/arch` 的 38 条守卫全部 PASS，零 FAIL 零 SKIP；文档引用的 21 个提交哈希全部存在（`TestReviewedCommitsExist`）。
+
+**一轮没找到缺口也是结果。** 把它写下来，是因为下一个人读这份记录时会想知道哪些方向已经扫过、结论是什么——而不是把同样的四处再验一遍。

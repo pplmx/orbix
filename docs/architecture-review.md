@@ -20,8 +20,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 718       | 28             | 20       | 2219      | 3.09      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 4151      | 296.50    |
-| **合计**            | **30552** | **793**        | **452**  | **74227** | **2.43**  |
+| `internal/arch`     | 14        | 0              | 0        | 4313      | 308.07    |
+| **合计**            | **30552** | **793**        | **452**  | **74389** | **2.43**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -1555,3 +1555,25 @@ SCOPE=all  internal/gguftest/gguftest.go: 2 candidate site(s), tests from ./...
 判据是「**不低于** `go.mod`」而不是相等。一个 job 故意钉更新的工具链是正当选择，把它判红只会逼人削弱 pin 而不是去想过这件事。同一个理由让 Dockerfile 的 tag 走同一条比较：`golang:1.27` 写的是 minor，`go.mod` 写的是完整版本。
 
 还有一条兜底：某个文件里读不到任何声明时测试报错，而不是默默通过——pin 换了写法要在这里补上，不是删掉检查。版本号解析失败时按 0 处理（比任何真实的 `go.mod` 行都旧），所以一个 `$( {matrix} )` 表达式落在版本字段里会响，而不是悄悄过。
+
+### CI 调用的配方从没和 justfile 对过，2026-11-29
+
+`internal/arch/recipes_test.go` 读 `ci.yml`，但只数顶层 job 键——它从不看一个 job 跑的是什么。所以配方改名或拼错之后，workflow 会调用一个 justfile 里不存在的东西，本地毫无察觉，失败落在 runner 上的 `Justfile does not contain recipe`。实测 2026-11-29：把 `ci.yml` 里 `$(just skips)` 改成 `$(just skips-typo)`，`go test ./...` 全绿。
+
+和上一轮的 Go 版本是同一种形状：事实写在一个不被编译的文件里，本地套件是唯一可能发现它的东西，而它没在看。
+
+`internal/arch/cirecipes_test.go` 的 `TestCIInvokesOnlyRecipesThatExist` 把两个 workflow 里的每个 `just <recipe>` 对 just 自己列出的配方名校一遍。名字由命令给出而不是解析 justfile：这个名字是 just 说了算的。
+
+**写这条守卫时，三段散文和一处 GitHub 表达式先后把它带偏。** 第一版扫整个文件，报出三个不存在的配方：
+
+```text
+ci.yml     calls `just is`         <- "just is the entry point for every command"
+ci.yml     calls `just github`     <- `just RANGE="origin/${{ github.base_ref }}..HEAD" commits`
+release.yml calls `just inspected` <- "not just inspected"
+```
+
+前两个和第三个改成只扫 `run:` 行（含块标量的正文）之后就消失了。`github` 那个不行：`just RANGE="…"` 是 just 的变量形式，而它的值里带空格和引号，`[A-Z_]+=\S+` 停在第一个空格，把 `github.base_ref` 当成了配方名。改成按完整的 shell 词匹配赋值——裸值或成对引号，引号内允许空格。带连字符的 flag 靠「配方名必须以小写字母开头」排除：Go 的 regexp 没有否定前瞻，但 `-` 匹配不上 `[a-z]`。
+
+参数不做检查，理由写在测试里：workflow 传的参数含 `${{ github.base_ref }}`，那个表达式在 GitHub 替换之前不是合法 just 语法，钉住它换不到多少东西。
+
+两处注入：`ci.yml` 的命令替换里改成 `skips-typo`、`release.yml` 的 `run: just check` 改成 `check-release`，都红。

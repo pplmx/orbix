@@ -36,7 +36,7 @@ Paged cache, on `serve`, `chat` and `bench`:
 
 | Flag               | What it controls                                                                                                     |
 | ------------------ | -------------------------------------------------------------------------------------------------------------------- |
-| `--max-active`     | Sequences advanced per round, and therefore the batch size                                                           |
+| `--max-active`     | Sequences advanced per round, and therefore the batch size; 8 by default, so `--max-queued` starts at 64             |
 | `--max-queued`     | Backlog accepted before new requests get 503; 0 means 8x max-active                                                  |
 | `--policy`         | Which sequences fill a round: `fifo`, `shortest`, or `fair`                                                          |
 | `--addr`           | Listen address; `:8080` by default, which is every interface, not loopback -- pass `127.0.0.1:8080` to keep it local |

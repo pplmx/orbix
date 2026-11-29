@@ -20,8 +20,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2219      | 3.01      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 4725      | 337.50    |
-| **合计**            | **30631** | **795**        | **452**  | **75178** | **2.45**  |
+| `internal/arch`     | 14        | 0              | 0        | 4888      | 349.14    |
+| **合计**            | **30631** | **795**        | **452**  | **75341** | **2.46**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -2444,3 +2444,33 @@ scripts/genfixture/main.go:22  main
 两处数字已改，并把「空 prompt 由谁拒绝」写成可查的事实（函数名加错误串），而不是「这一层之前」。
 
 这次改动带出四处守卫读数：`internal/llama` 测试行 14848 → 14850、`internal/tokenize` 4897 → 4900 与 7319 → 7366、比例 1.49 → 1.50，以及尺寸表下的两条编号观察（合计 8603 → 8606、同一比例）。**四条守卫全部先红、后复算、再改**——一处注释改动牵出五处数字，正是「同一事实写在几处就守几处」那条在起作用。
+
+### flag 的默认值写在文档里，没有任何守卫，2026-11-29
+
+`docs/configuration.md` 的 flag 表里有四处写了具体默认值：`--addr` 的 `:8080`、`--shutdown-grace` 的 `5s`、`healthcheck --timeout` 的 `3s`，以及 `--max-queued` 那句「0 means 8x max-active」。
+
+`TestConfigurationListsEveryFlag` 守着这张表，但它的注释自己写明了边界：「Only the names are compared, not the descriptions: what a flag does is prose, and a check that graded it would be guessing.」
+
+**默认值不是散文。** 把 `5s` 改成 `30s` 之后 `internal/arch` 整套 7.5 s 全绿。这个数字是会把人引到错误结论的那一类：`README` 与 `usage.md` 都说过「`--shutdown-grace` 要和 `terminationGracePeriodSeconds` 一起决定」，而读者拿一个文档写着、二进制里没有的数字去配那两个值，配出来的东西不会报错，只会在发布那天切掉响应。
+
+补 `TestConfigurationStatesDefaultsThatTheCommandsUse`，四条声明逐条比两侧：文档里那一行要写出这个默认值，`cmd -h` 的输出里也必须是同一个值。
+
+**第一版有两个真实的漏判，都是注入时才发现的：**
+
+- `--addr` 那行同时含 `127.0.0.1:8080`（示例）与 `:8080`（默认）。用 `strings.Contains(line, want)` 时，把默认值改成 `:9090` 仍然匹配示例里的那个 `:8080`，测试照绿。改成「值必须紧邻 `by default` / `default` / `; X,` 三种写法之一」才红。
+- 字符串 flag 的 help 输出把默认值带引号（`(default ":8080")`），数字与时长不带。守卫第一版没去引号，于是报 `":8080"` ≠ `:8080` —— 那次是守卫自己错，不是文档错。
+
+**守卫还发现文档少写了一个数。** `--max-active` 的默认 8 从来没写进表格，而下一行的 `--max-queued` 却说「0 means 8x max-active」——读者要算出实际队列深度就得先知道那个 8，却没有任何一行给他。已补。
+
+八次注入，两个方向各四次，全部变红：
+
+| 注入                                  | 结果      |
+| ------------------------------------- | --------- |
+| 文档 `:8080` → `:9090`                | 红        |
+| 文档 `5s` → `30s`                     | 红        |
+| 文档 `3s` → `9s`                      | 红        |
+| 文档补的那个 `8` → `9`                | 红        |
+| 代码 `shutdownGrace` 5s → 30s         | 红        |
+| 代码 `healthcheck` timeout 3s → 9s    | 红        |
+
+这张表只列了六行：另外两次是上一条里描述的第一版漏判，它们的作用是证明「看着像在查」的写法可以连续放行两次错误值。

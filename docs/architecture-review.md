@@ -20,8 +20,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 5014      | 358.14    |
-| **合计**            | **30733** | **798**        | **455**  | **76513** | **2.49**  |
+| `internal/arch`     | 14        | 0              | 0        | 5263      | 375.93    |
+| **合计**            | **30733** | **798**        | **455**  | **76762** | **2.50**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -3773,3 +3773,20 @@ USAGE-VALIDATION.md's error-code row omits "unsupported_parameter", which the se
 顺带发现同一张表里还有两行过期，一起改了：`just docs` 写「绿（10 文件）」实际 13，`just fuzz` 写「9 个 target…server 各一」实际 10 个、server 两个。这两行同样是快照，按本节前面那条规矩没有守卫，靠复算。
 
 `internal/server` 测试行 14676 → 14715，比例 2.60 → 2.61，合计 76513。
+
+### README 的层表里有两格是代码事实，没人读，2026-11-29
+
+README 的层表每层一行，其中两行的右列在**列举代码里有什么**：反量化那行列出可解码的格式，Transformer 那行点名实现了哪些架构。这两份名单在 `docs/models.md` 里也有，而且各有守卫（`TestModelsDocListsEveryDecodableFormat`、`TestModelsDocListsEveryArchitecture`）。**README 是第三份副本，没有任何东西读它**：用 `just check-guard` 把反量化格的 `Q2_K–Q6_K` 改成 `Q2_K–Q6_X`、把 Transformer 格的 `Qwen2` 改成 `Qwen2X`，两条都报 GREEN。
+
+新增 `TestReadmeLayerTableNamesWhatTheCodeHas`，两格分别处理，因为它们不是同一种东西：
+
+- **反量化格是一个集合**，写成简写（`F32/F16/BF16, Q4/Q5/Q8, IQ4_NL, Q2_K–Q6_K`）。每段按 **codec 名做前缀匹配**展开——`Q4` 落到 `Q4_0`/`Q4_1`，`Q8` 落到 `Q8_0`——落不到任何 codec 的片段报出来。这样既不需要在测试里抄一份「Q4 指哪两个」，也不会把简写当成一个真叫 `Q4` 的格式。
+- **Transformer 格是摘要不是清单**：它写「Llama, Qwen2/3 and Gemma 1/2/3 forward passes」，故意没提 `mistral`。所以只查它**点到的**每个家族与版本在 `archSpecs` 里有条目，不要求它列全。
+
+**这条守卫的第一版有牙但是假的。** 家族正则写成 `([A-Z][a-z]+)\s*(\d+(?:/\d+)*)?`，`Qwen2X` 被切成 `(Qwen, "2")`，那个 `X` **被丢掉**，于是看起来就是合法的 `qwen2`——注入 `Qwen2/3` → `Qwen2X/3` 报 GREEN。同一轮的另外四条（范围、`IQ4_NL`、`Gemma 1/2/9`、`F16→BF64`）都是 RED，只有这一条是假的，正好落在最不显眼的位置。
+
+修法不是改正则去吞掉后缀，而是**要求整段被消费完**：把匹配到的部分抹成空格，剩下的词只允许 `and` 与分隔符，其余每个词都报错。现在五条注入全 RED。
+
+这条与 `AGENTS.md` 里那六次「守卫还在、还绿、却不看原来那件事」是同一种形态，只是这次是**刚写下的**守卫：不注入那五下，它看起来和真的一样。
+
+`internal/arch` 测试行 5014 → 5263，比例 375.93，合计 76762，总比例 2.49 → 2.50。

@@ -1,0 +1,249 @@
+package arch
+
+import (
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// TestReadmeLayerTableNamesWhatTheCodeHas keeps README's layer table honest about two of its cells.
+//
+// The table answers "what does this repository contain" in one line per layer, and two of those
+// lines enumerate code facts: the dequantization row lists the quantization formats, and the
+// transformer row names the architectures. Both lists also appear in docs/models.md, where they
+// have guards -- TestModelsDocListsEveryDecodableFormat and TestModelsDocListsEveryArchitecture
+// check them against codecs and archSpecs. README was a third copy with nothing reading it:
+// `just check-guard` turned the dequantization cell's `Q2_K–Q6_K` into `Q2_K–Q6_X` and the
+// transformer cell's `Qwen2` into `Qwen2X`, and both reported GREEN.
+//
+// The two cells differ in kind, so they are checked differently:
+//
+//   - The quantization cell names every decodable format, in shorthand. Each fragment is expanded
+//     against the codec set, so "Q4" resolves to Q4_0 and Q4_1 rather than demanding a codec
+//     literally called Q4. A fragment that expands to nothing is a name the code cannot decode.
+//   - The transformer cell is a summary rather than a list: "Llama, Qwen2/3 and Gemma 1/2/3
+//     forward passes" spells six architectures out and omits `mistral` on purpose, because the
+//     sentence is about families a reader recognizes. What is checked is that each family and
+//     version it names exists in archSpecs, so a typo or a removed architecture is caught without
+//     requiring the cell to be exhaustive.
+func TestReadmeLayerTableNamesWhatTheCodeHas(t *testing.T) {
+	root := filepath.Join("..", "..")
+	readme, err := os.ReadFile(filepath.Join(root, "README.md"))
+	if err != nil {
+		t.Fatalf("reading README.md: %v", err)
+	}
+
+	// The codec names, read from the declaration. internal/quant is a lower layer than this one,
+	// so importing it for an unexported map is not available; the models.md guard reaches the
+	// same literal through the package.
+	dequant, err := os.ReadFile(filepath.Join(root, "internal", "quant", "dequant.go"))
+	if err != nil {
+		t.Fatalf("reading dequant.go: %v", err)
+	}
+	body := codecsBlock.FindStringSubmatch(string(dequant))
+	if body == nil {
+		t.Fatal("could not find the codecs map in dequant.go; the declaration changed shape")
+	}
+	codecs := map[string]bool{}
+	for _, m := range codecKey.FindAllStringSubmatch(body[1], -1) {
+		codecs[m[1]] = true
+	}
+	if len(codecs) < 10 {
+		t.Fatalf("read %d codecs from dequant.go, too few to be the real map", len(codecs))
+	}
+
+	t.Run("the dequantization cell names every decodable format", func(t *testing.T) {
+		cell := readmeCell(t, string(readme), "internal/quant/doc.go")
+		named, bad := expandReadmeFormats(cell, codecs)
+		if len(bad) > 0 {
+			t.Errorf("the README's dequantization cell names %v, which no codec decodes -- a "+
+				"reader would take that for a format this project can load", bad)
+		}
+		if len(named) < 5 {
+			t.Fatalf("the cell expanded to %d formats, too few to be the list: %v", len(named), named)
+		}
+		for name := range codecs {
+			if !named[name] {
+				t.Errorf("README's dequantization cell does not name %s, which codecs decodes",
+					name)
+			}
+		}
+	})
+
+	t.Run("the transformer cell names architectures that exist", func(t *testing.T) {
+		cell := readmeCell(t, string(readme), "internal/llama/doc.go")
+		config, err := os.ReadFile(filepath.Join(root, "internal", "llama", "config.go"))
+		if err != nil {
+			t.Fatalf("reading config.go: %v", err)
+		}
+		block := archSpecsBlock.FindStringSubmatch(string(config))
+		if block == nil {
+			t.Fatal("could not find the archSpecs table in config.go; the declaration changed shape")
+		}
+		var have []string
+		for _, m := range archKey.FindAllStringSubmatch(block[1], -1) {
+			have = append(have, m[1])
+		}
+		if len(have) < 5 {
+			t.Fatalf("read %d architectures from config.go, too few to compare against", len(have))
+		}
+
+		named := readmeArchitectures(t, cell)
+		if len(named) < 4 {
+			t.Fatalf("read %d architectures from the README's transformer cell (%v), too few to "+
+				"be the sentence it contains: %q", len(named), named, cell)
+		}
+		for _, a := range named {
+			if !slices.Contains(have, a) {
+				t.Errorf("README's transformer cell names %q, and archSpecs has no such entry -- "+
+					"the sentence describes a forward pass this repository does not implement", a)
+			}
+		}
+	})
+}
+
+// expandReadmeFormats reads the dequantization cell into concrete codec names.
+//
+// The cell writes "F32/F16/BF16, Q4/Q5/Q8, IQ4_NL, Q2_K–Q6_K": three slash-separated shorthand
+// groups and one range. A shorthand fragment resolves against the codec set by prefix -- "Q4"
+// covers Q4_0 and Q4_1, "Q8" covers Q8_0 -- and a fragment that matches no codec is returned in
+// the second result rather than silently dropped.
+//
+// Prefix matching is what the cell means by those digits; it is also the only reading under which
+// the cell can be short and still name every format. A name that is fully spelled out (IQ4_NL)
+// resolves by equality, so it cannot accidentally absorb a neighbour.
+func expandReadmeFormats(cell string, codecs map[string]bool) (named map[string]bool, bad []string) {
+	named = map[string]bool{}
+	for _, group := range strings.Split(cell, ",") {
+		group = strings.TrimSpace(group)
+		if group == "" {
+			continue
+		}
+		if m := readmeFormatRange.FindStringSubmatch(group); m != nil && m[2] == m[4] {
+			for i := m[1][0]; i <= m[3][0]; i++ {
+				name := "Q" + string(i) + "_" + m[2]
+				if codecs[name] {
+					named[name] = true
+				} else {
+					bad = append(bad, name)
+				}
+			}
+			continue
+		}
+		for _, part := range strings.Split(group, "/") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			resolved := false
+			for name := range codecs {
+				if name == part {
+					named[name] = true
+					resolved = true
+					continue
+				}
+				// A shorthand fragment: the codec's name continues past it with "_<variant>".
+				if strings.HasPrefix(name, part+"_") {
+					named[name] = true
+					resolved = true
+				}
+			}
+			if !resolved {
+				bad = append(bad, part)
+			}
+		}
+	}
+	slices.Sort(bad)
+	return named, bad
+}
+
+// readmeCell returns the third cell of the README layer row that links to a given doc.go.
+//
+// Anchored on the link rather than on the layer's name: the left column is prose
+// ("Dequantization", "Transformer") and renaming it should not break a check about its contents.
+func readmeCell(t *testing.T, readme, docPath string) string {
+	t.Helper()
+	row := regexp.MustCompile(`(?m)^\|[^|\n]*\|[^|\n]*\(` + regexp.QuoteMeta(docPath) +
+		`\)[^|\n]*\|([^|\n]*)\|`)
+	m := row.FindStringSubmatch(readme)
+	if m == nil {
+		t.Fatalf("README's layer table no longer has a row linking to %s; update this pattern",
+			docPath)
+	}
+	return m[1]
+}
+
+// readmeArchitectures reads the architecture names out of the transformer cell's first clause.
+//
+// The cell says "Llama, Qwen2/3 and Gemma 1/2/3 forward passes, RoPE, GQA, MoE". Only the clause
+// before "forward passes" describes architectures; the rest names techniques, and one of them
+// ("RoPE") would parse as a family with no version if the whole cell were read. Versions expand
+// the way the sentence writes them -- "Qwen2/3" is qwen2 and qwen3, "Gemma 1/2/3" is gemma, gemma2
+// and gemma3, since a bare version 1 is spelled without a suffix in archSpecs.
+//
+// Every word of the clause has to be consumed. The first version of this split the sentence with
+// a pattern that stopped at the digits, so "Qwen2X" read as the pair (Qwen, 2) and the stray X was
+// dropped -- the guard reported GREEN on a name that is not an architecture. Measured, which is
+// how the leftover check below got here.
+func readmeArchitectures(t *testing.T, cell string) []string {
+	t.Helper()
+	clause, _, found := strings.Cut(cell, "forward pass")
+	if !found {
+		t.Fatalf("the README's transformer cell no longer says \"forward passes\"; this test " +
+			"uses it to find the clause that names architectures")
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(name string) {
+		if name == "" || seen[name] {
+			return
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	for _, m := range readmeFamily.FindAllStringSubmatch(clause, -1) {
+		family := strings.ToLower(m[1])
+		if m[2] == "" {
+			add(family)
+		} else {
+			for _, v := range regexp.MustCompile(`\d+`).FindAllString(m[2], -1) {
+				if v == "1" {
+					add(family)
+					continue
+				}
+				add(family + v)
+			}
+		}
+	}
+	// Whatever the pattern did not consume has to be punctuation or connective text. This is
+	// what catches "Qwen2X": the match ends at the 2, leaving "X".
+	left := readmeFamily.ReplaceAllString(clause, " ")
+	// Separators the sentence legitimately uses: whitespace and commas. "and" is a match of its
+	// own, because it fits the family pattern (a capitalised word would not -- the pattern wants
+	// an uppercase first letter and "and" has none, so it lands here).
+	left = strings.NewReplacer(",", " ", "\u3001", " ").Replace(left)
+	for _, word := range strings.Fields(left) {
+		if strings.EqualFold(word, "and") {
+			continue
+		}
+		t.Errorf("the README's transformer cell has %q, which this test cannot read as an "+
+			"architecture or a version -- a name that does not resolve to an archSpecs entry "+
+			"would otherwise be skipped silently", word)
+	}
+	slices.Sort(out)
+	return out
+}
+
+var (
+	// The range "Q2_K–Q6_K", with an en dash.
+	readmeFormatRange = regexp.MustCompile(`Q(\d)_([A-Z]+)–Q(\d)_([A-Z]+)`)
+	// A family and its optional version list: "Qwen2/3", "Gemma 1/2/3", "Llama".
+	readmeFamily = regexp.MustCompile(`\b([A-Z][a-z]+)\s*(\d+(?:\s*/\s*\d+)*)?`)
+	// codecsBlock captures the body of the codecs map literal in dequant.go.
+	codecsBlock = regexp.MustCompile(`(?s)var codecs = map\[gguf\.QuantType\]codec\{(.*?)\n}`)
+	// codecKey matches one entry's gguf type name.
+	codecKey = regexp.MustCompile(`(?m)^\tgguf\.([A-Z0-9_]+):`)
+)

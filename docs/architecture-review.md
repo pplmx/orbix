@@ -2074,3 +2074,29 @@ invalid_type              server_test.go:246, 1236, 1342
 **这一处没有缺口，但它和本轮之前几处的区别值得写下来。** 前几处是「注释声称有测试，去数测试确实在」，这一处是「注释声称没测试，去确认真没有」——方向相反，而后者同样需要核：一条写着「这里没人测」的注释，如果其实有人测，会把下一个人从该看的测试处引开。
 
 保留这两个参数的理由也检查了：注释说它们携带的测量（`"123a"` 保持一块、`\p{N}` 而非 `\d` 的字符不结束空隙）描述了原表达式的真实行为，且「the next family with a \b will want them」。这不是「以后可能有用」的空泛理由——它指名了具体行为，删除会一并删掉那两条测量。按 AGENTS.md「注释写明不可达的分支是已记录的取舍」这条，它是合规的。
+
+### 一条代码注释准确声明了自己的测试没有判别力，2026-11-29
+
+`TestStartPumpAfterShutdownDoesNothing` 的注释里有一句罕见的自我限定：
+
+> This test has no discriminating power against removing the once, and says so rather than implying otherwise: with the guard gone the second start also returns immediately and also does not panic ... What catches that mutation is TestStartPumpIsIdempotent, whose concurrent requests give the extra pump something to race on.
+
+两条声称都注入了 `StartPump` 把 `s.pumpOnce.Do(func(){...})` 换成裸 `s.wg.Go(...)`：
+
+**整体**（`-race`，两个测试一起跑）：
+
+```text
+104 DATA RACE reports, FAIL
+```
+
+**单独跑 `TestStartPumpAfterShutdownDoesNothing`**（同一注入）：
+
+```text
+ok  github.com/pplmx/orbix/internal/server  1.064s
+```
+
+第二条正是注释说的那件事——它在同一个变异下**照样通过**。
+
+这值得记，因为它是 AGENTS.md 那条规则的代码侧样本：「一条对着错误值仍然绿的守卫，必须写清为什么」。这里的写法比「已记录的取舍」更进一步：它不只说明自己没有判别力，还**指名了哪个测试有**（`TestStartPumpIsIdempotent`），所以读的人不会停在「这条没用」，而会去看那条有用的。
+
+注释里「四个 DATA RACE」与本轮实测的 104 个量级不同，但那是同一现象的计数差（并发请求数、调度不同），不是声称被推翻——结论「去掉 once 会产生竞态」成立。

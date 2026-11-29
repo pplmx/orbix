@@ -97,7 +97,15 @@ type cacheFlags struct {
 // claim's explanation was right and I deleted it while correcting its number. Then the help text
 // carried 214/240/246 tok/s without saying which model or which command, and re-measuring the
 // fixture it named gave 703/937/934/996 -- four times higher, and rising from one worker instead
-// of flat. The numbers below now come with the command that produces them.
+// of flat. The figures three paragraphs up now come with the command that produces them; this
+// sentence used to say "below", which pointed at the help text -- the one place they are
+// deliberately absent.
+//
+// Re-measured again on an idle 128-core host with that command: one worker 701.2, 698.1, 699.6;
+// eight 904.4, 930.3, 910.2; thirty-two 929.3, 925.9, 963.6; a hundred and twenty-eight 901.7,
+// 902.8, 934.3. One against a hundred and twenty-eight is 1.29x, consistent with the 1.34x
+// above, and 8, 32 and 128 again land within noise -- which is parts() stopping at 5, the
+// 92928/16384 arithmetic stated above checking out.
 func workersFlag(fs *flag.FlagSet) *int {
 	return fs.Int("workers", 0,
 		"kernel goroutines per batched pass; 0 means one per CPU. Past a point the flag stops "+

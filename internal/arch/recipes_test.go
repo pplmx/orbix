@@ -1159,3 +1159,110 @@ var (
 	healthcheckAddr         = regexp.MustCompile(`HEALTHCHECK[^\n]*\n\s*CMD \[[^\]]*--addr",\s*"http://[^:]+:(\d+)"`)
 	serveAddrDefault        = regexp.MustCompile(`fs\.String\("addr", "([^"]+)"`)
 )
+
+// TestReleaseWorkflowProducesTheTagsReadmePromises checks the container tags README lists against
+// the tags release.yml actually configures.
+//
+// README says "Tags are 0.3.0, 0.3 and latest; linux/amd64 and linux/arm64 are both in the
+// manifest". Three tags from two `type=semver` lines, because docker/metadata-action adds `latest`
+// for a semver pattern on a tag event -- the workflow's own comment says so, and the action's
+// documentation confirms it ("push tag refs/tags/v1.2.3 -> 1.2.3, 1.2, latest").
+//
+// That makes `latest` the interesting one: it is produced by neither line in the file. A reader
+// scanning release.yml finds `{{version}}` and `{{major}}.{{minor}}` and would conclude README is
+// wrong about the third tag. The check ties the two together, and it fixes the claim to the
+// action's documented behaviour at the pin the workflow uses.
+//
+// What would break this: dropping to one semver pattern (losing 0.3), adding `{{major}}` (which
+// the workflow explains it does not do for 0.x), or moving off metadata-action. Each makes README
+// wrong about a tag a reader would then type.
+func TestReleaseWorkflowProducesTheTagsReadmePromises(t *testing.T) {
+	root := repoRoot(t)
+	release, err := os.ReadFile(filepath.Join(root, ".github", "workflows", "release.yml"))
+	if err != nil {
+		t.Fatalf("reading release.yml: %v", err)
+	}
+	readme, err := os.ReadFile(filepath.Join(root, "README.md"))
+	if err != nil {
+		t.Fatalf("reading README.md: %v", err)
+	}
+
+	rf := string(release)
+	if !strings.Contains(rf, "docker/metadata-action@v5") {
+		t.Fatalf("release.yml no longer uses docker/metadata-action@v5; the claim this test " +
+			"verifies -- that a semver pattern yields a `latest` tag -- is that action's " +
+			"documented behaviour at that major version")
+	}
+	// The two patterns README's three tags come from.
+	for _, want := range []string{`type=semver,pattern={{version}}`, `type=semver,pattern={{major}}.{{minor}}`} {
+		if !strings.Contains(rf, want) {
+			t.Errorf("release.yml no longer configures %s, so the tags README lists cannot all "+
+				"exist", want)
+		}
+	}
+	// No bare `{{major}}` pattern. The comment above the tags block explains why: a 0.y.z line may
+	// change incompatibly, so an image tagged `0` would promise more than the version does. The
+	// `{{major}}.{{minor}}` pattern beside it is the one wanted, so this looks for the pattern
+	// with nothing after it.
+	if bareMajorPattern.MatchString(rf) {
+		t.Errorf("release.yml tags images with the bare major version, which the comment above it " +
+			"says it does not do: a 0.y.z line may change incompatibly, so an image tagged `0` " +
+			"would promise more than the version does")
+	}
+
+	// README lists exactly the three that configuration produces.
+	claim := readmeTagClaim.FindStringSubmatch(string(readme))
+	if claim == nil {
+		t.Fatalf("README.md no longer states the container tags in a form this test can read; " +
+			"update the pattern or restore the sentence")
+	}
+	var got []string
+	// "0.3.0`, `0.3` and `latest" -- the words are backticked and joined by commas and a final
+	// "and". Reading the backticked spans rather than splitting on separators means the sentence
+	// can be reworded without breaking the parse.
+	for _, m := range readmeBacktickedTag.FindAllStringSubmatch(claim[1], -1) {
+		got = append(got, m[1])
+	}
+	if len(got) == 0 {
+		t.Fatalf("could not read any backticked tag out of README's sentence %q", claim[1])
+	}
+	for _, want := range []string{"0.3.0", "0.3", "latest"} {
+		if !slices.Contains(got, want) {
+			t.Errorf("README.md lists tags %v but not %q, which the release configuration "+
+				"produces", got, want)
+		}
+	}
+	if len(got) != 3 {
+		t.Errorf("README.md lists %d tags (%v); the configuration produces three", len(got), got)
+	}
+
+	// And the manifest claim: two architectures, matching the platforms line.
+	platforms := releasePlatforms.FindStringSubmatch(rf)
+	if platforms == nil {
+		t.Fatalf("release.yml no longer sets `platforms:` in a form this test can read")
+	}
+	n := len(strings.Split(platforms[1], ","))
+	archs := 0
+	for _, p := range strings.Split(platforms[1], ",") {
+		if strings.Contains(p, "/amd64") || strings.Contains(p, "/arm64") {
+			archs++
+		}
+	}
+	if archs != 2 {
+		t.Errorf("release.yml builds %d of the two architectures README names (%s)", archs,
+			platforms[1])
+	}
+	if n != 2 {
+		t.Errorf("release.yml sets platforms to %q (%d entries); README says the manifest holds "+
+			"two architectures", platforms[1], n)
+	}
+}
+
+var (
+	readmeTagClaim      = regexp.MustCompile("Tags are ([^;]+);")
+	readmeBacktickedTag = regexp.MustCompile("`([0-9][0-9.]*|latest)`")
+	releasePlatforms    = regexp.MustCompile(`platforms:\s*(\S+)`)
+	// bareMajorPattern matches a major-only semver pattern, which the workflow avoids on
+	// purpose: a 0.y.z line may change incompatibly.
+	bareMajorPattern = regexp.MustCompile(`pattern=\{\{major\}\}\s*$`)
+)

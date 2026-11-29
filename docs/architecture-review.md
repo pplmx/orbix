@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 6617      | 472.64    |
-| **合计**            | **30745** | **798**        | **455**  | **78925** | **2.57**  |
+| `internal/arch`     | 14        | 0              | 0        | 6724      | 480.29    |
+| **合计**            | **30745** | **798**        | **455**  | **79032** | **2.57**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -4519,3 +4519,41 @@ ci.yml declares 11 Go versions; the document says 10.
 四条注入 RED：`.git/` 删除、`-buildvcs=false` 参数改名、CA bundle 的 `COPY` 删除、探测端口改成 9090（报 `probes port 9090 and serve listens on 8080`）。
 
 `internal/arch` 测试行 6533 → 6617，比例 466.64 → 472.64，合计 78925，总比例 2.56 → 2.57。
+
+### README 说的三个容器 tag，第三个在 release.yml 里找不到，2026-11-29
+
+README 的容器一节：
+
+> Tags are `0.3.0`, `0.3` and `latest`; `linux/amd64` and `linux/arm64` are both in the manifest.
+
+`release.yml` 的 tags 配置只有两行：
+
+```yaml
+type=semver,pattern={{version}}
+type=semver,pattern={{major}}.{{minor}}
+```
+
+**第三个 `latest` 不是这两行产生的。** 扫一遍 `release.yml` 的人会得出「README 写错了」的结论。
+
+它是 `docker/metadata-action` 对 semver 模式的默认行为。查了上游文档（`v5` 那个 pin 对应的 README）确认：
+
+```text
+| push tag | refs/tags/v1.2.3        | 1.2.3, 1.2, latest |
+| push tag | refs/tags/v2.0.8-beta.67 | 2.0.8-beta.67      |
+```
+
+仓库里 `release.yml` 自己的注释也写着这件事，但它只是注释。
+
+补上守卫，把 README 的三个 tag 与配置的两条 pattern 绑起来：
+
+- `release.yml` 里必须有 `docker/metadata-action@v5`（那条默认行为的出处，换大版本要重查）；
+- 两条 semver pattern 都在；
+- **没有裸 `{{major}}` pattern**——注释解释了为什么：`0.y.z` 可能非兼容变更，打 `0` 标签会承诺更多；
+- README 的三个 tag 都要在，且恰好三个；
+- `platforms:` 恰好两个，且是 amd64 与 arm64。
+
+写的时候两个解析问题：最先用「按逗号切」，而句子是「`0.3.0`, `0.3` and `latest`」，最后一段带着「and」粘在一起；改成按反引号取 span，句子改措辞也不会坏。
+
+三条注入 RED：README 去掉 `0.3`、`platforms` 改成单个、`release.yml` 删掉 `{{major}}.{{minor}}` 那行（报「so the tags README lists cannot all exist」）。
+
+`internal/arch` 测试行 6617 → 6724，比例 472.64 → 480.29，合计 79032。

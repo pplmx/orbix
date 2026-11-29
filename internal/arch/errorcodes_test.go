@@ -36,6 +36,9 @@ func TestDocGoListsEveryErrorCode(t *testing.T) {
 			if code == "" {
 				code = m[2]
 			}
+			if code == "" {
+				code = m[3]
+			}
 			produced[code] = true
 		}
 	}
@@ -50,6 +53,29 @@ func TestDocGoListsEveryErrorCode(t *testing.T) {
 				"paragraph is where a client author learns the set, so the branch for it does not "+
 				"get written", code)
 		}
+	}
+
+	// The other direction: a code the prose still lists after the package stopped producing it
+	// sends a client author writing a branch that can never fire. That is the same failure the
+	// "Two more codes" paragraph was added to fix in one form, and it can happen in the other.
+	//
+	// Scanned sentence by sentence rather than over the whole file: the surrounding doc mentions
+	// fields like max_tokens and top_p, which are shaped exactly like codes. The two lists are
+	// the runs of names that end at "for a body", "for a request" and "a 404" -- the words each
+	// list itself uses to introduce its members.
+	listed := 0
+	for _, m := range docCodeList.FindAllStringSubmatch(proseOf(doc), -1) {
+		for _, name := range docCodeName.FindAllString(m[1], -1) {
+			listed++
+			if !produced[name] {
+				t.Errorf("doc.go lists the code %q and internal/server no longer produces it; a "+
+					"client author would write a branch for a reply this server cannot send", name)
+			}
+		}
+	}
+	if listed < 8 {
+		t.Fatalf("found %d code names in doc.go's lists, too few to be the real set; update "+
+			"docCodeList", listed)
 	}
 }
 
@@ -72,5 +98,32 @@ func serverSourceFiles(t *testing.T, root string) []string {
 // errorCodeLiteral captures the code argument of newParamError and of the direct Error.Code
 // assignments. Both spellings exist: validation errors go through the constructor, and the router
 // writes the field itself.
+// errorCodeLiteral captures a code as the package spells it. Three spellings exist: the
+// newParamError constructor, the Error.Code field the router writes, and a local `code` variable
+// that the body-decoder's switch assigns and hands to writeRequestError.
 var errorCodeLiteral = regexp.MustCompile(
-	`newParamError\([^,]+,\s*"([a-z_]+)"|Error\.Code\s*=\s*"([a-z_]+)"`)
+	`newParamError\([^,]+,\s*"([a-z_]+)"|Error\.Code\s*=\s*"([a-z_]+)"|` +
+		`\bcode\s*(?::=|=)\s*"([a-z_]+)"`)
+
+// docCodeList captures the two sentences that enumerate codes. Each ends at the words the
+// sentence itself uses to introduce its members: "for a body", "for a request", "a 404".
+var docCodeList = regexp.MustCompile(
+	`carries a "code": ([^.]+)\.| from validation, and carry[^:]*: ([^.]+)\.`)
+
+// docCodeName matches one code name inside such a list.
+var docCodeName = regexp.MustCompile(`\b[a-z]+_[a-z_]+\b`)
+
+// proseOf turns a Go comment block into plain text, one line per line, so patterns written for
+// prose are not confused by the leading slashes.
+func proseOf(src []byte) string {
+	var b strings.Builder
+	for _, line := range strings.Split(string(src), "\n") {
+		if rest, ok := strings.CutPrefix(line, "// "); ok {
+			b.WriteString(rest)
+		} else if line == "//" {
+			b.WriteString("")
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
+}

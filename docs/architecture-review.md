@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 8548      | 610.57    |
-| **合计**            | **30752** | **798**        | **455**  | **81234** | **2.64**  |
+| `internal/arch`     | 14        | 0              | 0        | 8601      | 614.36    |
+| **合计**            | **30752** | **798**        | **455**  | **81287** | **2.64**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -5795,3 +5795,39 @@ max_tokens: -1        →  code == "invalid_value"                       // 只�
 **这是同一个坑在第三轮里第二次踩到**（上一轮删 `%q` 时也编译不过）。两次的表现完全相同：`go test` 输出 `FAIL [build failed]` 而我先去看断言有没有红。判据：注入后先 `go build ./<pkg>`，不通过就说明注入无效，不是测试无效。
 
 `internal/server` 测试行 15211 → 15227，合计 81156。
+
+### 补上错误码清单的反方向，2026-11-29
+
+上一轮的守卫只查一个方向：代码生产的每个 code 必须在 `doc.go` 里出现。它答不了另一半——**文档列着、代码已经不生产的 code**，那会让客户端作者写一条永远不发的分支，正是「Two more codes」那段当初要修的形状反过来。
+
+补成双向之后遇到两件事：
+
+## 一、整篇扫会把字段名当成 code
+
+第一版把所有 `//` 注释拼起来扫 `[a-z]+_[a-z_]+`，报出 `completion_tokens`、`top_p`、`max_tokens` 三个「文档列了但代码不生产」的 code——它们是**请求字段名**，形状和 code 一样。改成只扫两段清单句（以 `carries a "code":` 与 `from validation, and carry` 开头，各自以句号结尾），两个方向才都落在正确范围里。
+
+## 二、生产的 code 有三种写法，漏了第三种
+
+正向收集原来只认 `newParamError(...)` 和 `Error.Code = "..."`。补反向时暴露出 `invalid_json`、`unsupported_encoding`、`body_too_large` 三个「不生产」，实际是它们走**局部变量**：
+
+```go
+code := "invalid_json"
+switch {
+case errors.Is(err, errUnsupportedEncoding): code = "unsupported_encoding"
+case errors.Is(err, errBodyTooLarge):         code = "body_too_large"
+}
+```
+
+加上 `\bcode\s*(?::=|=)\s*"([a-z_]+)"` 之后三个都对上。**这是「`Field:` 与 `x.Field =` 是两种写法」那条的第三个形态**：同一个事实在代码里有多种拼写，只按最眼熟的那种去扫会把其余判成不存在。
+
+## 三次注入
+
+```text
+删掉清单里的 context_length_exceeded   → RED "never names it"
+清单里插入 bogus_code                  → RED "no longer produces it"
+代码里把 body_too_large 改成 invalid_json → RED "no longer produces it"
+```
+
+第二次第一次没红，因为 `sed` 的 pattern `unsupported_parameter,` 在文档里不存在（实际是 `missing_required_parameter, unsupported_parameter,`），改动等于没做——`check-guard` 的退出码 2 就是为这种静默空操作设的，手工 sed 时得自己数命中行数（`grep -c` 确认是 1 才叫打到了）。
+
+`internal/arch` 测试行 8548 → 8601，比例 614.36，合计 81287。

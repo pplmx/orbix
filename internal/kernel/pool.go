@@ -64,8 +64,9 @@ func (r *Runner) MatVec(dst, a, v []float32, n, k int) error {
 // The split is over output columns, not over the rows of a. With m rows a row split
 // can use at most m workers, and the decode case that dominates is m = 1: a single
 // sequence's activation row against the whole vocabulary. Splitting by row there
-// leaves the product serial, which is 2.2x slower than it needs to be, while columns
-// scale with n and n is the vocabulary. Every output element depends only on its own
+// leaves the product serial, which measured 2.2x slower than the column split at two
+// workers on the 32000x288 shape (see matMulTransposedCols for the figures), while
+// columns scale with n and n is the vocabulary. Every output element depends only on its own
 // row of a and its own column of b, so neither direction can change a value.
 //
 // The result is identical to MatMulTransposed.
@@ -105,7 +106,7 @@ func (r *Runner) MatMulTransposed(dst, a, b []float32, m, n, k int) error {
 // columns are too few to divide among the workers, as when a batched prefill multiplies a
 // long prompt by a short intermediate. Even then it is a preference, not a requirement --
 // a row split can only ever use m workers, which is why it is never the fallback for the
-// m = 1 case that made single-stream decode 2.2x slower.
+// m = 1 case that made single-stream decode 2.2x slower at two workers.
 //
 // This function exists so that decision is a single named predicate a test can pin. The
 // regression it guards against was not a wrong value but a wrong axis, and a wrong axis

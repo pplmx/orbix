@@ -71,7 +71,12 @@ func MatMulTransposed(dst, a, b []float32, m, n, k int) error {
 // cannot use more than m workers, and the decode case that matters most has m = 1:
 // one sequence, one activation row, the whole vocabulary as n. Splitting by row there
 // leaves the entire product on a single goroutine, which made single-stream decode
-// about 2.2x slower than a per-element split once the tiling landed. Every output
+// about 2.2x slower than a per-element split once the tiling landed. That figure is
+// reproducible and its condition matters: on the 32000x288 decode shape with
+// `GOMAXPROCS=2`, BenchmarkRunnerCrossover reports 8972032 ns/op serial against
+// 4364666 parallel, 2.06x. The speed-up is the worker count, not a property of the
+// axis -- at 128 workers the same shape measures 20.7x -- so quoting 2.2x without
+// the worker count would read as a ceiling on the split. Every output
 // element depends only on its own row of a and its own column of b, so either
 // direction splits without changing a value; columns is the one that always has work
 // to hand out, because n is the vocabulary size in the projection that dominates a

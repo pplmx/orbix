@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 8017      | 572.64    |
-| **合计**            | **30748** | **798**        | **455**  | **80593** | **2.62**  |
+| `internal/arch`     | 14        | 0              | 0        | 8116      | 579.71    |
+| **合计**            | **30748** | **798**        | **455**  | **80692** | **2.62**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -5248,3 +5248,42 @@ Go 先求值右侧再赋值，所以第一轮用的是正确值、之后每轮�
 ## 顺带
 
 `AGENTS.md` 有 64 KiB 加载预算（`TestAgentsDocFitsTheLoadBudget`），改这句话时超了 94 字节，压掉两处冗余表述才过。**这是预算在起作用**：它不允许往这个文件里追加而不删东西。
+
+### README 承诺的端点，与路由表没有比对过，2026-11-29
+
+README 那句话对读者是承诺：
+
+> The server implements `/v1/chat/completions`, `/v1/completions`（streaming and not）, `/v1/models` plus `/v1/models/{id}` for `models.retrieve`, `/healthz` and `/metrics`
+
+六个路径。实测全部有路由（`v1Routes()` 四条 + 两条 `HandleFunc`），**但没有测试比对**。
+
+`TestReadmeEndpointsAreRouted` 补上。
+
+## 第一版抓到的路由只有三个，因为看错了地方
+
+`server.go` 的注册分两种写法：
+
+```go
+for _, r := range s.v1Routes() { mux.HandleFunc(r.method+" "+r.path, r.handler) }
+mux.HandleFunc("GET /healthz", s.handleHealth)
+mux.HandleFunc("GET /metrics", s.handleMetrics)
+mux.HandleFunc("/v1/", s.handleUnimplemented)          // 兜底
+```
+
+**四个 v1 端点由一张表驱动**，`HandleFunc` 的实参是变量。只扫 `HandleFunc("...")` 的字面量，拿到的是 healthz、metrics 和兜底 `/v1/`——三个，而实际有六个。
+
+这是「搜索范围挡住了被测对象」的又一例，和前面记的几次同类：扫描文本能看到的只是**写得像字面量**的那些。改成同时读 `v1Routes` 的 `v1Route{"/v1/…", …}` 字面量表，并排除兜底。
+
+## 两条注入，一条绿是设计而不是漏
+
+```text
+README 的 /v1/models 改成 /v1/modelfiles  → RED
+删掉 v1Routes 里的 /v1/models/{model}      → RED，报「README advertises /v1/models/{id}, which server.go does not route」
+README 删掉 /healthz                       → 绿
+```
+
+第三条刻意的：**检查是单向的**。路由多于 README 是正常的（内部路径），README 多于路由才是问题。同理 `{id}` 改成 `{idx}` 也绿——承诺的是路径形状，不是参数名，读者两种写法都能请求成功。
+
+这两条「应当绿」的注入都写进了测试注释，因为一条对着错误值仍绿的判据必须说明原因。
+
+`internal/arch` 测试行 8017 → 8116，比例 572.64 → 579.71，合计 80692。

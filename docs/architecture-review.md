@@ -20,8 +20,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 5758      | 411.29    |
-| **合计**            | **30740** | **798**        | **455**  | **77932** | **2.54**  |
+| `internal/arch`     | 14        | 0              | 0        | 5821      | 415.79    |
+| **合计**            | **30740** | **798**        | **455**  | **77995** | **2.54**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -1238,7 +1238,8 @@ go list -f '{{.ImportPath}}: {{join .Imports " "}}' ./internal/... ./cmd/...
 # （decodeBatch 的 embed / attention / feedForward / finish）。总数 8，不是早年记的「三份」：
 # PrefillWithPrefix 是 Prefill 的包装，四条 batch 方法是一步批量 decode 的四个阶段。
 grep -nE "^func \(m \*Model\) (Forward|Prefill|PrefillWithPrefix|DecodeStep)\(|^func \(b \*decodeBatch\) (embed|attention|feedForward|finish)\(" internal/llama/*.go
-# 三次打开
+# 打开位置：现在是每命令一次 gguf.Open（openModel），engine.New 里一次 OpenLoader 读张量。
+# 「三次」是合并前的读数（serve 两次 gguf.Open + 一次 OpenLoader），见 cmd/orbix/model_files.go 的注释。
 grep -rn "gguf.Open\|OpenLoader" --include=*.go internal cmd | grep -v _test
 # 五个 pump
 grep -rn "eng.Pump()" --include=*.go internal cmd | grep -v _test
@@ -4150,3 +4151,25 @@ grep -nE "^func \(m \*Model\) (Forward|Prefill|PrefillWithPrefix|DecodeStep)\(|^
 **写这条时先写了一个更"聪明"的守卫，然后删掉了。** 想法是：任何名字里带 Forward/Prefill/Decode 的 `*Model` 方法都必须被 pattern 覆盖。跑起来立刻报了五条——`feedForward`、`feedForwardBatch`、`feedForwardMoE`、`feedForwardMoERows`、`feedForwardRows`。它们都是层内的辅助函数，不是前向**入口**。判据写错了会制造一份永远红的守卫，而永远红的守卫和永远绿的守卫同样没用。删掉它，在正文里写清「入口」指的是什么。
 
 `internal/arch` 测试行 5647 → 5758，比例 403.36 → 411.29，合计 77932，总比例 2.54。
+
+### 同一块复算命令里，「三次打开」也已经过期，2026-11-29
+
+上一节修完「三份前向」，同一代码块里紧跟着一条 `# 三次打开`：
+
+```text
+grep -rn "gguf.Open\|OpenLoader" --include=*.go internal cmd | grep -v _test
+```
+
+这行执行起来现在报 **17 条**，而注释说三次。两者都不是错的——注释说的是**一个命令装配一次模型文件打开几次**，命令数的是**全仓所有调用点**。问题是注释没写口径，读者按那条 grep 跑一遍会得到 17，然后不知道该信哪个。
+
+「三次」本身是**合并前**的读数：`cmd/orbix/model_files.go` 的注释记着，`serve` 当年 `gguf.Open` 两次、再经 `engine.New` 走 `quant.OpenLoader` 第三次。合并成 `openModel` 之后是：元数据一次 `gguf.Open`，权重一次 `OpenLoader`（那一步留在 `engine.New` 里，因为模型住在那里）。
+
+所以把注释改成说清口径，并把历史标注出来。
+
+**可以守的不是这个数字，是它背后的性质**：`openModel` 必须只调一次 `gguf.Open`。`modelFiles` 存在的理由就是「每条命令只解析一次元数据」，多一次打开会把引入它时消掉的那类不一致重新装回去，而审阅时它看起来只是多了一次无害的 open。
+
+`TestOpenModelOpensTheMetadataFileOnce` 用花括号配对取出 `openModel` 的函数体，数里面 `gguf.Open(` 的出现次数，并要求返回值里带着那个句柄（`file: f`）——**只数次数不够**：开一次然后丢掉、让 tokenizer 自己再开，次数是 1 而性质已经没了。
+
+注入一次多余的 `gguf.Open` → 红：`openModel calls gguf.Open 2 times; modelFiles exists so that every command parses the metadata once...`。
+
+`internal/arch` 测试行 5758 → 5821，比例 411.29 → 415.79，合计 77995。

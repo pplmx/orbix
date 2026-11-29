@@ -358,3 +358,66 @@ var (
 		`(?m)^func \(m \*Model\) (Forward|Prefill|PrefillWithPrefix|DecodeStep)\(`)
 	decodeBatchDecl = regexp.MustCompile(`(?m)^func \(b \*decodeBatch\) (\w+)\(`)
 )
+
+// The audit page's reproduce block used to label its grep "三次打开" as though that were the
+// current count. It is the count from before modelFiles existed (serve opened the file twice and
+// engine.New reached OpenLoader for a third parse); the comment on modelFiles records that
+// history, and the page now says so too.
+//
+// What is guardable here is the shape rather than the number: openModel has to open the file
+// exactly once, because "opened once" is the property modelFiles exists to provide. A second
+// gguf.Open inside it would restore the inconsistency the type was introduced to remove, and it
+// would look like a harmless extra open in review.
+func TestOpenModelOpensTheMetadataFileOnce(t *testing.T) {
+	root := repoRoot(t)
+	src, err := os.ReadFile(filepath.Join(root, "cmd", "orbix", "model_files.go"))
+	if err != nil {
+		t.Fatalf("reading model_files.go: %v", err)
+	}
+	body := openModelBody(string(src))
+	if body == "" {
+		t.Fatalf("could not find openModel's body in model_files.go; this test reads it")
+	}
+	if n := len(ggufOpenCall.FindAllString(body, -1)); n != 1 {
+		t.Errorf("openModel calls gguf.Open %d times; modelFiles exists so that every command "+
+			"parses the metadata once, and a second open restores the state it was introduced "+
+			"to remove", n)
+	}
+	// And it must be the same handle every consumer gets, which is what the return says.
+	if !strings.Contains(body, "file: f") && !strings.Contains(body, "file:   f") {
+		t.Errorf("openModel no longer returns the handle it opened; the tokenizer, the config " +
+			"and the renderer would each be reading from something else")
+	}
+}
+
+// openModelBody returns the text of openModel, or "" when it is not there.
+func openModelBody(src string) string {
+	m := openModelDecl.FindStringIndex(src)
+	if m == nil {
+		return ""
+	}
+	// Walk braces from the declaration's opening one.
+	start := strings.Index(src[m[0]:], "{")
+	if start < 0 {
+		return ""
+	}
+	start += m[0]
+	depth := 0
+	for i := start; i < len(src); i++ {
+		switch src[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return src[start : i+1]
+			}
+		}
+	}
+	return ""
+}
+
+var (
+	openModelDecl = regexp.MustCompile(`(?m)^func openModel\(`)
+	ggufOpenCall  = regexp.MustCompile(`gguf\.Open\(`)
+)

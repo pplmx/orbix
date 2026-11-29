@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 8774      | 626.71    |
-| **合计**            | **30752** | **798**        | **455**  | **81460** | **2.65**  |
+| `internal/arch`     | 14        | 0              | 0        | 8891      | 635.07    |
+| **合计**            | **30752** | **798**        | **455**  | **81577** | **2.65**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -5992,3 +5992,35 @@ AGENTS.md 里「39 个张量全对」说的是后者（`just xcheck`），而 `x
 第二条是**已知边界**：这条守卫只管版本号真不真，不管命令有没有被删掉。删命令行由 `TestHelpTextListsEveryDispatchedCommand` 负责。
 
 `internal/arch` 测试行 8693 → 8774，比例 626.71，合计 81460。
+
+### `docs/go127.md` 说「全仓没有具名函数类型」，实际有一处，2026-11-29
+
+那份文档讲 Go 1.27 的第三个语言特性（泛型函数类型推断推广到所有赋值语境）时，结论是「本仓库用不上」，理由是：
+
+> 全仓没有具名函数类型定义（`type X func(...)`），`internal/llama/generate.go` 的 `NextFloat func() float64` 与 `OnToken func(token int32) error` 是结构体字段上的匿名函数类型，不参与泛型推断。
+
+**理由是错的**：全仓有一处具名函数类型，`cmd/orbix/bench_suite_test.go` 的 `writerFunc`。查下去发现写的人只查了生产代码（那里确实 0 处），句子却写成了「全仓」。
+
+结论本身仍然成立——`writerFunc` 不参与泛型推断，所以这个特性确实用不上——但一个用不上的结论不需要错误的理由。
+
+改成区分两句：生产代码里没有，全仓唯一一处是测试里的 `writerFunc`，它不参与推断。
+
+## 守卫查两个方向
+
+`TestGo127DocStatesWhereTheNamedFuncTypeIs` 同时验：
+
+```text
+生产代码有 0 处具名函数类型        ← 结论的立足点
+测试代码有且仅有 1 处，就是文档点名的那个
+```
+
+两次注入 RED：
+
+```text
+文档改说 writerFunc2                        → 「no such declaration exists any more」
+往 internal/f16/f16.go 加一个 type probeFunc → 「declares 1 named function types」
+```
+
+第二条重要：只查文档不够，**往生产代码加一个具名函数类型会让「用不上」这个结论失效**，而那是更可能发生的改动。
+
+`internal/arch` 测试行 8774 → 8891，比例 635.07，合计 81577。

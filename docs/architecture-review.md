@@ -1867,3 +1867,29 @@ CGO_ENABLED=1 go test -race -count=1 ./internal/engine   ->  ok  34.066s
 **15 秒这个值的取舍写清楚**：默认 30 秒跑全套要 5 分钟以上，15 秒能覆盖 seed 重放加相当一段变异，代价是变异深度减半。它不是「跑过 fuzz」的证明——真出问题的那次运行可能比这更长。要更强的保证把 `FUZZTIME` 调回去。
 
 另外看了 `internal/server` 的错误体：`errorBody` 的四个字段（`message`/`type`/`param`/`code`）各有注释说明理由，`writeErrorParam` 与 `writeError` 分开是因为前者要带字段名。这一处没有缺口。
+
+### `mem_other.go` 从不在这台机器上编译，2026-11-29
+
+`internal/llama/mem_linux.go` 与 `mem_other.go` 是同一个函数的两个实现，靠构建标签二选一。在 Linux 上 `mem_other.go` **一次都不会被编译**，所以它的正确性由 CI 的 darwin job 与 cross-build job 承担，本地套件完全看不到它。
+
+这轮单包验证了四个目标：
+
+```text
+GOOS=darwin  GOARCH=amd64  go build ./internal/llama   OK
+GOOS=darwin  GOARCH=arm64  go build ./internal/llama   OK
+GOOS=windows GOARCH=amd64  go build ./internal/llama   OK
+GOOS=linux   GOARCH=arm64  go build ./internal/llama   OK
+```
+
+`GOOS=darwin go vet ./internal/llama` 也过。
+
+语义那一半也核对了。`availableMemory()` 在非 Linux 上返回 0，而它的两个调用点都是 `budget > 0 && ...`：
+
+```text
+cache.go:75    if budget := availableMemoryHook(); budget > 0 {
+paged.go:180   if budget := availableMemoryHook(); budget > 0 && total > budget {
+```
+
+两处都把 0 当作「预算未知，跳过检查」，与 `mem_other.go` 的注释一致——「a wrong estimate would turn a legitimate model into a refusal, which is the worse failure」。两处都有测试（`cache_test.go` 与 `paged_test.go` 都设 `availableMemoryHook`）。
+
+`just cross` 已经覆盖了构建这一半，所以这条没有做成守卫：新增一条只为 `mem_other.go` 的构建测试，与 cross-build job 重复。值得记的是**为什么本地看不见它**，而不是再加一条会重复现有门槛的检查。

@@ -1807,3 +1807,21 @@ CGO_ENABLED=1 go test -race -count=1 ./internal/engine   ->  ok  34.066s
 **4. 三条文档↔代码守卫都是双向的。** `TestDocsCiteRealPaths`（路径）、`TestModelsDocListsEveryArchitecture`（架构表，代码→文档与文档→代码两个方向）、`TestDocsCiteRealTestNames`（测试名）——都是「两边任一侧改了另一侧会红」，不是只比一边。
 
 这轮没找到新缺口。**把它写下来，是因为「这一轮验证了哪些方向、结论是什么」本身是下一轮的起点**——否则同样的四处会被再验一遍。
+
+### 想给「注释点名的函数」做守卫，放弃了，2026-11-29
+
+上一轮发现 `moeRowsFromBatch` / `moeRowsFromDecode` 在源码里已不存在，而三处注释与文档还在描述它们。那看起来该有个守卫：测试名有 `TestDocsCiteRealTestNames` 守、文件路径有 `TestDocsCiteRealPaths` 守，为什么「注释里点名的函数」没有。
+
+试了三种判据，都不成立。
+
+**一、注释里所有 camelCase 标识符，减去已声明的。** 851 个标识符、1372 次出现；减去声明后还有 448 个「未声明」。它们绝大多数是类型名（`float32` 106 次、`int64` 57 次）、架构名（`qwen2` 48 次、`llama3` 43 次）、Unicode 转义（`u00b2` 18 次）、格式名（`binary16` 24 次）。声明集合本身也不好取：`minParallelWork` 出现在 `const` 块里，只匹配 `^func`/`^type` 会把它算成未声明，于是这个「缺失」是判据的缺陷而不是代码的缺陷。
+
+**二、加一层「像函数名」的过滤。** 307 个候选，仍然混着 `stories15M`（模型名）、`jinja2`（库名）、`base64`、`utf8`、`index0`。
+
+**三、只查复合动词式（`xxxFromYyy` / `xxxToYyy` / `xxxByYyy` 等）。** 这条最接近：9 个命中，但 7 个是**局部变量名**（`digitsFromRight`、`finishedByReason`、`cfgForBlocks`、`usedBySuite`），另外 2 个是我上一轮有意保留的历史说明。
+
+第三种判据的 7/9 误报率说明问题不在阈值，而在这条路本身：**注释里的标识符没有语法角色**，`x` 是函数、是变量、是别人的 API 名字，靠形状分不出来。一个误报率七成的守卫会被习惯性跳过，那比没有更糟——`TestDocsExplainTheirVersionMarkers` 跳过之后的事已经证明了这一点。
+
+所以这条不做。替代做法是上一轮那种：发现一处就修一处，并在 `docs/architecture-review.md` 里记下「注释与文档里的函数名没有守卫」这件事，让下一个人知道这是已知缺口而不是没想到。
+
+（另有两条门槛这轮顺手跑了：`just release-preview` 报 `version 0.3.0 → 0.4.0`、`increment detected: MINOR`，因为区间里有 `feat(just)` 那条提交；它只是 `cz bump --dry-run`，不写任何东西。）

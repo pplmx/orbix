@@ -10675,3 +10675,57 @@ func TestJSONFieldNamesMatchCaseInsensitively(t *testing.T) {
 		})
 	}
 }
+
+// TestUnknownRoutesSayWhatTheServerDoesServe covers the two 404 sentences.
+//
+// Both are the last thing a caller reads before giving up, and both used to be unguarded. The
+// model one is the more useful of the two: a client that asked for the wrong id learns which id
+// this server actually answers for, which is the difference between a bug report and a one-line
+// fix. The endpoint one names the method and the path, so a client that mistyped a URL sees the
+// URL it sent rather than a bare "not found".
+//
+// Asserted on the data inside the messages -- the served model id, the method, the path -- not on
+// the template around them. A test that only checked the status code would pass for "not found"
+// and for an empty body, which are the two answers this exists to prevent.
+func TestUnknownRoutesSayWhatTheServerDoesServe(t *testing.T) {
+	srv, _ := newTestServerConfig(t,
+		gguftest.Model{Name: "tiny", NoEOS: true, ContextLen: 64}, Config{})
+
+	t.Run("unknown model", func(t *testing.T) {
+		resp := get(t, srv.Handler(), "/v1/models/nope")
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("unknown model = %d, want 404", resp.StatusCode)
+		}
+		// Parsed, not matched against the raw body: the id appears inside a JSON string, so the
+		// quotes around it are escaped in the wire form and a substring check for `"nope"` fails
+		// on a body that is behaving correctly. Measured -- the first version of this test did
+		// exactly that and reported both assertions missing.
+		var parsed errorBody
+		if err := json.Unmarshal([]byte(readBody(t, resp)), &parsed); err != nil {
+			t.Fatalf("404 body is not JSON: %v", err)
+		}
+		msg := parsed.Error.Message
+		if !strings.Contains(msg, "nope") {
+			t.Errorf("message %q does not quote the id that was asked for; a caller with a typo "+
+				"cannot tell which of their ids was wrong", msg)
+		}
+		if !strings.Contains(msg, "tiny") {
+			t.Errorf("message %q does not name the model this server serves; that id is the "+
+				"whole of the actionable part of this response", msg)
+		}
+	})
+
+	t.Run("unknown endpoint", func(t *testing.T) {
+		resp := get(t, srv.Handler(), "/v1/nosuch")
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("unknown endpoint = %d, want 404", resp.StatusCode)
+		}
+		body := readBody(t, resp)
+		if !strings.Contains(body, "GET") || !strings.Contains(body, "/v1/nosuch") {
+			t.Errorf("body %q does not name the method and path that were sent; a client reading "+
+				"it cannot check whether the URL it built is the one it meant", body)
+		}
+	})
+}

@@ -300,3 +300,114 @@ func TestDocsWithMeasuredFiguresDeclareThemSnapshots(t *testing.T) {
 			"three, so the sweep is looking at the wrong files", checked)
 	}
 }
+
+// TestConfigurationStatesWhichZeroValuesAreMeaningful checks the flags whose default is 0 and
+// whose row explains what 0 does.
+//
+// configuration.md's sampling table says three things about zero: "--temp ... 0 means greedy,
+// which is the default", "--top-k ... 0 disables it", "--top-p ... 0 disables it". The
+// defaults guard above covers flags whose default is a figure; these four are all 0, which is
+// exactly the case a value comparison cannot distinguish from "unset".
+//
+// So the claim guarded here is the other half: the document says the flag's zero is the default,
+// and it says what zero means. A change that made --temp default to 0.8 would leave the help
+// text's "0 means greedy" true and the document's "which is the default" false; the sampling
+// code would go on working, and only a reader would be misled.
+func TestConfigurationStatesWhichZeroValuesAreMeaningful(t *testing.T) {
+	root := repoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(root, "docs", "configuration.md"))
+	if err != nil {
+		t.Fatalf("reading configuration.md: %v", err)
+	}
+	doc := string(raw)
+
+	for _, c := range []struct {
+		flag  string
+		helps []string // every one of these has to appear in the document's row
+	}{
+		// The row says the zero *is* the default, which is a claim about the code.
+		{flag: "temp", helps: []string{"0 means greedy", "which is the default"}},
+		// These two say zero turns the cutoff off; both default to a non-zero value, so the
+		// row is describing a chosen value rather than the default.
+		{flag: "top-k", helps: []string{"0 disables it"}},
+		{flag: "top-p", helps: []string{"0 disables it"}},
+		// --workers defaults to 0 and the row explains it as "one per available CPU".
+		{flag: "workers", helps: []string{"0 means one per available CPU"}},
+	} {
+		row := flagTableRow(t, doc, c.flag)
+		if row == "" {
+			t.Errorf("docs/configuration.md has no row for --%s; this test reads it", c.flag)
+			continue
+		}
+		for _, want := range c.helps {
+			if !strings.Contains(row, want) {
+				t.Errorf("the --%s row no longer says %q: %s", c.flag, want, strings.TrimSpace(row))
+			}
+		}
+	}
+
+	// The two that claim "0 is the default" have to still be 0 in the code.
+	//
+	// Read from the source rather than the help text: the flag package prints "(default ...)"
+	// only for a non-zero default, so for exactly the flags this test is about, helpDefault
+	// returns "" and a comparison against "0" would fail for the wrong reason. That asymmetry is
+	// worth stating -- it means the help text cannot answer the question this claim asks.
+	for _, flag := range []string{"temp", "workers"} {
+		got, ok := registeredDefault(t, root, flag)
+		if !ok {
+			t.Errorf("no registration for --%s on the command line; this test reads its default "+
+				"from source", flag)
+			continue
+		}
+		if got != "0" {
+			t.Errorf("docs/configuration.md says --%s's zero is the default, and it is "+
+				"registered with a default of %q", flag, got)
+		}
+	}
+}
+
+// registeredDefault reads a flag's default out of cmd/orbix's source.
+//
+// The registrations are of the shape `fs.Float64Var(&s.temp, "temp", 0, ...)` or
+// `fs.Int("workers", 0, ...)`, so the default is the argument after the flag's name. Parsing
+// source rather than running the command is deliberate here: see the caller on why the help text
+// cannot answer for a zero default.
+func registeredDefault(t *testing.T, root, flag string) (string, bool) {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(root, "cmd", "orbix", "*.go"))
+	if err != nil {
+		t.Fatalf("globbing cmd/orbix: %v", err)
+	}
+	re := regexp.MustCompile(`(?:Var)?\(\s*(?:&\w+\.\w+,\s*)?"` + regexp.QuoteMeta(flag) + `",\s*([^,]+),`)
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(filepath.Clean(f))
+		if err != nil {
+			t.Fatalf("reading %s: %v", f, err)
+		}
+		if m := re.FindStringSubmatch(string(src)); m != nil {
+			return strings.TrimSpace(m[1]), true
+		}
+	}
+	return "", false
+}
+
+// flagTableRow returns the markdown table row that documents a flag.
+//
+// The row begins with the flag in backticks. Some tables put two flags in one row
+// ("`--blocks`, `--block-size`"), which this finds by looking for the flag anywhere before the
+// first pipe after the row's start rather than only immediately after it.
+func flagTableRow(t *testing.T, doc, flag string) string {
+	t.Helper()
+	for line := range strings.SplitSeq(doc, "\n") {
+		if !strings.HasPrefix(line, "|") {
+			continue
+		}
+		if strings.Contains(line, "`--"+flag+"`") {
+			return line
+		}
+	}
+	return ""
+}

@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 6724      | 480.29    |
-| **合计**            | **30745** | **798**        | **455**  | **79050** | **2.57**  |
+| `internal/arch`     | 14        | 0              | 0        | 6835      | 488.21    |
+| **合计**            | **30745** | **798**        | **455**  | **79161** | **2.57**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -4587,3 +4587,28 @@ serve_test.go:1206: the baseline is rejected, so every case below would be measu
 顺带记一个自己的搜索错误：一开始用 `grep "must not be negative" --include=*_test.go` 找负值检查的测试，没找到 `--shutdown-grace` 的，据此准备补一条——实际它就在 `serve_test.go:1227`，只是那条 case 的 `want` 里写的是 flag 名而不是完整消息的前缀。**按错误消息搜索会漏掉任何测试，只要它断言的是消息的另一部分。**
 
 `cmd/orbix` 测试行 9549 → 9567，合计 79050。
+
+### 默认值是 0 的那几个 flag，文档说的「0 就是默认」没人查，2026-11-29
+
+`flagdefaults_test.go` 已有的守卫覆盖五个**有具体数值**的默认值（`5s`、`:8080`、`8`、`3s`、`fifo`）。采样表的四行不在其中，因为它们的默认值都是 `0`：
+
+| flag        | 文档怎么说                             |
+| ----------- | -------------------------------------- |
+| `--temp`    | `0 means greedy, which is the default` |
+| `--top-k`   | `0 disables it`（默认 40）             |
+| `--top-p`   | `0 disables it`（默认 1）              |
+| `--workers` | `0 means one per available CPU`        |
+
+默认值是 0 时，「值为 0」和「没设」在比较里长得一样，所以数值守卫在这里没有着力点。要守的是另一半：**文档说零就是默认值**，而代码里注册的确实是 0。
+
+`TestConfigurationStatesWhichZeroValuesAreMeaningful` 分两类查：`--temp` 与 `--workers` 说「0 是默认」，去源码里读注册值；`--top-k` 与 `--top-p` 说「0 关掉它」，只查那半句还在（它们的默认非零，是另一个故事）。
+
+## 一个工具的行为让判据失效
+
+第一版用已有的 `helpDefault` 去读默认值，两处都返回 `""`——**Go 的 flag 包只在默认值非零时打印 `(default ...)`**，而这里要查的恰好全是零默认值。
+
+所以 `helpDefault` 在这个问题上**结构性地无法回答**，不是「返回了假值」。改成从源码读注册语句（`fs.Float64Var(&s.temp, "temp", 0, ...)` 的第三个参数），并把这条不对称写进注释——下一个想用帮助文本查零默认值的人会撞同一堵墙。
+
+两条注入 RED：把 `--temp` 的注册值改成 `0.8`（报 `registered with a default of "0.8"`）、把文档的「which is the default」改掉。
+
+`internal/arch` 测试行 6724 → 6835，比例 480.29 → 488.21，合计 79161。

@@ -89,13 +89,17 @@ func run(args []string) error {
 //
 // Errors are not returned: `orbix help serve` is a request for text, and a command whose flags
 // the help cannot be produced for is still an unknown command as far as the caller is concerned.
-// The only case that is not `-h`-able is `model`, whose help lives on the subcommand.
+//
+// `model` belongs in the same case as the rest. A separate case for it said the opposite -- "the
+// only case that is not -h-able is model, whose help lives on the subcommand" -- and the claim was
+// wrong in both directions: `model -h` works, and it prints the same text, because this branch is
+// `run([]string{command, "-h"})` with command being "model" either way. Measured by folding the
+// two cases into one: `help model` printed byte-identical output both times, so the second case
+// was unreachable in behaviour as well as redundant in code.
 func helpFor(command string) error {
 	switch command {
-	case "run", "chat", "serve", "bench", "healthcheck", "version":
+	case "run", "chat", "serve", "bench", "healthcheck", "version", "model":
 		return run([]string{command, "-h"})
-	case "model":
-		return run([]string{"model", "-h"})
 	case "help":
 		usage()
 		return nil

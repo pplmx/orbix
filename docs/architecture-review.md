@@ -11,7 +11,7 @@
 | `internal/server`   | 5640      | 121            | 60       | 14412     | 2.56      |
 | `internal/tokenize` | 4900      | 139            | 110      | 7366      | 1.50      |
 | `internal/llama`    | 5105      | 139            | 42       | 14850     | 2.91      |
-| `cmd/orbix`         | 4074      | 89             | 84       | 9337      | 2.29      |
+| `cmd/orbix`         | 4078      | 89             | 84       | 9371      | 2.30      |
 | `internal/chat`     | 3706      | 89             | 48       | 5849      | 1.58      |
 | `internal/engine`   | 2125      | 48             | 21       | 6284      | 2.96      |
 | `internal/gguf`     | 1499      | 51             | 14       | 3099      | 2.07      |
@@ -21,7 +21,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2219      | 3.01      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 4888      | 349.14    |
-| **合计**            | **30638** | **795**        | **452**  | **75469** | **2.46**  |
+| **合计**            | **30642** | **795**        | **452**  | **75503** | **2.46**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -2568,3 +2568,28 @@ if shown <= 0 || shown > len(c.samples) {
 这条按 `AGENTS.md` 的约定处理：**不可达的错误路径说明它所在的层是对的，不为它伪造内部状态去凑覆盖率**，但要说清楚是哪一半不可达。
 
 顺带一个探测脚本的错误值得记：我自己构造 `choiceResult{out: [...]}` 而不填 `samples` 的 id，`shownTokens` 返回 0，看起来像「`shown <= 0` 才对」。实际是 entries 没有字节可数，与判定无关。现成的 `TestShownTokensAppliesTheStopCut` 注释里正好写着这个坑：「a zero id is outside the vocabulary, so the described entries would have no bytes and the count would be zero for a reason that has nothing to do with the cut」。
+
+### `helpFor` 的 `case "model"` 是冗余的，而它的注释说反了，2026-11-29
+
+`cmd/orbix/main.go` 的 `helpFor` 原本是
+
+```go
+case "run", "chat", "serve", "bench", "healthcheck", "version":
+    return run([]string{command, "-h"})
+case "model":
+    return run([]string{"model", "-h"})
+```
+
+注释解释这个单独的分支说：「The only case that is not `-h`-able is `model`, whose help lives on the subcommand.」
+
+**这句话两个方向都错了。** `model -h` 能工作；而且两个分支的行为完全相同——第一个分支就是 `run([]string{command, "-h"})`，`command` 在这一支里恰好也是 `"model"`。实测把两支合并，`orbix help model` 的输出逐字节相同。
+
+合并后删掉四行，注释改成事实。
+
+这一处是「给未测分支补测试」时发现的：`helpFor` 的两个独立分支（`model`、`help`）此前没有任何测试，`TestHelpForACommandPrintsThatCommandsFlags` 只驱动 `run(["help", cmd])` 走第一个分支。补测试时先合并 `model` 试了一下，发现不该红的没红，顺着查下去才看到分支本身多余。
+
+**补的测试只留了能判别的那一半。** `help help` 那支断言它在打印总览，但注入验证时把一个显然错误的实现换上去——`return run([]string{"help", "-h"})`——测试仍然绿，因为那条路径最终也走到 `usage()`。按 `AGENTS.md` 那条「有些改动在测试层面根本不可观测，这时不要写一条通过但无判别力的测试」，删掉这半，把「为什么不可观测」写进测试注释。
+
+`help model` 那半有判别力：把 `model` 从 case 列表里整个去掉，测试报 `help model: unknown command "model"`。
+
+四处守卫读数随之复算：`cmd/orbix` 代码行 4074 → 4078（合并净减 4 行，测试注释净增 8 行）、测试行 9337 → 9371、比例 2.29 → 2.30、合计 30638 → 30642，以及 `AGENTS.md` 的 CLI 非测试行数 4068 → 4072。

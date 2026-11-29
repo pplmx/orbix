@@ -145,6 +145,40 @@ func TestHelpForACommandPrintsThatCommandsFlags(t *testing.T) {
 	}
 }
 
+// TestHelpCoversTheRemainingCommands covers the branches TestHelpForACommandPrintsThatCommandsFlags
+// leaves out.
+//
+// That test drives four commands through `run([]string{"help", cmd})`. It skips `model` and
+// `help`, and both were untested. Checking them turned up a wrong comment rather than a wrong
+// behaviour: helpFor had a separate `case "model"` justified by "the only case that is not
+// -h-able is model, whose help lives on the subcommand", and folding it into the ordinary case
+// printed byte-identical output, because the branch was `run([]string{command, "-h"})` with
+// command being "model" either way. The case is gone and the comment now says so.
+//
+// What this test keeps is the observable fact that made the redundancy invisible: `help model`
+// prints the subcommand's usage.
+//
+// `help help` is deliberately not asserted. Its branch calls usage() directly, and the
+// alternative a caller might substitute -- run([]string{"help", "-h"}) -- reaches usage() through
+// the top-level help case instead. Measured: swapping the two leaves this test green, because
+// both print the same overview. A test that cannot tell the two implementations apart is worse
+// than none, so the branch is documented here rather than fenced.
+func TestHelpCoversTheRemainingCommands(t *testing.T) {
+	t.Run("help model runs model's own help", func(t *testing.T) {
+		// model writes its usage to stdout rather than through the flag package's stderr, so the
+		// stream differs from the four commands the other test covers.
+		out := captureStdout(t, func() {
+			if err := run([]string{"help", "model"}); err != nil {
+				t.Errorf("help model: %v", err)
+			}
+		})
+		if !strings.Contains(out, "model inspect") {
+			t.Errorf("help model does not name the subcommand:\n%s", out)
+		}
+	})
+
+}
+
 // TestHelpForAnUnknownCommandFails keeps the new argument handling from swallowing a typo.
 //
 // `orbix help serv` should say the command is unknown, not print the overview and exit 0, which

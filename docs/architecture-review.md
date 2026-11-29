@@ -13,7 +13,7 @@
 | `internal/llama`    | 5105      | 139            | 42       | 14844     | 2.91      |
 | `cmd/orbix`         | 4062      | 89             | 84       | 9258      | 2.28      |
 | `internal/chat`     | 3706      | 89             | 48       | 5849      | 1.58      |
-| `internal/engine`   | 2125      | 48             | 21       | 6279      | 2.95      |
+| `internal/engine`   | 2125      | 48             | 21       | 6284      | 2.96      |
 | `internal/gguf`     | 1499      | 51             | 14       | 3099      | 2.07      |
 | `internal/quant`    | 990       | 28             | 21       | 4433      | 4.48      |
 | `internal/gguftest` | 864       | 24             | 14       | 469       | 0.54      |
@@ -21,7 +21,7 @@
 | `internal/kernel`   | 718       | 28             | 20       | 2219      | 3.09      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 4313      | 308.07    |
-| **合计**            | **30552** | **793**        | **452**  | **74405** | **2.44**  |
+| **合计**            | **30552** | **793**        | **452**  | **74410** | **2.44**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -381,7 +381,7 @@ fuzz 的 seed 语料只有两个**文件**，都在 `internal/gguf/testdata/fuzz
 
    真正修掉这一点的是给新构造逐个补上语料条目，并各做一次注入。四种改动当时**全都不让门槛变红**：`<` 改成 `<=`、切片的负起点当成 0、`split` 按首字符切、`namespace` 写回当前帧。原因是旧语料里没有相等边界、负索引、多字符分隔符，也没有 loop 之外的字段赋值。补上这些用例后再注入，四种都被抓住。语料条目是对照的判别力所在，不是例数。
 
-覆盖率与 checkpoint 门禁：67 处 `t.Skip` 分布在 24 个测试文件里（2026-11-29 复算；此前的读数依次是 75/27、76/28、77/29、76/29、75/28、74/28、73 和 28，写下时是 65 和 24），由 **14** 个环境变量控制——`MODEL`、`QWEN2_MODEL`、`QWEN3_MODEL`、`GEMMA_MODEL`、`GEMMA2_MODEL`、`GEMMA3_MODEL`、`MISTRAL_MODEL`、`MIXTRAL_MODEL`、`MODEL_KQUANT`、`MODEL_Q4_1`、`MODEL_Q5_0`、`MODEL_Q5_1`、`MODEL_IQ4_NL`、`CODER_MODEL`。复算当时本机没有任何 `.gguf`，所以那一轮**所有与真实权重相关的结论都没有被复测**；CI 的 skipped-tests 报告行存在的意义就是这个。
+覆盖率与 checkpoint 门禁：64 处 `t.Skip` 分布在 24 个测试文件里（2026-11-29 复算；此前的读数依次是 75/27、76/28、77/29、76/29、75/28、74/28、73 和 28，写下时是 65 和 24），由 **14** 个环境变量控制——`MODEL`、`QWEN2_MODEL`、`QWEN3_MODEL`、`GEMMA_MODEL`、`GEMMA2_MODEL`、`GEMMA3_MODEL`、`MISTRAL_MODEL`、`MIXTRAL_MODEL`、`MODEL_KQUANT`、`MODEL_Q4_1`、`MODEL_Q5_0`、`MODEL_Q5_1`、`MODEL_IQ4_NL`、`CODER_MODEL`。复算当时本机没有任何 `.gguf`，所以那一轮**所有与真实权重相关的结论都没有被复测**；CI 的 skipped-tests 报告行存在的意义就是这个。
 
 **2026-11-29 补测了这一点。** 本机凑到六个真实 checkpoint（stories15M-q4_0、`hf_to_gguf.py` 转出的
 Qwen2 F32、gemma-2-2b、gemma-3-270m-it-Q8_0、同 gemma-2 作 `MODEL_KQUANT`、一份真 Q4_1），六个门禁
@@ -1641,3 +1641,20 @@ release.yml calls `just inspected` <- "not just inspected"
 第三处**没能**用同样的方式单独验证：把 `tok.types[1] = Control` 那两行删掉之后，同一个测试先红在另一条断言上（`Decode of two adjacent markers = "<s><s>", want empty`），所以那次注入证明不了 skip 分支的判别力。它仍然算有据可依——`controls == 2` 是实测的，而这个测试与 `newTestTokenizer` 之间没有别的输入——但这两件事的强度不同，写在这里而不是混为一谈。
 
 数字：skip 站点 70 → 67，测试文件 25 → 24（`roundtrip_test.go` 之外，`tokenize_test.go` 仍在这个计数里，只是站点少了）。由 `TestArchitectureReviewStatesTheSkipCounts` 报出。
+
+### 又三处 skip 押在「token 不够」上，而 fixture 保证够，2026-11-29（第三轮）
+
+`internal/engine/engine_test.go` 三处 skip 的理由是生成的 token 太少。三处的 fixture 都带 `NoEOS: true`——`loadModelPath` 直接建的就是它，第三个用例自己写的也是它。`NoEOS` 的定义就是把 EOS 写成词表外的哨兵，于是生成**必然**跑满预算：
+
+| 测试                                   | 预算 | 实测                                       |
+| -------------------------------------- | ---- | ------------------------------------------ |
+| `TestStopTokenIsNotDeliveredOrCounted` | 6    | 注释记着 `[107 342 184 107 342 184]`，六个 |
+| 另外两处                               | 3    | 探针实测 `tokens=3 reason=length`          |
+
+`TestModelEOSStopsGeneration` 的注释甚至写着 stop 是「deterministically, on any weights」——而它下面三行就是一个「token 可能不够」的 skip。
+
+三处改成 `t.Fatalf`。
+
+**这次的判别力证据比前两轮弱，写清楚区别。** 前两轮的改动都有注入对照：注入让条件成立，旧版 SKIP+PASS、新版 FAIL。这三处没有——去掉 `NoEOS` 之后那个 fixture 在预算内依然没命中 EOS，`len(full)` 仍是 3，新版照样通过。所以支持这三处改动的证据是「`NoEOS` ⇒ 跑满预算」这个机制，加上上面两次实测读数，不是一次注入。两者强度不同，混在一起写会让后来的人以为这里也验过。
+
+（写探针时还错了一次：在 `e.Pump()` 之前 `range` 事件 channel，直接死锁，60 秒后被挪到后台。探针文件已删。）

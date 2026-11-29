@@ -333,7 +333,9 @@ func TestStopToken(t *testing.T) {
 	}
 	full, _ := collect(t, ch)
 	if len(full) < 2 {
-		t.Skip("model produced too few tokens to test stopping")
+		t.Fatalf("the fixture produced %d token(s) under a budget of 3; loadModelPath builds a "+
+			"NoEOS fixture, so it runs to the budget and this cannot be a legitimate short "+
+			"generation", len(full))
 	}
 	stopAt := full[1]
 
@@ -1896,7 +1898,9 @@ func TestModelEOSStopsGeneration(t *testing.T) {
 	}
 	full, _ := collect(t, ch)
 	if len(full) < 2 {
-		t.Skip("model produced too few tokens to test EOS")
+		t.Fatalf("the fixture produced %d token(s) under a budget of 3; loadModelPath builds a "+
+			"NoEOS fixture, so it runs to the budget and this cannot be a legitimate short "+
+			"generation", len(full))
 	}
 	eos := full[1]
 
@@ -2803,7 +2807,8 @@ func TestStopTokenIsNotDeliveredOrCounted(t *testing.T) {
 
 	baseline, _ := run(nil)
 	if len(baseline) < 4 {
-		t.Skipf("the fixture produced only %d tokens; too few to pick a stop from mid-stream",
+		t.Fatalf("the fixture produced only %d tokens under a budget of 6; it is built with "+
+			"NoEOS, so it runs to the budget and this cannot be a legitimate short generation",
 			len(baseline))
 	}
 	stopTok := baseline[2]

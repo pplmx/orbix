@@ -2898,3 +2898,17 @@ README 的包表也逐条核了两处具体数字：`internal/f16` 说「every o
 ### 没有加守卫，理由
 
 `internal/arch` 已经有四个测试读 README（doc 路径、符号、链接、路由表），但没有一处检查「README 承诺的命令能跑」。这一项**不该**做成单元测试：它需要起 server、读 fixture，与 `AGENTS.md` 的「单元测试不依赖网络和真实模型文件」冲突。CI 的 docker job 与 smoke 路径覆盖了端到端部分，README 三条命令本轮人工复跑过。
+
+### 第四次复跑同一个 mutate 计数，这次什么都没发现，2026-11-29
+
+上一轮的发现是「一个恒真的断言」（`TestStreamChunksShareOneTimestamp` 断言所有 chunk 的 `created` 相同，而这个相同是构造保证的）。这一轮想用 `just mutate` 系统性地找同类：没有判别力的测试，`mutate` 会报存活。
+
+跑了 `llama/prefix.go`：**6 个位点，1 个存活，第 248 行**，与文档里记的完全一致（本节上面「三处存活数经干净复测确认」与「AGENTS.md 的六个存活数全部复核完毕」两节各记过一次）。那个位点是 `entries[key]` 查不到时的 `return false`，而 `pick` 取自 `x.order`、两者同步维护，且 `evictTail` 自己在上文已经用 `if _, ok := x.entries[key]; !ok { continue }` 过滤过一遍，所以不可达。
+
+**这是一次重复劳动**，记录在此是为了标出这条路已经走到头：AGENTS.md 里九个存活数在本会话内已被串行复测过两轮，`prefix.go` 这一处是第三次。重复跑不会带来新信息，只会花掉一次全套 `just mutate` 的时间。
+
+### 试过但放弃的两条路
+
+**`internal/arch` 8.4 秒的耗时不是浪费。** 最慢的几个测试各约 1 秒（`TestCheckGuardRecipeFindsThePackageOfEveryTest` 1.45s、`TestCLIDocOnlyCitesFlagsThatExist` 1.06s、`TestFlagDocCoversEveryCommand` 1.03s）。前者的循环对 1450 个测试声明逐个 `regexp.MustCompile`——正则里内嵌了各自的名字，无法复用编译结果，**这 1.45 秒就是它要验的东西的成本**。我把循环里的 `os.ReadFile` 加了缓存，从 1.54s 只降到 1.45s，说明文件读取不是瓶颈，随即回滚：没有收益的复杂度不该留下。
+
+**静态扫描找「零判别力断言」失败了。** 写了个 AST 脚本找「断言里有两个以上裸观测值」的 `t.Errorf`，结果 `bench_suite_test.go` 一个文件就报了十几条——全是 `t.Errorf("...got %d want %d", got, want)` 这种**正常**比较。`got` 与 `want` 都是标识符，与「两个观测值互相比」在语法上没有区别，除非知道 `want` 是字面量或常量。判据得写成「这个断言的期望值是否独立于被测代码」，那是语义判断，静态扫描给不出。

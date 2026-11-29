@@ -805,6 +805,20 @@ func TestRefusesOversizedMetadataValue(t *testing.T) {
 		return b.Bytes()
 	}
 
+	// The boundary itself, which only the far side exercised: 1 GiB against a 64 MiB cap, so
+	// flipping `>` to `>=` left the package green and a value of exactly the limit would have
+	// been refused for nothing. A declared length of exactly the limit is accepted and then
+	// fails reading the bytes, which is what separates the two comparisons; asserting the
+	// comparison itself in the test would move with the guard and prove nothing.
+	if _, err := Read(bytes.NewReader(build(maxMetadataBytes, 4))); err == nil {
+		t.Error("Read accepted a string at the limit with 4 bytes of data")
+	} else if strings.Contains(err.Error(), "refusing to allocate") {
+		t.Errorf("a value of exactly maxMetadataBytes (%d) was refused by the size guard; the "+
+			"limit is the largest allowed, not the first rejected: %v", uint64(maxMetadataBytes), err)
+	} else if !strings.Contains(err.Error(), "unexpected EOF") {
+		t.Errorf("error %q does not report the truncation that follows acceptance", err)
+	}
+
 	// Over the limit: refused before allocating, and the message names the number.
 	data := build(1<<30, 4)
 	before := allocDelta(t, func() {
@@ -878,6 +892,22 @@ func TestRefusesOversizedArrayCount(t *testing.T) {
 		u64(claimed)
 		b.Write(bytes.Repeat([]byte{1}, supplied))
 		return b.Bytes()
+	}
+
+	// The boundary itself, which only the far side exercised: flipping `>` to `>=` left the
+	// package green. This goes through the real reader rather than restating the comparison --
+	// a first attempt asserted `claimed > maxArrayElements` in the test, which is the same
+	// expression as the guard, so both moved together and the injection stayed green. What
+	// tells the two apart is which error comes back: at the limit the reader accepts the count
+	// and fails reading the elements, one past it the count itself is refused.
+	if _, err := Read(bytes.NewReader(build(maxArrayElements, 4))); err == nil {
+		t.Error("Read accepted an array at the limit with 4 bytes of data; it cannot have read them")
+	} else if strings.Contains(err.Error(), "too large") {
+		t.Errorf("an array of exactly maxArrayElements (%d) was refused as too large; the limit "+
+			"is the largest count that is allowed, not the first one rejected: %v",
+			uint64(maxArrayElements), err)
+	} else if !strings.Contains(err.Error(), "array element") {
+		t.Errorf("error %q does not name the element it stopped at", err)
 	}
 
 	// A huge claim must be refused before it allocates, and by name.

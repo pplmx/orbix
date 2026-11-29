@@ -14,14 +14,14 @@
 | `cmd/orbix`         | 4102      | 91             | 86       | 9549      | 2.33      |
 | `internal/chat`     | 3747      | 90             | 49       | 5904      | 1.58      |
 | `internal/engine`   | 2132      | 48             | 21       | 6382      | 2.99      |
-| `internal/gguf`     | 1499      | 51             | 14       | 3136      | 2.09      |
+| `internal/gguf`     | 1505      | 51             | 14       | 3166      | 2.10      |
 | `internal/quant`    | 990       | 28             | 21       | 4433      | 4.48      |
 | `internal/gguftest` | 864       | 24             | 14       | 469       | 0.54      |
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2219      | 3.01      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 4929      | 352.07    |
-| **合计**            | **30727** | **798**        | **455**  | **76176** | **2.48**  |
+| **合计**            | **30733** | **798**        | **455**  | **76206** | **2.48**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -3287,3 +3287,45 @@ if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) || v <= 0 {
 理由是两者失败时的表现不同：搜错了一个字面量，输出是「零命中」，与「确实没有」完全一样；而注入错了，测试会红，你看得见。**能失败的动作才会给你信息。**
 
 顺带一句：`docs/architecture-review.md` 里同一个教训记五遍这件事本身，是这条判据最有说服力的证据——**写下来的规则不改变行为，改变行为的是一次会失败的检查。**
+
+### 两个上限只测了远侧，而我的第一版修复也是错的，2026-11-29
+
+`internal/gguf/reader.go` 有两处上限：`maxArrayElements` 与 `maxMetadataBytes`，都是 `64 << 20`，判定都是 `if n > limit`。
+
+**第一件事：两处都有拒绝测试。** 用注入确认过——删掉任一检查，`TestRefusesOversizedArrayCount` 与 `TestRefusesOversizedMetadataValue` 会红。这一步花了两分钟，比 grep 可靠。
+
+**第二件事：边界只测了远侧。** 两个测试都拿 `1 GiB` 与 `64 MiB` 上限比，没有一条用例落在上限本身。把两处 `>` 一起改成 `>=`，整套 gguf 测试**全绿**——于是一个恰好等于上限的值会被无理由拒绝。
+
+**第三件事是我自己的修复失败了一次。** 第一版这样写：
+
+```go
+for _, c := range []struct{ claimed uint64; refused bool }{
+	{maxMetadataBytes - 1, false},
+	{maxMetadataBytes, false},
+	{maxMetadataBytes + 1, true},
+} {
+	if got := c.claimed > maxMetadataBytes; got != c.refused {
+```
+
+注入 `>=` 之后仍然全绿。原因是 `c.claimed > maxMetadataBytes` **与被测的守卫是同一个表达式**——两边一起变，恰好是 `AGENTS.md` 记过的「测试和被测代码引同一个常量」那条，只是这次引的是同一个**比较**。
+
+改法是不复制比较，而是走真实路径并**断言错误种类**。两者在边界上的行为不同：
+
+| 声明量                  | 读到的错误                                           |
+| ----------------------- | ---------------------------------------------------- |
+| 恰好 `maxArrayElements` | `array element 4: EOF`（计数被接受，读元素时失败）   |
+| `maxArrayElements + 1`  | `array of ... elements is too large`（计数本身被拒） |
+| 恰好 `maxMetadataBytes` | `unexpected EOF`（被接受，读字节时截断）             |
+| `maxMetadataBytes + 1`  | `refusing to allocate ... for one value`             |
+
+改完之后再注入 `>=`，两处都红，消息分别是「a value of exactly maxMetadataBytes (67108864) was refused by the size guard」与「an array of exactly maxArrayElements (67108864) was refused as too large」。
+
+顺带把 `maxMetadataBytes` 从 `bytes()` 内部提到包级，与 `maxArrayElements` 一致——测试够不到函数内的常量，这也是那条边界当初写不出用例的原因。
+
+### 判据：断言要落在「行为可区分」的地方，不要复述条件
+
+`AGENTS.md` 那条是「测试和被测代码引同一个常量，改常量两边一起变」。这一轮是它的加强版：**引同一个比较表达式**时，改比较符也是两边一起变。
+
+判据可以合成一句：**测试里不应该出现被测代码的那行条件。** 要么喂真实输入看输出，要么断言一个只有在某个分支执行时才会出现的**种类**（错误消息、返回的形态、副作用）。
+
+第一次修复时我以为「用数组展开写成表格」就算独立了——它只是把同一个表达式写得更长。

@@ -29,6 +29,17 @@ type reader struct {
 // survive -- 2^31 Values is roughly 200 GiB -- while still letting a small file ask for 6 GiB.
 const maxArrayElements = 64 << 20
 
+// maxMetadataBytes bounds one string or byte run. Real GGUF metadata is small -- the largest
+// strings in a 580 MB checkpoint are a few hundred bytes of chat template, and the vocabulary
+// arrives as an array of short strings -- so this is orders of magnitude above anything a writer
+// produces while still being far below a gigabyte.
+//
+// Package-level rather than local to bytes() so a test can reach it: the boundary itself --
+// exactly this many bytes must be accepted, one more must not -- was untestable while the constant
+// was scoped to the function, and both that boundary and maxArrayElements' were never exercised.
+// Flipping either check from `>` to `>=` left the whole package green.
+const maxMetadataBytes = 64 << 20
+
 // readFull fills b, returning the underlying error (including io.ErrUnexpectedEOF).
 func (r *reader) readFull(b []byte) error {
 	n, err := io.ReadFull(r.r, b)
@@ -46,11 +57,6 @@ func (r *reader) bytes(n uint64) ([]byte, error) {
 	// free 2 GiB. The cap below is the first half of the answer and the chunked read is the
 	// second, and the second is what makes a claim under the limit cost only what arrives.
 	//
-	// maxMetadataBytes bounds one string or byte run. Real GGUF metadata is small -- the
-	// largest strings in a 580 MB checkpoint are a few hundred bytes of chat template, and
-	// the vocabulary arrives as an array of short strings -- so this is orders of magnitude
-	// above anything a writer produces while still being far below a gigabyte.
-	const maxMetadataBytes = 64 << 20
 	if n > maxMetadataBytes {
 		return nil, fmt.Errorf("gguf: refusing to allocate %d bytes for one value (limit %d)",
 			n, maxMetadataBytes)

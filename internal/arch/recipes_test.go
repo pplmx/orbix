@@ -1463,3 +1463,137 @@ var (
 	// layerEntry captures `"otel": 0,` from the layer map.
 	layerEntry = regexp.MustCompile(`(?m)^\t"([a-z0-9]+)":\s*(\d+),`)
 )
+
+// TestLintConfigExclusionCountIsReproducible checks the count .golangci.yml's comment quotes.
+//
+// The errcheck paragraph ends: "Measured 2026-11-29 by deleting every exclusion in this block --
+// 15 issues, 14 of them errcheck." Three figures, and the measurement is one command away, so the
+// claim is reproducible rather than a memory. It is the kind of number that goes stale in silence:
+// a new exclusion added without the count, or a linter that stops reporting one of those fifteen.
+//
+// The guard reruns the measurement: the configuration is copied with an empty rules list, lint
+// runs against it, and both totals are compared with the comment.
+//
+// Slow by gate standards -- golangci-lint over the tree takes tens of seconds -- but it is the
+// only way to check a figure whose whole point is that it came from running the tool.
+func TestLintConfigExclusionCountIsReproducible(t *testing.T) {
+	if testing.Short() {
+		t.Skip("reruns golangci-lint; skipped under -short")
+	}
+	root := repoRoot(t)
+
+	cfg, err := os.ReadFile(filepath.Join(root, ".golangci.yml"))
+	if err != nil {
+		t.Fatalf("reading .golangci.yml: %v", err)
+	}
+	m := lintExclusionClaim.FindStringSubmatch(string(cfg))
+	if m == nil {
+		t.Fatalf(".golangci.yml no longer states the with-exclusions-deleted counts; update this " +
+			"pattern or restore the sentence")
+	}
+	wantTotal, err := strconv.Atoi(m[1])
+	if err != nil {
+		t.Fatalf("the comment's total %q is not a number", m[1])
+	}
+	wantErrcheck, err := strconv.Atoi(m[2])
+	if err != nil {
+		t.Fatalf("the comment's errcheck count %q is not a number", m[2])
+	}
+
+	// A copy with the exclusion rules emptied, so the measurement matches what the comment says
+	// was done. Written beside the real file rather than over it: a failed run must not leave the
+	// tree without its exclusions.
+	stripped := string(cfg)
+	rulesStart := strings.Index(stripped, "\n    rules:")
+	settingsStart := strings.Index(stripped, "\n  settings:")
+	if rulesStart < 0 || settingsStart < 0 || settingsStart < rulesStart {
+		t.Fatalf("could not locate the exclusion rules block in .golangci.yml; its shape changed")
+	}
+	stripped = stripped[:rulesStart] + "\n    rules: []\n" + stripped[settingsStart:]
+
+	tmp := filepath.Join(t.TempDir(), "golangci.yml")
+	if err := os.WriteFile(tmp, []byte(stripped), 0o644); err != nil {
+		t.Fatalf("writing the stripped config: %v", err)
+	}
+
+	// The v2 candidate, found the way justfile's lint recipe does it: the first entry on PATH
+	// that reports major 2. Measured on this host the first match is v1.64.8 and v2.15.0 is
+	// second, so taking `golangci-lint` from PATH runs the wrong binary and reports a config-file
+	// error rather than an issue count.
+	bin, version := golangciLintV2(t)
+	cmd := exec.Command(bin, "run", "-c", tmp, "./...")
+	cmd.Dir = root
+	out, runErr := cmd.CombinedOutput()
+	if runErr == nil {
+		t.Fatalf("lint with no exclusions reported nothing (%s); the measurement this comment "+
+			"records cannot be reproduced, so either the tool changed or the exclusions are no "+
+			"longer needed", version)
+	}
+	totalM := lintIssueTotal.FindStringSubmatch(string(out))
+	if totalM == nil {
+		t.Fatalf("could not read an issue total from golangci-lint's output:\n%s", tail(string(out), 30))
+	}
+	gotTotal, err := strconv.Atoi(totalM[1])
+	if err != nil {
+		t.Fatalf("issue total %q is not a number", totalM[1])
+	}
+	gotErrcheck := 0
+	if em := lintErrcheckCount.FindStringSubmatch(string(out)); em != nil {
+		gotErrcheck, err = strconv.Atoi(em[1])
+		if err != nil {
+			t.Fatalf("errcheck count %q is not a number", em[1])
+		}
+	}
+
+	if gotTotal != wantTotal {
+		t.Errorf(".golangci.yml says deleting every exclusion gives %d issues; measured %d. Update "+
+			"the comment or the exclusion list", wantTotal, gotTotal)
+	}
+	if gotErrcheck != wantErrcheck {
+		t.Errorf(".golangci.yml says %d of them are errcheck; measured %d", wantErrcheck, gotErrcheck)
+	}
+}
+
+// golangciLintV2 returns the first golangci-lint on PATH that reports major version 2.
+//
+// The same rule justfile's lint recipe applies, for the same reason: with both versions installed
+// PATH order decides, and the gate has to run the one this repository's configuration is written
+// for. Skips rather than fails when none is found -- a contributor with only v1 cannot reproduce
+// the measurement, and that is a missing toolchain rather than a wrong comment.
+func golangciLintV2(t *testing.T) (bin, version string) {
+	t.Helper()
+	out, err := exec.Command("bash", "-c", "type -ap golangci-lint 2>/dev/null || true").Output()
+	if err != nil {
+		t.Fatalf("listing golangci-lint candidates: %v", err)
+	}
+	tried := 0
+	for _, candidate := range strings.Fields(string(out)) {
+		tried++
+		v, err := exec.Command(candidate, "--version").Output()
+		if err != nil {
+			continue
+		}
+		line := strings.SplitN(strings.TrimSpace(string(v)), "\n", 2)[0]
+		if strings.Contains(line, "version 2.") || strings.Contains(line, "version v2.") {
+			return candidate, line
+		}
+	}
+	t.Skipf("no golangci-lint v2 on PATH (%d candidates tried); reproducing this count needs the "+
+		"version whose configuration the repository uses", tried)
+	return "", ""
+}
+
+// tail returns the last n lines of s, for an error message that does not paste a whole lint run.
+func tail(s string, n int) string {
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	if len(lines) <= n {
+		return s
+	}
+	return strings.Join(lines[len(lines)-n:], "\n")
+}
+
+var (
+	lintExclusionClaim = regexp.MustCompile(`(\d+) issues, (\d+) of them errcheck`)
+	lintIssueTotal     = regexp.MustCompile(`(?m)^(\d+) issues?:`)
+	lintErrcheckCount  = regexp.MustCompile(`(?m)^\* errcheck: (\d+)`)
+)

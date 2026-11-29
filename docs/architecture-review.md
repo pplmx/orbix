@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 7186      | 513.29    |
-| **合计**            | **30748** | **798**        | **455**  | **79762** | **2.59**  |
+| `internal/arch`     | 14        | 0              | 0        | 7320      | 522.86    |
+| **合计**            | **30748** | **798**        | **455**  | **79896** | **2.60**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -383,7 +383,8 @@ fuzz 的 seed 语料只有两个**文件**，都在 `internal/gguf/testdata/fuzz
 
    真正修掉这一点的是给新构造逐个补上语料条目，并各做一次注入。四种改动当时**全都不让门槛变红**：`<` 改成 `<=`、切片的负起点当成 0、`split` 按首字符切、`namespace` 写回当前帧。原因是旧语料里没有相等边界、负索引、多字符分隔符，也没有 loop 之外的字段赋值。补上这些用例后再注入，四种都被抓住。语料条目是对照的判别力所在，不是例数。
 
-覆盖率与 checkpoint 门禁：64 处 `t.Skip` 分布在 24 个测试文件里（2026-11-29 复算；此前的读数依次是 75/27、76/28、77/29、76/29、75/28、74/28、73 和 28，写下时是 65 和 24），由 **14** 个环境变量控制——`MODEL`、`QWEN2_MODEL`、`QWEN3_MODEL`、`GEMMA_MODEL`、`GEMMA2_MODEL`、`GEMMA3_MODEL`、`MISTRAL_MODEL`、`MIXTRAL_MODEL`、`MODEL_KQUANT`、`MODEL_Q4_1`、`MODEL_Q5_0`、`MODEL_Q5_1`、`MODEL_IQ4_NL`、`CODER_MODEL`。复算当时本机没有任何 `.gguf`，所以那一轮**所有与真实权重相关的结论都没有被复测**；CI 的 skipped-tests 报告行存在的意义就是这个。
+覆盖率与 checkpoint 门禁：66 处 `t.Skip` 分布在 25 个测试文件里（2026-11-29 复算）。此前的读数依次是 75/27、76/28、77/29、76/29、
+75/28、74/28、73/28、64/24，写下时是 65 和 24。，由 **14** 个环境变量控制——`MODEL`、`QWEN2_MODEL`、`QWEN3_MODEL`、`GEMMA_MODEL`、`GEMMA2_MODEL`、`GEMMA3_MODEL`、`MISTRAL_MODEL`、`MIXTRAL_MODEL`、`MODEL_KQUANT`、`MODEL_Q4_1`、`MODEL_Q5_0`、`MODEL_Q5_1`、`MODEL_IQ4_NL`、`CODER_MODEL`。复算当时本机没有任何 `.gguf`，所以那一轮**所有与真实权重相关的结论都没有被复测**；CI 的 skipped-tests 报告行存在的意义就是这个。
 
 **2026-11-29 补测了这一点。** 本机凑到六个真实 checkpoint（stories15M-q4_0、`hf_to_gguf.py` 转出的
 Qwen2 F32、gemma-2-2b、gemma-3-270m-it-Q8_0、同 gemma-2 作 `MODEL_KQUANT`、一份真 Q4_1），六个门禁
@@ -4868,3 +4869,52 @@ lint 配置的 depguard 一节写着：
 仓里其他跨文件引用（`docs/` 引用测试名、路径、符号）都有守卫，YAML 注释一直是空白区。这一条补上之后，配置里其余带数字的注释也值得按同样的方式处理，但本轮只做了这一处：**先确认一个可行，再推广**比一次改五处安全。
 
 `internal/arch` 测试行 7123 → 7186，比例 508.79 → 513.29，合计 79762。
+
+### 「删光排除项后 15 issues，其中 14 个 errcheck」——这个数可以复算，之前没人复算，2026-11-29
+
+`.golangci.yml` 的 errcheck 段末尾：
+
+> Measured 2026-11-29 by deleting every exclusion in this block -- **15 issues, 14 of them errcheck**.
+
+三个数。实测（把 `rules` 块清空后跑 v2 的 golangci-lint）**完全一致**：15 总数，errcheck 14，staticcheck 1。
+
+`TestLintConfigExclusionCountIsReproducible` 重跑那次测量：复制配置、把 `rules` 清空、跑 lint、比对两个数。**这是本仓第一条真的要跑工具的守卫**（其余都是读文件），所以带 `testing.Short()` 跳过，耗时约 2.2 秒。
+
+## 一个环境陷阱，与 justfile 里记录的是同一个
+
+`PATH` 上第一个 `golangci-lint` 是 **v1.64.8**，而 `.golangci.yml` 是 v2 配置，v1 会报「please use golangci-lint v2」然后什么都不查。直接 `exec.Command("golangci-lint", ...)` 拿到的是这句错误，而不是 issue 数。
+
+守卫改成和 `justfile` 的 lint 配方同一策略：`type -ap golangci-lint` 列全部候选，取第一个报 major 2 的。**这不是新发现，是把配方里已有的知识搬进测试**——配方注释里连「实测 v1.64.8 第一、v2.15.0 第三」都写着。
+
+第一次写的时候匹配 `"version v2."`，而 v2.15.0 输出的是 `version 2.15.0`（无 `v` 前缀），于是所有候选都被判成 v1，守卫 Skip 了。**Skip 而不是 Fail 是对的**（缺工具链不是注释错了），但它看起来和「守卫通过」一模一样，所以注释里写清了 Skip 的条件。
+
+## 两个守卫的分工，用注入验证过
+
+```text
+改注释为 16 issues      → RED
+改注释为 12 errcheck    → RED
+删掉一个排除项（3 条改 2 条）→ 本守卫绿 —— 这是对的
+```
+
+第三条看起来像漏，其实不是：注释记录的是「删掉**所有**排除项」之后的数，删掉一条不改变那个总数。而「排除项被误删」由另一条守卫负责——实测删掉 staticcheck 那条后 `just lint` **立刻红**（`staticcheck: 1`）。
+
+**两条守卫分工正确**：`just lint` 管「每个排除项仍然必要」，新守卫管「删光之后的数字是这几个」。两者各自注入都验证过。
+
+`internal/arch` 测试行 7186 → 7320，比例 513.29 → 522.86，合计 79896，总比例 2.59 → 2.60。
+
+### 加了一条守卫，把「skip 计数」这条守卫自己弄红了，2026-11-29
+
+上一节那条新守卫带一个 `t.Skipf`（PATH 上没有 golangci-lint v2 时跳过）。`just check` 立刻红在另一条守卫上：
+
+```text
+architecture-review.md says 64 t.Skip sites; the tree has 66
+architecture-review.md says the skips are in 24 test files; the tree has 25
+```
+
+**加一个 skip，被数 skip 的守卫抓到。** 这是那两条数字存在的全部意义——它们不是估算，是有测试在数的实数，所以任何新增（包括守卫自己的）都会让它变红。
+
+改成 66/25，并把上一版读数追加进历史序列。
+
+顺带记这一条的性质：`docs/models.md` 的阶梯表**故意没有守卫**（数字随 gated 测试增删而变，是快照），而 `t.Skip` 的**站点数与文件数**有守卫（它们是代码结构，不随 checkpoint 有无而变）。同一个主题下两种待遇，判据是「这个数会因为什么而变」——前者因环境变，后者因代码变。
+
+`internal/quant` 那条守卫的读数现在是 66/25。

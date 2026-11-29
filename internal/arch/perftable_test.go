@@ -124,3 +124,98 @@ func workerAtof(t *testing.T, s string) float64 {
 	}
 	return f
 }
+
+// TestPerformanceKVTableIsArithmetic checks the three KV figures in performance.md.
+//
+// The table states the checkpoint's shape and then three costs derived from it. The paragraph now
+// says outright that every figure is arithmetic rather than a reading, and that claim is exactly
+// what a test can hold: recompute each row from the shape and compare.
+//
+// It was worth writing: the paged row said 1.3 MB, which is not two blocks (1.18 MB) nor three
+// (1.77 MB). 34 positions needs ceil(34/16) = 3 blocks, so the correct figure is 1.77 MB. The old
+// number matched no configuration at all, and nothing had multiplied it out.
+func TestPerformanceKVTableIsArithmetic(t *testing.T) {
+	root := repoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(root, "docs", "performance.md"))
+	if err != nil {
+		t.Fatalf("reading performance.md: %v", err)
+	}
+	doc := string(raw)
+
+	// The shape, read from the sentence rather than restated: these are the checkpoint's own
+	// numbers and the test would be asserting nothing if it carried its own copy.
+	shape := perfKVShape.FindStringSubmatch(doc)
+	if shape == nil {
+		t.Fatalf("performance.md no longer states the checkpoint's layer/head/dim/window shape; " +
+			"update this pattern or restore the sentence")
+	}
+	layers := perfAtoi(t, shape[1])
+	heads := perfAtoi(t, shape[2])
+	dim := perfAtoi(t, shape[3])
+	window := perfAtoi(t, shape[4])
+
+	// bytes per position, both k and v, float32.
+	perPos := layers * heads * dim * 2 * 4
+	perSeq := perPos * window
+
+	rows := []struct {
+		name string
+		re   *regexp.Regexp
+		want func() float64
+		tol  float64
+	}{
+		{
+			name: "contiguous per sequence, GB",
+			re:   regexp.MustCompile(`contiguous, per sequence\s+([\d.]+) GB`),
+			want: func() float64 { return float64(perSeq) / 1e9 },
+			tol:  0.01,
+		},
+		{
+			name: "contiguous 8 concurrent, GB",
+			re:   regexp.MustCompile(`contiguous, 8 concurrent\s+([\d.]+) GB`),
+			want: func() float64 { return float64(perSeq*8) / 1e9 },
+			tol:  0.01,
+		},
+		{
+			name: "paged per sequence at 34 positions, MB",
+			re:   regexp.MustCompile(`paged, per sequence at 34 positions\s+([\d.]+) MB`),
+			want: func() float64 {
+				const blockSize = 16
+				blocks := (34 + blockSize - 1) / blockSize
+				return float64(blocks*layers*heads*dim*blockSize*4*2) / 1e6
+			},
+			tol: 0.01,
+		},
+	}
+
+	for _, r := range rows {
+		m := r.re.FindStringSubmatch(doc)
+		if m == nil {
+			t.Errorf("performance.md no longer states %s in the form this test reads", r.name)
+			continue
+		}
+		got, err := strconv.ParseFloat(m[1], 64)
+		if err != nil {
+			t.Errorf("%s: %q is not a number", r.name, m[1])
+			continue
+		}
+		if want := r.want(); math.Abs(got-want) > r.tol {
+			t.Errorf("%s: the page says %s, the arithmetic from %d x %d x %d x %d gives %.2f",
+				r.name, m[1], layers, heads, dim, window, want)
+		}
+	}
+}
+
+// perfAtoi reads a decimal from the document.
+func perfAtoi(t *testing.T, s string) int {
+	t.Helper()
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		t.Fatalf("%q is not a number", s)
+	}
+	return n
+}
+
+// perfKVShape captures "18 layers, 1 KV head, head dim 256 and a 32768-token window".
+var perfKVShape = regexp.MustCompile(
+	`(\d+) layers, (\d+) KV heads?, head dim\s+(\d+) and a (\d+)-token window`)

@@ -245,9 +245,15 @@ figure without a command, treat it as the shape to expect rather than a target.
 
   ```text
   contiguous, per sequence      1.21 GB     (18 x 1 x 256 x 2 x 32768 x 4 bytes)
-  contiguous, 8 concurrent      9.7 GB
-  paged, per sequence at 34 positions   1.3 MB
+  contiguous, 8 concurrent      9.66 GB     (eight of the figure above)
+  paged, per sequence at 34 positions   1.77 MB  (3 blocks of 16, 589824 bytes each)
   ```
+
+  Every figure above is arithmetic from this checkpoint's shape, not a reading: multiply the same
+  factors and you get the same numbers. The paged row used to say 1.3 MB, which is neither two
+  blocks (1.18 MB) nor three (1.77 MB); 34 positions needs ceil(34/16) = 3 blocks, and the row now
+  says what that comes to. The old figure matched no configuration, which is the failure this kind
+  of arithmetic is easy to produce and hard to notice.
 
   Three orders of magnitude, for a request that uses 34 positions. That is why four contiguous
   streams measured slower than two: each held a full window. The paged pool the suite configures

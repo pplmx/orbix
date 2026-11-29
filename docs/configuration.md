@@ -3,6 +3,16 @@
 Every setting is a flag today; there is no config file. `ORBIX_MODEL` is the one
 environment variable, so a shell can point every command at the same checkpoint.
 
+**Figures marked "measured" in this document are snapshots, not thresholds.** They came from one
+machine at one time and move with the checkpoint, the host's load and the allocator. What does
+not move -- a default value, a bound, an arithmetic relation between two cells -- is stated as
+such and has a test; the snapshots do not, and deliberately so: a guard that reddened when a
+latency changed would redden on unrelated commits and then be skipped out of habit. To reproduce
+one, run the command the paragraph names; the ones that quote a duration also name the flag
+combination they used (`--blocks`, `--block-size`, `max_tokens`), enough to rebuild the setup.
+Where a sentence gives a figure without a command, treat it as the shape to expect rather than a
+target.
+
 ```bash
 export ORBIX_MODEL=./models/llama-3-8b-q4_0.gguf
 orbix serve --max-active 32 --policy shortest --blocks 2048 --block-size 16 --prefix-cache

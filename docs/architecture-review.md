@@ -20,8 +20,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 6064      | 433.14    |
-| **合计**            | **30745** | **798**        | **455**  | **78372** | **2.55**  |
+| `internal/arch`     | 14        | 0              | 0        | 6117      | 436.93    |
+| **合计**            | **30745** | **798**        | **455**  | **78425** | **2.55**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -4318,3 +4318,23 @@ orbix healthcheck --addr http://127.0.0.1:8080 --quiet  # exit status only
 **一次注入只能证明一个站点。** 这条教训在 `AGENTS.md` 里记过（`str.replace` 不加限定会打到第一个），这次两处文本完全相同（都是 `w.Header().Set("Retry-After", "1")`），所以必须改完第一处、恢复、再改第二处，否则第二次注会静默地又打到同一个位置。
 
 `internal/server` 测试行 15138 → 15157，比例 2.68 → 2.69，合计 78372。
+
+### `configuration.md` 有 31 段「measured」，但没有一段声明它们是快照，2026-11-29
+
+`AGENTS.md` 的规矩是：稳定事实要有守卫，**快照不设守卫但要写明它是快照、以及复算命令**。`docs/configuration.md` 里有 31 段以「measured」开头的结论——延迟、tok/s、常驻内存——**一段都没写自己是快照**，开篇也没有总声明。读者无从判断「3.62 秒」是门槛还是某一次的量。
+
+在开篇补一段声明，说清三件事：
+
+1. 标了「measured」的数是快照，不是门槛；
+2. **为什么不给它们设守卫**——延迟一变，守卫会在无关提交上变红，然后被习惯性跳过；
+3. 怎么复算——按段落里点名的命令跑，带时长的那些同时点名了 flag 组合。
+
+`TestConfigurationDocDeclaresWhichFiguresAreSnapshots` 守这段声明本身：必须在前言（第一张 flag 表之前）、必须说「snapshots, not thresholds」、必须给出不设守卫的理由、必须说「To reproduce」，并且页面里确实有 measurable 的数（少于 10 处说明页面变了）。
+
+**不守的那部分，理由写进注释**：31 段里逐段判断「上下文够不够」需要一条会过期的排除名单——`measured below` 这种指代句会被规则误判。这与 `testnames_test.go` 记下的取舍是同一条。
+
+写这条时踩了一个「守卫看起来通过、实际没检查」的例子：第一版只 `strings.Contains(preamble, "reproduce")`，而全文有 **5 处** `reproduce`——把宣言里那句替换掉，测试照样绿。改成匹配 `To reproduce` 这个句首形式才抓住。**同一个词在别处出现，`Contains` 就变成了空操作**，这和 `AGENTS.md` 那条「pattern 落空时静默」是同一个形状。
+
+三条注入 RED：改「snapshots, not thresholds」、改「unrelated commits」那句理由、去掉「To reproduce」。
+
+`internal/arch` 测试行 6064 → 6117，比例 433.14 → 436.93，合计 78425。

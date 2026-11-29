@@ -1954,3 +1954,27 @@ ok  github.com/pplmx/orbix/internal/server  7.843s
 `chatContentPart` 只有两个 `string` 字段，`b[0] == '['` 且 JSON 已由外层校验过时，`json.Unmarshal` 到 `[]chatContentPart` 的唯一失败形态就是 `*json.UnmarshalTypeError`，而上一行已经用 `errors.As` 把它接走了。所以 532 行确实是不可达的兜底，**跑绿是对的**。
 
 这条记下来，是因为它和「注入跑绿 = 没判别力」那条规则正面冲突，而区分二者的判据只看一个：**那行代码能不能被任何输入执行到**。注释在这里写清了不能，并且给出了理由（字段全 string、JSON 已合法），不是一句「这行大概进不去」。
+
+### 错误码的断言是完整的，2026-11-29
+
+上一轮把 `server.go:532` 那处 `invalid_value` 改错，套件全绿，查明是不可达兜底。这一轮为了确认「不是整个错误码体系都没断言」，做了一次批量注入：把 `internal/server` 里**全部 15 处** `"invalid_value"` 一次性改成 `"invalid_val"`。
+
+```text
+server_test.go:6730: body does not contain "\"code\":\"invalid_value\"":
+    {"code":"invalid_val"}, param "temperature"
+--- FAIL: TestEveryErrorCarriesACode/negative_budget
+    server_test.go:6856: code = "invalid_val", want "invalid_value"
+```
+
+大量变红。所以上一轮那处跑绿确实只因为它不可达，不是判据失效——**批量注入和单点注入给出的两个答案共同定位了问题**：单点绿说明那一处没断言，批量红说明其余处都有。
+
+顺着这次注入又核了一遍覆盖面。`TestEveryErrorCarriesACode` 是表驱动的，覆盖 9 个码：`body_too_large`、`invalid_json`、`invalid_value`、`method_not_allowed`、`missing_required_parameter`、`model_not_found`、`unknown_endpoint`、`unsupported_encoding`、`unsupported_parameter`。生产代码里另外两个码不在那张表里，但各有专门断言：
+
+```text
+context_length_exceeded   server_test.go:2745, 6039, 6536
+invalid_type              server_test.go:246, 1236, 1342
+```
+
+两个来源合起来把生产代码里出现的每个码都覆盖到了。**这一处没有缺口。**
+
+（批量注入后立刻 `cp` 复原并确认 `git status --short` 干净。要注意的是全量替换会同时改到注释里引用的同名字符串——这次 `server.go` 的注释里没有，但 `grep -c` 显示 15 处与 `newParamError` 的调用数一致，不是 26，说明 26 那个计数里含注释与文档。）

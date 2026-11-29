@@ -3351,3 +3351,24 @@ for _, c := range []struct{ claimed uint64; refused bool }{
 > 一条说明「过去错了，现在改成对的了」的注释，要配一条现在仍然盯着那个输入对的用例。没有用例的话，注释说明的是过去，代码面对的是现在。
 
 `256` 这个值现在只在 uint16 的表里出现，而它对 uint16 是**合法**的——所以那行的存在不再能发现 uint8 的任何问题。
+
+### `scalar.go` 的十三处比较守卫逐个注入，全部有测试，2026-11-29
+
+上一轮在 `uintAs` 里找到两个漏掉的边界（uint8、uint32），当时只是逐个发现的。这一轮把 `internal/gguf/scalar.go` 的守卫**穷尽式**扫了一遍：全文 `if n >` / `if n <` 共 13 处，分四组注入。
+
+| 注入                                  | 结果                                                                                 |
+| ------------------------------------- | ------------------------------------------------------------------------------------ |
+| 四个 `n > MaxUintN` 改 `>=`（uintAs） | 三处红、`uint8`/`uint32` 绿 —— 上一轮已补                                            |
+| 九处 `>`/`<` 一起翻转（intAs）        | 14 个子测试红，`int8`/`int16`/`int32`/`uint8`/`uint16`/`uint32` 两侧都在             |
+| 删掉 `case uint64` 的 `n < 0` 整段    | `TestIntAsEveryTargetWidth/uint64_negative` 与 `TestGetSignedness` 红                |
+| 删掉 `floatAs` 的 float32 溢出守卫    | `TestFloatAsNarrowingOverflow` 与 `TestGetFloatDestinationRoundsInsteadOfFailing` 红 |
+
+**结论：这个文件现在没有覆盖缺口。** 记下来是为了下次不必重扫——`scalar.go` 是转换层，它的每个守卫都能在 `Value` 层面被触发，所以它的测试密度应当是全仓最高的几个之一，实测也如此。
+
+三处值得单独说：
+
+- `case uint64` 的 `n < 0` 看起来像死代码（无符号类型怎么会小于 0），但 `n` 的类型是 `int64`，**负数进不来的是 uint64，不是这个参数**。删掉它，负的 int64 会被 `uint64(n)` 转成一个巨大的数。这条测试叫 `uint64_negative`，第一次扫时我没搜到这个字面量，靠注入才看见。
+- `floatAs` 的守卫只处理一种情况：float64 有限、转 float32 之后变成 Inf。这是**精度丢失**而不是范围检查，两件事容易混。删掉它之后 `TestFloatAsNarrowingOverflow` 与 `TestGetFloatDestinationRoundsInsteadOfFailing` 同时红，第二个名字里甚至没有 overflow。
+- 13 处里没有一处是「注释说测过了但其实没有」。这个文件与前几轮遇到的情况相反。
+
+**这轮的 0 命中是复算出来的，不是没找到。** 上一轮之后本文件记过「命中率在下降」，这一轮是把那句话说实的第一次：一个完整的文件，逐守卫注入，没有缺口。

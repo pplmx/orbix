@@ -74,6 +74,7 @@ measured timings, under "Behind a reverse proxy".
 | [Models and quantization](docs/models.md) | Supported architectures and formats, checkpoint-gated tests  |
 | [Performance](docs/performance.md)        | What the numbers are, the roadmap, and the design principles |
 | [Configuration](docs/configuration.md)    | Every flag and what it controls                              |
+| [Go 1.27](docs/go127.md)                  | The three new language features and which one this repo uses |
 | [Contributing](CONTRIBUTING.md)           | Build commands, the gates, and the constraints CI enforces   |
 
 ## At a glance

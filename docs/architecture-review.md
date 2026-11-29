@@ -2142,3 +2142,21 @@ NaN    -> rejected
 注释里那段还有一个已修的缺陷记录值得一并确认：它说无符号源以前走 int64 中转，导致 `Get[uint64]` 拒绝 `9223372036854775808` 与 `18446744073709551615`，后来改走 `uintAs`。这条属于历史记录，判据是「那段代码现在存在且走对路」——`scalarAs` 里确实有 `if v.Type.isUnsigned() { return uintAs[T](v.Uint) }` 这一支，与注释描述一致。
 
 没有缺口。
+
+### `tool_calls` 与 `invalid_value` 两个协议值都有断言，2026-11-29
+
+前一轮用批量注入验过 `invalid_value`（15 处）。这轮对 `tool_calls` 做同一件事——它是客户端据以决定「要不要执行工具」的值，错了不会报错，只会让客户端当成普通回复。
+
+把 `server.go` 里全部 9 处 `"tool_calls"` 改成 `"tool_call"`：
+
+```text
+--- FAIL: TestChatServesFunctionCalling/a_tool_conversation
+--- FAIL: TestFinishReasonMapping
+--- FAIL: TestFinalChoiceCarriesCalls
+--- FAIL: TestStreamOneChoiceCarriesCallsToTheTerminalChunk
+--- FAIL: TestHandleChatRoutesEveryToolErrorToTheResponse
+```
+
+五个测试变红，其中三个名字直接点名 calls。协议值被充分覆盖。
+
+两个协议关键值至此都验过：`invalid_value` 15 处、`tool_calls` 9 处，批量注入都变红。这类值的共同点是**改错了不报错**——错误码错一个字符客户端分支失效，`tool_calls` 错一个字符工具不被执行——所以它们值得单独确认断言存在，而不是靠「套件绿」推断。

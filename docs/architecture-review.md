@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 7381      | 527.21    |
-| **合计**            | **30748** | **798**        | **455**  | **79957** | **2.60**  |
+| `internal/arch`     | 14        | 0              | 0        | 7428      | 530.57    |
+| **合计**            | **30748** | **798**        | **455**  | **80004** | **2.60**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -4947,3 +4947,28 @@ inspect.go 顶部插一行        → RED，"cites inspect.go:69 ... that line r
 正则有两个捕获组（`inspect.go:(\d+)` 和 `:(\d+)`），而续写形式 `:218` 只填第二个。第一版读 `r[1]` 得到空串，报 `cites inspect.go:, which is not a line`——**报错没有数字**，一眼能看出是解析问题而不是行号问题。
 
 `internal/arch` 测试行 7320 → 7381，比例 522.86 → 527.21，合计 79957。
+
+### 测试注释里引用的 `server.go:1936`，也没人查，2026-11-29
+
+`server_test.go` 有一段说明**哪条断言更有判别力**：
+
+> Comparing the chunks with each other catches nothing. `eventEnvelope` is built once, at the top of `streamResponse` (**server.go:1936**), before any event is read, so every chunk reuses that one envelope and no code path can produce a second value.
+
+这段论证的力量完全依赖那个行号指的东西：**envelope 在 `streamResponse` 顶部构造一次**。如果哪天改成每个事件构造一个，这段论证就塌了，而注释会继续指着现在那里的东西。
+
+第 1936 行实测正是 `ew, ok := newEventWriter(w, ..., eventEnvelope{...})`。
+
+`TestServerTestCitesTheEnvelopeConstructionLine` 沿用上一轮的做法：**守性质不守数字**——被引用的行必须同时含 `newEventWriter` 与 `eventEnvelope{`。代码移动且行号已更新 → 绿；只移动不改 → 红。
+
+两条注入：
+
+```text
+注释改成 :1937  → RED
+server.go 顶部插一行 → RED，"cites server.go:1936 as where eventEnvelope is built; that line reads \"func (s *Server) streamResponse(...) {}\""
+```
+
+第二条的报错**把读到的整行贴了出来**——是个函数签名，读者立刻知道偏移了一行。
+
+到这一轮为止，「注释里的行号引用」在仓里有四处（`.golangci.yml` 三处 + 这一处），全部有守卫。检查过没有第五处：`grep -rnE "\.go:[0-9]+"` 在非测试与测试文件里只命中这些。
+
+`internal/arch` 测试行 7381 → 7428，比例 527.21 → 530.57，合计 80004。

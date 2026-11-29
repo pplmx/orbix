@@ -1658,3 +1658,50 @@ func TestLintConfigLineReferencesPointAtFlushes(t *testing.T) {
 
 // inspectLineRef captures the numbers in "inspect.go:69, :218 and :241".
 var inspectLineRef = regexp.MustCompile(`inspect\.go:(\d+)|:(\d+)`)
+
+// TestServerTestCitesTheEnvelopeConstructionLine holds a line reference inside a test comment.
+//
+// server_test.go explains which of its two assertions has discriminating power, and the argument
+// for the first one rests on a fact about the production code: "eventEnvelope is built once, at
+// the top of streamResponse (server.go:1936), before any event is read". If the envelope is ever
+// built per event, that argument collapses and the test's first assertion starts meaning
+// something -- or, worse, stops meaning what the comment says.
+//
+// The line number is checked by property rather than by value, the same way the .golangci.yml
+// references are: the cited line has to be the call that constructs the envelope. A moved call
+// with an updated number passes; a moved call with the old number fails and says what it found.
+func TestServerTestCitesTheEnvelopeConstructionLine(t *testing.T) {
+	root := repoRoot(t)
+
+	test, err := os.ReadFile(filepath.Join(root, "internal", "server", "server_test.go"))
+	if err != nil {
+		t.Fatalf("reading server_test.go: %v", err)
+	}
+	ref := serverLineRef.FindStringSubmatch(string(test))
+	if ref == nil {
+		t.Fatalf("server_test.go no longer cites a server.go line number; update this pattern or " +
+			"restore the sentence")
+	}
+	n, err := strconv.Atoi(ref[1])
+	if err != nil {
+		t.Fatalf("the cited line number %q is not a number", ref[1])
+	}
+
+	src, err := os.ReadFile(filepath.Join(root, "internal", "server", "server.go"))
+	if err != nil {
+		t.Fatalf("reading server.go: %v", err)
+	}
+	lines := strings.Split(strings.TrimRight(string(src), "\n"), "\n")
+	if n < 1 || n > len(lines) {
+		t.Fatalf("server_test.go cites server.go:%d, which is not a line in a %d-line file",
+			n, len(lines))
+	}
+	cited := strings.TrimSpace(lines[n-1])
+	if !strings.Contains(cited, "newEventWriter") || !strings.Contains(cited, "eventEnvelope{") {
+		t.Errorf("server_test.go cites server.go:%d as where eventEnvelope is built; that line "+
+			"reads %q", n, cited)
+	}
+}
+
+// serverLineRef captures the server.go line number the test comment quotes.
+var serverLineRef = regexp.MustCompile(`server\.go:(\d+)`)

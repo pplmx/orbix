@@ -4,8 +4,11 @@
 # default there (core.autocrlf=true) rewrites text to CRLF on checkout, which is wrong for two
 # kinds of file here:
 #
-#   - Go sources: gofmt accepts CRLF, but every diff then shows whole-file changes when a
-#     Windows contributor touches a line, and `gofmt -l` reports clean while the file differs.
+#   - Go sources: gofmt does NOT accept CRLF. Measured 2026-11-29 on a three-line file with
+#     CRLF endings, `gofmt -l m.go` prints the file name and `gofmt -d` rewrites every line, so
+#     `just check`'s `gofmt -l .` step fails on it. An earlier version of this comment said
+#     gofmt accepted CRLF and that the only cost was a whole-file diff; the whole-file diff is
+#     real, but the gate fails before anyone sees it.
 #   - Shell snippets inside the justfile and the Python scripts: a trailing \r is part of the
 #     last argument, so a path becomes "out.gguf\r" and the tool cannot find it.
 #

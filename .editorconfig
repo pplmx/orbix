@@ -26,8 +26,20 @@ indent_size = 4
 [{*.md,*.markdown}]
 # rumdl sets MD007 indent = 4, so list continuation lines are four spaces.
 indent_size = 4
-# Trailing whitespace in Markdown can be a hard line break; the pre-commit config excludes
-# Markdown from that hook for the same reason.
+# Trailing whitespace in Markdown can be a hard line break (exactly two spaces), so this file
+# asks the editor to leave it alone. That does not leave Markdown dirty: rumdl's MD009 owns it,
+# and the pre-commit config excludes .md from its trailing-whitespace hook for the same reason.
+#
+# Measured 2026-11-29 on a tracked file, one line ending in N spaces:
+#
+#   N = 2  -> rumdl reports nothing   (the hard-break form, allowed)
+#   N = 1  -> MD009                   (a space left over from editing)
+#   N = 3+ -> MD009                   (indistinguishable from leftover editing)
+#
+# So "false" here matches what the gate actually accepts rather than relaxing it. No document
+# in this repository uses a hard break today -- `grep -rn '  $' docs/*.md README.md AGENTS.md`
+# finds nothing -- but the setting is what lets a contributor write one without fighting the
+# editor, and rumdl will still accept it.
 trim_trailing_whitespace = false
 
 [{*.yml,*.yaml,*.json,*.toml}]
@@ -37,6 +49,10 @@ indent_size = 2
 # The go command indents a require block with tabs, the same way gofmt indents Go. Without this
 # an editor following [*] would rewrite those blocks with spaces and the next `go mod tidy`
 # would put the tabs back, so every dependency change would show as a two-way diff.
+#
+# go.mod has no require block today -- the dependency table in AGENTS.md says so, and this
+# file is four lines -- so nothing in the tree exercises this setting. It is here for the
+# first dependency added, which is the moment the two-way diff would start.
 indent_style = tab
 
 [justfile]

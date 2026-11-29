@@ -2792,3 +2792,43 @@ exclude: (internal/chat/testdata/.*\.jinja|\.md)$
 `notOurFlags` 白名单就是为这类情况准备的，已有三条：docker 的 `--build-arg`、llama.cpp 转换脚本的 `--template-file`，以及 `--drain-timeout`（那条的注释说它「根本不是 flag」，是这个测试证明自己能咬人时虚构的）。加第四条 `--all-files`，去掉它测试重新变红，确认载荷有效。
 
 值得记的是**这条守卫的形状**：它不检查「文档里提到的 flag 是否存在」这种笼统命题，而是把 `docs/*.md` 全文当输入、维护一张显式的他人 flag 白名单。这样一个 `prek` 选项混进中文段落也会被抓住，而不是靠人记得「写外部工具时别带反引号」。
+
+### gofmt 不接受 CRLF，而注释说它接受，2026-11-29
+
+`.gitattributes` 的 `*.go text eol=lf` 给出的理由是：
+
+> Go sources: **gofmt accepts CRLF**, but every diff then shows whole-file changes when a Windows contributor touches a line, and `gofmt -l` reports clean while the file differs.
+
+实测（三行、CRLF 结尾的文件）：
+
+```text
+$ gofmt -l m.go
+m.go                     <- 报告的正是这个文件，不是「干净」
+$ gofmt -d m.go
+-package main            <- 每一行都要重写
+```
+
+**gofmt 不接受 CRLF。** 它把 `\r` 当作行尾的一部分，整行都需重写。更关键的是 `just check` 里就有 `gofmt -l .`（`justfile:373`），所以一个 CRLF 的 Go 文件会让**门槛直接失败**，而不是像注释说的那样「只是 diff 变大、`gofmt -l` 仍报干净」。
+
+顺带确认 `gofmt -w` 会把 CRLF 改成 LF（`od -c` 显示全是 `\n`），所以 `just fmt` 能修好它。这条配置本身是对的，错的只是它给自己的辩解——而辩解指向的后果比真实后果轻得多。
+
+### Markdown 尾随空格：MD009 允许恰好两个，`.editorconfig` 的 `false` 与门槛一致
+
+另一处注释说「Markdown 尾随空格可能是硬换行，pre-commit 因同样理由排除 Markdown」。上一轮差点据此判它过时，因为这轮我一度以为 MD009 禁止全部尾随空格。
+
+逐个数实测（已跟踪文件，末尾 N 个空格）：
+
+| N   | `rumdl check`                  |
+| --- | ------------------------------ |
+| 1   | MD009                          |
+| 2   | **无问题**（硬换行形式，允许） |
+| 3   | MD009                          |
+| 4   | MD009                          |
+
+所以 `.editorconfig` 的 `trim_trailing_whitespace = false` **正好等于门槛接受的行为**，不是放宽。原注释的措辞（「pre-commit 因同样理由排除」）读起来像两个独立决定，实际是同一个决定的两处记载：pre-commit 把 `.md` 交给 rumdl，rumdl 允许恰好两个。已改写为含实测数字的版本，并注明本仓目前没有一处硬换行（`grep -rn '  $' docs/*.md README.md AGENTS.md` 无输出）。
+
+### 一条为将来写的规则，应当说明它现在没有东西可测
+
+`.editorconfig` 的 `[go.mod] indent_style = tab` 理由是「go 命令用 tab 缩进 require 块」。而 `go.mod` 现在只有三行、**没有 require 块**——AGENTS.md 的依赖表也写着「目前没有 require 行」。
+
+规则留着是对的（第一个依赖加进来时那条双向 diff 就会开始），但读者无法验证它。补了两行说明：本仓今天没有任何东西检验这条设置。

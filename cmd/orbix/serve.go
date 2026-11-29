@@ -353,7 +353,11 @@ func cmdServe(args []string) error {
 	// process-wide: a test that sent SIGTERM would end the test binary. Making it testable means
 	// taking the signal channel as a parameter, which is a change to the command for the sake of
 	// its test. What the signal case does -- drain first, stop the pump after -- is covered
-	// through drainAndStop, which has its own tests and full statement coverage.
+	// through drainAndStop, which has its own tests and full statement coverage. Statement
+	// coverage is not discriminating power, though: settleHandlers sat inside drainAndStop
+	// with every line executed and no test that noticed it being removed. Replacing its body
+	// with `_ = httpSrv` left the whole CLI suite green, so it now has
+	// TestSettleHandlersLetsACancelledHandlerAnswer of its own.
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	errCh := make(chan error, 1)

@@ -11,7 +11,7 @@
 | `internal/server`   | 5634      | 121            | 60       | 14284     | 2.54      |
 | `internal/tokenize` | 4897      | 139            | 110      | 7319      | 1.49      |
 | `internal/llama`    | 5105      | 139            | 42       | 14848     | 2.91      |
-| `cmd/orbix`         | 4070      | 89             | 84       | 9258      | 2.27      |
+| `cmd/orbix`         | 4074      | 89             | 84       | 9337      | 2.29      |
 | `internal/chat`     | 3706      | 89             | 48       | 5849      | 1.58      |
 | `internal/engine`   | 2125      | 48             | 21       | 6284      | 2.96      |
 | `internal/gguf`     | 1499      | 51             | 14       | 3099      | 2.07      |
@@ -21,7 +21,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2219      | 3.01      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 4561      | 325.79    |
-| **合计**            | **30625** | **795**        | **452**  | **74886** | **2.45**  |
+| **合计**            | **30629** | **795**        | **452**  | **74965** | **2.45**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -587,7 +587,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 | `llama.LoadConfig`        | 315  | 45   | 六个阶段方法 + `configParser`（`get` 一个必填正整数读取器）                         |
 | `server.generate`         | 282  | 208  | `resolvePrompt`（预算校验、按端点编码、窗口检查）                                   |
 | `cli.cmdBench`            | 279  | 246  | `validateBenchFlags`（拆分时 59 行，2026-11-29 是 69 行；9 条错误串逐字一致）       |
-| `cli.cmdServe`            | 311  | 275  | `validateServeFlags`（94 行，9 条错误串逐字一致）                                   |
+| `cli.cmdServe`            | 311  | 279  | `validateServeFlags`（94 行，9 条错误串逐字一致）                                   |
 | `server.blockingResponse` | 201  | 141  | `choiceObject`（拆分时 68 行，2026-11-29 是 96 行；两种 schema / echo / stop 截断） |
 | `server.streamResponse`   | 168  | 96   | `eventWriter`（帧头、对象名、usage 标记、编码、flush）                              |
 
@@ -595,7 +595,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 把一步拆成两半而不减少读者要在脑中持有的东西。
 
 **现存 23 个 >=100 行函数**（`go run ./scripts/count.go -long` 实测，795 个函数）：`chat.evalExpr`
-316、`cli.cmdServe` 275、`tokenize.preFamilyOf` 277、`cli.cmdBench` 246、`server.streamOneChoice`
+316、`cli.cmdServe` 279、`tokenize.preFamilyOf` 277、`cli.cmdBench` 246、`server.streamOneChoice`
 333、`server.generate` 208、`cli.runTo` 182、`tokenize.loadPreTokenization` 157、`server.blockingResponse`
 141、`cli.chatSession` 135、`llama.attentionBatch` 127、`tokenize.splitKimiK2` 123、`engine.Submit`
 127、`server.handleChat` 122、`gguftest.kvs` 123、`server.resolvePrompt` 108、`gguf.Read` 107、
@@ -648,7 +648,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
   `parseBracket`——加 `[a:b:c]` 都要落在这里，两个函数各管一段比一个函数管三种形式清楚——
   于是它降回 100 行以下、离开清单，而 `chat.evalExpr` 从 310 涨到 316。**这条值得留着**：它是
   这份清单最常见的一次真实变化，加一个语法形态会长在一个函数上，拆开就消失。
-- `chat.evalExpr` 从 271 涨到 310，`cli.cmdServe` 从 261 涨到 275，`server.generate` 从 192
+- `chat.evalExpr` 从 271 涨到 310，`cli.cmdServe` 从 261 涨到 279，`server.generate` 从 192
   涨到 199，`cli.runTo` 从 165 涨到 177，`server.blockingResponse` 从 131 涨到 141；其余几项
   未变。函数总数从 751 涨到 759。
 - 上一版漏过 `server.handleChat`（122 行），它和表里列出的 `engine.Submit` 一样长；
@@ -2374,3 +2374,24 @@ scripts/genfixture/main.go:22  main
 调大与调小两个方向都测了，是因为它们由不同的断言抓：调大让「加一被拒」失败，调小让「等于上限被接受」失败。只测一个方向会漏掉一半。
 
 这类「测试与文档读同一个来源」的写法在 AGENTS.md 里已经有一条（「测试和被测代码引同一个常量，把常量改成错误值两边一起变」），这次的实例是它落在**文档声称**上：文档说 5，代码说 5，测试说 `maxCompletionLogprobs+1`——三处看着一致，其实只有两处是真的，测试只是把代码抄了一遍。
+
+### `settleHandlers` 是空实现也不会红，而注释正说它有覆盖，2026-11-29
+
+`cmd/orbix/serve.go` 里 `cmdServe` 的 select 注释写着「What the signal case does -- drain first, stop the pump after -- is covered through drainAndStop, which has its own tests and **full statement coverage**」。这句是真的：`drainAndStop` 的测试确实跑到了 `settleHandlers` 的每一行。
+
+但它不是「有覆盖就有判别力」。把 `settleHandlers` 的函数体换成 `_ = httpSrv`（保留 `ctx` 的声明以免未使用变量，这样就还能编译），`go test ./cmd/orbix` 全绿，整个 `just check` 也只红了尺寸表那条行数守卫。
+
+`settleHandlers` 的作用是第一次 `Shutdown` 超时返回之后再做一次 `Shutdown`，等被取消的 handler 把响应写出去——没有它，进程退出会带走那次写，客户端看到的是连接直接断掉（注释里记的 curl exit 52）。这个差别在进程内可观测：handler 在 `<-r.Context().Done()` 之后写一个 503，比较「handler 结束时刻」与「`drainAndStop` 返回时刻」。
+
+实测两种实现：
+
+```text
+有 settleHandlers：drainAndStop returned 18.35ms after the handler finished
+换成 _ = httpSrv ：handler had NOT finished when drainAndStop returned
+```
+
+补 `TestSettleHandlersLetsACancelledHandlerAnswer`，注入后稳定变红（连跑 8 次正常实现都 PASS，不是闪断）。原来的两个 `drainAndStop` 测试没抓到它，原因很具体：它们用的是**慢 handler**（`time.Sleep` 撑过 grace），而慢 handler 是被 drain 切断的那一类；`settleHandlers` 只对被 `cancelRequests` 唤醒、随即返回的 handler 起作用。**同一段代码，两种 handler，覆盖的是不同分支。**
+
+注释里那句「full statement coverage」改成了事实：语句覆盖是真的，判别力不是，并把新测试的名字指过去。这条和 AGENTS.md 里「覆盖率按包看」那条是同一族，但方向相反——那条说覆盖率低不等于没人用，这条说覆盖率高不等于测得出来。
+
+三处被守卫挡下的数字随之复算：`cli.cmdServe` 275 → 279（两处：长函数清单与拆分表）、`AGENTS.md` 的 CLI 非测试行数 4064 → 4068。

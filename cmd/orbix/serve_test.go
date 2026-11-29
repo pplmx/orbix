@@ -510,6 +510,85 @@ func TestDrainAndStopStopsThePumpAfterTheDrain(t *testing.T) {
 	}
 }
 
+// TestSettleHandlersLetsACancelledHandlerAnswer covers the step the drain is followed by.
+//
+// settleHandlers is what turns "the grace expired and Shutdown gave up" into the client still
+// receiving an answer: the first Shutdown returns as soon as its context expires and closes the
+// listener, but the connections stay open, so a handler that returns afterwards still reaches
+// its caller. Without that second wait the process exits and the write is lost -- the measured
+// symptom was curl exit 52, "empty reply from server", for four requests in flight at a
+// three-second grace.
+//
+// Nothing tested it. Replacing the body with `_ = httpSrv` leaves the whole CLI suite green, so
+// the ordering test above covers drain-then-pump and not this. The difference is observable
+// once the handler is cancelled rather than slow: a slow handler is cut by the drain, while a
+// cancelled one returns promptly after cancelRequests, and only the second Shutdown waits for
+// that return.
+//
+// The assertion is the relative order of two events, which is what settles whether the handler
+// had begun writing before drainAndStop returned.
+func TestSettleHandlersLetsACancelledHandlerAnswer(t *testing.T) {
+	var (
+		mu           sync.Mutex
+		handlerEnded time.Time
+	)
+	entered := make(chan struct{})
+	base, cancelRequests := context.WithCancel(context.Background())
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		// Block until the drain cancels the request, which is what an in-flight streaming
+		// response does: it is waiting on the pump, and the cancellation is how it learns to
+		// stop. Then answer, as the real path answers 503.
+		<-r.Context().Done()
+		time.Sleep(50 * time.Millisecond)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("abandoned"))
+		mu.Lock()
+		handlerEnded = time.Now()
+		mu.Unlock()
+	})
+	httpSrv := newHTTPServerWithRequests(handler, time.Minute, time.Second, base)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	go func() { _ = httpSrv.Serve(ln) }()
+
+	go func() {
+		r, err := http.Get("http://" + ln.Addr().String() + "/")
+		if err == nil {
+			// Read the body: whether the 503 arrives is the point, not just the status line.
+			_, _ = io.ReadAll(r.Body)
+			_ = r.Body.Close()
+		}
+	}()
+	// Wait for the handler to have started rather than guessing at a delay: a request that has
+	// not arrived yet would make the assertion below measure nothing.
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request never reached the handler")
+	}
+
+	if err := drainAndStop(httpSrv, cancelRequests, func() {}, 100*time.Millisecond); err != nil {
+		t.Fatalf("drainAndStop: %v", err)
+	}
+	returned := time.Now()
+
+	mu.Lock()
+	ended := handlerEnded
+	mu.Unlock()
+	if ended.IsZero() {
+		t.Fatal("the handler had not finished when drainAndStop returned: the cancelled " +
+			"response never got to write its answer, which is the connection-dies-silently " +
+			"failure settleHandlers exists to prevent")
+	}
+	if ended.After(returned) {
+		t.Errorf("the handler finished %v after drainAndStop returned: it cannot have been "+
+			"waited for", ended.Sub(returned))
+	}
+}
+
 // TestDrainAndStopReportsACutStream checks the grace period's outcome is not an error.
 //
 // A response that outlives the grace period is what a bounded drain is for: the signal asked

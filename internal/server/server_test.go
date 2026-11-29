@@ -2791,6 +2791,12 @@ func TestSamplerErrorsNameTheField(t *testing.T) {
 		// would not pass either.
 		{"top_p below zero", `{"prompt": "Once upon a time", "max_tokens": 1, "top_p": -0.5}`,
 			"top_p"},
+		// The refusal list above is all floor: temperature, top_p and top_k each have a lower
+		// bound and each is tested there. Only top_p has a ceiling, and it is enforced. So the
+		// asymmetry documented in docs/usage.md -- temperature "has a floor but no ceiling",
+		// with 2.5, 3, 5 and 100 all accepted while OpenAI would refuse anything above 2 -- is
+		// not visible in this table at all, and adding a ceiling here would keep it green.
+		// TestTemperatureHasNoCeiling covers the other half.
 		// top_k was the one sampling knob that took a negative value silently: the "<= 0"
 		// arm meant "unset", so top_k: -5 ran with the server default and nothing said so.
 		// The CLI's --top-k refuses it, and so do max_tokens and top_p above, which made
@@ -2816,6 +2822,115 @@ func TestSamplerErrorsNameTheField(t *testing.T) {
 				t.Errorf("code = %q, want invalid_value", body.Error.Code)
 			}
 		})
+	}
+}
+
+// TestChoicesDifferOnlyWhenSamplingIsOn pins the behaviour docs/usage.md warns callers about.
+//
+// The page says: "The choices differ from each other only when sampling is on. Greedy decoding
+// is deterministic by definition, so at the default temperature: 0 every choice takes the same
+// argmax and n copies of one completion come back", and then explains that this is not a seed
+// bug -- the per-choice seeds are distinct, a greedy sampler never reads one.
+//
+// That is counter-intuitive enough to be worth a guard: n: 4 looks like a request for four
+// answers, and getting one answer four times reads as a defect. It is the documented contract,
+// and the pair below is what makes it a statement about sampling rather than about n -- both
+// halves are needed, since "all four identical" alone would also hold if the server ignored n
+// and returned four copies unconditionally.
+//
+// Measured 2026-11-29 on the fixture: temperature 0 gives 4 choices with 1 distinct text,
+// temperature 0.9 gives 4 choices with 4 distinct texts.
+func TestChoicesDifferOnlyWhenSamplingIsOn(t *testing.T) {
+	srv, _ := newTestServerModel(t, gguftest.Model{NoEOS: true, ContextLen: 512})
+
+	distinctTexts := func(t *testing.T, temperature string) int {
+		t.Helper()
+		body := `{"prompt": "hi", "max_tokens": 4, "n": 4, "temperature": ` + temperature + `}`
+		resp := post(t, srv.Handler(), "/v1/completions", body)
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			raw, _ := io.ReadAll(resp.Body)
+			t.Fatalf("temperature %s answered %d: %s", temperature, resp.StatusCode, raw)
+		}
+		var out struct {
+			Choices []struct {
+				Text string `json:"text"`
+			} `json:"choices"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if len(out.Choices) != 4 {
+			t.Fatalf("got %d choices for n: 4", len(out.Choices))
+		}
+		seen := make(map[string]bool, len(out.Choices))
+		for _, c := range out.Choices {
+			seen[c.Text] = true
+		}
+		return len(seen)
+	}
+
+	t.Run("greedy repeats one completion", func(t *testing.T) {
+		if got := distinctTexts(t, "0"); got != 1 {
+			t.Errorf("temperature 0 produced %d distinct texts across 4 choices, want 1: greedy "+
+				"is deterministic, so every choice takes the same argmax. docs/usage.md tells "+
+				"callers this is expected and that the per-choice seeds are not the cause", got)
+		}
+	})
+
+	t.Run("sampling makes them differ", func(t *testing.T) {
+		if got := distinctTexts(t, "0.9"); got < 2 {
+			t.Errorf("temperature 0.9 produced %d distinct texts across 4 choices; the page's "+
+				"claim that sampling is what makes choices differ is then untested by this "+
+				"request", got)
+		}
+	})
+}
+
+// TestTemperatureHasNoCeiling covers the half of the temperature rule the refusal table cannot.
+//
+// docs/usage.md states the asymmetry explicitly: temperature "has a floor but no ceiling", a
+// negative value is refused with invalid_value, and 2.5, 3, 5 and 100 are all accepted even
+// though OpenAI documents 0-2. The reason given there is that the CLI's --temp has the same
+// floor and the same absence of a ceiling, and refusing 2.5 would make the two disagree about
+// a request the sampler handles fine.
+//
+// Nothing asserted that before. Every case in the refusal table above is a lower bound, so a
+// ceiling added to sampler() -- the obvious "OpenAI says 0-2, let us match it" change -- would
+// have left the suite green while the page went on promising 2.5 works. Measured before this
+// test existed: 0, 2, 2.5, 3, 5 and 100 all answered 200.
+//
+// 2.5 is the value that matters. Asking for it is the only way to tell "no ceiling" from
+// "ceiling at 2", since every integer above 2 would also be refused by the latter.
+func TestTemperatureHasNoCeiling(t *testing.T) {
+	srv, _ := newTestServerModel(t, gguftest.Model{NoEOS: true, ContextLen: 512})
+
+	// The two endpoints take the field through different structs, so both are checked: a
+	// ceiling could be added to one without the other.
+	endpoints := []struct{ name, path string }{
+		{"completions", "/v1/completions"},
+		{"chat", "/v1/chat/completions"},
+	}
+	for _, ep := range endpoints {
+		body := func(temp string) string {
+			if ep.name == "chat" {
+				return `{"model": "tiny", "messages": [{"role": "user", "content": "hi"}], ` +
+					`"max_tokens": 1, "temperature": ` + temp + `}`
+			}
+			return `{"prompt": "hi", "max_tokens": 1, "temperature": ` + temp + `}`
+		}
+		for _, temp := range []string{"0", "2", "2.5", "3", "5", "100"} {
+			t.Run(ep.name+"/temperature="+temp, func(t *testing.T) {
+				resp := post(t, srv.Handler(), ep.path, body(temp))
+				defer func() { _ = resp.Body.Close() }()
+				if resp.StatusCode != http.StatusOK {
+					raw, _ := io.ReadAll(resp.Body)
+					t.Errorf("temperature %s answered %d, want 200: docs/usage.md promises there "+
+						"is no ceiling and that this value is accepted. Body: %s",
+						temp, resp.StatusCode, raw)
+				}
+			})
+		}
 	}
 }
 

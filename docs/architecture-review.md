@@ -8,7 +8,7 @@
 
 | 包                  | 代码行    | 函数（含方法） | 顶层函数 | 测试行    | 测试/代码 |
 | ------------------- | --------- | -------------- | -------- | --------- | --------- |
-| `internal/server`   | 5640      | 121            | 60       | 14488     | 2.57      |
+| `internal/server`   | 5640      | 121            | 60       | 14603     | 2.59      |
 | `internal/tokenize` | 4900      | 139            | 110      | 7366      | 1.50      |
 | `internal/llama`    | 5105      | 139            | 42       | 14850     | 2.91      |
 | `cmd/orbix`         | 4078      | 89             | 84       | 9481      | 2.32      |
@@ -21,7 +21,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2219      | 3.01      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 4929      | 352.07    |
-| **合计**            | **30649** | **795**        | **452**  | **75846** | **2.47**  |
+| **合计**            | **30649** | **795**        | **452**  | **75961** | **2.48**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -2912,3 +2912,36 @@ README 的包表也逐条核了两处具体数字：`internal/f16` 说「every o
 **`internal/arch` 8.4 秒的耗时不是浪费。** 最慢的几个测试各约 1 秒（`TestCheckGuardRecipeFindsThePackageOfEveryTest` 1.45s、`TestCLIDocOnlyCitesFlagsThatExist` 1.06s、`TestFlagDocCoversEveryCommand` 1.03s）。前者的循环对 1450 个测试声明逐个 `regexp.MustCompile`——正则里内嵌了各自的名字，无法复用编译结果，**这 1.45 秒就是它要验的东西的成本**。我把循环里的 `os.ReadFile` 加了缓存，从 1.54s 只降到 1.45s，说明文件读取不是瓶颈，随即回滚：没有收益的复杂度不该留下。
 
 **静态扫描找「零判别力断言」失败了。** 写了个 AST 脚本找「断言里有两个以上裸观测值」的 `t.Errorf`，结果 `bench_suite_test.go` 一个文件就报了十几条——全是 `t.Errorf("...got %d want %d", got, want)` 这种**正常**比较。`got` 与 `want` 都是标识符，与「两个观测值互相比」在语法上没有区别，除非知道 `want` 是字面量或常量。判据得写成「这个断言的期望值是否独立于被测代码」，那是语义判断，静态扫描给不出。
+
+### 文档里两条采样承诺没有守卫，补上了，2026-11-29
+
+上一轮确认注入是唯一可靠的检测手段，这一轮用它扫 `docs/usage.md` 里可机械验证的承诺。两条没有对应的测试：
+
+**一、`temperature` 没有上限。** 文档写得很明确：
+
+> `temperature` has a floor but no ceiling: a negative value is refused with `invalid_value`, while `3`, `5` and `100` are all accepted. OpenAI documents 0-2, so a request above 2 that works here would be refused there.
+
+而拒绝表里每一条都是**下界**（negative temperature、top_p below zero、negative top_k），只有 `top_p` 有上界。所以一个“OpenAI 说 0-2，那我们也加个上限”的改动——听起来完全合理——会让套件保持全绿，而页面继续承诺 2.5 可用。
+
+补 `TestTemperatureHasNoCeiling`：两个端点 × 六个值（0、2、2.5、3、5、100）。注入 `if t > 2 { return error }` 之后 **8 个子测试变红**（每端点 4 个超限值）。`2.5` 是要紧的那个：只有它能把「无上限」和「上限在 2」区分开，因为 3、5、100 在后者下也会被拒。
+
+**二、`n > 1` 在 greedy 下返回相同的 choices。** 文档说：
+
+> The choices differ from each other only when sampling is on... at the default `temperature: 0` every choice takes the same argmax and `n` copies of one completion come back... That is not a bug in the seed handling: the per-choice seeds are distinct, but a greedy sampler never reads one.
+
+这条比上一条更值得守，因为它**反直觉**：`n: 4` 读起来是“要四个答案”，拿到一个答案重复四遍看起来就是缺陷。补 `TestChoicesDifferOnlyWhenSamplingIsOn`，成对断言：
+
+| temperature | 实测                      |
+| ----------- | ------------------------- |
+| 0           | 4 个 choice，**1** 种文本 |
+| 0.9         | 4 个 choice，**4** 种文本 |
+
+两个都必须断言，缺一不可：「四个相同」单独成立的话，一个忽略 `n`、无条件返回四份拷贝的实现也能通过。
+
+注入验证：把 `t == 0` 改成 `t = 0.9`（greedy 变采样），测试报 `4 distinct texts across 4 choices, want 1`。
+
+### 一次搜索范围错误，与上一轮同类
+
+我先 grep `at most 8` 找 `n` 上限的测试，只找到一条注释提到它，几乎要判「上限没测」。实际 `TestDocumentedCapsAreTheOnesEnforced` 用表格测了三个上限（5、20、8），而且注释里明确写了「用常量对比会让两边一起变，所以这里写字面值」——比我打算补的还严。
+
+错在**把注释里的措辞当成代码里的措辞**去搜。这与 `AGENTS.md` 记的「按文件名推断实现位置」是同一类：搜索时假设了命名是系统性的。判据仍是那条——说得出这条 grep 看过哪些文件、匹配的是什么模式，说不出来就换一种找法。

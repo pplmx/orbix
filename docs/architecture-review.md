@@ -2676,3 +2676,27 @@ out := captureStdout(t, func() {
 | `uintAs` / `floatAs`       | 80% / 87.5% | 余下是 `uint`/`float32`/`float64` 目标类型与 `n > MaxInt64`，低频路径      |
 
 `cmd/orbix` 测试行 9465 → 9479，合计 75615 → 75629。
+
+### 实跑四个不进 `check` 的门槛，数字全部对上，2026-11-29
+
+这一轮把「外部对照」与「跨平台构建」两类门槛实跑了一遍，逐项对着 `AGENTS.md` 与文档里的说法核。
+
+| 门槛                | 实跑输出                                         | 文档说法              | 结论         |
+| ------------------- | ------------------------------------------------ | --------------------- | ------------ |
+| `just xcheck-quant` | `14 formats, 14 agree, 0 differ, 14750 values`   | 14 种格式、14750 个值 | 一致         |
+| `just xcheck-rope`  | `8 cases, 8 agree, 0 differ`                     | 8 组参数              | 一致         |
+| `just xcheck-pre`   | `10 families, 1200 inputs, 1200 agree, 0 differ` | 未写数字              | 无声明可核对 |
+| `just cross`        | 5 个目标全部构建成功                             | 5 个平台              | 一致         |
+
+`xcheck-quant` 的 14750 是本会话早先修过的一个数（原写 17770），现在实测吻合。`xcheck-pre` 的 1200 在 `AGENTS.md` 里没有对应说法，所以不存在可核对的声明——**「没有声明」也是一种状态**，值得与「声明错了」分开记。
+
+`just cross` 那段配方比单纯「能编译」严：五个目标编译完之后逐个用 `go version -m` 回读 `CGO_ENABLED=0` 标记，所以一个「悄悄带上 cgo」的构建会被抓住。实测五个产物都是这个标记，而且携带的 `vcs.revision` 与 `HEAD` 逐个一致。
+
+顺带核了两处路线图声明：
+
+- `performance.md` 的 `v0.4` 说 `Q8_K` 是「唯一未解码的 K-quant」。实测 `Decode(Q8_K, ...)` 返回 `quant: cannot decode Q8_K`——明确拒绝，不是静默跳过。
+- `performance.md` 的 `v1.0` 说「A CI matrix building five targets and testing two」。CI 里只有 `ubuntu-latest` 与 `macos-latest` 两个 job 在运行测试，`cross-build` job 在 ubuntu 上交叉编译五个目标，与「five targets and testing two」吻合。
+
+也核了 `performance.md` 的快照纪律：第 11 行与第 268 行给出的都是带 `-benchtime=3s -count=3` 的完整复算命令，符合 `AGENTS.md` 那条「快照要写明复算命令」。这两个数本轮没有再跑（一次要几分钟，且 `AGENTS.md` 记过同一份对比用不同 benchtime 会差 19%），只核对它们**声称的复算方法**是否写清。
+
+四处门槛、两处路线图声明、一处快照纪律，全部成立。这一轮没有改动。

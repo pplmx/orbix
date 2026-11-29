@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 8609      | 614.93    |
-| **合计**            | **30752** | **798**        | **455**  | **81295** | **2.64**  |
+| `internal/arch`     | 14        | 0              | 0        | 8693      | 620.93    |
+| **合计**            | **30752** | **798**        | **455**  | **81379** | **2.65**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -5886,3 +5886,40 @@ Sixteen     → Fifteen       RED  同上
 ## 顺带记一条工具行为
 
 `git rm internal/arch/errorcodes_test.go`、`rm -f` 都报了「执行过」，但文件仍在——两条命令的 `&&` 链在中间失败，退出码没被检查。第三次加 `-v` 与 `echo "rm exit=$?"` 才看见真实结果。**`rm -f` 成功与否不看退出码是看不出来的**，它对不存在的文件也返回 0。判据：删文件后立刻 `test -f` 确认，不要靠命令「没报错」。
+
+### `pre_xcheck.py` 说覆盖四个族，实际是十个，2026-11-29
+
+先跑了三条之前只在 CI 里跑的交叉检查，全部通过：
+
+```text
+just xcheck-quant   14 formats, 14 agree, 0 differ, 14750 values   ← 与 AGENTS.md 记录一致
+just xcheck-rope    8 cases, 8 agree, 0 differ
+just xcheck-pre     10 families, 1200 inputs, 1200 agree, 0 differ
+```
+
+读最后一行时注意到 `10 families`，而脚本 docstring 第一段写着「**Four** families are covered: gpt2, llama3, qwen2 and tekken」。
+
+查下去发现**两者说的是不同的事**，但读者不会知道：
+
+- `PATTERNS` 有 6 个键（gpt2、llama3、qwen2、bailingmoe、jais2、tekken）
+- `TWO_PASS` 有 4 个键（youtu、tinyaya、superbpe、laguna）
+- 合计 10，正是运行时打印的数
+
+「Four families」写于只有那四个的时候，后来加了六个，句子没改。**这是典型的手写快照过期，而唯一的真数只出现在一次运行的最后一行。**
+
+改成点名 10 个并说明分组（6 个单表达式 + 4 个两趟），补 `TestPreCrossCheckDocstringCountsTheFamiliesItCovers`。
+
+## 两次注入
+
+```text
+docstring 改回 Four        → RED「says 4; the tables hold 10 (6 single, 4 two-pass)」
+往 PATTERNS 加一个假族     → RED「says 10; the tables hold 11」
+```
+
+第二个方向重要：**只查文档不够**，往表里加族也会让句子过期，而那是更常见的改动。
+
+## 又一次文件没建成
+
+这轮 `cat > internal/arch/prexcheck_test.go <<'EOF'` 写了两遍都没落盘（`git status` 里没有未跟踪文件），改用 write 工具一次成功。**heredoc 在本会话里已经失败过四次**，判据是写完立刻 `test -f`。
+
+`internal/arch` 测试行 8609 → 8693，比例 620.93，合计 81379。

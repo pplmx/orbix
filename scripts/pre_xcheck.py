@@ -9,9 +9,12 @@ rather than from the Go implementation. That is the point: pre_reference_cases.g
 were transcribed from llama.cpp's expressions, so a mistake in reading either side would not show
 up against itself.
 
-Four families are covered: gpt2, llama3, qwen2 and tekken. The other families' patterns live in
-the same llama.cpp file, but each would need its own transcription and its own corpus, and the ones
-done this way already disagree whenever a rule drifts.
+Ten families are covered: six with a single published pattern (gpt2, llama3, qwen2, bailingmoe,
+jais2, tekken) and four with a two-pass expression list (youtu, tinyaya, superbpe, laguna). This
+sentence said four long after the count had grown, which is the same staleness the corpus itself
+guards against -- the run prints the real number on its last line. The other families' patterns
+live in the same llama.cpp file, but each would need its own transcription and its own corpus, and
+the ones done this way already disagree whenever a rule drifts.
 
 Adding qwen2 and tekken was what found a real defect: this repository folded case on the clitic
 alternative for every family, while llama.cpp writes llama3's as "(?i:'s|'t|...)" and gpt2's and

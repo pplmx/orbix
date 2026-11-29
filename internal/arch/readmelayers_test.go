@@ -524,3 +524,59 @@ var (
 	noProductionCallerClaim = regexp.MustCompile(
 		`No production code calls this|for tests and diagnostics`)
 )
+
+// TestEveryInternalPackageHasADocGo holds AGENTS.md's "a new package must have a doc.go" rule.
+//
+// The rule is stated in AGENTS.md's layering section, and README promises every layer has a
+// doc.go explaining the concepts rather than restating the code. Nothing checked it. Measured:
+// removing internal/otel/doc.go leaves the whole suite green, and a new package would arrive
+// without one and stay that way.
+//
+// The layer table in layers_test.go catches a new package that is not registered, which is the
+// more important failure. This is the other half: a package that IS registered but documents
+// nothing.
+func TestEveryInternalPackageHasADocGo(t *testing.T) {
+	root := repoRoot(t)
+	dirs, err := filepath.Glob(filepath.Join(root, "internal", "*"))
+	if err != nil {
+		t.Fatalf("globbing internal: %v", err)
+	}
+	checked := 0
+	for _, dir := range dirs {
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatalf("stat %s: %v", dir, err)
+		}
+		if !info.IsDir() {
+			continue
+		}
+		// Only a directory holding Go files is a package.
+		goFiles, err := filepath.Glob(filepath.Join(dir, "*.go"))
+		if err != nil {
+			t.Fatalf("globbing %s: %v", dir, err)
+		}
+		if len(goFiles) == 0 {
+			continue
+		}
+		checked++
+		name := filepath.Base(dir)
+		doc := filepath.Join(dir, "doc.go")
+		raw, err := os.ReadFile(filepath.Clean(doc))
+		if err != nil {
+			t.Errorf("internal/%s has Go files and no doc.go; AGENTS.md requires one explaining what "+
+				"the layer is for rather than restating the code", name)
+			continue
+		}
+		// A doc.go that is only a package clause documents nothing; the comment has to be there.
+		if !packageDocComment.MatchString(string(raw)) {
+			t.Errorf("internal/%s/doc.go has no package comment; a bare `package %s` file satisfies "+
+				"the filename and none of the requirement", name, name)
+		}
+	}
+	if checked < 10 {
+		t.Fatalf("checked %d internal packages, too few to be the real tree", checked)
+	}
+}
+
+// packageDocComment matches a comment block immediately above the package clause.
+var packageDocComment = regexp.MustCompile(`(?s)//.*?\npackage \w+`)

@@ -1075,3 +1075,87 @@ func parsePreCommitHooks(t *testing.T, src string) map[string]preCommitHook {
 }
 
 var gitattributesMarksText = regexp.MustCompile(`(?m)^internal/chat/testdata/\*\.jinja\s+-text\s*$`)
+
+// TestDockerfileKeepsTheFourPropertiesUsageDocStates checks the claims docs/usage.md makes about
+// the image, each of which is a line in a file nothing reads.
+//
+// The document's docker section says four things a reader relies on:
+//
+//   - .dockerignore excludes .git, which is why -buildvcs=false is required;
+//   - the build passes -buildvcs=false (without it the go command stops with "error obtaining
+//     VCS status: exit status 128" in a context that has no .git);
+//   - a CA bundle is copied in, because scratch has no certificate store and OTLP over HTTP
+//     needs TLS;
+//   - the HEALTHCHECK probes the port serve listens on by default, and explicitly says the two
+//     are separate facts rather than one read from the other.
+//
+// The fourth is the one worth stating as a rule: the document says "Changing the server's port
+// therefore means changing the probe's, or the container reports unhealthy while serving
+// correctly". Two constants in two files, each correct alone, and the failure appears only in a
+// running container.
+func TestDockerfileKeepsTheFourPropertiesUsageDocStates(t *testing.T) {
+	root := repoRoot(t)
+
+	dockerignore, err := os.ReadFile(filepath.Join(root, ".dockerignore"))
+	if err != nil {
+		t.Fatalf("reading .dockerignore: %v", err)
+	}
+	if !dockerignoreExcludesGit.MatchString(string(dockerignore)) {
+		t.Errorf(".dockerignore no longer excludes .git, which is the premise of the " +
+			"-buildvcs=false explanation in docs/usage.md")
+	}
+
+	dockerfile, err := os.ReadFile(filepath.Join(root, "Dockerfile"))
+	if err != nil {
+		t.Fatalf("reading Dockerfile: %v", err)
+	}
+	df := string(dockerfile)
+	// As a build argument, not as a mention. The Dockerfile explains this flag in a comment above
+	// the RUN, and a strings.Contains check passed when the argument itself was renamed and only
+	// the comment still said the word -- measured by injecting exactly that.
+	if !dockerBuildvcsArg.MatchString(df) {
+		t.Errorf("the Dockerfile no longer passes -buildvcs=false to the build; with .git " +
+			"excluded from the context the go command stops with \"error obtaining VCS status\"")
+	}
+	if !dockerCaBundle.MatchString(df) {
+		t.Errorf("the Dockerfile no longer copies a CA bundle into the image; scratch has no " +
+			"certificate store, so every OTLP/TLS export fails with x509 unknown authority")
+	}
+
+	probe := healthcheckAddr.FindStringSubmatch(df)
+	if probe == nil {
+		t.Fatalf("the HEALTHCHECK line no longer carries an http://host:port/healthz target this " +
+			"test can read")
+	}
+	want := serveDefaultAddr(t, root)
+	if got := probe[1]; got != want {
+		t.Errorf("the HEALTHCHECK probes port %s and serve listens on %s by default; the two are "+
+			"separate constants, so a change to one reports a healthy server as unhealthy", got, want)
+	}
+}
+
+// serveDefaultAddr reads the default value of serve's --addr flag.
+func serveDefaultAddr(t *testing.T, root string) string {
+	t.Helper()
+	src, err := os.ReadFile(filepath.Join(root, "cmd", "orbix", "serve.go"))
+	if err != nil {
+		t.Fatalf("reading serve.go: %v", err)
+	}
+	m := serveAddrDefault.FindStringSubmatch(string(src))
+	if m == nil {
+		t.Fatalf("serve.go no longer declares a default for --addr in the form this test reads")
+	}
+	// ":8080" names every interface; what a probe inside the container needs is the port.
+	if i := strings.LastIndex(m[1], ":"); i >= 0 {
+		return m[1][i+1:]
+	}
+	return m[1]
+}
+
+var (
+	dockerignoreExcludesGit = regexp.MustCompile(`(?m)^\.git/$`)
+	dockerBuildvcsArg       = regexp.MustCompile(`(?m)^\s+-buildvcs=false\s*\\?\s*$`)
+	dockerCaBundle          = regexp.MustCompile(`(?m)^COPY --from=build .*ca-certificates\.crt`)
+	healthcheckAddr         = regexp.MustCompile(`HEALTHCHECK[^\n]*\n\s*CMD \[[^\]]*--addr",\s*"http://[^:]+:(\d+)"`)
+	serveAddrDefault        = regexp.MustCompile(`fs\.String\("addr", "([^"]+)"`)
+)

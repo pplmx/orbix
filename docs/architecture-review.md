@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 6533      | 466.64    |
-| **合计**            | **30745** | **798**        | **455**  | **78841** | **2.56**  |
+| `internal/arch`     | 14        | 0              | 0        | 6617      | 472.64    |
+| **合计**            | **30745** | **798**        | **455**  | **78925** | **2.57**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -4488,3 +4488,34 @@ ci.yml declares 11 Go versions; the document says 10.
 三条注入 RED：改 `-text`、删 `end-of-file-fixer` 的排除项（报 `exclude: ""`）、把 `rumdl` 改名（报「那个排除项靠 rumdl 覆盖」）。
 
 `internal/arch` 测试行 6430 → 6533，比例 459.29 → 466.64，合计 78841。
+
+### 容器镜像的四条性质，文档都写着，文件都没人读，2026-11-29
+
+`docs/usage.md` 的 docker 一节有四处读者依赖的断言：
+
+1. `.dockerignore` 排除 `.git`——这是 `-buildvcs=false` 的前提；
+2. 构建真的传了 `-buildvcs=false`；
+3. CA bundle 被复制进镜像（`scratch` 没有证书库，OTLP over HTTP 要 TLS）；
+4. **`HEALTHCHECK` 探测的端口与 `serve` 默认监听端口相同**，而文档自己强调这两个是独立事实：「Changing the server's port therefore means changing the probe's, or the container reports unhealthy while serving correctly」。
+
+第 4 条是这里唯一值得写成规则的一条：两个常量在两个文件里，各自都对，失败只在运行中的容器里出现。
+
+`TestDockerfileKeepsTheFourPropertiesUsageDocStates` 四条都查，第 4 条从 `serve.go` 的 `fs.String("addr", ":8080", …)` 读出端口再比。
+
+## 一条注入暴露了判据太松
+
+第一版第 2 条用的是 `strings.Contains(df, "-buildvcs=false")`。注入把**参数**改成 `-buildvcs=auto`，测试**照样绿**——因为 Dockerfile 上方有一段注释也在解释这个 flag：
+
+```dockerfile
+# -buildvcs=false because .dockerignore excludes .git: without it the go command fails with
+```
+
+`Contains` 撞上了注释。改成行首锚定的参数形态 `^\s+-buildvcs=false\s*\\?\s*$`，再注入就红了。
+
+**这与前面记录过的「同一个词在别处出现时 `Contains` 变成空操作」是同一类**，只是这次的「别处」是同一文件里的注释——比跨文档的那种更难发现，因为 `grep` 起来就在眼前。
+
+修正则时又踩了一次：`-buildvcs=false\\?\s*$` 里的 `\\?` 只允许**紧邻**一个反斜杠，而实际行是 `-buildvcs=false \`（等号后先有空格），所以匹配不上。改成 `-buildvcs=false\s*\\?\s*$`。
+
+四条注入 RED：`.git/` 删除、`-buildvcs=false` 参数改名、CA bundle 的 `COPY` 删除、探测端口改成 9090（报 `probes port 9090 and serve listens on 8080`）。
+
+`internal/arch` 测试行 6533 → 6617，比例 466.64 → 472.64，合计 78925，总比例 2.56 → 2.57。

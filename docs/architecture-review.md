@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 7320      | 522.86    |
-| **合计**            | **30748** | **798**        | **455**  | **79896** | **2.60**  |
+| `internal/arch`     | 14        | 0              | 0        | 7381      | 527.21    |
+| **合计**            | **30748** | **798**        | **455**  | **79957** | **2.60**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -4918,3 +4918,32 @@ architecture-review.md says the skips are in 24 test files; the tree has 25
 顺带记这一条的性质：`docs/models.md` 的阶梯表**故意没有守卫**（数字随 gated 测试增删而变，是快照），而 `t.Skip` 的**站点数与文件数**有守卫（它们是代码结构，不随 checkpoint 有无而变）。同一个主题下两种待遇，判据是「这个数会因为什么而变」——前者因环境变，后者因代码变。
 
 `internal/quant` 那条守卫的读数现在是 66/25。
+
+### `.golangci.yml` 引用的三个行号，没人查，2026-11-29
+
+lint 配置里那条 errcheck 排除项用行号解释自己：
+
+> The error is not dropped: every function here takes an `*errWriter`, which remembers the first write error, and each one returns `ew.err` right after its `Flush` -- **inspect.go:69, :218 and :241**.
+
+三个行号，实测全部准确：都指向紧跟在 `tw.Flush()` 之后的 `if err := ew.err; err != nil` / `return ew.err`。
+
+**行号是注释里最脆的一种跨文件引用**：上面任何一处编辑都会让它们全部偏移，而句子会继续指着现在那里的东西。
+
+`TestLintConfigLineReferencesPointAtFlushes` 检查的是**句子描述的性质**，不是数字本身：每个被引用的行必须是 `ew.err` 检查，且**紧邻上一行是 `tw.Flush()`**。
+
+这样设计的好处很实际：代码移动、行号没人改 → 红；代码移动、有人改了行号 → 绿。**后者正是读者想要的**，而如果直接比对一个固定数组，改对行号也会红。
+
+两条注入：
+
+```text
+注释改成 :70                 → RED
+inspect.go 顶部插一行        → RED，"cites inspect.go:69 ... that line reads \"tw.Flush()\""
+```
+
+第二条最有说明性：插入一行后 `:69` 落到了原来 `:68` 的 `tw.Flush()` 上，报错直接说出它现在读到的是什么。`:241` 没报，因为插入点在它之后——**报错够用，不需要每个都报**。
+
+## 一个小坑
+
+正则有两个捕获组（`inspect.go:(\d+)` 和 `:(\d+)`），而续写形式 `:218` 只填第二个。第一版读 `r[1]` 得到空串，报 `cites inspect.go:, which is not a line`——**报错没有数字**，一眼能看出是解析问题而不是行号问题。
+
+`internal/arch` 测试行 7320 → 7381，比例 522.86 → 527.21，合计 79957。

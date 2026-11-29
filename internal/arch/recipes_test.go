@@ -1597,3 +1597,64 @@ var (
 	lintIssueTotal     = regexp.MustCompile(`(?m)^(\d+) issues?:`)
 	lintErrcheckCount  = regexp.MustCompile(`(?m)^\* errcheck: (\d+)`)
 )
+
+// TestLintConfigLineReferencesPointAtFlushes checks the three line numbers .golangci.yml quotes.
+//
+// The errcheck exclusion for inspect.go explains itself with "each one returns ew.err right after
+// its Flush -- inspect.go:69, :218 and :241". Line numbers in a comment are the most fragile kind
+// of cross-file reference: any edit above them moves every one, and the sentence goes on pointing
+// at whatever is now there.
+//
+// What is asserted is the property the sentence describes, not the numbers themselves: each cited
+// line has to be the `ew.err` check that follows a `tw.Flush()`. If code moves and the numbers
+// drift, that fails; if code moves and someone updates the numbers, it passes -- which is the
+// behaviour a reader wants.
+func TestLintConfigLineReferencesPointAtFlushes(t *testing.T) {
+	root := repoRoot(t)
+
+	cfg, err := os.ReadFile(filepath.Join(root, ".golangci.yml"))
+	if err != nil {
+		t.Fatalf("reading .golangci.yml: %v", err)
+	}
+	refs := inspectLineRef.FindAllStringSubmatch(string(cfg), -1)
+	if len(refs) < 2 {
+		t.Fatalf(".golangci.yml no longer cites inspect.go line numbers (%d found); update this "+
+			"pattern or restore the sentence", len(refs))
+	}
+
+	src, err := os.ReadFile(filepath.Join(root, "cmd", "orbix", "inspect.go"))
+	if err != nil {
+		t.Fatalf("reading inspect.go: %v", err)
+	}
+	lines := strings.Split(strings.TrimRight(string(src), "\n"), "\n")
+
+	for _, r := range refs {
+		// Two capture groups, one per spelling: "inspect.go:69" fills the first and the
+		// continuation ":218" fills the second.
+		digits := r[1]
+		if digits == "" {
+			digits = r[2]
+		}
+		n, err := strconv.Atoi(digits)
+		if err != nil || n < 1 || n > len(lines) {
+			t.Errorf(".golangci.yml cites inspect.go:%s, which is not a line in a %d-line file",
+				digits, len(lines))
+			continue
+		}
+		cited := strings.TrimSpace(lines[n-1])
+		if !strings.Contains(cited, "ew.err") {
+			t.Errorf(".golangci.yml cites inspect.go:%d as returning ew.err right after its Flush; "+
+				"that line reads %q", n, cited)
+			continue
+		}
+		// The Flush has to be immediately above: the comment's claim is about adjacency, and an
+		// ew.err check somewhere after some other call would satisfy a looser rule.
+		if n < 2 || !strings.Contains(lines[n-2], "tw.Flush()") {
+			t.Errorf(".golangci.yml cites inspect.go:%d as the ew.err check right after a Flush; "+
+				"the line above it reads %q", n, strings.TrimSpace(lines[max(n-2, 0)]))
+		}
+	}
+}
+
+// inspectLineRef captures the numbers in "inspect.go:69, :218 and :241".
+var inspectLineRef = regexp.MustCompile(`inspect\.go:(\d+)|:(\d+)`)

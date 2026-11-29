@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 9293      | 663.79    |
-| **合计**            | **30752** | **798**        | **455**  | **81979** | **2.67**  |
+| `internal/arch`     | 14        | 0              | 0        | 9360      | 668.57    |
+| **合计**            | **30752** | **798**        | **455**  | **82046** | **2.67**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -383,7 +383,7 @@ fuzz 的 seed 语料只有两个**文件**，都在 `internal/gguf/testdata/fuzz
 
    真正修掉这一点的是给新构造逐个补上语料条目，并各做一次注入。四种改动当时**全都不让门槛变红**：`<` 改成 `<=`、切片的负起点当成 0、`split` 按首字符切、`namespace` 写回当前帧。原因是旧语料里没有相等边界、负索引、多字符分隔符，也没有 loop 之外的字段赋值。补上这些用例后再注入，四种都被抓住。语料条目是对照的判别力所在，不是例数。
 
-覆盖率与 checkpoint 门禁：70 处 `t.Skip` 分布在 29 个测试文件里（2026-11-29 复算；比上一版的 67/26 多一处，来自 `czversion_test.go`——它在没有 tag 的 checkout 里跳过，理由与 `clistatus_test.go` 相同：发布号相对 tag 才成立）。此前的读数依次是 75/27、76/28、77/29、76/29、
+覆盖率与 checkpoint 门禁：71 处 `t.Skip` 分布在 30 个测试文件里（2026-11-29 复算；比上一版的 67/26 多一处，来自 `czversion_test.go`——它在没有 tag 的 checkout 里跳过，理由与 `clistatus_test.go` 相同：发布号相对 tag 才成立）。此前的读数依次是 75/27、76/28、77/29、76/29、
 75/28、74/28、73/28、64/24，写下时是 65 和 24。，由 **14** 个环境变量控制——`MODEL`、`QWEN2_MODEL`、`QWEN3_MODEL`、`GEMMA_MODEL`、`GEMMA2_MODEL`、`GEMMA3_MODEL`、`MISTRAL_MODEL`、`MIXTRAL_MODEL`、`MODEL_KQUANT`、`MODEL_Q4_1`、`MODEL_Q5_0`、`MODEL_Q5_1`、`MODEL_IQ4_NL`、`CODER_MODEL`。复算当时本机没有任何 `.gguf`，所以那一轮**所有与真实权重相关的结论都没有被复测**；CI 的 skipped-tests 报告行存在的意义就是这个。
 
 **2026-11-29 补测了这一点。** 本机凑到六个真实 checkpoint（stories15M-q4_0、`hf_to_gguf.py` 转出的
@@ -6256,3 +6256,33 @@ tag 有、章节没有        → 错（历史缺页）
 `^## (v\d+\.\d+\.\d+) \(\d{4}-\d{2}-\d{2}\)$` —— 日期是必需的，不是装饰。它把「已发布」的章节与将来可能加的 `## Unreleased` 分开：后者没有日期，也不该被当成一个发布版本的章节。
 
 `internal/arch` 测试行 9227 → 9293，比例 663.79，合计 81979；`t.Skip` 69/28 → 70/29。
+
+### 没有任何门槛看 Python，而七个交叉检查脚本都是 Python，2026-11-29
+
+`just check` 是 vet + test + lint + gofmt，全在 Go 上；`just hooks` 管 YAML/TOML/JSON 与空白。
+`scripts/*.py` 七个脚本**一个字节都没被检查过语法**：
+
+```text
+fixture_xcheck  gguf_xcheck  hf_to_gguf  jinja_diff
+pre_xcheck      quant_xcheck rope_xcheck
+```
+
+其中五个是审计里反复引用的交叉检查。语法错误只会在有人真跑那条配方时暴露——而「只在有人跑的时候才暴露」正是这份文档记了一整节的那类失效。
+
+`TestScriptsParse` 用 `python3 -m py_compile` 逐个解析。**不执行**：这些脚本要模型文件或网络，跑起来会把门槛绑到它不该依赖的东西上；解析是能无条件检查的那部分。
+
+注入：往 `rope_xcheck.py` 末尾追加 `def broken(:` → RED「rope_xcheck.py does not parse」。
+
+## 三处细节
+
+1. **没有 python3 就跳过**，不失败。脚本是通过 `uv run` 跑的，它自带解释器；一个没有裸 `python3` 的 checkout 仍然是好的，只是这件便宜的事做不了。跳过比让贡献者以为自己环境坏了准确。
+2. **`py_compile` 会留下 `scripts/__pycache__`**，测试末尾 `RemoveAll` 掉。留下它会让跑完测试的工作区变脏，而变脏的门槛迟早被关掉。
+3. **下限 `len(files) < 5`** —— 目录改名或脚本被删时，这条守卫要报「读不到」，而不是对着零个文件报绿。
+
+`internal/arch` 测试行 9293 → 9360，比例 668.57，合计 82046；`t.Skip` 70/29 → 71/30。
+
+## 同一轮里一次范围错误
+
+先跑 `grep -c <script> justfile .github/workflows/*.yml`，`hf_to_gguf.py` 得 0，几乎要判它孤儿。实际它在 `docs/models.md` 里被引用四次，包括一条完整的复现命令（`hf_to_gguf.py <src> <out>` 与脚本读的 `sys.argv[1]`/`sys.argv[2]` 对得上）。
+
+**搜索范围只有 justfile 和 workflow，而文档也是消费者。** 这是 AGENTS.md 那条「范围错误的输出和确实没有长得一模一样」的又一次具体形态。

@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -160,4 +161,44 @@ func gitTags(t *testing.T, dir string) []string {
 		t.Fatalf("git tag: %v", err)
 	}
 	return strings.Fields(string(out))
+}
+
+// TestChangelogHeaderNamesTheNewestRelease closes the gap the test above leaves.
+//
+// The list of documents it checks is models.md, cli.md and performance.md. CHANGELOG.md is not on
+// it and never was, yet it carries the same kind of claim in its opening paragraph -- and it was
+// stale: the header said "this is its first tagged release" through v0.2.0 and v0.3.0 while the
+// same file listed all three under `##` headings. A reader who stopped at the header would
+// conclude one release existed.
+//
+// The marker check above cannot cover this file: CHANGELOG.md has no `v0.N` row markers, it has
+// `## v0.N.M` section headings, and the versionMarker pattern requires the `v0.N` form. So this
+// asserts the two things that actually go wrong here -- a header that claims there is no prior
+// release, and a header that names a release other than the newest tag.
+func TestChangelogHeaderNamesTheNewestRelease(t *testing.T) {
+	root := repoRoot(t)
+	allTags := gitTags(t, root)
+	newest := newestTagMinor(t, allTags)
+
+	raw, err := os.ReadFile(filepath.Join(root, "CHANGELOG.md"))
+	if err != nil {
+		t.Fatalf("reading CHANGELOG.md: %v", err)
+	}
+	// Only the opening paragraph, so a historical sentence in a later section cannot trip this.
+	header, _, _ := strings.Cut(string(raw), "\n## ")
+
+	lower := strings.ToLower(header)
+	for _, phrase := range []string{"first tagged release", "no release has been"} {
+		if strings.Contains(lower, phrase) {
+			t.Errorf("CHANGELOG.md's header says %q, but %d tags exist (up to v0.%d.0) and the "+
+				"file lists them under their own headings: the header contradicts the body",
+				phrase, len(allTags), newest)
+		}
+	}
+
+	newestTag := "v0." + strconv.Itoa(newest) + ".0"
+	if !strings.Contains(header, newestTag) {
+		t.Errorf("CHANGELOG.md's header does not name %s, the newest tag, so a reader cannot tell "+
+			"how far along the project is from the top of the file", newestTag)
+	}
 }

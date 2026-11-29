@@ -20,8 +20,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2219      | 3.01      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 4888      | 349.14    |
-| **合计**            | **30642** | **795**        | **452**  | **75631** | **2.47**  |
+| `internal/arch`     | 14        | 0              | 0        | 4929      | 352.07    |
+| **合计**            | **30642** | **795**        | **452**  | **75672** | **2.47**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -2832,3 +2832,37 @@ $ gofmt -d m.go
 `.editorconfig` 的 `[go.mod] indent_style = tab` 理由是「go 命令用 tab 缩进 require 块」。而 `go.mod` 现在只有三行、**没有 require 块**——AGENTS.md 的依赖表也写着「目前没有 require 行」。
 
 规则留着是对的（第一个依赖加进来时那条双向 diff 就会开始），但读者无法验证它。补了两行说明：本仓今天没有任何东西检验这条设置。
+
+### CHANGELOG 的开头说「这是第一个 tag 发布」，而文件里列着三个，2026-11-29
+
+`CHANGELOG.md` 第 3 行：
+
+> **this is its first tagged release**
+
+这句话写于 `v0.1.0` 时，之后经过 `v0.2.0`、`v0.3.0` 两个发布都没回来改。同一个文件 30 行下面就是 `## v0.3.0`、`## v0.2.0`、`## v0.1.0` 三个小节——**开头和正文互相矛盾**。
+
+它旁边的 `generated from 1393 commits` 也过期了：`git rev-list --count HEAD` 现在是 **1721**。
+
+### 为什么守卫没抓到
+
+`TestDocsExplainTheirVersionMarkers` 守的是同类问题，但它扫的名单是：
+
+```go
+for _, name := range []string{"models.md", "cli.md", "performance.md"} {
+```
+
+`CHANGELOG.md` 不在里面，而且**加不进去**：那个测试找的是 `v0.N` 形式的行标记（`versionMarker`），而 CHANGELOG 用的是 `## v0.N.M` 小节标题，正则不匹配。所以它不是「漏了一行配置」，是那个守卫的形状覆盖不到这份文件。
+
+补 `TestChangelogHeaderNamesTheNewestRelease`，只查 CHANGELOG 开头段（`strings.Cut` 到第一个 `\n## `）的两件事：不能出现「first tagged release」或「no release has been」，且必须提到最新 tag。两次注入各自变红——写错版本号报「does not name v0.3.0」，把那句话加回来报「contradicts the body」。
+
+### 修文档时踩到守卫，而守卫是对的
+
+第一版修法把原文引进了正文：
+
+> This paragraph used to say “this is its first tagged release”, which was true when v0.1.0 was cut…
+
+守卫立刻红。这不是守卫过严——**它没法区分「你没这么说」和「你引用了自己不该引用的句子」**，而这正是 `AGENTS.md` 里记过的 `TestDocsCiteRealTestNames` 那次（举反例不能把反例写成正文里的引用）。改成描述而不引用，守卫绿。
+
+顺带确认手改这段是安全的：`just release` 跑的是 `cz bump --yes`，它只在文件顶部插入新版本小节，不重写正文。`cz bump --dry-run` 实测不改动任何文件。
+
+`internal/arch` 测试行 4888 → 4929，合计 75631 → 75672。

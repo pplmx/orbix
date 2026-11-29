@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 9227      | 659.07    |
-| **合计**            | **30752** | **798**        | **455**  | **81913** | **2.66**  |
+| `internal/arch`     | 14        | 0              | 0        | 9293      | 663.79    |
+| **合计**            | **30752** | **798**        | **455**  | **81979** | **2.67**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -383,7 +383,7 @@ fuzz 的 seed 语料只有两个**文件**，都在 `internal/gguf/testdata/fuzz
 
    真正修掉这一点的是给新构造逐个补上语料条目，并各做一次注入。四种改动当时**全都不让门槛变红**：`<` 改成 `<=`、切片的负起点当成 0、`split` 按首字符切、`namespace` 写回当前帧。原因是旧语料里没有相等边界、负索引、多字符分隔符，也没有 loop 之外的字段赋值。补上这些用例后再注入，四种都被抓住。语料条目是对照的判别力所在，不是例数。
 
-覆盖率与 checkpoint 门禁：69 处 `t.Skip` 分布在 28 个测试文件里（2026-11-29 复算；比上一版的 67/26 多一处，来自 `czversion_test.go`——它在没有 tag 的 checkout 里跳过，理由与 `clistatus_test.go` 相同：发布号相对 tag 才成立）。此前的读数依次是 75/27、76/28、77/29、76/29、
+覆盖率与 checkpoint 门禁：70 处 `t.Skip` 分布在 29 个测试文件里（2026-11-29 复算；比上一版的 67/26 多一处，来自 `czversion_test.go`——它在没有 tag 的 checkout 里跳过，理由与 `clistatus_test.go` 相同：发布号相对 tag 才成立）。此前的读数依次是 75/27、76/28、77/29、76/29、
 75/28、74/28、73/28、64/24，写下时是 65 和 24。，由 **14** 个环境变量控制——`MODEL`、`QWEN2_MODEL`、`QWEN3_MODEL`、`GEMMA_MODEL`、`GEMMA2_MODEL`、`GEMMA3_MODEL`、`MISTRAL_MODEL`、`MIXTRAL_MODEL`、`MODEL_KQUANT`、`MODEL_Q4_1`、`MODEL_Q5_0`、`MODEL_Q5_1`、`MODEL_IQ4_NL`、`CODER_MODEL`。复算当时本机没有任何 `.gguf`，所以那一轮**所有与真实权重相关的结论都没有被复测**；CI 的 skipped-tests 报告行存在的意义就是这个。
 
 **2026-11-29 补测了这一点。** 本机凑到六个真实 checkpoint（stories15M-q4_0、`hf_to_gguf.py` 转出的
@@ -6228,3 +6228,31 @@ cli.md 的 Three 改成 Four         → RED「says Four releases are tagged」
 后两次是同一模式的两个方向（名字、计数），都红。
 
 `internal/arch` 测试行 9140 → 9227，比例 659.07，合计 81913；`t.Skip` 计数 68/27 → 69/28。
+
+### CHANGELOG 的每个已发布 tag 都有章节，这件事没人查，2026-11-29
+
+发布号有三处守卫了（`.cz.toml` 的 version、README 的容器 tag、三份文档的 tag 清单），加上 `TestChangelogHeaderNamesTheNewestRelease`——但那条**只看最新 tag 与开头段落**。
+
+没有人查：**每个已打的 tag 在 CHANGELOG 里是否真有对应章节**。删掉 `## v0.2.0` 那一节，或者漏写一个中间版本，全部测试仍然绿，而 CHANGELOG 就不再是完整历史。事后从 commit 里补回一段发布说明，比重写一行 version 难得多。
+
+`TestEveryTagHasItsOwnChangelogSection` 补上，两个方向：
+
+```text
+tag 有、章节没有        → 错（历史缺页）
+章节有、比第一个 tag 更旧 → 错（声称一个从未发布的版本）
+```
+
+**章节有、tag 还没有**是允许的：`cz bump` 先写 CHANGELOG 再打 tag，两者之间那个状态是正常的，所以不报错。
+
+两次注入：
+
+```text
+删掉 v0.2.0 那一节       → RED「CHANGELOG.md has no section for v0.2.0, which is tagged」
+末尾加一个 v0.0.9 节     → RED「older than v0.1.0, the first tag」
+```
+
+## 章节正则要求日期
+
+`^## (v\d+\.\d+\.\d+) \(\d{4}-\d{2}-\d{2}\)$` —— 日期是必需的，不是装饰。它把「已发布」的章节与将来可能加的 `## Unreleased` 分开：后者没有日期，也不该被当成一个发布版本的章节。
+
+`internal/arch` 测试行 9227 → 9293，比例 663.79，合计 81979；`t.Skip` 69/28 → 70/29。

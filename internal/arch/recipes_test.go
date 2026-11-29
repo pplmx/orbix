@@ -1801,3 +1801,80 @@ var (
 	sevenBTargetClaim = regexp.MustCompile(`(?s)([\d.]+) B parameters.{0,80}?comes to ([\d.]+) GiB`)
 	readmeBandClaim   = regexp.MustCompile(`needs (?:about )?(\d+)-(\d+) GiB resident`)
 )
+
+// TestKVFormulasMultiplyOut checks the two KV-cache arithmetic chains in configuration.md.
+//
+// The page gives both factor by factor, which is the honest way to state a memory figure -- a
+// reader can follow it -- and also the way a transcription error hides, because a wrong factor
+// still looks like a formula. Measured this round: "4096 x 4 x 2 x 128 x 2 x 4 = 33554432 bytes"
+// and "131072 x 16 x 8 x 64 x 2 x 4" (stated as 8 GiB). Both are right; nothing checked them.
+//
+// The product is recomputed from the factors in the sentence, not compared against a constant, so
+// a factor that changes without the total changing is caught too -- the two have to agree.
+func TestKVFormulasMultiplyOut(t *testing.T) {
+	root := repoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(root, "docs", "configuration.md"))
+	if err != nil {
+		t.Fatalf("reading configuration.md: %v", err)
+	}
+	doc := string(raw)
+
+	chains := kvFormulaClaim.FindAllStringSubmatch(doc, -1)
+	if len(chains) < 2 {
+		t.Fatalf("found %d factor-by-factor KV formulas in configuration.md, want the two the page "+
+			"states; update this pattern or restore the sentences", len(chains))
+	}
+	for _, m := range chains {
+		product := 1
+		for _, f := range kvFactor.FindAllString(m[1], -1) {
+			n, err := strconv.Atoi(f)
+			if err != nil {
+				t.Fatalf("factor %q in %q is not a number", f, m[1])
+			}
+			product *= n
+		}
+		// The sentence may state the result in bytes or leave it in the prose that follows, so a
+		// trailing "= N bytes" is compared when present.
+		if m[2] != "" {
+			stated, err := strconv.Atoi(m[2])
+			if err != nil {
+				t.Fatalf("stated total %q is not a number", m[2])
+			}
+			if product != stated {
+				t.Errorf("configuration.md says %s = %d bytes; the factors multiply out to %d",
+					strings.TrimSpace(m[1]), stated, product)
+			}
+		}
+		// Whatever the spelling, the product has to be a whole number of MiB or GiB -- a KV cache
+		// that came out at a fraction of a block would mean a factor is missing.
+		if product%(1<<20) != 0 {
+			t.Errorf("%s multiplies out to %d bytes, which is not a whole number of MiB; a factor "+
+				"is probably missing from the sentence", strings.TrimSpace(m[1]), product)
+		}
+	}
+
+	// The 8 GiB claim, which the page states separately from the factors.
+	if m := kvEightGiBClaim.FindStringSubmatch(doc); m == nil {
+		t.Errorf("configuration.md no longer states the 128k window's 8 GiB figure as a chain")
+	} else {
+		product := 1
+		for _, f := range kvFactor.FindAllString(m[1], -1) {
+			n, err := strconv.Atoi(f)
+			if err != nil {
+				t.Fatalf("factor %q is not a number", f)
+			}
+			product *= n
+		}
+		if want := 8 << 30; product != want {
+			t.Errorf("configuration.md says %s works out to 8 GiB; the factors give %d bytes "+
+				"(%.2f GiB)", strings.TrimSpace(m[1]), product, float64(product)/(1<<30))
+		}
+	}
+}
+
+var (
+	// kvFormulaClaim captures a run of factors and, when the sentence states it, the total in bytes.
+	kvFormulaClaim  = regexp.MustCompile(`([0-9]+(?:\s+x\s+[0-9]+){3,})(?:\s*=\s*([0-9]+) bytes)?`)
+	kvEightGiBClaim = regexp.MustCompile(`window x layers x kv_heads x head_dim x 2 x 4` + "`?" + `\s*=\s*([0-9]+(?:\s+x\s+[0-9]+){3,})`)
+	kvFactor        = regexp.MustCompile(`\b\d+\b`)
+)

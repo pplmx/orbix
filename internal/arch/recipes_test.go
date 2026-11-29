@@ -685,3 +685,89 @@ func fuzzTestFiles(t *testing.T, root string) []string {
 	}
 	return out
 }
+
+// TestHelpTextListsEveryDispatchedCommand keeps the usage text and the dispatch in step.
+//
+// `orbix help` prints a hand-written list of eight commands, and main.go dispatches a switch
+// written separately. Nothing compared them: adding a command to one and not the other leaves
+// either an undocumented command or a help line that answers "unknown command". Measured -- the
+// two agree today (bench chat healthcheck help model run serve version), so this is a guard
+// written before the drift rather than after it, which is the cheaper time.
+//
+// Both directions are checked. A one-way check on "every dispatched command is listed" would pass
+// a help text that kept a command removed from the switch, which is the reader-visible half of the
+// same failure.
+func TestHelpTextListsEveryDispatchedCommand(t *testing.T) {
+	root := repoRoot(t)
+	src, err := os.ReadFile(filepath.Join(root, "cmd", "orbix", "main.go"))
+	if err != nil {
+		t.Fatalf("reading main.go: %v", err)
+	}
+	dispatched := dispatchCases(t, string(src))
+	if len(dispatched) < 5 {
+		t.Fatalf("found %d dispatched commands, too few to be the real switch: %v",
+			len(dispatched), dispatched)
+	}
+
+	listed := helpCommands(t, string(src))
+	if len(listed) < 5 {
+		t.Fatalf("found %d commands in the usage text, too few: the block moved or its shape "+
+			"changed: %v", len(listed), listed)
+	}
+
+	inHelp := map[string]bool{}
+	for _, c := range listed {
+		inHelp[c] = true
+	}
+	inSwitch := map[string]bool{}
+	for _, c := range dispatched {
+		inSwitch[c] = true
+	}
+	for _, c := range dispatched {
+		if !inHelp[c] {
+			t.Errorf("main.go dispatches %q and `orbix help` does not list it, so a reader cannot "+
+				"discover it", c)
+		}
+	}
+	for _, c := range listed {
+		if !inSwitch[c] {
+			t.Errorf("`orbix help` lists %q and main.go does not dispatch it, so typing it answers "+
+				"\"unknown command\"", c)
+		}
+	}
+}
+
+// helpCommands reads the `Commands:` block out of the usage text.
+//
+// The block is a raw string literal, so this parses lines rather than the Go AST: each entry is
+// two spaces, a command name, then padded spaces and its description. Subcommands such as
+// `model inspect` count as their first word, which is what the dispatch switch keys on.
+func helpCommands(t *testing.T, src string) []string {
+	t.Helper()
+	start := strings.Index(src, "Commands:")
+	if start < 0 {
+		t.Fatalf("main.go's usage text has no Commands: block; this test reads it")
+	}
+	rest := src[start:]
+	end := strings.Index(rest, "\n\n")
+	if end < 0 {
+		t.Fatalf("the Commands: block has no blank line after it; its shape changed")
+	}
+	var out []string
+	for _, line := range strings.Split(rest[:end], "\n") {
+		if !strings.HasPrefix(line, "  ") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		// A usage line like "run <prompt>" keeps only the name.
+		name := fields[0]
+		if name == "" || strings.ContainsAny(name, "<[") {
+			continue
+		}
+		out = append(out, name)
+	}
+	return out
+}

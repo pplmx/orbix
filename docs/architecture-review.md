@@ -20,8 +20,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 5924      | 423.14    |
-| **合计**            | **30745** | **798**        | **455**  | **78098** | **2.54**  |
+| `internal/arch`     | 14        | 0              | 0        | 6010      | 429.29    |
+| **合计**            | **30745** | **798**        | **455**  | **78184** | **2.54**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -4196,3 +4196,30 @@ grep -rn "gguf.Open\|OpenLoader" --include=*.go internal cmd | grep -v _test
 判据里有一处值得记：守卫要求**至少报出一个**这样的方法（`documented == 0` 就 `t.Fatal`）。否则一次重构把方法名都改了、扫描文本对不上时，它会以「没有方法缺声明」的样子通过——这正是本会话反复遇到的「失败长得像成功」。
 
 `internal/llama` 代码行 5118 → 5123（那条声明），`internal/arch` 测试行 5821 → 5924，合计 30745 / 78098。
+
+### `orbix help` 的命令清单与分发表之间没有守卫，2026-11-29
+
+`orbix help` 的命令表是一段**手写的 raw string**（`main.go` 里 `Commands:` 那一块），而分发是另一个 `switch`。两者独立维护，没有任何东西比对：
+
+```text
+help:     bench chat healthcheck help model run serve version
+dispatch: bench chat healthcheck help model run serve version
+```
+
+**今天一致**，所以这是一条「在漂移之前写的守卫」，比事后写便宜。两个方向都查：
+
+- 分发里有、帮助里没有 → 那个命令读者发现不了；
+- 帮助里有、分发里没有 → 打出来直接 `unknown command`。
+
+`TestHelpTextListsEveryDispatchedCommand` 复用已有的 `dispatchCases`（它就是尺寸观察守卫用的那个解析器），再解析 `Commands:` 块里的第一列。子命令 `model inspect` 按第一个词算，与 switch 的键一致。
+
+两条注入 RED：
+
+```text
+help 删掉 healthcheck 行  → main.go dispatches "healthcheck" and `orbix help` does not list it
+help 加一行 embeddings    → `orbix help` lists "embeddings" and main.go does not dispatch it
+```
+
+第二条是单向守卫会漏掉的那半：只查「分发的都在帮助里」时，一段保留了已删除命令的帮助文本照样通过。
+
+`internal/arch` 测试行 5924 → 6010，比例 423.14 → 429.29，合计 78184。

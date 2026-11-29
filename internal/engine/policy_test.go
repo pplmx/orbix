@@ -1796,3 +1796,60 @@ func TestFairBoundsHowLongASequenceWaits(t *testing.T) {
 			"and proves nothing about the bound", got)
 	}
 }
+
+// TestShortestCanStarveALongSequence checks the half of the document's sentence that no test
+// covered: "reorders without bounding anything".
+//
+// docs/configuration.md says shortest "takes the least remaining work first ... and reorders
+// without bounding anything", contrasting it with fair, which has a bound. The existing shortest
+// tests check that the smallest goes first. What they do not check is the consequence a reader has
+// to plan around: if a stream of short requests keeps arriving, a long one can be passed over
+// indefinitely.
+//
+// The simulation is the same round loop the fair test uses. A long sequence waits in the ready
+// set while short ones arrive, are served, and are replaced. Under shortest the long one never
+// runs; the assertion is that it is still waiting after far more rounds than a bound would allow.
+//
+// This is not a defect -- it is the documented trade, and fifo is the default precisely so nobody
+// gets shortest without asking. The test exists so the sentence keeps being true.
+func TestShortestCanStarveALongSequence(t *testing.T) {
+	const (
+		longBudget = 1000 // the sequence nobody wants to run
+		shortBud   = 1
+		limit      = 1 // one slot: one admission per round
+	)
+	long := fakeSeq(0, longBudget, 0, -1)
+	var short []*sequence
+	next := 1
+	newShort := func() *sequence {
+		s := fakeSeq(next, shortBud, 0, -1)
+		next++
+		return s
+	}
+
+	// One short request is already queued, so every round has something smaller to pick.
+	short = append(short, newShort())
+
+	served := 0
+	for round := range 50 {
+		ready := append([]*sequence{long}, short...)
+		got := admit(ready, limit, PriorityShortest)
+		if len(got) == 0 {
+			t.Fatalf("round %d admitted nothing from %d ready", round, len(ready))
+		}
+		if got[0] == long {
+			t.Fatalf("round %d served the long sequence; with a short one always ready shortest "+
+				"should never reach it -- if it does, the policy changed and this test's premise "+
+				"is stale", round)
+		}
+		served++
+		// Serve the short one and put a fresh one behind it: an endless stream of small work.
+		short = []*sequence{newShort()}
+	}
+	if served != 50 {
+		t.Fatalf("served %d rounds, want 50", served)
+	}
+	// The loop's own assertion covers it: reaching here means every round picked a short one.
+	// (An earlier version asserted `long.out == nil`, which is true before the sequence has ever
+	// been advanced and says nothing about whether it was admitted.)
+}

@@ -7151,7 +7151,7 @@ family 而把它的用例并到别处也能过。
 
 ### 守卫：两种引用形式都查
 
-新加 `TestArchitectureReviewSectionReferencesExist`，查文档用到的两种写法：
+新加 `TestDocumentSectionReferencesExist`，查文档用到的两种写法：
 
 | 形式     | 例               | 怎么判                          |
 | -------- | ---------------- | ------------------------------- |
@@ -8398,3 +8398,95 @@ coverageclaim_test.go:49: AGENTS.md states the coverage breakdown ("三个 `main
 
 判据：注释里凡是出现「检查 / 读取 / 对齐两个 X」这类复数，去 `os.ReadFile` 或等价调用里数一数
 真的有几次。数不上就说明名字在撒谎，无论它多绿。
+
+## 守卫只读它打开的那个页面,2026-12-01
+
+这个守卫现在的名字是 `TestDocumentSectionReferencesExist`；在它只管一页的时候，名字里写的是 review，函数体里也只有一个
+`os.ReadFile("../../docs/architecture-review.md")`。这本身没错——它守的就是那一页。问题是
+`docs/engineering-notes.md` 里同一类引用一条都没被读过，而这个仓库把 `见 X` 当作跨节的指针用了
+十一处。
+
+### 数一下才发现第二份副本
+
+一页一页数 `见 X`：`architecture-review.md` 四条，全是 `见 4.4`；`engineering-notes.md` 十一条，
+混着数字节号和引号标题。守卫只认第一个文件。这不是守卫失效，是**范围只到它打开的那个文件**——
+它诚实、绿色、有判别力，而第二个页面上同样的指针断了没人知道。AGENTS.md 那句「同一事实只写在一处。
+第二份副本总是在没有守卫的那边先烂掉」说的正是这个形态，只是这里的「副本」是一整页引用。
+
+### 两个页面不是同一个坐标系
+
+`architecture-review.md` 的标题带编号（36 个标题里 4 个以 `4.4` 这类前缀开头），所以 `见 4.4`
+有意义。`engineering-notes.md` 有 492 个标题，**一个编号都没有**，那里的 `见 4.4` 无从解析。
+如果直接照搬数字检查，第二个页面上每一条数字引用都会变成假红。
+
+所以数字引用只在有编号标题的页面上查：
+
+```go
+if len(numbers) > 0 {
+    for _, m := range numericRef.FindAllStringSubmatch(text, -1) { … }
+}
+```
+
+引号标题在所有页面上都查。给 `engineering-notes.md` 注入 `见「根本不存在的章节」`：
+
+```text
+--- FAIL: TestDocumentSectionReferencesExist (0.02s)
+    --- FAIL: TestDocumentSectionReferencesExist/docs/engineering-notes.md (0.01s)
+        xrefdoc_test.go:38: docs/engineering-notes.md says 见「根本不存在的章节」 but no section has that name
+```
+
+子测试名带着页面名，一眼能看出是哪一页。
+
+### 排除掉的那些「引用」
+
+`engineering-notes.md` 记着自己的历史，其中就有这个守卫的注入记录：
+
+```text
+把 见 4.4 改成 见 4.9            → "says 见 4.9 but no heading is numbered 4.9"
+把复算命令改回 见「复算清单」      → "says 见「复算清单」 but no section has that name"
+```
+
+这些行在 ```text 代码块里；还有一处表格用反引号把 `见 4.4` 当作「正在解释的东西」写出来。
+两者都不是引用。不排除的话，守卫会把「已修缺陷的记录」读成「仍然存在的缺陷」——正是它自己
+注释里警告的那种自伤。
+
+排除规则分两步：先剔掉围栏代码块，再剔掉反引号片段。验证过两个方向：
+
+- 围栏里放 `见 9.9`（在有编号的那一页）→ 绿，说明排除生效；
+- 同一句话挪到围栏外 → 红：
+
+```text
+xrefdoc_test.go:38: docs/architecture-review.md says 见 9.9 but no heading is numbered 9.9;
+a reference that points nowhere tells a reader the material exists somewhere else
+```
+
+只验证「围栏里不报」是不够的——那不排除「整个数字检查早就空转」的可能。两个方向都红/绿过，
+才知道排除精确地落在围栏边界上。
+
+### 改名之后，旧名成了悬空引用
+
+守卫改成了覆盖两页的名字 `TestDocumentSectionReferencesExist`，而这份笔记的上一节还写着改名前的那个。`TestDocsCiteRealTestNames`
+立刻报了：
+
+```text
+testnames_test.go:43: docs/engineering-notes.md cites <改名前的那个名字>,
+which no _test.go file defines: the command it appears in exits 0 having run nothing
+```
+
+它报的正是「改了代码没改文档」这类事——一个守文档里测试名的守卫，抓住了我改测试名没改文档。
+这条没有别的修法，把 `7154` 行的旧名换掉即可。
+
+### 九十行测试代码
+
+`internal/arch` 的测试行从 9905 涨到 9959，比率 707.50 → 711.36，归档总数 84613 → 84667，
+全部来自 `go run ./scripts/count.go -table`。包行与合计行一起动，因为
+`TestArchitectureReviewSizeTableTotalsAreSummed` 要求十三行相加等于合计。
+
+### 守卫的射程就是它 ReadFile 的那几个文件名
+
+这轮的教训比上一轮更窄也更常见：上一轮是「注释说检查两个文件，其实只读一个」，这轮是
+「名字只说了它读的那一个，而别处还有同类事实」。前者是名字撒谎，后者是**射程不够，而且没有
+任何东西提示射程不够**。
+
+判据：一个守 `见 X` 类交叉引用的守卫，先列出仓库里所有出现该写法的文件，再逐个决定
+「查」还是「有理由不查」。只查第一个出现的地方，等于假设其余地方不会写——这个假设没人验证过。

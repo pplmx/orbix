@@ -2070,6 +2070,12 @@ func (s *Server) streamChoices(chans []<-chan engine.Event, p generateParams, wr
 				case items <- it:
 					return true
 				case <-done:
+					// Unreachable through this function, and kept anyway: `done` is closed only
+					// once the drain loop above has set broken, and from then on it stops calling
+					// writeItem, so no emit is in flight to observe it. Measured -- this line has
+					// 0 executions over the whole package's tests, and flipping it to `true` leaves
+					// every test green. It stays as the statement that a stopped stream refuses
+					// further items, rather than leaving a reader to infer it from the drain loop.
 					return false
 				}
 			})

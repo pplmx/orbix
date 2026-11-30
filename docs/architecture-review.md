@@ -14,7 +14,7 @@
 | `internal/tokenize` | 4904      | 139            | 110      | 7415      | 1.51      |
 | `internal/llama`    | 5119      | 139            | 42       | 14853     | 2.90      |
 | `cmd/orbix`         | 4093      | 91             | 86       | 9592      | 2.34      |
-| `internal/chat`     | 4328      | 105            | 59       | 7136      | 1.65      |
+| `internal/chat`     | 4352      | 105            | 59       | 7202      | 1.65      |
 | `internal/engine`   | 2140      | 48             | 21       | 6708      | 3.13      |
 | `internal/gguf`     | 1516      | 51             | 14       | 3307      | 2.18      |
 | `internal/quant`    | 1000      | 28             | 21       | 4912      | 4.91      |
@@ -23,7 +23,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 9539      | 681.36    |
-| **合计**            | **31345** | **813**        | **465**  | **83637** | **2.67**  |
+| **合计**            | **31369** | **813**        | **465**  | **83703** | **2.67**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -39,7 +39,7 @@
 
 三个观察：
 
-1. **仓库的重心在 token 与提示词，不在算子。** `tokenize` + `chat` 合计 9232 行，是 `kernel`（737 行）的 12.5 倍；`llama` 里真正属于"数学生成"的部分（attention、feedForward、rope、logprob）约 900 行。这与 README 的自述一致——这是学习工程，难点被有意放在"文件格式与模型格式"上。
+1. **仓库的重心在 token 与提示词，不在算子。** `tokenize` + `chat` 合计 9256 行，是 `kernel`（737 行）的 12.6 倍；`llama` 里真正属于"数学生成"的部分（attention、feedForward、rope、logprob）约 900 行。这与 README 的自述一致——这是学习工程，难点被有意放在"文件格式与模型格式"上。
 2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（4.91）、`kernel`（3.02）、`engine`（3.13）最高，因为它们和外部参考逐值比对；`tokenize`（1.51）与 `chat`（1.65）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
 3. **`cmd/orbix` 的 86 个顶层函数里只有 8 个是命令入口**，其余是渲染、校验与错误解释。CLI 不是薄壳，它持有真实的业务规则（见第五节）。
 
@@ -598,7 +598,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 把一步拆成两半而不减少读者要在脑中持有的东西。
 
 **现存 22 个 >=100 行函数**（`go run ./scripts/count.go -long` 实测，813 个函数）：`chat.evalExpr`
-315、`cli.cmdServe` 273、`tokenize.preFamilyOf` 277、`cli.cmdBench` 246、`server.streamOneChoice`
+318、`cli.cmdServe` 273、`tokenize.preFamilyOf` 277、`cli.cmdBench` 246、`server.streamOneChoice`
 333、`server.generate` 208、`cli.runTo` 182、`tokenize.loadPreTokenization` 157、`server.blockingResponse`
 141、`cli.chatSession` 135、`llama.attentionBatch` 127、`tokenize.splitKimiK2` 123、`engine.Submit`
 127、`server.handleChat` 122、`gguftest.kvs` 123、`server.resolvePrompt` 108、`gguf.Read` 107、

@@ -597,13 +597,33 @@ MATRIX_UNARY = [
 # and the templates that need it -- the corpus writes `"role: " + m.role`, and raising would break
 # every one. `-` and `%` are here because they refuse rather than answer, which is also not what
 # Jinja2 does but is just as deliberate.
-# Every arithmetic cell joins or refuses rather than raising the way Jinja2 does, with two
-# reasons. doc.go says - and % are integer operations, so a fraction operand is outside the
-# subset and refused; + joins any non-numeric pair as text, which is the documented divergence.
-# Both are decisions, so no arithmetic cell is expected to match Jinja2 -- including the numeric
-# ones, where Jinja2 adds fractional operands exactly and this refuses them.
-MATRIX_DIVERGENT_OPS = {"add", "mod", "sub"}
+# MATRIX_DIVERGENT_OPS names the arithmetic cells expected to differ, by operation and by the
+# shapes on each side.
+#
+# Marking every arithmetic cell hid the ones that agree. `5 + 5` and `"text" + "text"` both match
+# Jinja2 and were skipped as "documented divergence" -- two of the cells most worth comparing,
+# excused by a table entry rather than by a decision. Only these pairs differ:
+#
+#   + with a number on one side and text on the other   this joins, Jinja2 raises
+#   + with a boolean on either side                     Jinja2 adds True as 1; this joins
+#   + with a null on either side                        this drops it, Jinja2 raises
+#   - and % with a fraction or a non-number             doc.go says both are integer operations
+# MATRIX_AGREEING_ARITH is the arithmetic cells where this package and Jinja2 give the same
+# answer, and therefore the only ones worth comparing.
+#
+# Everything else is a divergence, and it is expressed as a rule rather than a list because the
+# list was wrong twice. Marking every arithmetic cell hid `5 + 5` and `"text" + "text"`, which
+# agree. Replacing it with a hand-written list of the disagreeing cells left out
+# `num + frac`, `seq + seq` and eight more, which then showed up as failures. The agreeing set is
+# small, stable and checkable; the disagreeing set is its complement.
+MATRIX_AGREEING_ARITH = {
+    ("add", "v_num", "v_num"),
+    ("add", "v_str", "v_str"),
+    ("sub", "v_num", "v_num"),
+    ("mod", "v_num", "v_num"),
+}
 
+MATRIX_DIVERGENT_OPS = {"add", "mod", "sub"}
 # MATRIX_DIVERGENT_SHAPES names the cells where this package refuses or answers differently for
 # a documented reason, keyed by (operation, shape, other shape or None).
 #
@@ -623,6 +643,17 @@ MATRIX_DIVERGENT_SHAPES = {
     # renders as nothing in Jinja2 and would silently drop a value.
     ("index", "v_num", None), ("index", "v_frac", None), ("index", "v_str", None),
     ("index", "v_map", None), ("index", "v_none", None), ("index", "v_bool", None),
+    # is iterable answers True only for a sequence here. eval.go records why: Llama 3.2 writes
+    # `content is mapping or content is iterable` to mean "encode this as JSON", and a string
+    # matching there would take a record's keys apart. Jinja2 answers True for a string and a
+    # mapping too.
+    ("iterable_test", "v_str", None), ("iterable_test", "v_map", None),
+    # Two sequences are ordered in Python and refused here. Ordering lists is not something a
+    # chat template does, and the refusal says so rather than guessing an element-wise rule.
+    ("lt", "v_seq", "v_seq"), ("gt", "v_seq", "v_seq"),
+    # len() of a null: Jinja2 raises, this answers 0 because a null's text is empty. Refusing
+    # was tried in an earlier round and reverted when a real template relied on the empty case.
+    ("len", "v_none", None),
 }
 
 MATRIX_BINARY = [
@@ -635,6 +666,19 @@ MATRIX_BINARY = [
     ("mod", "{{ @@a@@ % @@b@@ }}"),
     ("in", "{{ @@a@@ in @@b@@ }}"),
 ]
+
+
+def divergence_reason(name):
+    """Says why a named matrix cell is expected to differ from Jinja2."""
+    parts = name.split("/")
+    if len(parts) >= 3 and parts[0] == "matrix":
+        _, left, label, *rest = parts
+        if label in MATRIX_DIVERGENT_OPS:
+            return "+ joins text where Jinja2 raises; - and % are integer operations (doc.go)"
+        if (label, left, None) in MATRIX_DIVERGENT_SHAPES or (
+                rest and (label, left, rest[0]) in MATRIX_DIVERGENT_SHAPES):
+            return "a container has no text form, or the subscript is refused rather than Undefined"
+    return "listed in DIVERGENT or ASSET_DIVERGENT"
 
 
 def subst(template, a, b):
@@ -688,7 +732,8 @@ def build_cases(repo_root="."):
                 kind = "subset"
                 if (label, left, right) in MATRIX_DIVERGENT_SHAPES:
                     kind = "matrixdiv"
-                if label in MATRIX_DIVERGENT_OPS:
+                if (label in MATRIX_DIVERGENT_OPS
+                        and (label, left, right) not in MATRIX_AGREEING_ARITH):
                     kind = "matrixdiv"
                 cases.append({
                     "name": f"matrix/{left}/{label}/{right}",
@@ -1060,7 +1105,13 @@ def main():
     if both_refused:
         print(f"{both_refused} cases refused by both sides, as they should be")
     if diverged:
-        print(f"{len(diverged)} diverge by design, each producing its documented output")
+        print(f"{len(diverged)} diverge by design, each producing its documented output:")
+        # Named, grouped, and with the reason the tables record. The count alone says "33
+        # decisions were honoured" without saying which, so a cell that moved into this bucket
+        # by accident -- an operation newly marked divergent, or a shape list grown too wide --
+        # would read as a decision nobody made.
+        for name in sorted(diverged):
+            print(f"  {name}  ({divergence_reason(name)})")
     if refused_ok:
         print(f"{len(refused_ok)} unsupported constructs refused, as designed")
     if no_oracle:

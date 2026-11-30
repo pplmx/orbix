@@ -3117,6 +3117,72 @@ func TestInStringRefusesANonStringLeft(t *testing.T) {
 	}
 }
 
+// TestEqualityAcrossContainersAndNull covers what equalValues compares by kind.
+//
+// Only isList was checked, so a mapping and a null -- neither being a list -- fell through to the
+// text comparison and matched on two empty strings: `m == none` answered True for a non-empty
+// dict. Nothing compared two mappings either, where text would have said every dict equals every
+// other. jinja2 answers False for the first and struct equality for the second.
+func TestEqualityAcrossContainersAndNull(t *testing.T) {
+	vars := map[string]any{
+		"m": map[string]any{"k": 1}, "m2": map[string]any{"k": 1},
+		"xs": []any{1}, "xs2": []any{1}, "z": nil, "s": "t",
+	}
+	for _, c := range []struct{ src, want string }{
+		{`{{ m == z }}`, "False"},
+		{`{{ z == m }}`, "False"},
+		{`{{ xs == z }}`, "False"},
+		{`{{ z == z }}`, "True"},
+		{`{{ xs == m }}`, "False"},
+		{`{{ s == z }}`, "False"},
+	} {
+		if got := render(t, c.src, nil, Inputs{Variables: vars}); got != c.want {
+			t.Errorf("%q rendered %q, want %q", c.src, got, c.want)
+		}
+	}
+}
+
+// TestInRefusesANonContainer covers both sides of the in operator's container requirement.
+//
+// On the right, a number, boolean or null has nothing to search: jinja2 raises "argument of type
+// 'int' is not a container or iterable", and this answered False, which reads as "the substring
+// is absent". On the left against a mapping, a container is an unhashable key: jinja2 raises
+// "cannot use 'list' as a dict key", and this looked up an empty text and answered False.
+func TestInRefusesANonContainer(t *testing.T) {
+	vars := map[string]any{"s": "t", "hay": "atb", "n": 5, "b": true, "z": nil,
+		"xs": []any{5}, "m": map[string]any{"t": 1}}
+
+	for _, src := range []string{
+		`{{ s in n }}`, `{{ s in b }}`, `{{ s in z }}`,
+		`{{ xs in m }}`, `{{ m in m }}`,
+	} {
+		tpl, err := Parse(src)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", src, err)
+		}
+		out, err := tpl.Render(nil, Inputs{Variables: vars})
+		if err == nil {
+			t.Errorf("%q rendered %q, want a refusal: membership needs a container to search "+
+				"and a hashable key to look up, and neither side here is one", src, out)
+			continue
+		}
+		if !strings.Contains(err.Error(), "cannot test membership") {
+			t.Errorf("%q said %q, want it to say what cannot be a container or a key", src, err)
+		}
+	}
+
+	for _, c := range []struct{ src, want string }{
+		{`{{ s in hay }}`, "True"},
+		{`{{ "z" in hay }}`, "False"},
+		{`{{ n in xs }}`, "True"},
+		{`{{ s in m }}`, "True"},
+	} {
+		if got := render(t, c.src, nil, Inputs{Variables: vars}); got != c.want {
+			t.Errorf("%q rendered %q, want %q", c.src, got, c.want)
+		}
+	}
+}
+
 func TestOrderingRefusesAMixedPair(t *testing.T) {
 	vars := map[string]any{"n": 9, "m": 10, "s": "10", "t": "9", "b": true, "z": nil,
 		"xs": []any{1}, "m2": map[string]any{"k": 1}}

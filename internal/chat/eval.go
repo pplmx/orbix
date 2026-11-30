@@ -865,8 +865,11 @@ func evalExpr(e expr, sc *scope) (value, error) {
 		if err != nil {
 			return value{}, err
 		}
-		// A number is not a string: `42 is string` is False in Jinja2.
-		return boolValue(!v.isList && !v.isMap && !v.isBool && !v.isNumber), nil
+		// A number is not a string, and neither is a null: `42 is string` and `none is string`
+		// are both False in Jinja2. isNone was missing from the list, so a null answered True --
+		// and a template guarding an optional value with `x is string` took the branch for a
+		// value the caller had set to null. Measured against jinja2 3.1.6.
+		return boolValue(!v.isList && !v.isMap && !v.isBool && !v.isNumber && !v.isNone), nil
 	case isIterableExpr:
 		v, err := evalExpr(t.operand, sc)
 		if err != nil {
@@ -1338,10 +1341,26 @@ func evalIn(left, right value, sc *scope) (value, error) {
 	// left operand's text because a JSON object's keys are always strings, so a numeric operand
 	// can only ever mean its spelling -- the one reading that exists.
 	if right.isMap {
+		// A container on the left is an unhashable key. jinja2 raises "cannot use 'list' as a
+		// dict key (unhashable type: 'list')", and this looked up its empty text, which is a key
+		// no JSON object can have -- so it answered False. False reads as "the key is absent"
+		// rather than "that cannot be a key".
+		if left.isList || left.isMap {
+			return value{}, fmt.Errorf("chat: cannot test membership of %s in a mapping; a "+
+				"container cannot be a key", orderShape(left))
+		}
 		_, present := right.fields[left.text]
 		return boolValue(present), nil
 	}
 	if !right.isList {
+		// The right operand has to be a container. jinja2 raises "argument of type 'int' is not
+		// a container or iterable" for `"x" in 5`, and this answered False because a number's
+		// text is not a haystack for anything. False is the answer that hides: it reads as
+		// "the substring is absent" rather than "there is nothing to search".
+		if right.isNumber || right.isBool || right.isNone {
+			return value{}, fmt.Errorf("chat: cannot test membership in %s; jinja2 requires a "+
+				"container or iterable on the right of in", orderShape(right))
+		}
 		// Jinja2 also tests a substring in a string, which is what
 		// "'user' in message['role']" means in the conditional templates write.
 		//
@@ -1437,7 +1456,12 @@ func equalValues(a, b value) bool {
 		}
 		return false
 	}
-	if a.isList != b.isList {
+	// A container equals only the same kind of container, and a null only a null. Only isList was
+	// checked, so a mapping and a null -- neither being a list -- fell through to the text
+	// comparison and matched on two empty strings: `m == none` answered True for a non-empty
+	// dict. jinja2 answers False. Nothing compared two mappings either, where text would have
+	// said every dict equals every other.
+	if a.isList != b.isList || a.isMap != b.isMap || a.isNone != b.isNone {
 		return false
 	}
 	// A number equals only a number, by value. Comparing text instead made 5 == "5" true, where

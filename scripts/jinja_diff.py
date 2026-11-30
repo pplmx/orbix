@@ -204,6 +204,14 @@ SUBSET = {
     "var_cmp_float_int": """{{ n == fivef }}""",
     # loop.index0 against an integer literal, which is what llama3's template branches on.
     "var_cmp_loop_index": """{% for m in messages %}{{ loop.index0 == 0 }}{% endfor %}""",
+    # Ordering across types. Comparing text answered False where jinja2 raises, and False is
+    # indistinguishable from a comparison that was answered.
+    "var_ord_num_str": """{{ n < s }}""",
+    "var_ord_str_num": """{{ s > n }}""",
+    "var_ord_num_num": """{{ n < ten }}""",
+    "var_ord_str_str": """{{ s < t }}""",
+    "var_ord_bool_num": """{{ b < n }}""",
+    "var_ord_none_num": """{{ z < n }}""",
     # Both spellings of the indent argument. Jinja2 renders them identically, and the Go side
     # dropped the positional one for a while: it was parsed and then ignored.
     "expr_tojson_indent_kw": """{{ messages[0] | tojson(indent=2) }}""",
@@ -515,6 +523,8 @@ VARIABLES = {
     "zs": [None, 1],
     "five": 5,
     "fivef": 5.0,
+    "ten": 10,
+    "t": "9",
 }
 
 

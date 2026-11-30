@@ -99,9 +99,25 @@ func (v value) printErr() (string, error) {
 // here and should say "none", not "value". Kept separate rather than folded into shapeName because
 // shapeName is also printErr's, and printErr only asks after ruling out isMap || isList -- so
 // "value" is already the right word there.
+// orderShape names an operand for an ordering refusal.
+//
+// receiverShape is for method and filter receivers, where "value" covers anything that is not a
+// container -- correct there, because the message's point is that the receiver is not a string.
+// Here the whole message is about the two sides differing, so a string has to be named as one:
+// "cannot order a number against a value" leaves the reader unsure which side was the problem.
+func orderShape(v value) string {
+	if v.isNumber || v.isBool || v.isNone || v.isList || v.isMap {
+		return "a " + receiverShape(v)
+	}
+	return "a string"
+}
+
 func receiverShape(v value) string {
 	if v.isNone {
 		return "none"
+	}
+	if v.isBool {
+		return "boolean"
 	}
 	return v.shapeName()
 }
@@ -1199,11 +1215,18 @@ func evalBinary(b binaryExpr, sc *scope) (value, error) {
 	case "!=":
 		return boolValue(!equalValues(left, right)), nil
 	case "<", ">", "<=", ">=":
-		// Ordering compares numbers when both sides are numbers and text otherwise, which is
-		// Python 3's rule. A string comparison is not a fallback for a failed number parse: the
-		// templates this package targets compare `start_pos < 0` (numbers) and nothing else, so
-		// text ordering is here because the alternative -- refusing -- would break a template
-		// that compares two strings for no reason a caller can act on.
+		// Ordering compares numbers when both sides are numbers and text when both are text,
+		// which is Python 3's rule. A mixed pair is refused: jinja2 raises TypeError for
+		// `9 < "10"`, and answering it lexically is worse than an error because a comparison
+		// that came back False is indistinguishable from one that was answered.
+		//
+		// Measured before this: `{{ n < s }}` with n = 9 and s = "10" answered False here --
+		// "10" sorts before "9" -- where jinja2 raises. Text ordering itself stays: two strings
+		// is a real comparison and no template this package targets relies on the mixed case.
+		if left.isNumber != right.isNumber {
+			return value{}, fmt.Errorf("chat: cannot order %s against %s; jinja2 refuses the "+
+				"pair rather than comparing their text", orderShape(left), orderShape(right))
+		}
 		cmp, ok := compareValues(left, right)
 		if !ok {
 			return boolValue(false), nil

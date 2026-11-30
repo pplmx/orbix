@@ -2969,6 +2969,61 @@ func TestLengthRefusesANumberAndABool(t *testing.T) {
 //
 // The four shapes that are refused for other reasons and the string itself are asserted
 // alongside, so a fix that refused every receiver would fail here rather than pass.
+// TestOrderingRefusesAMixedPair covers the ordering operators across types.
+//
+// They compared text whenever the two sides were not both numbers, so `{{ n < s }}` with n = 9
+// and s = "10" answered False -- "10" sorts before "9". jinja2 raises TypeError for the pair.
+// False is the answer that hides: a template branching on a comparison gets a plausible arm
+// either way, and nothing says the comparison was never made.
+//
+// Both same-type shapes stay working, so a fix that refused every ordering would fail here.
+func TestOrderingRefusesAMixedPair(t *testing.T) {
+	vars := map[string]any{"n": 9, "m": 10, "s": "10", "t": "9", "b": true, "z": nil}
+
+	for _, src := range []string{
+		`{{ n < s }}`, `{{ n > s }}`, `{{ n <= s }}`, `{{ n >= s }}`,
+		`{{ s < n }}`, `{{ b < n }}`, `{{ z < n }}`,
+	} {
+		tpl, err := Parse(src)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", src, err)
+		}
+		out, err := tpl.Render(nil, Inputs{Variables: vars})
+		if err == nil {
+			t.Errorf("%q rendered %q, want a refusal: the two sides are different types, and "+
+				"comparing their text answers a question jinja2 declines to answer", src, out)
+			continue
+		}
+		// The message names both sides, because that is what differs.
+		if !strings.Contains(err.Error(), "cannot order") {
+			t.Errorf("%q said %q, want it to say the pair cannot be ordered", src, err)
+		}
+	}
+
+	// A string on one side has to be named as a string: "against a value" says nothing about
+	// which side to look at.
+	tpl, err := Parse(`{{ n < s }}`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if _, err := tpl.Render(nil, Inputs{Variables: vars}); err == nil {
+		t.Fatal("a mixed comparison rendered")
+	} else if !strings.Contains(err.Error(), "string") {
+		t.Errorf("error %q does not name the string operand", err)
+	}
+
+	for _, c := range []struct{ src, want string }{
+		{`{{ n < m }}`, "True"}, // 9 < 10 numerically
+		{`{{ s < t }}`, "True"}, // "10" < "9" lexically: confirmed against jinja2 3.1.6
+		{`{{ n < 10 }}`, "True"},
+		{`{{ 9 < 10 }}`, "True"},
+	} {
+		if got := render(t, c.src, nil, Inputs{Variables: vars}); got != c.want {
+			t.Errorf("%q rendered %q, want %q", c.src, got, c.want)
+		}
+	}
+}
+
 func TestStringMethodsRefuseANumber(t *testing.T) {
 	vars := map[string]any{"n": 5, "r": 0.5, "s": " a,b ", "xs": []any{1}}
 

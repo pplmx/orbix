@@ -3349,6 +3349,110 @@ func TestRenderByteBoundIsReachableAndEnforced(t *testing.T) {
 	}
 }
 
+// TestLoopIterationsAreCharged covers the hole the node budget had: a body with no nodes.
+//
+// The budget counted renderNode calls, and a for body's nodes are charged once per node per
+// iteration -- so `{% for x in s|list %}{% endfor %}` charged nothing at all, however long the
+// string was. Two of those nest to n^2 with the budget still reading 2, and the iterable is not
+// the cost: the frames and loop values are built per iteration.
+//
+// Measured through that hole before it was closed, with a prompt of 190 KiB -- what a
+// 4096-position model accepts at maxBodyBytes' 48 bytes per position -- the two-level nest had
+// not returned after twenty seconds and the budget had not fired. It is refused in milliseconds
+// now, which is what the elapsed check below asserts: a bound that takes a minute to fire is a
+// bound an attacker has already spent.
+//
+// The sequence comes from a caller-supplied variable rather than from messages, because that is
+// the shape a request can make large: Variables are bounded by the body limit, and `|list` turns
+// a string into one element per rune.
+func TestLoopIterationsAreCharged(t *testing.T) {
+	// Bound each case by wall clock as well as by the budget, so the failure is a red test rather
+	// than a hung suite if this ever regresses.
+	const budget = 5 * time.Second
+	text := strings.Repeat("a", 190<<10)
+
+	for _, c := range []struct{ name, src string }{
+		{
+			"two levels",
+			`{% for a in text|list %}{% for b in text|list %}{% endfor %}{% endfor %}`,
+		},
+		{
+			"three levels",
+			`{% for a in text|list %}{% for b in text|list %}` +
+				`{% for c in text|list %}{% endfor %}{% endfor %}{% endfor %}`,
+		},
+		{
+			// One level, and the output stays far under the byte bound. Without the iteration
+			// charge this renders successfully, so it isolates the charge from both other
+			// bounds: nothing here is exponential and nothing is enormous.
+			"one level with a body",
+			`{% for a in text|list %}{% endfor %}{{ text }}`,
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tpl, err := Parse(c.src)
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			in := Inputs{Variables: map[string]any{"text": text}}
+			type result struct {
+				err     error
+				elapsed time.Duration
+			}
+			done := make(chan result, 1)
+			go func() {
+				start := time.Now()
+				_, err := tpl.Render(nil, in)
+				done <- result{err, time.Since(start)}
+			}()
+			select {
+			case r := <-done:
+				if r.err == nil {
+					t.Fatalf("rendered without an error; the loop ran %d times uncharged",
+						len(text))
+				}
+				if !errors.Is(r.err, errRenderTooLarge) {
+					t.Errorf("error %v does not carry errRenderTooLarge", r.err)
+				}
+				if r.elapsed > budget {
+					t.Errorf("refused after %v, over the %v a bound is worth; the charge is "+
+						"supposed to stop this in milliseconds, not eventually",
+						r.elapsed.Round(time.Millisecond), budget)
+				}
+			case <-time.After(budget):
+				t.Fatalf("still rendering after %v: the node budget did not count the loop's "+
+					"iterations", budget)
+			}
+		})
+	}
+}
+
+// TestLoopIterationChargeLeavesRealTemplatesAlone is the other side of the charge: a published
+// template over a realistic conversation must still render.
+//
+// The iteration is counted before the body runs, so a template that loops over messages costs one
+// charge per turn on top of its nodes. Against the 100,000 budget that is nothing -- but "nothing"
+// is a claim worth one assertion, because a charge applied per item *per level* is exactly how a
+// budget stops being generous.
+func TestLoopIterationChargeLeavesRealTemplatesAlone(t *testing.T) {
+	msgs := make([]Message, 400)
+	for i := range msgs {
+		msgs[i] = Message{Role: "user", Content: strings.Repeat("x", 200)}
+	}
+	src := `{% for m in messages %}[{{ loop.index }}:{{ m.content }}]{% endfor %}`
+	tpl, err := Parse(src)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	out, err := tpl.Render(msgs, Inputs{})
+	if err != nil {
+		t.Fatalf("a 400-turn conversation was refused: %v", err)
+	}
+	if want := 400; strings.Count(out, "[") != want {
+		t.Errorf("rendered %d turns, want %d", strings.Count(out, "["), want)
+	}
+}
+
 // TestRenderModulo covers '%', which exists for Gemma's alternation guard.
 //
 // The parity test is the shape the template uses, so it is the one asserted first. The

@@ -214,6 +214,15 @@ type renderer struct {
 // to produce 16 MiB -- and a render that stops *at* the byte bound has already done all
 // that work. Counting evaluations catches the same shape in milliseconds.
 //
+// An evaluation is a node run *or* one iteration of a for loop. The iteration has to count
+// separately, because a loop's body is charged per node it contains: a body with no nodes
+// charges nothing however many times it runs, and re-evaluating the iterable is work the
+// node count never sees. Measured through that hole: a 190 KiB prompt -- what a 4096-position
+// model accepts at the body bound's 48 bytes per position -- spent two nested empty loops
+// converting the same string to a rune list once per element and had not returned after
+// twenty seconds, with the budget untouched at 2 nodes. The same template is now refused in
+// milliseconds.
+//
 // The budget is generous against real templates: the published ones nest one level, so an
 // eight-message conversation evaluates on the order of a hundred nodes. A hundred thousand
 // leaves three orders of magnitude of headroom while cutting the exponential case off
@@ -237,8 +246,8 @@ const maxRenderBytes = 16 << 20
 // template author nothing about which construct multiplied.
 var errRenderTooLarge = errors.New("chat: rendered prompt exceeds the renderer's bound")
 
-// charge counts one node evaluation, failing once the render has done more than
-// maxRenderNodes of them.
+// charge counts one evaluation, failing once the render has done more than maxRenderNodes
+// of them.
 func (r *renderer) charge() error {
 	r.nodes++
 	if r.nodes > maxRenderNodes {
@@ -379,6 +388,12 @@ func (r *renderer) renderNode(n node, sc *scope) error {
 			items = kept
 		}
 		for i, item := range items {
+			// The iteration counts, not just the body's nodes: an empty body has none, so the
+			// loop could otherwise run as often as the sequence is long for free. See
+			// maxRenderNodes for the measurement.
+			if err := r.charge(); err != nil {
+				return err
+			}
 			inner, err := bindForNames(sc, t.names, item)
 			if err != nil {
 				return err

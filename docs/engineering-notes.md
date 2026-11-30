@@ -6108,3 +6108,57 @@ $ curl -s .../llama.cpp/master/gguf-py/gguf/constants.py | grep -E '^\s+MISTRAL'
 改法不是把数字改成 2（那样等 0.20.0 一发布就过期），而是把那句话拆成事实和差异两句，并把两条
 复算命令都写进正文。**这条没有守卫，也不该有**：判据来自网络上另一份代码，而单元测试不许联网。
 写在文中让人能跑，比写一条会红的假守卫好——AGENTS.md 对「测试层面不可观测」的处理就是这一条。
+
+### 一次针对「容量与日志」的端到端核对，2026-11-30
+
+前几轮查的是文档与代码的一致性。这轮换成「文档描述的行为，真服务器上是不是这样」，用
+`/tmp/qwen2-tiny.gguf` 起服务实测。**没有发现缺陷**，四条都对得上，记下来省掉下次重查。
+
+**1. 准入控制与 `--max-active`/`--max-queued` 精确吻合。** `--max-active 4 --max-queued 8`
+起服务，同时发 30 个请求：
+
+```text
+Counter({503: 18, 200: 12})        # 12 = 4 active + 8 queued，其余 18 全拒
+orbix_requests_submitted_total 12
+orbix_requests_finished_total 12
+orbix_tokens_generated_total 48    # 12 请求 x 4 token
+orbix_requests_refused_queue_full_total 18
+orbix_kv_pool_free 256             # 256/256，块全数归还
+```
+
+每个数都能对上，没有泄漏。
+
+**2. 中途断开被正确记账。** 裸 socket 发一个流式请求，收到 200 后立刻关连接：
+
+```text
+finished_by_reason{reason="cancel"} 1
+requests_active 0
+kv_pool_free 256     # 归位
+```
+
+**3. 流式响应的日志字节数与客户端实际收到的一致。** 这条容易错——`statusRecorder` 记的是
+`Write` 的字节，而流式有 buffering 和 flush：
+
+```text
+client received bytes: 1958
+access log:            bytes=1958
+```
+
+**4. 流式请求的池拒绝会被计数。** 代码注释里写着这个曾经是 bug（「四个流式请求对耗尽池，
+`refused_pool_total` 记 0，同样四个 blocking 记 4」）。用 `--blocks 4 --block-size 16` 复现：
+
+```text
+streaming: {0: 200, 2: 200, 1: 200, 3: 200}   # 四个都先拿到 200（响应已开始）
+finished_by_reason{reason="error"} 2
+refused_pool_total 2                          # 输掉竞争的两个被计数了
+```
+
+这正是注释描述的行为：流已经开始了就不能再改状态码，但计数器仍然动，因为操作员看的是计数器。
+
+**一处差点误判的：** 第一版探测用 `"x "*40` 做 prompt，四个请求全返回 **400** 而不是 503——
+4 块 × 16 = 64 位置，那个 prompt 本身就放不下，于是走的是「永久失败」分支。改成 `"hi"` 之后
+才走到竞争。**验「并发竞争」之前先确认请求单独发是成功的**，否则测的是另一个分支。
+
+日志这边顺带确认了既有设计：只有 5xx 记 WARN，4xx 记 INFO（`log.go` 的注释写明「把错误请求
+记为 error 会让读者习惯性忽略这个级别」）。所以一次 30 并发的测试会产生 18 行
+`level=WARN msg="request failed" status=503`——这不是噪声，是容量事件应有的样子。

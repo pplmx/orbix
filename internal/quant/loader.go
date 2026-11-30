@@ -17,7 +17,6 @@ import (
 // which is what lets a 7B model load without reopening the file per
 // projection and without memory-mapping.
 type Loader struct {
-	path string
 	file *gguf.File
 	fh   *os.File
 	size int64
@@ -49,7 +48,7 @@ func OpenLoader(path string) (*Loader, error) {
 		_ = fh.Close()
 		return nil, err
 	}
-	return &Loader{path: path, file: f, fh: fh, size: st.Size()}, nil
+	return &Loader{file: f, fh: fh, size: st.Size()}, nil
 }
 
 // Close releases the file handle.

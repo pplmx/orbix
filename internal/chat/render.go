@@ -57,9 +57,6 @@ type ToolCall struct {
 // a value.
 type Template struct {
 	nodes []node
-	// source is the original template text, kept for error messages so a failure
-	// names the template that produced it rather than only the construct.
-	source string
 	// reads is every name the template can look up, collected once at parse time so Reads is a
 	// map lookup rather than a tree walk per request. Read-only after Parse, like the rest of
 	// the type, which is what keeps Render safe to call from many goroutines.
@@ -83,7 +80,7 @@ func Parse(source string) (*Template, error) {
 	}
 	reads := make(map[string]bool)
 	collectReads(nodes, reads)
-	return &Template{nodes: nodes, source: source, reads: reads}, nil
+	return &Template{nodes: nodes, reads: reads}, nil
 }
 
 // Inputs is what a chat template reads from its environment beyond the message list.

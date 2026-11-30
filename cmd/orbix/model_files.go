@@ -26,7 +26,6 @@ import (
 // lives and moving it would put weight loading in the CLI. What this saves is the metadata
 // parsing and the config derivation, which is the part that was being repeated.
 type modelFiles struct {
-	path string
 	file *gguf.File
 	cfg  llama.Config
 
@@ -73,7 +72,7 @@ func openModel(prefix, path string) (*modelFiles, error) {
 	// A real render rather than a check, because a render is what records the reason. It costs
 	// one template evaluation at startup, which every command can afford.
 	renderer.Render([]engine.Turn{{Role: "user", Text: "hi"}})
-	return &modelFiles{path: path, file: f, cfg: cfg, tok: tok, renderer: renderer}, nil
+	return &modelFiles{file: f, cfg: cfg, tok: tok, renderer: renderer}, nil
 }
 
 // ChatFormat describes which transcript the renderer will produce, for a banner.

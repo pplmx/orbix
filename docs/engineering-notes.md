@@ -7322,3 +7322,53 @@ GGUF 路径。上轮是照着「长得像那三个」去找的，所以漏的正
 
 两个新脚本各注入了一次（把消息改掉），守卫都报 `does not refuse an empty comparison`；实跑
 `just xcheck-rope`（8 cases）与 `just xcheck-fixture`（18 keys/21 tensors）仍然全绿。
+
+## 交叉验证还会漏掉「已经不在 dump 里的那部分」
+
+前两轮修的是「dump 是空的」——三个脚本对空输入返回成功。这轮问另一个方向：**dump 只装了一部分呢？**
+
+脚本的循环是 `for family, cases in go.items()`——**以 dump 为准**。所以一个族从 dump 里消失后，
+它不会被比较、不会被提及，运行照样打印「全部一致」并 exit 0。
+
+```text
+只装 gpt2 一个族的 dump → "1 families, 1 inputs, 1 agree, 0 differ"   exit 0
+```
+
+十个族里比了一个，报告读起来和全比过一模一样。
+
+**这个洞和空 dump 是同一件事的两端**：一个问「有没有东西可比」，一个问「该比的是不是都在这儿」。
+上一轮只回答了前者。
+
+## 只有自带表格的脚本查得了这件事
+
+| 脚本                | 有「该跑哪些」的清单吗                    | 能查吗       |
+| ------------------- | ----------------------------------------- | ------------ |
+| `pre_xcheck.py`     | 有：`PATTERNS` + `TWO_PASS` 十个族        | **能，已修** |
+| `quant_xcheck.py`   | 有：`DECODERS` 十四种格式                 | **能，已修** |
+| `rope_xcheck.py`    | 没有，期望值由 dump 里的 case 现算        | 无清单可对   |
+| `fixture_xcheck.py` | 没有，按字段逐个比 GGUF 与 inspect 的输出 | 无清单可对   |
+
+后两个**判断不改**：它们没有「我有十条规则，跑了三条」这种情况，dump 里的东西就是要比的东西。
+
+## 两个脚本改了什么
+
+两个脚本都在循环前比一次集合，缺了就报名字并返回 2：
+
+```text
+the dump is missing 9 of the 10 families this script has a pattern for:
+  bailingmoe, jais2, laguna, llama3, qwen2, superbpe, tekken, tinyaya, youtu
+```
+
+反方向（dump 里有脚本不认识的名字）早就由 unknown-family 分支挡住，所以两侧合起来等于「集合必须相等」。
+
+守卫 `TestDumpCrossChecksRequireEveryRunnableCase` 查两件事：脚本里有这张表、错误消息之后不是
+`return 0`。两个脚本各注入一次，都报 `does not require every family in …`。
+
+**顺带确认 `predump_test.go` 那句「两个列表不会静默分道扬镳」是对的**：实测两个方向都挡
+（unknown family → exit 1，缺族 → exit 2），且实测十族名称逐个比对完全一致，`just xcheck-pre`
+与 `just xcheck-quant` 仍分别报 1200 inputs / 14750 values。
+
+### 判据
+
+**一个以外部输入为准的循环，必须拿自己的清单反向核一次。** 否则「这次跑了什么」由输入决定，
+而报告只描述跑过的那部分——漏掉的部分不会留下任何痕迹。

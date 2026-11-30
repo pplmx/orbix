@@ -75,3 +75,57 @@ func TestCrossCheckScriptsRefuseAnEmptyComparison(t *testing.T) {
 		}
 	}
 }
+
+// TestDumpCrossChecksRequireEveryRunnableCase covers the other direction of the same question.
+//
+// Refusing an empty dump is not enough: these scripts walk the dump, so a case that dropped out
+// of it is never compared and never mentioned. Measured, pre_xcheck.py given a dump holding one
+// of its ten families printed "1 families, 1 inputs, 1 agree, 0 differ" and exited 0.
+//
+// Only the two scripts that carry their own table of what they can run can check this -- the
+// pre-tokenizer's PATTERNS/TWO_PASS and the quantizer's DECODERS. rope_xcheck and fixture_xcheck
+// derive their expectations from the dump itself, so there is no list to compare against and
+// nothing to require.
+func TestDumpCrossChecksRequireEveryRunnableCase(t *testing.T) {
+	root := "../.."
+	for _, c := range []struct {
+		script string
+		// table is the dict the script dispatches on, and want is what it must say when the dump
+		// omits a member of it.
+		table string
+		want  string
+	}{
+		{"pre_xcheck.py", "PATTERNS", "the dump is missing"},
+		{"quant_xcheck.py", "DECODERS", "the dump is missing"},
+	} {
+		src, err := os.ReadFile(filepath.Join(root, "scripts", c.script))
+		if err != nil {
+			t.Fatalf("read %s: %v", c.script, err)
+		}
+		text := string(src)
+		if !strings.Contains(text, c.table+" = {") {
+			t.Errorf("%s no longer defines %s; update this test with the table it dispatches on",
+				c.script, c.table)
+			continue
+		}
+		i := strings.Index(text, c.want)
+		if i < 0 {
+			t.Errorf("%s does not require every family in %s to be in the dump; without that a "+
+				"dump holding one family reports agreement and exits 0", c.script, c.table)
+			continue
+		}
+		after := text[i:]
+		end := strings.Index(after, "return")
+		if end < 0 {
+			t.Errorf("%s prints the missing-family message but never returns after it", c.script)
+			continue
+		}
+		line := after[end:]
+		if nl := strings.IndexByte(line, '\n'); nl >= 0 {
+			line = line[:nl]
+		}
+		if strings.Contains(line, "return 0") {
+			t.Errorf("%s reports the missing families and then returns 0: %s", c.script, line)
+		}
+	}
+}

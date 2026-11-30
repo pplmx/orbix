@@ -193,6 +193,20 @@ def main() -> int:
                   file=sys.stderr)
             return 2
 
+    # Every family this script has a pattern for must be in the dump. The loop below walks the
+    # dump, so a family that dropped out of it is never compared and never mentioned -- the run
+    # reports "1 families ... 0 differ" and exits 0 having checked a tenth of the corpus.
+    # Measured: a dump holding only gpt2 printed exactly that.
+    #
+    # The reverse direction is caught by the unknown-family branch below, so once this check
+    # exists the two sets have to be equal rather than merely overlapping.
+    expected = set(PATTERNS) | set(TWO_PASS)
+    missing = sorted(expected - set(go))
+    if missing:
+        print(f"the dump is missing {len(missing)} of the {len(expected)} families this script "
+              f"has a pattern for: {', '.join(missing)}", file=sys.stderr)
+        return 2
+
     total = differ = 0
     for family, cases in go.items():
         pattern = PATTERNS.get(family)

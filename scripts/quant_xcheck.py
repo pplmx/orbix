@@ -351,6 +351,20 @@ def main() -> int:
         print("the dump holds no formats, so nothing was compared", file=sys.stderr)
         return 2
 
+    # Every format this script has a decoder for must be in the dump. The loop below walks the
+    # dump, so a format that dropped out of it is never compared and never mentioned: the run
+    # reports agreement over whatever is left and exits 0. The pre-tokenizer check had exactly
+    # this hole -- a dump holding one of ten families printed "1 families ... 0 differ" -- and
+    # the same fix applies, which is why the two are checked in the same way.
+    #
+    # The reverse direction is caught by the unknown-format branch below, so the two sets have to
+    # be equal rather than merely overlapping.
+    missing = sorted(set(DECODERS) - set(go))
+    if missing:
+        print(f"the dump is missing {len(missing)} of the {len(DECODERS)} formats this script has "
+              f"a decoder for: {', '.join(missing)}", file=sys.stderr)
+        return 2
+
     differ = 0
     total = 0
     for name, case in go.items():

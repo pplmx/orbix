@@ -3368,9 +3368,13 @@ func TestPreReferenceCases(t *testing.T) {
 	for _, fc := range preReferenceCases {
 		cases += len(fc.cases)
 	}
-	// 126 is the number the file's own description states; sixteen families carry them.
-	if cases < 126 {
-		t.Errorf("the reference corpus holds %d cases across %d families, want at least 126",
+	// 126 is the number doc.go states, and sixteen is the family count beside it. Asserted as an
+	// equality rather than a floor: `cases < 126` let the corpus lose a case silently, and the
+	// sentence a reader trusts would then describe a table that is not there. Growing the corpus
+	// is meant to fail here and update the document with it -- that is what makes the two agree.
+	if cases != 126 || len(preReferenceCases) != 16 {
+		t.Errorf("the reference corpus holds %d cases across %d families; doc.go says 126 across "+
+			"sixteen, so either the table or the sentence has to change",
 			cases, len(preReferenceCases))
 	}
 	for _, fc := range preReferenceCases {

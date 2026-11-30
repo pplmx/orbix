@@ -7068,3 +7068,53 @@ render 2 gave "cherry;zebra;apple;mango;banana;", the first gave "apple;mango;ba
 顺带确认了 `docs/usage.md` 里同一句承诺（579 行）现在也在这条断言的覆盖下，以及它下一句
 「tool 的 `parameters` 到这里是 JSON 文本，所以 `val is string` 为真」——实测两个字段都是 `True`，
 说法成立。
+
+### `cases < 126` 的守卫：丢掉一个用例仍然是绿的，2026-12-01
+
+上一轮查的是「文档承诺有没有断言」。这轮换到 tokenize，先确认了那组数字：
+
+```text
+implementation families: 34      doc says 34
+families with a table : 16      doc says sixteen
+reference cases      : 126      doc says 126
+```
+
+**全对。** 然后看断言：
+
+```go
+if cases < 126 {
+    t.Errorf("... want at least 126")
+}
+```
+
+`<` 而不是 `!=`。于是**删掉一条参考用例，套件仍然绿**，而 doc.go 里那句「126 cases」变成了假话。
+
+注入验证：删掉 deepseek-coder 的第一条用例 → 修之前绿，修之后
+
+```text
+the reference corpus holds 125 cases across 16 families; doc.go says 126 across sixteen,
+so either the table or the sentence has to change
+```
+
+改成 `cases != 126 || len(preReferenceCases) != 16`，两个数字一起守：只守用例数，删掉一整个
+family 而把它的用例并到别处也能过。
+
+### 为什么别处的 `< 30` 不算同一个问题
+
+`internal/arch/tokenizefamilies_test.go` 里也有 `families < 30 || names < 90`。看过之后**不改**：
+
+那两个是**正则还匹配得上吗**的健全性下限——如果 `preFamilyName` 的正则失效，计数会掉到个位数，
+报的是「有 pattern 停止匹配了，下面每个数字都会错」。真正的比对就在下面几行，是和文档里的
+**精确**数字逐项比。
+
+> **区分「下限」和「契约」：下限守的是「工具还工作吗」，契约守的是「值对不对」。** 下限写 `<`，
+> 契约写 `!=`。把契约写成下限，得到的就是「少一点也没关系」。
+
+### 本轮还顺带验证的
+
+- `temperature: 0` 的可复现性：同一个 prompt 三次 md5 相同；`n>1` 时各 choice 相同，已有
+  `TestGreedyChoicesAreIdentical` 覆盖。
+- `docs/usage.md` 说 seed 让请求可复现：实测 `temperature: 100, seed: 7` 两次请求得到**完全相同**
+  的文本——比文档承诺的更强，文档只说了「能让 sampling 可复现」。
+- 参考用例的期望值**按构造**拼回去等于原输入（逐条验证），这正好印证 doc.go 那句「错误的分块边界
+  能通过 round-trip」——所以 round-trip 确实不能替代参考表。

@@ -216,19 +216,19 @@ The full set, in the order the handler writes them:
 | `orbix_requests_submitted_total`          | counter | always            | Requests accepted into the engine                             |
 | `orbix_requests_finished_total`           | counter | always            | Requests that reached their end, whatever the reason          |
 | `orbix_requests_finished_by_reason_total` | counter | always            | The same, split by `reason` label                             |
-| `orbix_tokens_generated_total`            | counter | always            | Tokens delivered to callers                                   |
+| `orbix_tokens_generated_total`            | counter | always            | Tokens the engine produced, including a cancelled stream's    |
 | `orbix_rounds_total`                      | counter | always            | Scheduling rounds that advanced at least one sequence         |
 | `orbix_prefix_positions_reused_total`     | counter | always            | Prompt positions served from a shared KV prefix               |
 | `orbix_requests_active`                   | gauge   | always            | Sequences being advanced right now                            |
 | `orbix_requests_queued`                   | gauge   | always            | Accepted requests waiting for a slot                          |
 | `orbix_round_max_active`                  | gauge   | always            | Sequences a round can advance                                 |
 | `orbix_requests_refused_queue_full_total` | counter | always            | 503s because the backlog was full                             |
-| `orbix_requests_refused_pool_total`       | counter | always            | 503s because the KV pool had no room                          |
+| `orbix_requests_refused_pool_total`       | counter | always            | Refusals because the KV pool had no room, in either delivery  |
 | `orbix_kv_pool_blocks`                    | gauge   | paged             | Blocks in the shared pool                                     |
 | `orbix_kv_pool_free`                      | gauge   | paged             | Unused blocks                                                 |
 | `orbix_kv_pool_block_size`                | gauge   | paged             | Positions one block holds                                     |
 | `orbix_kv_pool_used_fraction`             | gauge   | paged             | Share of blocks in use                                        |
-| `orbix_trace_spans_dropped_total`         | counter | `--otlp-endpoint` | Spans discarded because the export queue was full or failed   |
+| `orbix_trace_spans_dropped_total`         | counter | `--otlp-endpoint` | Spans discarded, for any of the four causes the text names    |
 | `orbix_model_info`                        | gauge   | always            | Constant 1, labelled `model` with the checkpoint being served |
 
 The exposition is written by hand rather than through a client library, for the same reason
@@ -256,9 +256,11 @@ section, and a reason it does not recognise is left out of the split rather than
 part smaller than the total is the signal that something produced an unknown reason.
 
 `orbix_requests_refused_queue_full_total` and `orbix_requests_refused_pool_total` count the
-requests answered `503`. They are the server's own counters rather than the engine's, since a
-refused request never enters the engine and counting it as submitted would flatter the admission
-rate. Two families rather than one, because the fixes differ: a full backlog wants a deeper
+requests a full backlog or an exhausted KV pool turned away. They are the server's own counters
+rather than the engine's, since a refused request never enters the engine and counting it as
+submitted would flatter the admission rate. A full backlog is always decided before a response
+exists, so every one of those is a `503`; a pool can also run out after a stream has begun, where
+the refusal has no status code left and arrives as a final chunk with `finish_reason: "error"`. Two families rather than one, because the fixes differ: a full backlog wants a deeper
 `--max-queued` or more replicas, an exhausted pool wants more `--blocks` or shorter prompts.
 
 ## The access log

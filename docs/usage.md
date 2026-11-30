@@ -77,9 +77,12 @@ retry story. Measured on one server, `--blocks 4 --block-size 16`: a request nee
 answered 400 with "the pool holds 4 (64 positions), so no other request finishing can make room
 for it", while three requests that would have fitted an idle pool answered 503 once a fourth was
 holding the blocks. The 400 is arithmetic -- shorten the prompt or raise `--blocks` -- and retrying
-it unchanged never succeeds. The 503 is a race and retrying it does. Only the 503 is counted in
-`orbix_requests_refused_pool_total`, which is the right shape for an alert: a gauge that moved on
-every impossible request would fire for a caller sending one bad prompt forever.
+it unchanged never succeeds. The 503 is a race and retrying it does. Only the pool refusal is
+counted in `orbix_requests_refused_pool_total` -- the 400 is not, which is the right shape for an
+alert: a counter that moved on every impossible request would fire for a caller sending one bad
+prompt forever. That counter covers both places the pool can be found exhausted: before the
+response starts, where it is the 503 described here, and after a stream has begun, where no status
+code is left to send and the refusal arrives as a final chunk with `finish_reason: "error"`.
 
 Confirmed on one server, `--blocks 256 --block-size 16` (4096 positions), 2026-11-29:
 

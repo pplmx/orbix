@@ -7645,3 +7645,67 @@ engine_test.go:1441: no call site produces "abandoned", which the enum defines; 
 这需要读调用点本身，而不是读枚举。注释里说「间接覆盖」时，去读那段代码：
 
 一份自我表扬的注释，比没有注释更容易让人跳过检查。
+
+## 文档里的指标表，名字要跟着代码走,2026-12-01
+
+`docs/cli.md` 的「## Metrics」一节有一张十七行的表，逐行复述每个指标的名字和帮助文本。
+帮助文本那一列在上一轮刚修过四处（"delivered" 写成 "produced" 的反了、两个计数器各只说了一种
+来路），而**改完之后没有任何东西会阻止它再烂一次**：那张表就是 `metrics.go` 的第二份副本。
+
+## 名字能机械比，描述不能
+
+先量一遍：
+
+| 事实                             | 值   | 谁在守                                    |
+| -------------------------------- | ---- | ----------------------------------------- |
+| `metrics.go` 里注册的 family     | 17   | 无人                                      |
+| `docs/cli.md` 表格的行           | 17   | 无人                                      |
+| `internal/server` 之外的文档引用 | 若干 | `usagedoc_test.go` 只守 `usage.md` 的几条 |
+
+`docs/usage.md` 有守卫（`usagedoc_test.go`），`docs/cli.md` 没有——所以两张副本里先烂的永远是
+后者。这正好是那份仓库约定里写的「第二份副本总是在没有守卫的那边先烂掉」。
+
+修法分两半，界线要划清楚：
+
+- **名字**：可以机械判定，所以设守卫。`TestCLIDocListsEveryMetricFamily` 用 `go/parser` 扫
+  `metrics.go`，取 `help`/`gauge`/`labeled`/`labeledSeries` 四个写入器的首个字符串字面量参数，
+  加上 `metricsNamespace` 前缀，与文档里以 `` | `orbix_ `` 开头的行双向比对。
+- **描述**：是判断，不设守卫。写死措辞的测试在每次改进文案时都会红，然后被习惯性跳过。
+  这是本轮唯一主动放弃守的东西，理由写在测试注释里。
+
+守卫里三处防御不是装饰：
+
+1. 值不是字符串字面量（比如拼出来的）时**直接报错**——守卫跟不上去，静默通过等于把守卫关掉。
+2. 一个注册都没找到时 `t.Fatal`，防止「对着空集合通过」。
+3. 文档里一行都没匹配上时也 `t.Fatal`，因为那说明表格的排版变了，守卫已经读不到它。
+
+用 AST 而不是 grep：注释里提到 `orbix_` 不该算数，`strconv.Unquote` 拿到的才是运行时的值。
+
+## 把文档里一个名字改掉，两条都报
+
+把文档里 `orbix_kv_pool_free` 改成 `orbix_kv_pool_freed`，两条同时报出来：
+
+```text
+metricdoc_test.go:42: metrics.go registers orbix_kv_pool_free but docs/cli.md's table does not
+list it, so a scraper can see a family the document never mentions
+metricdoc_test.go:48: docs/cli.md lists orbix_kv_pool_freed but metrics.go registers no such
+family, so the document describes a number that is never exported
+```
+
+两个方向各一条，这正是「数字和名单都要守」里「名单」那一半。恢复后绿。
+
+## 又是自己的测试撑大了快照
+
+新文件加了一百多行测试，`internal/server` 的测试/代码比从 2.71 变成 **2.73**（15338 → 15455 行），
+`just check` 随即红在 `TestArchitectureReviewSizeTableMatchesTheCode` 上。这次也没有手算：
+`go run ./scripts/count.go -table` 打出什么就写什么，合计从 84250 / 2.68 变成 84367 / **2.69**。
+
+有意思的是**只有尺寸表那一条红**，正文观察那一条没红——因为它引用的数字是 `engine` 的 3.17。
+同一个比率出现在文档两处的坑上一轮踩过一次，这次没有重复，因为守卫本来就分开报。
+
+## 名字可测，意思不可测
+
+**「文档里列了哪些名字」是可测的，「这些名字是什么意思」不可测，别把后者写成测试。**
+一半守一半不守，比两边都假装守住更诚实：把描述也钉死，测试会因为改好文案而红，几次之后
+所有人都会绕过它。名字那一半烂掉时，`/metrics` 会导出一个文档从未提过的 family，
+告警面板按文档配的查询会静默返回空——这种缺陷没有任何运行时症状。

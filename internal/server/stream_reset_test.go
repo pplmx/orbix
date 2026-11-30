@@ -103,7 +103,7 @@ func TestTCPResetStopsGeneration(t *testing.T) {
 		}
 	}
 
-	before := eng.Stats().TokensGenerated
+	beforeStats := eng.Stats()
 	// RST rather than FIN: SetLinger(0) makes Close send a reset, which is what makes the server
 	// notice. A plain close is indistinguishable from a client that is still reading.
 	if tc, ok := conn.(*net.TCPConn); ok {
@@ -120,7 +120,8 @@ func TestTCPResetStopsGeneration(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	s := eng.Stats()
-	ran := int64(s.TokensGenerated) - int64(before)
+	ran := int64(s.TokensGenerated) - int64(beforeStats.TokensGenerated)
+	cancels := s.FinishedByReason[engine.FinishCancel] - beforeStats.FinishedByReason[engine.FinishCancel]
 	t.Logf("%d chunks read, then %d of a %d-token budget generated after the reset", chunks, ran, budget)
 
 	if s.Active != 0 {
@@ -136,19 +137,23 @@ func TestTCPResetStopsGeneration(t *testing.T) {
 	//
 	// The counter separates the two cases without depending on timing: cancelled ends
 	// FinishCancel, not cancelled ends FinishLength. Measured both ways, each after two chunks.
-	if s.FinishedByReason[engine.FinishCancel] == 0 {
+	// The counters are cumulative, so the comparison is against the snapshot taken before the
+	// request: reading the absolute value lets a previous run in the same process answer for this
+	// one, which is how this passed `just test` and failed `just isolate` (-count=2).
+	if cancels == 0 {
 		t.Errorf("the sequence did not end by cancellation after the client reset the connection "+
 			"(%s, %d of a %d-token budget generated first); the request context did not cancel "+
-			"it", endedBy(s), ran, budget)
+			"it", endedBy(s, beforeStats), ran, budget)
 	}
 }
 
-// endedBy names the finish reason a run recorded, for the message above.
-func endedBy(s engine.Stats) string {
+// endedBy names the finish reason this run recorded, for the message above. It reads the delta
+// against the snapshot taken before the request, since the counters are cumulative.
+func endedBy(after, before engine.Stats) string {
 	switch {
-	case s.FinishedByReason[engine.FinishLength] > 0:
+	case after.FinishedByReason[engine.FinishLength] > before.FinishedByReason[engine.FinishLength]:
 		return "ended at the length limit"
-	case s.FinishedByReason[engine.FinishStop] > 0:
+	case after.FinishedByReason[engine.FinishStop] > before.FinishedByReason[engine.FinishStop]:
 		return "ended at a stop token"
 	default:
 		return "no finish reason recorded"

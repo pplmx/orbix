@@ -35,6 +35,14 @@ func TestCrossCheckScriptsRefuseAnEmptyComparison(t *testing.T) {
 		{"pre_xcheck.py", "so nothing was compared"},
 		{"quant_xcheck.py", "so nothing was compared"},
 		{"gguf_xcheck.py", "so nothing was compared"},
+		// These two were missed by the first pass: rope_xcheck takes its cases from a JSON
+		// document and fixture_xcheck takes a GGUF path, so neither looked like the other three.
+		// Measured, both printed a zero and exited 0.
+		{"rope_xcheck.py", "so nothing was compared"},
+		{"fixture_xcheck.py", "so nothing was compared"},
+		// jinja_diff refuses a different way, because its zero has two causes -- an empty corpus
+		// and every case failing to render -- and it names which.
+		{"jinja_diff.py", "0 cases could be compared"},
 	} {
 		src, err := os.ReadFile(filepath.Join(root, "scripts", c.script))
 		if err != nil {
@@ -47,11 +55,23 @@ func TestCrossCheckScriptsRefuseAnEmptyComparison(t *testing.T) {
 				"that everything agrees", c.script, c.want)
 			continue
 		}
-		// And the refusal has to return non-zero, or the message is only advice.
+		// And the refusal has to return non-zero, or the message is only advice. Either code is
+		// accepted: the four that read a dump use 2 to separate "nothing compared" from
+		// "compared and disagreed" (1), while jinja_diff already used 1 for a zero corpus before
+		// this check existed, and changing it would break a caller for no gain.
 		after := text[i:]
 		end := strings.Index(after, "return")
-		if end < 0 || !strings.Contains(after[:end+20], "return 2") {
-			t.Errorf("%s prints the refusal but does not exit non-zero after it", c.script)
+		if end < 0 {
+			t.Errorf("%s prints the refusal but never returns after it", c.script)
+			continue
+		}
+		line := after[end:]
+		if nl := strings.IndexByte(line, '\n'); nl >= 0 {
+			line = line[:nl]
+		}
+		if strings.Contains(line, "return 0") {
+			t.Errorf("%s prints the refusal and then returns 0, so the message is only advice: %s",
+				c.script, strings.TrimSpace(line))
 		}
 	}
 }

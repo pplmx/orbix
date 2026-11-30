@@ -78,6 +78,14 @@ def main() -> int:
     with open(sys.argv[1]) as f:
         doc = json.load(f)
 
+    # A dump holding no cases compared nothing, and "0 differ" would then mean "no comparison"
+    # while reading as "every value agrees". The other three cross-checkers refuse this; this one
+    # was missed because it takes its cases from a JSON document rather than a file listing.
+    # Measured: {"cases": []} printed "0 cases, 0 agree, 0 differ" and exited 0.
+    if not doc.get("cases"):
+        print("the dump holds no cases, so nothing was compared", file=sys.stderr)
+        return 2
+
     differ = 0
     for c in doc["cases"]:
         freqs = c.get("freqs")

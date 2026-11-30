@@ -165,8 +165,16 @@ def compare(fixture: Path) -> int:
             differ += 1
             print(f"DIFFER metadata {key}: python {want!r} go {got!r}")
 
-    print(f"{len(reader.fields) - 3} metadata keys, {len(reader.tensors)} tensors, "
-          f"{differ} differences")
+    keys, tensors = len(reader.fields) - 3, len(reader.tensors)
+    # A file with neither compared nothing, and "0 differences" would then mean "no comparison"
+    # while reading as "everything agrees". Measured: a header with no metadata and no tensors
+    # printed "0 metadata keys, 0 tensors, 0 differences" and exited 0. The three cross-checkers
+    # that read a dump were fixed for this; this one takes a GGUF path, so it was missed.
+    if keys == 0 and tensors == 0:
+        print(f"{fixture}: no metadata keys and no tensors, so nothing was compared",
+              file=sys.stderr)
+        return 2
+    print(f"{keys} metadata keys, {tensors} tensors, {differ} differences")
     return 1 if differ else 0
 
 

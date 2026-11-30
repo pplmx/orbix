@@ -7286,3 +7286,39 @@ just xcheck (MODEL)  → 290 tensors compared; all agree on type, shape and SHA-
 是快照。表里另外两行（RoPE 8 cases/2560 值、quant 14 formats/14750 值）**有守卫**，
 `TestAgentDocRopeCrossCheckCountMatchesTheCorpus` 注入 9 cases 后立刻报
 `the review page records 9 cases ... ropedump_test.go's table has 8`。
+
+### 上一轮只修了三个，还有两个同样的洞，2026-12-01
+
+上轮把「什么都没比就返回成功」修在三个脚本上，并且写了守卫。这轮做一件更基本的事：
+**把守卫该覆盖的清单列出来**，而不是修一个记一个。
+
+```text
+ls scripts/*.py  → 7 个
+grep -L "so nothing was compared"  → 4 个没有这句
+```
+
+逐个看那四个：
+
+| 脚本                | 空输入时                                                                       | 判定           |
+| ------------------- | ------------------------------------------------------------------------------ | -------------- |
+| `rope_xcheck.py`    | `{"cases": []}` 打印 `0 cases, 0 agree, 0 differ`，exit 0                      | **真洞，修**   |
+| `fixture_xcheck.py` | 零元数据零张量的 gguf 打印 `0 metadata keys, 0 tensors, 0 differences`，exit 0 | **真洞，修**   |
+| `jinja_diff.py`     | 已有 `if not cases: … return 1`                                                | 早就修过，不改 |
+| `hf_to_gguf.py`     | 是转换器不是核对器，没有「0 differ」的语义                                     | 不适用         |
+
+**上轮为什么漏了这两个**：它们取输入的形状不一样——一个从 JSON 文档里读 `cases`，一个接一个
+GGUF 路径。上轮是照着「长得像那三个」去找的，所以漏的正好是长得不像的。
+
+> **修完一处之后，先把「这一类有哪些成员」列全，再逐个判。** 按形状找会系统性漏掉不同形状的
+> 同族缺陷。
+
+## 守卫的返回值判据也该放宽
+
+上轮守卫要求拒绝之后是 `return 2`，加进 `jinja_diff.py` 后立刻报错——它用的是 `return 1`，
+比守卫存在的还早。**这不是缺陷，是守卫写窄了**：判据应该是「非零」，不是「等于 2」。
+
+改成查同一行的 `return 0`。这样 `return 1` 和 `return 2` 都通过，而「打印了警告然后照常成功」
+仍然被抓。
+
+两个新脚本各注入了一次（把消息改掉），守卫都报 `does not refuse an empty comparison`；实跑
+`just xcheck-rope`（8 cases）与 `just xcheck-fixture`（18 keys/21 tensors）仍然全绿。

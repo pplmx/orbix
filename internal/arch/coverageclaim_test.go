@@ -13,23 +13,24 @@ import (
 	"testing"
 )
 
-// TestCoverageClaimsMatchTheUncallableFunctions checks the two documents that break down what
-// `just coverage` still reports at 0%.
+// TestCoverageClaimsMatchTheUncallableFunctions checks the figures in the comment above the
+// coverage recipe, which breaks down what `just coverage` still reports at 0%.
 //
 // The recipe prints its list rather than asserting it is empty, because every entry is a function
-// no test can reach. AGENTS.md and the comment above the recipe both break that list into groups,
-// and they broke down differently: AGENTS.md said "剩的六个是三个 `main`（测试调不到）和
+// no test can reach. That list used to be described in two places -- AGENTS.md and this comment --
+// and the two disagreed: AGENTS.md said "剩的六个是三个 `main`（测试调不到）和
 // scripts/count.go 的四个辅助函数", which is seven functions for a list of six, because
-// count.go's own `main` fell into both halves. The justfile's comment says "Two of the six
-// remaining are `main` in cmd/orbix and scripts/genfixture" and "The other four are
-// scripts/count.go's own helpers", which adds up -- so the two sentences cannot both be right,
-// and nothing read either of them.
+// count.go's own `main` fell into both halves, while the comment says "Two of the six remaining
+// are `main` in cmd/orbix and scripts/genfixture" and "The other four are scripts/count.go's own
+// helpers", which adds up. The AGENTS.md half was moved out of that file by c9e9ad4, which took
+// the recipe facts with it; only the comment is read here now, and a reader who wants the history
+// finds it in docs/engineering-notes.md.
 //
 // What this compares is the part that follows from the tree without running the suite: `main`
 // functions, plus every function in a package that has no `_test.go`. That set is a subset of what
 // the recipe prints -- a function in a tested package can still be at 0% if nothing calls it, and
 // this guard would not see that. `just coverage` stays the authority for the whole list; what is
-// guarded here is that the documents' arithmetic matches the tree that produced the list.
+// guarded here is that the comment's arithmetic matches the tree that produced the list.
 func TestCoverageClaimsMatchTheUncallableFunctions(t *testing.T) {
 	root := repoRoot(t)
 	facts := uncallableFacts(t, root)
@@ -45,6 +46,7 @@ func TestCoverageClaimsMatchTheUncallableFunctions(t *testing.T) {
 	}
 
 	checkJustfileCoverageComment(t, root, facts)
+	checkNoSecondCopyInTheAgentsDoc(t, root)
 }
 
 // coverageFacts is what the tree says about functions no test can call.
@@ -189,6 +191,41 @@ var justfileCoverageTotal = regexp.MustCompile(
 // justfileCoverageOthers captures "The other four are scripts/count.go's own helpers".
 var justfileCoverageOthers = regexp.MustCompile(
 	`(?i)The other ([a-z]+|\d+) are scripts/count\.go's own helpers`)
+
+// checkNoSecondCopyInTheAgentsDoc fails if AGENTS.md starts describing the 0% list in groups
+// again.
+//
+// This guard reads one document, and the sentence it reads was once written twice: AGENTS.md and
+// the comment above the recipe both broke the 0% list into groups, and the two disagreed by one
+// function -- count.go's `main` fell into both halves of the AGENTS.md version. c9e9ad4 took the
+// recipe facts out of AGENTS.md, so only the comment is left, and only the comment is checked for
+// its figures above. What this half protects is the arrangement that made the disagreement
+// possible: a second copy of the same breakdown. With one copy there is nothing to contradict;
+// with two, whichever one has no guard rots first.
+//
+// The patterns are the two shapes that sentence took, not the topic. A guard on the word
+// "coverage" would fire on AGENTS.md's unrelated advice to run `just coverage` before dropping a
+// 0%, which is not a copy of anything.
+func checkNoSecondCopyInTheAgentsDoc(t *testing.T, root string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(root, "AGENTS.md"))
+	if err != nil {
+		t.Fatalf("reading AGENTS.md: %v", err)
+	}
+	// A row that states the breakdown, in either spelling this repository has used: "剩的六个是
+	// 三个 `main`" was the original, and "N 个 `main`" is how it reads after a rewrite.
+	for _, m := range coverageBreakdownInAgentsDoc.FindAllString(string(raw), -1) {
+		t.Errorf("AGENTS.md states the coverage breakdown (%q). That sentence belongs to the "+
+			"comment above the `coverage:` recipe, which is what the figures are checked "+
+			"against; a second copy here has no guard and will drift out of step, which is how "+
+			"the two versions came to disagree by one function", m)
+	}
+}
+
+// coverageBreakdownInAgentsDoc matches the two spellings the coverage breakdown has taken in
+// AGENTS.md: "剩的六个是…" and "三个 `main`".
+var coverageBreakdownInAgentsDoc = regexp.MustCompile(
+	"剩的[一二两三四五六七八九十百0-9]+个|[一二两三四五六七八九十百0-9]+ ?个 `main`")
 
 // justfileRecipeComment returns the comment block immediately above a recipe's declaration.
 //

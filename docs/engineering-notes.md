@@ -8318,3 +8318,83 @@ to 84547 -- recompute the total when a row changes
 
 判据：**当一个守卫的名字描述的行为和它实际的行为不一致时，先问哪个是想要的。** 如果名字是对的，
 缺的是代码；如果代码是对的，名字在撒谎，而一个撒谎的名字比没有守卫更糟——它会让下一个人以为那里有人看着。
+
+## 守卫的注释声称它检查两个文件,2026-12-01
+
+`TestCoverageClaimsMatchTheUncallableFunctions` 的注释第一句是「checks the two documents that
+break down what `just coverage` still reports at 0%」，正文接着写「AGENTS.md and the comment above
+the recipe both break that list into groups, and they broke down differently」，结句再写「what is
+guarded here is that the documents' arithmetic matches the tree」。三处都用了复数：documents。
+
+函数体只调用了一个 `checkJustfileCoverageComment`。`AGENTS.md` 从头到尾没有被 `os.ReadFile`
+打开过。这不是笔误——`c9e9ad4`（"refactor: move recipe facts out of AGENTS.md, and cut the
+comments around them"）把那段配方事实搬出了 `AGENTS.md`，搬运时改了注释里的事实描述，没改
+注释里关于「检查了哪个文件」的描述。守卫继续跑、继续绿，只是不再读它名字里的第二个文件。
+
+### 那份拷贝去了哪里
+
+`git log -S"剩的六个" -- AGENTS.md` 给出两次提交：`f528e26` 加上，`c9e9ad4` 删掉。现在的
+`AGENTS.md` 里搜不到「剩的六个」，只剩「丢 0% 之前先跑 `just coverage`」这类与拆组无关的建议。
+原文的最后一份在 `docs/engineering-notes.md` 的案例研究里，作为引文存在。
+
+这和上一轮的 `TestAgentsDocCrossTargetCountMatchesTheJustfile` 是同一个形态、同一个搬运提交。
+两次都是「文档那半边搬走了，守卫那半边留下了」。
+
+### 先证明它还在承重
+
+改注释之前先确认剩下的那一半不是空转。把 justfile 注释里的 `two of the six remaining` 改成
+`two of the seven`：
+
+```text
+coverageclaim_test.go:47: the justfile says 7 functions remain at 0%; 6 are unreachable from a test
+coverageclaim_test.go:47: the justfile names 2 and 4 functions; that is 6, not the 7 it says remain
+```
+
+两条断言各自报出了数字，第二条还独立复算了 2+4≠7。恢复后绿。所以这个守卫有判别力，缺的只是
+它名字里那一半——修正方向是改注释，不是补一条读 `AGENTS.md` 的检查。
+
+### 只改注释不算修好了守卫
+
+改完注释，测试照样绿。这意味着这次修正在测试层面**不可观测**——任何一个只看 `go test` 的人
+分不出改前改后。按本仓约定，不可观测的改动应当留一条注释说清为什么没有测试，而不是写一条
+「通过但无判别力」的测试。
+
+但这次有一条路可以让它可观测：注释说的那件事是「拆组句子只写在一处」。这句话本身可以被机械
+判定——`AGENTS.md` 里不该再出现那种句子。于是加了 `checkNoSecondCopyInTheAgentsDoc`：
+
+```go
+var coverageBreakdownInAgentsDoc = regexp.MustCompile(
+	"剩的[一二两三四五六七八九十百0-9]+个|[一二两三四五六七八九十百0-9]+ ?个 `main`")
+```
+
+两个分支对应这句话在历史上出现过的两种写法。不按「coverage」这个词去匹配，是因为 `AGENTS.md`
+里有「丢 0% 之前先跑 `just coverage`」——那是建议，不是第二份拷贝，按主题匹配会误报。
+
+### 两处拷贝回来时
+
+把旧句子写回 `AGENTS.md`：
+
+```text
+coverageclaim_test.go:49: AGENTS.md states the coverage breakdown ("剩的六个"). That sentence
+belongs to the comment above the `coverage:` recipe, which is what the figures are checked
+against; a second copy here has no guard and will drift out of step, which is how the two
+versions came to disagree by one function
+coverageclaim_test.go:49: AGENTS.md states the coverage breakdown ("三个 `main`"). ...
+```
+
+两个分支都命中，各自报出了抓到的短语。恢复后绿。
+
+### 三十七行测试代码
+
+`internal/arch` 的测试行从 9868 涨到 9905，比率 704.86 → 707.50，归档总数 84576 → 84613，
+全部来自 `go run ./scripts/count.go -table`。尺寸表里只有包行和合计行要动，但两行必须一起动：
+`TestArchitectureReviewSizeTableTotalsAreSummed` 要求十三行相加等于合计。
+
+### 复数名词是最便宜的那种谎
+
+这次没有数字错、没有逻辑错，错的是一个名词的单复数——`the two documents` 与只读一个文件。
+它比数字错更难发现，因为没有任何算术会因此对不上；它也比数字错更容易产生，因为把文件搬走的人
+改的是「事实那段」，注释里描述动作的那段看起来不像事实。
+
+判据：注释里凡是出现「检查 / 读取 / 对齐两个 X」这类复数，去 `os.ReadFile` 或等价调用里数一数
+真的有几次。数不上就说明名字在撒谎，无论它多绿。

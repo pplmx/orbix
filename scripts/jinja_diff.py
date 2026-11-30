@@ -176,6 +176,13 @@ SUBSET = {
     "var_len_map": """{{ m | length }}""",
     "var_len_int": """{{ n | length }}""",
     "var_len_bool": """{{ b | length }}""",
+    # A null through tojson and through trim. tojson rendered an empty JSON string where
+    # jinja2 gives null; trim rendered a boolean's JSON spelling ("true") where soft_str gives
+    # "True". Neither is visible without a variable holding the value.
+    "var_tojson_null": """{{ z | tojson }}""",
+    "var_tojson_null_in_list": """{{ zs | tojson }}""",
+    "var_trim_bool": """{{ b | trim }}""",
+    "var_trim_null": """{{ z | trim }}""",
     # Both spellings of the indent argument. Jinja2 renders them identically, and the Go side
     # dropped the positional one for a while: it was parsed and then ignored.
     "expr_tojson_indent_kw": """{{ messages[0] | tojson(indent=2) }}""",
@@ -483,6 +490,8 @@ VARIABLES = {
     "m": {"k": 1},
     "s": "text",
     "b": True,
+    "z": None,
+    "zs": [None, 1],
 }
 
 

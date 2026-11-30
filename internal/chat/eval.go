@@ -903,10 +903,18 @@ func evalFilter(f filterExpr, sc *scope) (value, error) {
 			return value{}, fmt.Errorf("chat: trim is a string filter; a template that "+
 				"applies it to a %s is outside the supported subset", v.shapeName())
 		}
+		// print() rather than text: text holds the JSON spelling, so a boolean reached the
+		// trimmer as "true" and came out as "true", where Jinja2's soft_str gives "True" --
+		// measured, `{{ b|trim }}` was "true" here and "True" there.
+		//
+		// A null is special-cased ahead of it. print() spells one as "None" only when the
+		// value is reached by a path that sets isNone with non-empty text; a JSON null's text
+		// is empty, so removing this arm turned `{{ z|trim }}` from "None" into "". Measured
+		// by removing it.
 		if v.isNone {
 			return strValue(strings.TrimSpace("None")), nil
 		}
-		return strValue(strings.TrimSpace(v.text)), nil
+		return strValue(strings.TrimSpace(v.print())), nil
 	case "tojson":
 		// "tojson(indent=n)" asks for indented JSON; with no argument Python's json.dumps
 		// default applies. The indent is a formatting choice the template made, so it has

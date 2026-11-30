@@ -6586,3 +6586,54 @@ Jinja2 拒绝但 Go 渲染了 → 列出来，退出码 1
 **「跳过」和「没得比」不是一回事。** 一个用例被跳过之前，先问「另一侧在这种情况下应该做什么」——
 如果那个答案可判定，跳过就是在丢判据。这条和之前「注入不红说明没人检查过」是同一类：
 **沉默的路径最容易被当成没有路径。**
+
+### 一轮里连着三个：`null` 的 tojson、`trim` 的布尔、以及一句写错的注释，2026-11-30
+
+上一轮的方法是「把每个 filter 都套到每种 JSON 类型上」，这轮照着做，一次跑出三项。
+
+```text
+{{ z|tojson }}   → ""        Jinja2: null           ← 空的 JSON 字符串，不是 null
+{{ b|trim }}     → "true"    Jinja2: True           ← 拿 JSON 拼写去除空白
+{{ z|length }}   → 0         Jinja2: TypeError      ← 上一轮漏了 none 这一支
+```
+
+**tojson 的 null**：`isNone` 的值 `text` 是空串，`writeJSONDepth` 没有 none 分支，于是落到
+`writeJSONString`，输出一个**合法的空 JSON 字符串**。模板把调用方的值回写时，null 变成了 `""`。
+加一个分支输出 `null`，列表和 map 里的位置也对。
+
+**trim 的布尔**：`trim` 用 `v.text`（JSON 拼写）而不是 `v.print()`（Python 拼写），
+于是 `true` 被 trim 成 `"true"`。Jinja2 的 `do_trim` 是 `soft_str(value).strip()`，先字符串化，
+拿到的是 `"True"`。改成 `v.print()`。
+
+**改这里踩了自己的坑**：第一次替换把紧挨着的 `if v.isNone { return "None" }` 那三行一起删了，
+`{{ z|trim }}` 从 `"None"` 变成 `""`。**替换时锚点选得太窄，把相邻的分支一起吃掉**——重读一遍
+改完的那段就发现了（注释里还写着「the isNone arm above has to stay」，而上面已经没有它了）。
+
+### 一句注释说「这和 jinja2 一样」，正好是唯一没验证的部分
+
+```go
+// null prints nothing and is false in a condition, which is what jinja2 does with a
+// None that is bound rather than absent.
+{"null prints nothing", `[{{ z }}]`, map[string]any{"z": nil}, "[]"},
+```
+
+实测 jinja2 3.1.6：`[{{ z }}]` 配 `z=None` 输出 **`[None]`**，不是 `[]`。`[]` 是 **undefined**
+的答案。所以这句话把「绑定为 null」和「未绑定」两种情况的答案说反了。
+
+**行为不改**：真模板不会打印 null，它们用 `is none` 分支（`deepseek-r1.jinja`、
+`llama32-instruct.jinja` 都是），把 `None` 写进 prompt 不是任何 checkpoint 想要的。但注释得改成
+实话，并写明谁依赖这个偏离——否则下一个人会按注释去「修」它。
+
+改完之后 `{{ z|tojson }}` 是 `null`（JSON 有这个词），`{{ z }}` 是空（prompt 里不该有 None），
+两者都对，而且不再互相矛盾。
+
+### 交叉验证对这三项都独立判红
+
+撤掉两个修复重跑：
+
+```text
+有修复：1107 cases compared, 1094 agree with Jinja2
+撤修复：1107 cases compared, 1073 agree      ← 21 个分歧
+```
+
+判据还是那条：**单测是我知道答案后写的，交叉验证是独立参考实现判的。** 两者都有才算这道修完了。

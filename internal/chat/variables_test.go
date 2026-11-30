@@ -88,8 +88,15 @@ func TestVariablesRenderLikeJinja2(t *testing.T) {
 			map[string]any{"m": map[string]any{"k": "v"}}, "v"},
 		{"a mapping serialises", `{{ m|tojson }}`,
 			map[string]any{"m": map[string]any{"k": "v"}}, `{"k": "v"}`},
-		// null prints nothing and is false in a condition, which is what jinja2 does with a
-		// None that is bound rather than absent.
+		// A bound null prints nothing and is false in a condition. The silent output is a
+		// divergence, not what jinja2 does: measured with jinja2 3.1.6, a bound None prints
+		// "None" there, which is `[None]` for this template. Empty is the answer this package
+		// wants -- a checkpoint template that prints an optional field should not put the word
+		// None in the prompt, and the real templates branch on `is none` rather than printing
+		// it (deepseek-r1.jinja and llama32-instruct.jinja both do). The comment here used to
+		// claim this matched jinja2, which it does not.
+		//
+		// tojson is where the distinction has to survive, and it does: {{ z|tojson }} is null.
 		{"null prints nothing", `[{{ z }}]`, map[string]any{"z": nil}, "[]"},
 		{"null is falsy", `{% if z %}T{% else %}F{% endif %}`, map[string]any{"z": nil}, "F"},
 		// The Go shapes below never arrive through JSON -- encoding/json produces float64 for
@@ -129,6 +136,22 @@ func TestVariablesRenderLikeJinja2(t *testing.T) {
 		{"tojson of NaN", `{{ n|tojson }}`, map[string]any{"n": math.NaN()}, `"NaN"`},
 		{"tojson of +Inf", `{{ n|tojson }}`, map[string]any{"n": math.Inf(1)}, `"+Inf"`},
 		{"tojson of -Inf", `{{ n|tojson }}`, map[string]any{"n": math.Inf(-1)}, `"-Inf"`},
+		// A null is JSON's null, not an empty string. It rendered "" -- a valid JSON string --
+		// so a template round-tripping a caller's value turned the request's null into a
+		// string. Measured against jinja2 3.1.6, which gives null in every position.
+		{"tojson of null", `{{ z|tojson }}`, map[string]any{"z": nil}, "null"},
+		{"tojson of a list holding null", `{{ xs|tojson }}`,
+			map[string]any{"xs": []any{nil, 1}}, "[null, 1]"},
+		{"tojson of a map holding null", `{{ m|tojson }}`,
+			map[string]any{"m": map[string]any{"k": nil}}, `{"k": null}`},
+		// trim stringifies before stripping, and the string it works on has to be the same one
+		// the template would print. It read the JSON spelling, so a boolean trimmed to "true"
+		// where jinja2's soft_str gives "True".
+		{"trim of a boolean", `{{ b|trim }}`, map[string]any{"b": true}, "True"},
+		{"trim of false", `{{ b|trim }}`, map[string]any{"b": false}, "False"},
+		{"trim of a null", `{{ z|trim }}`, map[string]any{"z": nil}, "None"},
+		{"trim of a number", `{{ n|trim }}`, map[string]any{"n": 5}, "5"},
+		{"trim still strips", `{{ s|trim }}`, map[string]any{"s": "  x  "}, "x"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

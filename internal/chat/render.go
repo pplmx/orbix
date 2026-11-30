@@ -329,6 +329,13 @@ func writeJSONDepth(b *strings.Builder, v value, st jsonStyle, depth int) {
 		return
 	}
 	switch {
+	case v.isNone:
+		// A null is JSON's null, not the empty string. JSON has a token for it and a template
+		// that round-trips a caller's value through tojson needs that token: measured,
+		// `{{ z|tojson }}` with z = null rendered "" (an empty JSON string) where jinja2 3.1.6
+		// renders null. A client parsing the prompt's JSON then sees a string where the request
+		// had a null.
+		b.WriteString("null")
 	case v.isRawJSON:
 		// Already JSON; emitting it quoted would double-encode the schema.
 		b.WriteString(v.text)

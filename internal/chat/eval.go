@@ -728,8 +728,14 @@ func evalExpr(e expr, sc *scope) (value, error) {
 		// Python slices characters; the string case returns text rather than a list so the
 		// result can be concatenated the way the template does.
 		if !base.isList {
-			if base.isMap || base.isBool {
-				return value{}, fmt.Errorf("chat: slice applied to a non-sequence")
+			// A number and a null are not subscriptable either. The guard named mappings and
+			// booleans only, so `n[0:2]` sliced the number's text and returned 5, and `z[0:1]`
+			// returned the empty string -- where jinja2 raises "'int' object is not
+			// subscriptable" and the same for NoneType. A slice of a number reads as if the
+			// template were taking a substring of something, and "5" looks like a substring.
+			if base.isMap || base.isBool || base.isNumber || base.isNone {
+				return value{}, fmt.Errorf("chat: cannot take a slice of %s; only a sequence or "+
+					"a string is subscriptable", orderShape(base))
 			}
 			runes := []rune(base.text)
 			idx, err := sliceIndices(t, sc, len(runes))

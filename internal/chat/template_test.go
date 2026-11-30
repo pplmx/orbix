@@ -2000,8 +2000,12 @@ func TestRenderSliceEdges(t *testing.T) {
 	}
 	if _, err := tpl.Render(msgs, Inputs{}); err == nil {
 		t.Error("slicing a mapping was accepted")
-	} else if !strings.Contains(err.Error(), "non-sequence") {
-		t.Errorf("error %q does not say the operand is not a sequence", err)
+	} else if !strings.Contains(err.Error(), "cannot take a slice of") {
+		// The message names what was sliced rather than calling it a non-sequence, because a
+		// number and a null reach the same refusal and "non-sequence" does not say which.
+		t.Errorf("error %q does not say what cannot be sliced", err)
+	} else if !strings.Contains(err.Error(), "mapping") {
+		t.Errorf("error %q does not name the mapping as the operand", err)
 	}
 }
 
@@ -2986,6 +2990,50 @@ func TestLengthRefusesANumberAndABool(t *testing.T) {
 //
 // The mapping branch is deliberately not part of this: a JSON object's keys are strings, so a
 // numeric left operand can only ever be looked up as its spelling, which is what it means.
+// TestSliceRefusesANonSubscriptable covers the base of a slice expression.
+//
+// The guard named mappings and booleans, so a number and a null fell through to the string
+// branch: `n[0:2]` sliced the digits and returned 5, and `z[0:1]` returned "". jinja2 raises
+// "'int' object is not subscriptable" and the same for NoneType. A slice of a number reads as if
+// the template were taking a substring, and "5" looks like one.
+//
+// The two subscriptable shapes are asserted alongside, so a fix that refused everything would
+// fail here rather than pass.
+func TestSliceRefusesANonSubscriptable(t *testing.T) {
+	vars := map[string]any{"n": 5, "xs": []any{1, 2, 3}, "m": map[string]any{"k": 1},
+		"s": "abcd", "z": nil, "b": true}
+
+	for _, src := range []string{
+		`{{ n[0:2] }}`, `{{ z[0:1] }}`, `{{ b[0:1] }}`, `{{ m[0:1] }}`,
+	} {
+		tpl, err := Parse(src)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", src, err)
+		}
+		out, err := tpl.Render(nil, Inputs{Variables: vars})
+		if err == nil {
+			t.Errorf("%q rendered %q, want a refusal: only a sequence and a string can be "+
+				"sliced, and slicing a number's digits answers a different question", src, out)
+			continue
+		}
+		// The message names what was sliced, so a reader knows which operand to look at.
+		if !strings.Contains(err.Error(), "cannot take a slice of") {
+			t.Errorf("%q said %q, want it to say what cannot be sliced", src, err)
+		}
+	}
+
+	for _, c := range []struct{ src, want string }{
+		{`{{ s[0:2] }}`, "ab"},
+		{`{{ s[-2:] }}`, "cd"},
+		{`{{ xs[0:2]|length }}`, "2"},
+		{`{{ xs[5:9]|length }}`, "0"},
+	} {
+		if got := render(t, c.src, nil, Inputs{Variables: vars}); got != c.want {
+			t.Errorf("%q rendered %q, want %q", c.src, got, c.want)
+		}
+	}
+}
+
 func TestInStringRefusesANonStringLeft(t *testing.T) {
 	vars := map[string]any{"n": 5, "b": true, "z": nil, "s": "5", "hay": "a5b",
 		"xs": []any{5}, "m": map[string]any{"5": 1}}

@@ -6807,3 +6807,48 @@ none/number/mapping/sequence，字符串落到兜底 `"value"`——而这条消
 
 这个桶现在是这类修复的固定判据：**它数的是「Jinja2 拒绝、我们也拒绝」的用例数**，撤回一个守卫，
 数字立刻掉下来。
+
+### `n[0:2]` 返回 5，`z[0:1]` 返回空串——同一个洞的第四次，2026-12-01
+
+二元运算符修完了，这轮把探针指向**下标/切片**的基值：
+
+```text
+{{ n[0:2] }}   → "5"     Jinja2: TypeError: 'int' object is not subscriptable
+{{ z[0:1] }}   → ""      Jinja2: TypeError: 'NoneType' object is not subscriptable
+{{ b[0:1] }}   → 拒绝     ← 这条是对的
+{{ m[0:1] }}   → 拒绝     ← 这条是对的
+```
+
+切片的守卫写的是 `base.isMap || base.isBool`，**漏了 number 和 none**，于是它们掉进字符串分支，
+按 rune 切数字的文本。
+
+`z[0:1]` 返回空串比报错更糟：**「切一个 null 得到空」看起来像个合理的空值语义**，模板不会知道自己
+做错了。
+
+修法：条件里加 `base.isNumber || base.isNone`，消息改成点名被切的类型
+（`cannot take a slice of a number`），因为现在四种类型都走到这里，「non-sequence」不足以说明。
+
+### 一条旧断言跟着改了措辞
+
+`TestRenderSliceEdges` 原本断言消息里有 `"non-sequence"`。改进后的消息不再用这个词，所以断言也
+跟着改成 `"cannot take a slice of"` + `"mapping"`。**这不是放宽断言**——新断言检查的东西更多：
+原来只查「说了不是序列」，现在查「说了是什么」。
+
+### 五次了，判据收敛成一条
+
+| 轮次 | 位置               | 漏掉的检查                 |
+| ---- | ------------------ | -------------------------- |
+| 21   | `length`           | `isNumber`                 |
+| 21   | 字符串方法接收者   | `isNumber`                 |
+| 22   | `==`               | `isNumber`（宽松比较掩盖） |
+| 23   | `< > <= >=`        | `isNumber`                 |
+| 24   | `in`（字符串分支） | number/bool/none/list/map  |
+| 25   | 切片基值           | `isNumber`、`isNone`       |
+
+**每一次都是一个「分支只处理了一部分类型，其余掉进字符串分支」的形状。** 一句话概括：
+
+> 凡是「按字符串处理某个值」的分支，都要先问：**value 里除了字符串还有几种形态，它们掉进来会怎样？**
+
+`value` 有 5 个布尔标志（isList / isMap / isBool / isNone / isNumber），检查它们的地方有十几处。
+下一轮该做的不是再找一个疏忽，而是**写一个把「操作 × 类型」全矩阵覆盖的测试**，让这类疏忽一次
+暴露，而不是每轮撞一个。

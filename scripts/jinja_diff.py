@@ -219,6 +219,16 @@ SUBSET = {
     "var_in_str_str": """{{ s in ab5 }}""",
     "var_in_num_list": """{{ n in xs }}""",
     "var_in_str_map": """{{ s in m }}""",
+    # Slicing a value that is not subscriptable. A number's text was sliced, so n[0:2]
+    # returned 5, and a null returned the empty string; jinja2 raises for both.
+    "var_slice_num": """{{ n[0:2] }}""",
+    "var_slice_none": """{{ z[0:1] }}""",
+    "var_slice_bool": """{{ b[0:1] }}""",
+    "var_slice_map": """{{ m[0:1] }}""",
+    # The subscriptable shapes stay.
+    "var_slice_str": """{{ s[0:2] }}""",
+    "var_slice_list": """{{ xs[0:2] | length }}""",
+    "var_slice_neg": """{{ s[-2:] }}""",
     # Both spellings of the indent argument. Jinja2 renders them identically, and the Go side
     # dropped the positional one for a while: it was parsed and then ignored.
     "expr_tojson_indent_kw": """{{ messages[0] | tojson(indent=2) }}""",

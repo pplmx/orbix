@@ -6341,3 +6341,46 @@ if f.kwargs != nil {
 
 判据可以写成一句可检查的话：**报错里出现的任何数字或标识符，必须能在用户写的那段文本里找到。**
 前两条按这句能直接定位，第三条也能——`0` 在 `selectattr(k=1)` 里找不到。
+
+### 报错里的 offset 是字节还是字符，没人测过，2026-11-30
+
+接着上一节那条判据（报错里的数字要能在用户写的文本里找到）问下去：offset 这类数字的**单位**
+是什么？模板是手写的，编辑器给的是列号（字符），Go 里切串用的是字节。
+
+实测是字节，而且一致：
+
+```text
+"abc{% endif %}"        bytes=14 runes=14  → offset 3
+"中文中文{% endif %}"    bytes=23 runes=15  → offset 12   （字符口径应为 4）
+"🎉🎉🎉🎉{% endif %}"    bytes=27 runes=15  → offset 16   （字符口径应为 4）
+```
+
+代码注释写的是「the byte position in the source」，所以**实现和注释都对**。问题是**测试测不出来**：
+
+```go
+// The template above opens its tag at byte 6.
+_, err := Parse("hello {{ 'unterminated")
+if !strings.Contains(err.Error(), "offset 6") { ... }
+```
+
+模板 `hello {{ 'unterminated` 全是 ASCII，字节数和字符数相等，两种实现都得出 6。注释说「byte 6」，
+断言却只钉住了 6——**注释里的单位是这个测试唯一没有验证的东西。**
+
+补一个多字节用例，两种口径差 8，只能过一个：
+
+```go
+Parse("中文中文{% endif %}")   // 字节 12，字符 4
+```
+
+注入：把 `offset: i - (...)` 换成 `len([]rune(src[:...]))`，报
+`does not place the tag at byte 12; the offset is a byte offset and a rune offset would read 4 here`，
+红。
+
+### 这是第四种形态，但判据是同一条
+
+前三轮是「报错里的数字/名字取自错误的位置」，这一轮是**「取自正确的位置，但单位没被钉住」**。
+两者都归到同一句话：**报错里的每个数字，要么能在用户写下的文本里找到，要么它的单位得有一句
+说明和一个只允许一种读法的断言。**
+
+顺带记一条这轮的探针方法：把同一条错误在 ASCII 与多字节文本下各触发一次，**两个数一旦相等，
+这个单位就没有被验证**。这个方法可以机械地套到所有带位置信息的错误上。

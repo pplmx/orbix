@@ -328,6 +328,16 @@ func TestParseReportsPosition(t *testing.T) {
 	if strings.Contains(err.Error(), "offset 0") {
 		t.Errorf("error %q reports offset 0 for a tag that starts at byte 6", err)
 	}
+
+	// The unit is bytes, and the template above cannot tell: it is ASCII, where byte and rune
+	// offsets are the same number. This one is not -- 中文中文 is 12 bytes and 4 runes -- so the
+	// two readings differ by 8 and the assertion can only pass one way.
+	if _, err := Parse("中文中文{% endif %}"); err == nil {
+		t.Fatal("Parse succeeded on an endif with no open block")
+	} else if !strings.Contains(err.Error(), "offset 12") {
+		t.Errorf("error %q does not place the tag at byte 12; the offset is a byte offset and "+
+			"a rune offset would read 4 here", err)
+	}
 }
 
 // TestRenderUndefinedVariableFails checks that a render error is returned rather than

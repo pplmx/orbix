@@ -126,11 +126,31 @@ func TestTCPResetStopsGeneration(t *testing.T) {
 	if s.Active != 0 {
 		t.Errorf("the engine still holds a request whose client sent RST")
 	}
-	// The budget is what the engine would run to if the reset went unnoticed, so the bound is a
-	// small fraction of it rather than an absolute token count -- the exact number depends on how
-	// many rounds were already in flight when the reset arrived.
-	if ran > budget/4 {
-		t.Errorf("%d tokens of a %d-token budget were generated after the client reset the"+
-			" connection; the request context did not cancel the sequence", ran, budget)
+	// The reason the sequence ended, not how many tokens it managed first. Writing to a socket
+	// that has been reset keeps succeeding until the peer's RST is processed, so the engine can
+	// finish several batched rounds and count their tokens as delivered before the cancellation
+	// reaches it. How many fit depends on the kernel's socket buffer and how fast the loopback
+	// is: a bound of budget/4 passed on linux (2 tokens) and failed on darwin (26) for that
+	// reason alone, and raising the bound to the whole budget does not work either -- with the
+	// cancellation removed the run stops at the window, 31 to 36 of 40, short of it.
+	//
+	// The counter separates the two cases without depending on timing: cancelled ends
+	// FinishCancel, not cancelled ends FinishLength. Measured both ways, each after two chunks.
+	if s.FinishedByReason[engine.FinishCancel] == 0 {
+		t.Errorf("the sequence did not end by cancellation after the client reset the connection "+
+			"(%s, %d of a %d-token budget generated first); the request context did not cancel "+
+			"it", endedBy(s), ran, budget)
+	}
+}
+
+// endedBy names the finish reason a run recorded, for the message above.
+func endedBy(s engine.Stats) string {
+	switch {
+	case s.FinishedByReason[engine.FinishLength] > 0:
+		return "ended at the length limit"
+	case s.FinishedByReason[engine.FinishStop] > 0:
+		return "ended at a stop token"
+	default:
+		return "no finish reason recorded"
 	}
 }

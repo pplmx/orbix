@@ -4311,6 +4311,12 @@ func TestSelectAttrRefusesWhatItCannotRead(t *testing.T) {
 		{`{{ messages|selectattr("role", "equalto", "x", "y")|list }}`, "takes 1 to 3 arguments"},
 		{`{{ messages|selectattr("role", "startswith", "u")|list }}`, "unsupported test"},
 		{`{{ "abc"|selectattr("role")|list }}`, "needs a sequence"},
+		// A keyword argument is refused for its form, not for a count. The arity check used to
+		// run first, so `selectattr(k=1)` was answered "takes 1 to 3 arguments, got 0" -- a
+		// count of zero for a call that has an argument -- and the keyword branch was
+		// unreachable for the input it was written for. Nothing asserted either message.
+		{`{{ messages|selectattr(k=1) }}`, "does not take keyword arguments"},
+		{`{{ messages|selectattr("role", k=1) }}`, "does not take keyword arguments"},
 	}
 	for _, c := range cases {
 		tpl, err := Parse(c.src)

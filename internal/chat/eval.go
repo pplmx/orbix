@@ -1024,11 +1024,16 @@ func evalSelectAttr(f filterExpr, seq value, sc *scope) (value, error) {
 	if !seq.isList {
 		return value{}, fmt.Errorf("chat: selectattr needs a sequence, got %s", seq.print())
 	}
-	if len(f.args) < 1 || len(f.args) > 3 {
-		return value{}, fmt.Errorf("chat: selectattr takes 1 to 3 arguments, got %d", len(f.args))
-	}
+	// Keyword arguments are refused before the arity is counted. The other order reported
+	// `selectattr(k=1)` as "takes 1 to 3 arguments, got 0" -- a count of zero for a call that
+	// has an argument, and the wrong claim besides: the problem is the form, not how many.
+	// The kwargs branch was unreachable for that input, which is why the message existed and
+	// never appeared.
 	if f.kwargs != nil {
 		return value{}, fmt.Errorf("chat: selectattr does not take keyword arguments here")
+	}
+	if len(f.args) < 1 || len(f.args) > 3 {
+		return value{}, fmt.Errorf("chat: selectattr takes 1 to 3 arguments, got %d", len(f.args))
 	}
 	args := make([]value, len(f.args))
 	for i, a := range f.args {

@@ -5885,3 +5885,48 @@ maxRenderNodes（10 万，固定的重复额度）+ 一次遍历调用方绑定�
 `for` 那一支被抽成 `renderFor`（55 行）。这不是为了数字好看——那一支本来就该独立命名：
 它的两条计费规则、header filter 的求值时机、`loop.length` 只数留下的项，三件事凑在一起
 才说得通，而 `renderNode` 本身只该是「分派」。
+
+### 自引用命名空间把进程打死了，2026-11-30
+
+上一节在给渲染预算补计费时，我一直在问「哪种模板能让预算失效」。换一个问法就找到一个更糟的：
+
+```jinja
+{% set ns = namespace() %}{% set ns.self = ns %}{{ ns|tojson }}
+```
+
+不到四十个字符，实测 `fatal error: stack overflow`（`goroutine stack exceeds 1000000000-byte
+limit`）。**这不是一条请求失败，是进程退出**——同一个服务器上正在生成的其他序列一起死。
+
+`namespace()` 返回的是可写袋子，`{% set ns.self = ns %}` 只是检查目标是 namespace，不检查赋进去的
+值是不是它自己。于是值图里出现了环。
+
+**三条走查各自递归到死，一条比一条难想到：**
+
+| 走查                        | 触发方式                                    | 什么时候跑              |
+| --------------------------- | ------------------------------------------- | ----------------------- |
+| `variableValue`             | Go 调用方传一个自引用的 map（JSON 装不下）  | 渲染之前，转换变量时    |
+| `value.elements`            | 上一轮我自己加的预算额度计算                | **每一次渲染**          |
+| `writeJSONDepth`            | `tojson` / `tojson(indent=n)`               | 模板真的用 tojson 时    |
+
+第二条最值得记：**它是上一轮为了修「无界工作」加的，自己成了一个无界递归**。给预算算额度的那段
+代码，跑在任何模板执行之前、对每个调用方变量跑一遍——它比被它保护的东西更早被触发。
+
+修法是共用一个 `maxValueDepth = 64`：`tojson` 越界写 `null`（仍是合法 JSON，prompt 还能用），
+`variableValue` 越界返回哨兵错误。
+
+**错误消息也要试。** 第一版把哨兵错误在每个层级 `wrap` 一次，于是 64 层 `field "self":` 连成
+一行，真正的原因在 1000 字符之外。加了 `wrapVariableErr`：碰到哨兵就停止加前缀，最后是
+`variable: "v": a value nested more than 64 levels deep, ...`，103 个字符。
+
+**`elements` 的那条守卫没有测试，这是有意的。** 环走不到它——`newScope` 量的名字全部经过
+`variableValue`，而它已经拒绝了环；模板自己的 namespace 只进 scope，不进 `newScope` 看的 vars。
+我写了一条直接调 `v.elements()` 的测试，注入时发现它照样绿（因为 `variableValue` 先返回了错误，
+测试走了 early return），于是删掉，改成在注释里写清为什么不可达。**一条为错的理由通过的测试比
+没有更糟**，这条 AGENTS.md 里的话，这轮差点又犯一次。
+
+三次注入，先 `go build`：删 `writeJSONDepth` 的界 → 栈溢出；删 `variableValueAt` 的界 →
+栈溢出；两条都以 `fatal error: stack overflow` 结束，**不是测试失败而是测试进程死掉**——
+这本身说明这个缺陷的形状：它不会给你一条红的断言，它给你一个空白的 CI 输出。
+
+顺带确认了另外四处走查（`value.print`、`equalValues`、`in` 的 map 分支、`selectattr`）遇到环
+都不递归：要么按值比较、要么只看一层字段。

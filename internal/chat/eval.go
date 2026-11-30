@@ -184,14 +184,31 @@ func newScope(vars map[string]value) *scope {
 //
 // Nested containers are counted recursively, since a sequence of mappings is traversed per field
 // by the filters that walk it.
-func (v value) elements() int {
+//
+// The depth bound is a second line of defence and nothing more, which is why it has no test.
+// A cyclic value cannot reach this walk: newScope measures the names Render has just built, and
+// every container in that map came through variableValue, which refuses to build a cyclic value
+// at all (TestCyclicValuesTerminate's caller-variable case). A template's own namespace can be
+// cyclic, but namespaces are bound by {% set %} into the render's scopes and never into the
+// vars map newScope sees.
+//
+// So the branch is unreachable from either entry point today. It is kept because the day a third
+// entry point appears -- or variableValue's bound moves -- this walk would be the one that dies
+// silently with a stack overflow, and the cost of keeping it is one comparison per level.
+func (v value) elements() int { return v.elementsAt(0) }
+
+// elementsAt is elements with a depth bound.
+func (v value) elementsAt(depth int) int {
+	if depth > maxValueDepth {
+		return 1
+	}
 	n := 1
 	n += utf8.RuneCountInString(v.text)
 	for _, item := range v.list {
-		n += item.elements()
+		n += item.elementsAt(depth + 1)
 	}
 	for _, field := range v.fields {
-		n += field.elements()
+		n += field.elementsAt(depth + 1)
 	}
 	return n
 }

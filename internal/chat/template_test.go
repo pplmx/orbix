@@ -355,6 +355,106 @@ func TestRenderToJSONShape(t *testing.T) {
 	}
 }
 
+// TestCyclicValuesTerminate covers the one failure that is not a bound on work: a value that
+// contains itself.
+//
+// `{% set ns = namespace() %}{% set ns.self = ns %}` binds a mapping to itself, and nothing
+// refuses that when it is built -- assignAttr only checks that the target is a namespace. Three
+// separate walks then followed the cycle, each until the process died with "fatal error: stack
+// overflow", a goroutine stack past its 1 GB limit:
+//
+//	variableValue    a Go caller's map, before any template ran
+//	value.elements   the budget's own allowance, on every render
+//	writeJSONDepth   tojson and tojson(indent=n)
+//
+// All three are bounded by maxValueDepth now, which is why they share one constant. That is the
+// worst failure shape this package can produce: every other bound here -- the node budget, the
+// byte budget, a refusal at parse time -- costs one request, and a stack overflow takes the whole
+// server including whatever else is generating on it.
+//
+// The assertions are bounds rather than exact strings. Past the depth limit tojson emits null, so
+// what matters is that the render returns and that the output is still JSON, because a malformed
+// prompt is the failure this package exists to prevent. The last two cases are the ones that
+// would catch a limit set too low, or one that leaked into the error's shape.
+func TestCyclicValuesTerminate(t *testing.T) {
+	cases := []struct{ name, src string }{
+		{"one level", `{% set ns = namespace() %}{% set ns.self = ns %}{{ ns|tojson }}`},
+		{"indented", `{% set ns = namespace() %}{% set ns.self = ns %}{{ ns|tojson(indent=2) }}`},
+		{"two-node cycle", `{% set a = namespace() %}{% set b = namespace() %}` +
+			`{% set a.b = b %}{% set b.a = a %}{{ a|tojson }}`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			tpl, err := Parse(c.src)
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			out, err := tpl.Render(nil, Inputs{})
+			if err != nil {
+				t.Fatalf("Render: %v", err)
+			}
+			var parsed any
+			if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+				t.Fatalf("the output is not JSON, so the prompt is broken rather than "+
+					"obviously refused: %v\n%s", err, out)
+			}
+			if !strings.Contains(out, "null") {
+				t.Errorf("output carries no null where the cycle was cut:\n%s", out)
+			}
+		})
+	}
+
+	t.Run("a self-referential caller variable is refused, not crashed", func(t *testing.T) {
+		// A Go caller can build this; JSON cannot. Before the fix this died before the template
+		// ran, inside variableValue.
+		dir := map[string]any{}
+		dir["self"] = dir
+		tpl, err := Parse(`{{ v|tojson }}`)
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		_, err = tpl.Render(nil, Inputs{Variables: map[string]any{"v": dir}})
+		if err == nil {
+			t.Fatal("a cyclic variable was accepted")
+		}
+		// The message has to name the variable and stop there: the first version wrapped the
+		// depth sentinel at every level, so the reason was hidden behind 64 repetitions of
+		// `field "self": `.
+		msg := err.Error()
+		if !strings.Contains(msg, `variable "v"`) {
+			t.Errorf("the error does not name the variable: %s", msg)
+		}
+		if strings.Contains(msg, `field "self": field "self"`) {
+			t.Errorf("the error repeats its path instead of stating the cause: %s", msg)
+		}
+		if len(msg) > 200 {
+			t.Errorf("the error is %d characters:\n%s", len(msg), msg)
+		}
+	})
+
+	t.Run("a legitimately deep value is unaffected", func(t *testing.T) {
+		// Nested well past anything a tool schema reaches, and still under the bound.
+		deep := map[string]any{}
+		cur := deep
+		for range 20 {
+			next := map[string]any{"leaf": "x"}
+			cur["n"] = next
+			cur = next
+		}
+		tpl, err := Parse(`{{ v|tojson }}`)
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		out, err := tpl.Render(nil, Inputs{Variables: map[string]any{"v": deep}})
+		if err != nil {
+			t.Fatalf("Render: %v", err)
+		}
+		if strings.Contains(out, "null") {
+			t.Errorf("a 20-deep value was cut at the bound:\n%s", out)
+		}
+	})
+}
+
 // TestParseRejectsUnsupportedJinja2 checks the promise that a template using anything
 // outside the supported subset is refused at parse time rather than rendered into a
 // half-correct prompt.

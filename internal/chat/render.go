@@ -2,6 +2,7 @@ package chat
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -301,8 +302,32 @@ func writeJSON(b *strings.Builder, v value, st jsonStyle) {
 	writeJSONDepth(b, v, st, 0)
 }
 
+// maxValueDepth bounds how deep any walk over a value will follow it.
+//
+// A value graph can contain a cycle, and nothing refuses it when it is built: `{% set ns =
+// namespace() %}{% set ns.self = ns %}` binds a mapping to itself. Following that recursed until
+// the process died -- measured as "fatal error: stack overflow", a goroutine stack past its 1 GB
+// limit, which is not a request that fails but a server that exits.
+//
+// Depth bounds it rather than a visited set, because a cycle is the only way to make a value
+// structurally infinite and it has to be traversed before its depth grows. 64 is far above any
+// real value -- no tool schema nests that deep, and the request body bound caps the total size --
+// so reaching it means the template built a cycle.
+//
+// Two walks share the bound: writeJSONDepth, which renders tojson, and value.elementsAt, which
+// measures the budget's allowance. The second is why this is not a rendering concern -- it runs on
+// every render, against every caller-supplied variable, before any template executes.
+const maxValueDepth = 64
+
 // writeJSONDepth writes one value as JSON, tracking nesting so indentation is right.
+//
+// Past maxValueDepth it writes null instead of recursing: a parseable value, so the rest of the
+// prompt survives, where following the cycle costs the process.
 func writeJSONDepth(b *strings.Builder, v value, st jsonStyle, depth int) {
+	if depth > maxValueDepth {
+		b.WriteString("null")
+		return
+	}
 	switch {
 	case v.isRawJSON:
 		// Already JSON; emitting it quoted would double-encode the schema.
@@ -424,6 +449,37 @@ var reservedVariables = map[string]bool{
 // reaching a template means the caller expected the renderer to know something about it, and
 // fmt's %v of it is not that thing.
 func variableValue(v any) (value, error) {
+	return variableValueAt(v, 0)
+}
+
+// variableValueAt is variableValue with a depth bound.
+//
+// A Go caller can hand this a self-referential map or slice, and converting one recursed until
+// the process died -- measured as "fatal error: stack overflow" from a two-line caller, before any
+// template ran. A JSONbody cannot carry a cycle, so this arm is for a Go caller, but the fix costs
+// one argument and the failure costs the server.
+// errVariableTooDeep marks a value that nests past maxValueDepth.
+//
+// It is a sentinel so the path context can stop being added once it is reached: at 64 levels the
+// wrapped message was a line of "field \"self\": " repeated until the reason scrolled off it, which
+// is unreadable for the one case it exists to explain. A caller sees the variable's name and this
+// sentence, which is what they need to know.
+var errVariableTooDeep = fmt.Errorf("a value nested more than %d levels deep, so it is either "+
+	"very unusual or contains a cycle", maxValueDepth)
+
+// wrapVariableErr adds a position to a conversion error, unless the error is already the depth
+// sentinel -- see errVariableTooDeep for why that one is not wrapped.
+func wrapVariableErr(where string, err error) error {
+	if errors.Is(err, errVariableTooDeep) {
+		return err
+	}
+	return fmt.Errorf("%s: %w", where, err)
+}
+
+func variableValueAt(v any, depth int) (value, error) {
+	if depth > maxValueDepth {
+		return value{}, errVariableTooDeep
+	}
 	switch x := v.(type) {
 	case nil:
 		// An explicit null prints as nothing and is false in a condition. It is still bound, so
@@ -455,9 +511,9 @@ func variableValue(v any) (value, error) {
 	case []any:
 		items := make([]value, len(x))
 		for i, item := range x {
-			iv, err := variableValue(item)
+			iv, err := variableValueAt(item, depth+1)
 			if err != nil {
-				return value{}, fmt.Errorf("element %d: %w", i, err)
+				return value{}, wrapVariableErr(fmt.Sprintf("element %d", i), err)
 			}
 			items[i] = iv
 		}
@@ -465,9 +521,9 @@ func variableValue(v any) (value, error) {
 	case map[string]any:
 		fields := make(map[string]value, len(x))
 		for k, item := range x {
-			iv, err := variableValue(item)
+			iv, err := variableValueAt(item, depth+1)
 			if err != nil {
-				return value{}, fmt.Errorf("field %q: %w", k, err)
+				return value{}, wrapVariableErr(fmt.Sprintf("field %q", k), err)
 			}
 			fields[k] = iv
 		}

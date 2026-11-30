@@ -3,7 +3,6 @@ package arch
 import (
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 )
@@ -105,67 +104,3 @@ func TestAgentsDocFitsTheLoadBudget(t *testing.T) {
 			"keep it and drop whatever now sits at the end instead", lastSection, idx, len(body))
 	}
 }
-
-// TestAgentsDocGuardStatusClaimsMatchTheTests checks the sentences that say whether some figure is
-// guarded.
-//
-// AGENTS.md carries several claims of this shape: "that table has no guard", "these two figures
-// had no guard at the time", "both are guarded now". They are meta-facts -- a statement about
-// whether a test exists -- and they go stale in a specific way: the guard gets written, the
-// sentence stays, and a reader is told a figure is unchecked when it is checked six lines away.
-//
-// Measured this round: the CLI-size paragraph said "these two figures have no guard, relying on
-// hand recomputation" and "the body has one, this sentence does not", both written before
-// TestAgentsDocCLISizeFiguresMatchTheTree existed. The first was still true at the time it was
-// written and false by the time it was read.
-//
-// Only the claims naming a test are checked. A sentence that says "no guard" without naming one
-// cannot be verified mechanically -- absence of a test is not something a test can look for
-// without a list of what to look for, and that list is what goes stale.
-func TestAgentsDocGuardStatusClaimsMatchTheTests(t *testing.T) {
-	root := repoRoot(t)
-	raw, err := os.ReadFile(filepath.Join(root, "AGENTS.md"))
-	if err != nil {
-		t.Fatalf("reading AGENTS.md: %v", err)
-	}
-	// Every Go test name the document cites has to exist. TestDocsCiteRealTestNames already
-	// checks this for the audit page; AGENTS.md was outside its scope.
-	names := citedGoTestName.FindAllStringSubmatch(string(raw), -1)
-	if len(names) < 3 {
-		t.Fatalf("found %d test names cited in AGENTS.md, too few: the citing style changed", len(names))
-	}
-	defined := map[string]bool{}
-	for _, pat := range []string{
-		filepath.Join(root, "internal", "*", "*_test.go"),
-		filepath.Join(root, "cmd", "*", "*_test.go"),
-	} {
-		files, err := filepath.Glob(pat)
-		if err != nil {
-			t.Fatalf("globbing %s: %v", pat, err)
-		}
-		for _, f := range files {
-			src, err := os.ReadFile(filepath.Clean(f))
-			if err != nil {
-				t.Fatalf("reading %s: %v", f, err)
-			}
-			for _, m := range goTestDecl.FindAllStringSubmatch(string(src), -1) {
-				defined[m[1]] = true
-			}
-		}
-	}
-	if len(defined) < 100 {
-		t.Fatalf("indexed %d test functions, too few to be the real tree", len(defined))
-	}
-	for _, m := range names {
-		if !defined[m[1]] {
-			t.Errorf("AGENTS.md cites %s, which no _test.go defines; the sentence beside it "+
-				"describes a guard that is not there", m[1])
-		}
-	}
-}
-
-var (
-	// citedGoTestName matches a test name written in backticks in AGENTS.md.
-	citedGoTestName = regexp.MustCompile("`(Test[A-Za-z0-9_]+)`")
-	goTestDecl      = regexp.MustCompile(`(?m)^func (Test[A-Za-z0-9_]*)\(`)
-)

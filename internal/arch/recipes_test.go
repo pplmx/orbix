@@ -584,7 +584,7 @@ func TestAgentDocRopeCrossCheckCountMatchesTheCorpus(t *testing.T) {
 }
 
 // ropeCrossCheckCases captures the case count from the xcheck-rope recipe line.
-var ropeCrossCheckCases = regexp.MustCompile(`RoPE 的 (\d+) cases`)
+var ropeCrossCheckCases = regexp.MustCompile("\\| `just xcheck-rope`\\s*\\| RoPE 的 (\\d+) cases")
 
 // ropeDumpSpecRow captures one spec's head dimension from ropedump_test.go's table.
 var ropeDumpSpecRow = regexp.MustCompile(`\{"[a-z0-9.-]+", (\d+), \d+, [\d.]+, [\d.]+, Rope`)

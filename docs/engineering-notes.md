@@ -95,6 +95,26 @@ AGENTS.md 的「守卫自己会失效」一节只留判据，形态与案例在�
 xcheck-quant 对照 17770 个值，脚本只打印逐格式的行和一个不含总数的汇总，实测是 14750。
 那个数是写的人自己加的，不是任何命令的输出。
 
+## 发布路径上的五个 action，CI 验证不到
+
+`release.yml` 用五个 docker action（setup-qemu、setup-buildx、login、metadata、build-push），
+而 CI 的 `docker image` job 走的是手写 `docker build`——那是有意的差异，两边验的事不同。
+
+后果是：**这五个 action 的升级只有在发版时才第一次执行**。`ci.yml` 里的 action 每次 push 都跑，
+它们不是。2026-11-30 把它们升到新 major 时，能证明的只有「版本号在 GitHub 上存在」，
+不能证明「在发布流程里跑得通」。
+
+没有用一个演练 job 去补这个缺口，理由：演练要么需要真假值（一套只在演练中存在的配置），
+要么需要 `release.yml` 的副本（副本会漂移）。用一份分裂的配置验证另一份，比不验证更糟。
+
+真正的缺口是「升级后没人告诉你它坏了」，所以补的是另一件事：
+`TestWorkflowActionsAreInTheVerifiedList` 维护一份已核实清单，workflow 里出现清单外的引用就失败，
+清单里有 workflow 不用的条目也失败。清单带核实日期与命令，因为引用的「存在」与「是最新」是两件事，
+后者只有人去跑命令才知道。
+
+发版时如果这五个 action 里有一个坏了，表现会是：tag 已经推上去、release 停在 draft、镜像没发。
+推 tag 不可撤回，所以那时只剩删远端 tag 这一条破坏性出路。
+
 ## CI 的十三个 job 各自验证什么
 
 AGENTS.md 只留「CI 调用 just 配方」这条规则，逐个 job 的分工与例外在这里。

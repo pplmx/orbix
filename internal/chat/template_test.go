@@ -2925,6 +2925,26 @@ func TestEvalErrorsNameTheVariableAndField(t *testing.T) {
 		}
 	})
 
+	t.Run("a two-name header is reproduced in full", func(t *testing.T) {
+		// The message reported names[0] only, so a template that wrote `for k, v` was told
+		// "for k in ..." -- one word short, and the missing word is the one a reader would
+		// search for. Nothing covered the two-name form: the subtest above writes one name.
+		tpl, err := Parse(`{% for key, val in 1 %}{% endfor %}`)
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		_, err = tpl.Render(nil, Inputs{})
+		if err == nil {
+			t.Fatal("a two-name for over a number rendered")
+		}
+		for _, want := range []string{"key", "val", "key, val", "iterates a non-sequence"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not contain %q; the header has to come back as written",
+					err, want)
+			}
+		}
+	})
+
 	t.Run("attribute of a non-mapping", func(t *testing.T) {
 		// A message's content is a string, so reading .something from it is the case.
 		tpl, err := Parse(`{{ messages[0].content.nosuchfield }}`)

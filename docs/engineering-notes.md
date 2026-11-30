@@ -6251,3 +6251,49 @@ refused_pool_total 2                          # 输掉竞争的两个被计数�
 
 顺带：断言失败的消息本身也写着「does not name the converted index」，和新期望相反，一并改掉。
 **一条为旧契约写的报错文本，会在契约改掉之后继续误导人。**
+
+### `{% for k, v in x %}` 的报错只还原了 `k`，2026-11-30
+
+上一轮修的是越界索引报转换后的值。换一类探针（「各条错误消息到底说了什么」）之后，同一个形状又
+出现一次：
+
+```text
+{% for k, v in 1 %}    → chat: {% for k in ... %} iterates a non-sequence
+```
+
+模板写的是 `k, v`，报错还原成 `k`。**缺的那个词正是读者会拿去搜的那个。** 原因很直白：
+`t.names[0]`。
+
+这条也有测试，而且测的正是这件事：
+
+```go
+// A for loop over a non-sequence names the loop variable: a template with two loops needs to
+// know which one, and the message is the only thing that says.
+```
+
+注释说得对，测试也只测了**一个名字**的形态（`{% for item in 1 %}`），于是 `names[0]` 恰好够用。
+两个名字的形态在同一个函数里、同一条错误上，从来没人写过。
+
+修法：`strings.Join(t.names, ", ")`。用 Join 而不是再加一个格式串，是为了让单名那个 case 的输出
+**逐字不变**——那条有测试，不该因为修双名而跟着动。
+
+注入：换回 `t.names[0]`，新的子测试报
+`error "{% for key in ... %}" does not contain "val"`，红。
+
+顺带查了隔壁的 `bindForNames`：它报的是 `names[0], names[1]`，两位都写了，看着像同类问题。但
+`parse.go` 在三个名字时**解析期就拒绝**（`binds %d names; at most two are supported`），所以
+`bindForNames` 只可能是 1 或 2，`names[1]` 不会越界。**这条不用改，判断依据是解析期的上界，
+不是「看着像」。**
+
+### 这一类缺陷的共同形态
+
+两轮下来是同一个形状：
+
+| 位置        | 报的                     | 模板里写的 |
+| ----------- | ------------------------ | ---------- |
+| 越界索引    | 转换后的 `-8`            | `-9`       |
+| for 头      | 第一个名字 `k`           | `k, v`     |
+
+两次都是**报错里的名字/数字不是用户写下的那个**，两次都有测试，两次测试都只覆盖了「恰好不需要
+还原原文」的那一种输入。所以探针该问的不是「这条错误有没有测试」，而是「**这条错误在每个分支上
+都还原了用户写的东西吗**」——把每种错误按分支各构造一个最小模板，逐个读消息文本。

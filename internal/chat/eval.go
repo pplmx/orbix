@@ -472,7 +472,13 @@ func (r *renderer) renderFor(t forNode, sc *scope) error {
 		return err
 	}
 	if !seq.isList {
-		return fmt.Errorf("chat: {%% for %s in ... %%} iterates a non-sequence", t.names[0])
+		// The header is reproduced as written. It reported only names[0], so
+		// `{% for key, val in tool %}` on a non-sequence said "for key in ..." -- one word
+		// short of what the template says, and the missing word is the one a reader would
+		// search for. strings.Join rather than a second format string keeps the one-name case
+		// byte-identical to what it was.
+		return fmt.Errorf("chat: {%% for %s in ... %%} iterates a non-sequence",
+			strings.Join(t.names, ", "))
 	}
 	items := seq.list
 	if t.filter != nil {

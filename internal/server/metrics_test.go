@@ -259,6 +259,7 @@ func parseMetrics(t *testing.T, body string) map[string]string {
 	values := map[string]string{}
 	helped := map[string]bool{}
 	typed := map[string]bool{}
+	sampled := map[string]bool{}
 
 	for i, line := range strings.Split(strings.TrimRight(body, "\n"), "\n") {
 		lineno := i + 1
@@ -317,10 +318,22 @@ func parseMetrics(t *testing.T, body string) map[string]string {
 				t.Errorf("line %d: duplicate sample %s", lineno, sample)
 			}
 			values[sample] = value
+			sampled[name] = true
 		}
 	}
 	if len(values) == 0 {
 		t.Fatal("no samples in the exposition body")
+	}
+	// A family with HELP and TYPE but no sample is not a family: a scraper sees the name
+	// declared and then finds no series under it, and an alert written against it silently
+	// matches nothing. parseMetrics used to accept that, because it only ever looked at
+	// whether the body had *some* sample -- measured by feeding it a body that declared
+	// orbix_a and orbix_b and only sampled orbix_b, which passed.
+	for name := range typed {
+		if !sampled[name] {
+			t.Errorf("%s declares HELP and TYPE but has no sample line, so a scraper reads the "+
+				"family as absent while the encoder meant to export it", name)
+		}
 	}
 	return values
 }

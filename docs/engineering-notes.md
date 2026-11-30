@@ -7797,3 +7797,97 @@ loop is for
 同一个提交里：新增的两条测试把测试行数推高，帮助文本变长把 `handleMetrics` 推过长函数阈值。
 两件事都让守卫变红，两件事都只能靠复算解决。守卫红的原因不是「守卫错了」，
 而是「快照确实变了」——这对每一份快照都成立，所以复算命令必须写在文档里，且必须是同一条。
+
+## 声明了却发不出来，这个家族就该报错,2026-12-01
+
+`handleMetrics` 的文档注释许诺得很具体：「下面的测试会把它解析回来，所以手写编码器里的错误会失败测试，
+而不是失败仪表盘。」这句话的支点是 `parseMetrics`——所有 19 个 `/metrics` 测试共用的解析器。
+
+它检查得很细：空行、HELP 没文档串、重复 HELP、TYPE 没类型、TYPE 在 HELP 之前、未知类型、
+没 TYPE 的 sample、标签值没引号、值不是数字、重复 sample，全部报错。**但它从不比较三个集合。**
+
+## 一个只用一条断言收尾的守卫
+
+`parseMetrics` 内部维护三张表：`values`（sample 行）、`helped`（声明过 HELP 的名字）、
+`typed`（声明过 TYPE 的名字）。循环里每个名字都被登记，然后函数末尾只有：
+
+```go
+if len(values) == 0 {
+    t.Fatal("no samples in the exposition body")
+}
+```
+
+这条只回答「正文里**有没有**sample」，回答不了「**每个**声明过的家族有没有 sample」。
+喂它一个这样的正文——声明两个家族，只给其中一个样本——它照样通过：
+
+```text
+# HELP orbix_a doc for a
+# TYPE orbix_a counter
+# HELP orbix_b doc for b
+# TYPE orbix_b counter
+orbix_b 7
+```
+
+探针实测：`parseMetrics accepted it; families with samples: map[orbix_b:7]`。`orbix_a` 就这么进去了。
+
+顺带确认了另一半不是缺口：HELP 写了却没 TYPE 会被抓——不是因为集合比较，而是因为那条
+sample 撞上了「sample 没有前置 TYPE」。所以真正溜过去的形态只有一个：
+**声明了 HELP 和 TYPE，却没有样本行**。
+
+## 为什么这算缺陷，而不是洁癖
+
+抓取端看到的是一串声明加一串序列。一个只有声明、没有序列的家族，在抓取结果里表现为
+「这个名字存在，但底下什么也没有」。照着文档配的告警会静默匹配空集合——不报错、不告警、
+永远绿。这类缺陷没有任何运行时症状，`/metrics` 返回 200，正文格式合法，只是内容不完整。
+
+而生成它的方式是现成的：`labeledSeries` 收到空切片时，正好输出一行 HELP、一行 TYPE、
+零行样本。
+
+## 修法：加一张表，比较三处
+
+```go
+case strings.HasPrefix(line, "# HELP "):
+    helped[name] = true
+case strings.HasPrefix(line, "# TYPE "):
+    typed[name] = true
+default:
+    …
+    sampled[name] = true
+```
+
+末尾：
+
+```go
+for name := range typed {
+    if !sampled[name] {
+        t.Errorf("%s declares HELP and TYPE but has no sample line, so a scraper reads the "+
+            "family as absent while the encoder meant to export it", name)
+    }
+}
+```
+
+注释里写清了改动的原因和实测证据，下一个读这段的人不必重新推导一遍。
+
+## 把 labeledSeries 喂成空切片
+
+把 `labeledSeries` 的入参改成空切片（`reasons = reasons[:0]`），正是这个形态：
+
+```text
+--- FAIL: TestMetricsExpositionIsParseable (0.02s)
+    metrics_test.go:358: orbix_requests_finished_by_reason_total declares HELP and TYPE but has
+    no sample line, so a scraper reads the family as absent while the encoder meant to export it
+```
+
+恢复后绿。整个 `internal/server` 包在更严的解析器下全绿——说明没有测试依赖残缺的正文。
+
+## 守卫的代价也要报出来
+
+十三条测试代码，`internal/server` 的测试/代码比从 **2.73** 升到 **2.74**，合计从 15488 行
+测试到 15501 行、总计 84494 行。`internal/arch` 的三条快照忘了看哪个——只红了尺寸表那一条，
+因为只有它直接比测试行数。数字照旧来自 `count.go -table`，不手算。
+
+## 守卫说检查过了，要问它检查了哪个集合
+
+**一个守卫说「检查过了」，要问它检查了哪个集合的哪些元素。**
+`len(values) == 0` 检查的是「有没有」，不是「齐不齐」——两者只差一个循环，而缺的那个循环
+恰好放过最安静的一种残页：格式全对，内容全缺。

@@ -155,10 +155,17 @@ func (v value) truthy() bool {
 type scope struct {
 	vars   map[string]value
 	parent *scope
+	// budget is the work allowance this render started with, shared by every frame under it.
+	// It lives here rather than on the renderer because the work it bounds is done by the
+	// evaluator too: a filter, an `in` test and a loop's own header each walk a sequence, and
+	// none of them has a renderer to ask.
+	budget *renderBudget
 }
 
 // newScope returns a root scope holding the render inputs.
-func newScope(vars map[string]value) *scope { return &scope{vars: vars} }
+func newScope(vars map[string]value) *scope {
+	return &scope{vars: vars, budget: &renderBudget{}}
+}
 
 // lookup finds a name, walking outward.
 func (s *scope) lookup(name string) (value, bool) {
@@ -196,14 +203,16 @@ func (r *renderer) assignAttr(sc *scope, name, attr string, v value) error {
 }
 
 // child returns a nested scope for a loop iteration.
-func (s *scope) child() *scope { return &scope{vars: map[string]value{}, parent: s} }
+func (s *scope) child() *scope {
+	return &scope{vars: map[string]value{}, parent: s, budget: s.budget}
+}
 
 // renderer walks a node tree, accumulating output.
 type renderer struct {
 	buf strings.Builder
-	// nodes counts node evaluations for this render, so a template whose nesting makes the
-	// work exponential stops before it allocates rather than after. See maxRenderNodes.
-	nodes int
+	// budget is the shared work allowance, so a template whose nesting makes the work
+	// exponential stops before it allocates rather than after. See maxRenderNodes.
+	budget *renderBudget
 }
 
 // maxRenderNodes bounds the node evaluations one render may perform.
@@ -249,8 +258,30 @@ var errRenderTooLarge = errors.New("chat: rendered prompt exceeds the renderer's
 // charge counts one evaluation, failing once the render has done more than maxRenderNodes
 // of them.
 func (r *renderer) charge() error {
-	r.nodes++
-	if r.nodes > maxRenderNodes {
+	return r.budget.spend(1)
+}
+
+// renderBudget is the work allowance one render shares between the renderer and the evaluator.
+//
+// It is a counter rather than a deadline: a deadline would make the bound depend on how loaded
+// the host is, so the same prompt would be refused on a busy machine and served on an idle one.
+// Counting is deterministic, which is what lets a test assert a refusal at all.
+//
+// The unit is one step of work, deliberately coarse: a node evaluation, a loop iteration, one
+// element visited by a filter or an `in` test. What matters is that work proportional to a
+// sequence is charged in proportion to that sequence, because the sequence's length is request
+// controlled and the count is what makes a bound out of it.
+type renderBudget struct {
+	spent int
+}
+
+// spend charges n steps, failing once the render has done more than maxRenderNodes of them.
+func (b *renderBudget) spend(n int) error {
+	if b == nil {
+		return nil
+	}
+	b.spent += n
+	if b.spent > maxRenderNodes {
 		return fmt.Errorf("%w (more than %d nodes evaluated)", errRenderTooLarge, maxRenderNodes)
 	}
 	return nil
@@ -359,54 +390,64 @@ func (r *renderer) renderNode(n node, sc *scope) error {
 		}
 		return nil
 	case forNode:
-		seq, err := evalExpr(t.iter, sc)
-		if err != nil {
-			return err
-		}
-		if !seq.isList {
-			return fmt.Errorf("chat: {%% for %s in ... %%} iterates a non-sequence", t.names[0])
-		}
-		// The loop's `if` filter is evaluated before binding, so a filtered-out item never
-		// reaches the body and `loop.length` counts only what is rendered -- which is what
-		// Jinja2 does.
-		items := seq.list
-		if t.filter != nil {
-			kept := make([]value, 0, len(items))
-			for _, item := range items {
-				bound, err := bindForNames(sc, t.names, item)
-				if err != nil {
-					return err
-				}
-				okv, err := evalCond(t.filter, bound)
-				if err != nil {
-					return err
-				}
-				if okv.truthy() {
-					kept = append(kept, item)
-				}
-			}
-			items = kept
-		}
-		for i, item := range items {
-			// The iteration counts, not just the body's nodes: an empty body has none, so the
-			// loop could otherwise run as often as the sequence is long for free. See
-			// maxRenderNodes for the measurement.
-			if err := r.charge(); err != nil {
-				return err
-			}
-			inner, err := bindForNames(sc, t.names, item)
-			if err != nil {
-				return err
-			}
-			inner.vars["loop"] = loopValue(i, len(items))
-			if err := r.renderNodes(t.body, inner); err != nil {
-				return err
-			}
-		}
-		return nil
+		return r.renderFor(t, sc)
 	default:
 		return fmt.Errorf("chat: internal error: unknown node %T", n)
 	}
+}
+
+// renderFor runs one {% for %} node: the header's filter, then the body once per kept item.
+//
+// The header's filter is evaluated before binding, so a filtered-out item never reaches the body
+// and `loop.length` counts only what is rendered -- which is what Jinja2 does.
+//
+// Both walks charge, and they charge separately. The filter costs one charge per item examined,
+// and the body one per item rendered; without the first, a filter that rejects everything walks a
+// long sequence for free, because the second walk then has nothing to iterate. Without the second,
+// a body with no nodes charges nothing however many times it runs. See maxRenderNodes.
+func (r *renderer) renderFor(t forNode, sc *scope) error {
+	seq, err := evalExpr(t.iter, sc)
+	if err != nil {
+		return err
+	}
+	if !seq.isList {
+		return fmt.Errorf("chat: {%% for %s in ... %%} iterates a non-sequence", t.names[0])
+	}
+	items := seq.list
+	if t.filter != nil {
+		kept := make([]value, 0, len(items))
+		for _, item := range items {
+			if err := r.charge(); err != nil {
+				return err
+			}
+			bound, err := bindForNames(sc, t.names, item)
+			if err != nil {
+				return err
+			}
+			okv, err := evalCond(t.filter, bound)
+			if err != nil {
+				return err
+			}
+			if okv.truthy() {
+				kept = append(kept, item)
+			}
+		}
+		items = kept
+	}
+	for i, item := range items {
+		if err := r.charge(); err != nil {
+			return err
+		}
+		inner, err := bindForNames(sc, t.names, item)
+		if err != nil {
+			return err
+		}
+		inner.vars["loop"] = loopValue(i, len(items))
+		if err := r.renderNodes(t.body, inner); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // bindForNames makes a child scope with the loop's names bound to one item.
@@ -850,6 +891,12 @@ func evalFilter(f filterExpr, sc *scope) (value, error) {
 			return v, nil
 		}
 		runes := []rune(v.text)
+		// Charged by the number of elements it makes: this allocates one value per rune, so a
+		// request-sized string becomes a request-sized slice of values, and a template may put
+		// this filter inside a loop.
+		if err := sc.budget.spend(len(runes)); err != nil {
+			return value{}, err
+		}
 		items := make([]value, len(runes))
 		for i, r := range runes {
 			items[i] = strValue(string(r))
@@ -922,6 +969,11 @@ func evalSelectAttr(f filterExpr, seq value, sc *scope) (value, error) {
 	}
 
 	var kept []value
+	// Charged by the sequence's length: selectattr applies a test per item, so its cost is
+	// proportional to the sequence it was given rather than to the filter's own text.
+	if err := sc.budget.spend(len(seq.list)); err != nil {
+		return value{}, err
+	}
 	for _, item := range seq.list {
 		fieldVal, ok := selectAttrField(item, field)
 		if !ok {
@@ -1064,7 +1116,17 @@ func evalBinary(b binaryExpr, sc *scope) (value, error) {
 		if !right.isList {
 			// Jinja2 also tests a substring in a string, which is what
 			// "'user' in message['role']" means in the conditional templates write.
-			return boolValue(strings.Contains(right.print(), left.print())), nil
+			hay := right.print()
+			// Charged by the haystack's length: a substring search is work proportional to
+			// it, and this expression can sit in a loop header or body whose iterations are
+			// bounded but whose operands are as long as the request makes them.
+			if err := sc.budget.spend(len(hay)); err != nil {
+				return value{}, err
+			}
+			return boolValue(strings.Contains(hay, left.print())), nil
+		}
+		if err := sc.budget.spend(len(right.list)); err != nil {
+			return value{}, err
 		}
 		for _, item := range right.list {
 			if equalValues(left, item) {

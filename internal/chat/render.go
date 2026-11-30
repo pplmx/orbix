@@ -168,7 +168,7 @@ func (t *Template) Render(msgs []Message, in Inputs) (string, error) {
 		vars[name] = v
 	}
 	sc := newScope(vars)
-	var r renderer
+	r := renderer{budget: sc.budget}
 	if err := r.renderNodes(t.nodes, sc); err != nil {
 		return "", fmt.Errorf("render: %w", err)
 	}

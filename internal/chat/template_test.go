@@ -3453,6 +3453,137 @@ func TestLoopIterationChargeLeavesRealTemplatesAlone(t *testing.T) {
 	}
 }
 
+// TestBulkWalksAreCharged covers the second half of the same hole: work an expression does that
+// is proportional to the sequence it was given, rather than to the expression's own size.
+//
+// Charging loop iterations closed the empty-body case. It left the other direction open -- a
+// single node or condition whose *own* cost is a function of a request-controlled sequence. Each
+// walk below was measured uncharged at a 190 KiB operand (what a 4096-position model accepts at
+// maxBodyBytes' 48 bytes per position), and none had returned after fifteen seconds:
+//
+//	for header filter   {% for b in big if false %}{% endfor %}  -- walks, keeps nothing
+//	list filter         {{ text|list }}                          -- one value per rune
+//	in over a sequence  {% if 'q' in big %}                     -- scans the sequence
+//	selectattr          {{ big|selectattr("role") }}            -- one test per item
+//
+// The first is the header's own walk: the filter rejects every item, so the body never runs and
+// the per-iteration charge never applies. Each test here nests that walk inside an outer loop, so
+// the budget's only view of the work is the inner walk -- otherwise the outer charge alone would
+// stop it, and the test would pass with the inner charge removed.
+//
+// The operand is a list supplied as a variable rather than a string read with |list, because the
+// two charges are then separate: with the string form, removing the header charge leaves the
+// |list charge to stop the same template, and the test would stay green. Each case below fails
+// when its own charge is removed.
+//
+// How a request reaches this: chat_template_kwargs carries any JSON, so a 1 MiB body can hold a
+// hundred thousand short strings or a list of small objects, and a string variable becomes one
+// element per rune through |list. messages and tools are bounded by the body too.
+func TestBulkWalksAreCharged(t *testing.T) {
+	const budget = 5 * time.Second
+
+	// 190,000 elements, and the same size as an object list for selectattr.
+	big := make([]any, 190_000)
+	objects := make([]any, 190_000)
+	for i := range big {
+		big[i] = "a"
+		objects[i] = map[string]any{"role": "user"}
+	}
+	text := strings.Repeat("a", 190<<10)
+
+	for _, c := range []struct {
+		name string
+		src  string
+		in   Inputs
+	}{
+		{
+			"for header filter",
+			`{% for a in big %}{% for b in big if false %}{% endfor %}{% endfor %}`,
+			Inputs{Variables: map[string]any{"big": big, "text": text}},
+		},
+		{
+			"list filter",
+			`{% for a in text|list %}{{ text|list|length }}{% endfor %}`,
+			Inputs{Variables: map[string]any{"big": big, "text": text}},
+		},
+		{
+			"in over a sequence",
+			`{% for a in big %}{% if 'q' in big %}{% endif %}{% endfor %}`,
+			Inputs{Variables: map[string]any{"big": big, "text": text}},
+		},
+		{
+			"selectattr",
+			`{% for a in big %}{{ objects|selectattr("role")|length }}{% endfor %}`,
+			Inputs{Variables: map[string]any{"big": big, "objects": objects, "text": text}},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tpl, err := Parse(c.src)
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			done := make(chan error, 1)
+			start := time.Now()
+			go func() {
+				_, err := tpl.Render(nil, c.in)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("rendered without an error; the walk was not charged")
+				}
+				if !errors.Is(err, errRenderTooLarge) {
+					t.Errorf("error %v does not carry errRenderTooLarge", err)
+				}
+				if elapsed := time.Since(start); elapsed > budget {
+					t.Errorf("refused after %v, over the %v a bound is worth",
+						elapsed.Round(time.Millisecond), budget)
+				}
+			case <-time.After(budget):
+				t.Fatalf("still rendering after %v: this walk is not charged", budget)
+			}
+		})
+	}
+}
+
+// TestBulkWalkChargesLeaveRealTemplatesAlone is the other side of those charges.
+//
+// Each walk now costs its length against a 100,000 budget, so the question is whether a real
+// conversation gets anywhere near it. It does not: the largest operands a published template uses
+// are the message list (tens of entries) and a tool's JSON arguments (a few hundred bytes), and a
+// `in` over a message dict is a key lookup rather than a scan. This pins that with the shapes the
+// templates in testdata actually write.
+func TestBulkWalkChargesLeaveRealTemplatesAlone(t *testing.T) {
+	msgs := make([]Message, 60)
+	for i := range msgs {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		msgs[i] = Message{Role: role, Content: strings.Repeat("y", 2000)}
+	}
+	in := Inputs{
+		Tools: []Tool{{Name: "get_weather"}},
+		Variables: map[string]any{
+			"enable_thinking": true,
+			"long_text":       strings.Repeat("z", 8000),
+		},
+	}
+	// The three shapes the package's own templates use: selectattr over the conversation, a
+	// substring test on a field, and split-then-index on a string.
+	src := `{% for m in messages|selectattr("role", "equalto", "user")|list %}` +
+		`{% if 'y' in m.content %}{{ m.content|length }}{% endif %}{% endfor %}` +
+		`{% for part in long_text.split('z') %}{% endfor %}`
+	tpl, err := Parse(src)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if _, err := tpl.Render(msgs, in); err != nil {
+		t.Fatalf("a 60-turn conversation over a 122 KB prompt was refused: %v", err)
+	}
+}
+
 // TestRenderModulo covers '%', which exists for Gemma's alternation guard.
 //
 // The parity test is the shape the template uses, so it is the one asserted first. The

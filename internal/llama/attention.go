@@ -78,7 +78,7 @@ func (p attnParams) apply(dot float32) float32 {
 // The scale is 1/sqrt(head dim), where the head dim comes from the file's key_length rather than
 // from Hidden/Heads -- Gemma 2's attention projections are not square, and the two numbers differ
 // by twelve percent there.
-func attentionParams(cfg Config, l int) attnParams {
+func attentionParams(cfg Config) attnParams {
 	return attnParams{scale: float32(1 / math.Sqrt(float64(cfg.HeadDim))), softcap: cfg.AttnSoftcap}
 }
 
@@ -276,7 +276,7 @@ func (m *Model) attentionCached(cache *PagedKVCache, l, pos int) error {
 		}
 	}
 
-	params := attentionParams(cfg, l)
+	params := attentionParams(cfg)
 	group := cfg.Heads / cfg.KVHeads
 	n := pos + 1
 	for h := range cfg.Heads {

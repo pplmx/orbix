@@ -281,7 +281,7 @@ func (m *Model) attention(cache Cache, l int, pos int) error {
 		return err
 	}
 
-	params := attentionParams(cfg, l)
+	params := attentionParams(cfg)
 	group := cfg.Heads / cfg.KVHeads
 	n := pos + 1
 

@@ -292,7 +292,7 @@ func (m *Model) attentionBatch(b *batch, cache Cache, l, startPos int) error {
 		}
 	}
 
-	params := attentionParams(cfg, l)
+	params := attentionParams(cfg)
 	group := cfg.Heads / cfg.KVHeads
 
 	// Store the whole batch first, in position order, then attend. Writing first is safe
@@ -600,7 +600,7 @@ func (b *decodeBatch) attention(m *Model, caches []Cache, l int) error {
 	// frequency this layer uses -- every sequence in the batch shares the layer, so the table
 	// is chosen once.
 	rot := m.ropeFor(l)
-	params := attentionParams(cfg, l)
+	params := attentionParams(cfg)
 	group := cfg.Heads / cfg.KVHeads
 
 	for r := range n {

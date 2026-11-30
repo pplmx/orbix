@@ -59,10 +59,10 @@ func TestWindowForAlternates(t *testing.T) {
 func TestAttentionParamsScaleAndSoftcap(t *testing.T) {
 	// Without an explicit scale, 1/sqrt(head dim).
 	plain := Config{HeadDim: 256}
-	if got, want := attentionParams(plain, 0).scale, float32(1/math.Sqrt(256)); math.Abs(float64(got-want)) > 1e-7 {
+	if got, want := attentionParams(plain).scale, float32(1/math.Sqrt(256)); math.Abs(float64(got-want)) > 1e-7 {
 		t.Errorf("default scale = %v, want %v", got, want)
 	}
-	if got := attentionParams(plain, 0).softcap; got != 0 {
+	if got := attentionParams(plain).softcap; got != 0 {
 		t.Errorf("default softcap = %v, want none", got)
 	}
 
@@ -70,20 +70,20 @@ func TestAttentionParamsScaleAndSoftcap(t *testing.T) {
 	// enough to saturate, the result is the cap regardless of the scale, while applying the cap
 	// first and scaling after would multiply it.
 	capped := Config{HeadDim: 256, AttnSoftcap: 50}
-	if got := attentionParams(capped, 0).apply(1e6); math.Abs(float64(got-50)) > 1e-5 {
+	if got := attentionParams(capped).apply(1e6); math.Abs(float64(got-50)) > 1e-5 {
 		t.Errorf("apply(1e6) = %v, want the softcap 50", got)
 	}
 	// A small dot product passes through nearly unchanged: 0.5/16 through tanh(y/50)*50.
 	dot := float32(0.5)
 	scaled := dot / 16
-	if got, want := attentionParams(capped, 0).apply(dot), float32(50*math.Tanh(float64(scaled/50))); math.Abs(float64(got-want)) > 1e-6 {
+	if got, want := attentionParams(capped).apply(dot), float32(50*math.Tanh(float64(scaled/50))); math.Abs(float64(got-want)) > 1e-6 {
 		t.Errorf("apply(%v) = %v, want %v", dot, got, want)
 	}
 	// The head dim decides the scale, which is the Gemma 2 case: 288 would be the derived value
 	// and 256 is the file's.
 	fromFile := Config{HeadDim: 256}
 	derived := Config{HeadDim: 288}
-	if attentionParams(fromFile, 0).scale == attentionParams(derived, 0).scale {
+	if attentionParams(fromFile).scale == attentionParams(derived).scale {
 		t.Error("the scale ignored the head dim")
 	}
 }

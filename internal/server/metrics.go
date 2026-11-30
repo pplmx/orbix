@@ -78,11 +78,20 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	// reactions: a full queue wants more --max-queued or more replicas, while an exhausted
 	// pool wants more --blocks or shorter prompts. A single "refused" total would say
 	// capacity is short without saying which.
+	//
+	// The two counters do not describe their refusals the same way, because the protocol does not
+	// allow it. A full queue is decided by Submit, before a response exists, so every one of those
+	// refusals is a 503 with Retry-After. A pool that runs out can also be discovered *after* the
+	// stream has started -- newEventWriter has already written the 200 by then -- and the error can
+	// only travel in band as a final chunk with finish_reason "error". Naming only the 503 for that
+	// counter would leave an operator looking for a status code the protocol never sent.
 	b.help("requests_refused_queue_full_total",
 		"Requests refused with 503 because the backlog was full, in cumulative total.",
 		"counter", s.refusedQueueFull.Load())
 	b.help("requests_refused_pool_total",
-		"Requests refused with 503 because the KV pool had no room, in cumulative total.",
+		"Refusals caused by a full KV pool, in cumulative total: 503 with Retry-After when the "+
+			"pool was found exhausted before the response started, or a stream ended with "+
+			"finish_reason error when it ran out after the response had begun.",
 		"counter", s.refusedPool.Load())
 
 	// The pool block counts are only meaningful for a paged engine. Exporting zeros for

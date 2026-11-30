@@ -7503,3 +7503,69 @@ the phrase "could not be built" is gone from it
 **一个计数器的帮助文本就是它的接口。** 列不全的理由不是措辞问题：运维照着它去查，会被指到
 相反的方向。要么把每一条来路都写上，要么把它拆成几个计数器——只写一部分比不写更危险，
 因为非零值看起来已经有解释了。
+
+## 同名计数器，两个交付点：一个 503，一个只能写进流里,2026-12-01
+
+上一轮把 `trace_spans_dropped_total` 的帮助文本补全了，理由是一处计数器可能有多条来路。
+同一个检查接着做在兄弟指标上，`requests_refused_pool_total` 立刻露出来：它有**两处** `Add(1)`。
+
+| 位置             | 何时                                                   | 客户端收到什么                                    |
+| ---------------- | ------------------------------------------------------ | ------------------------------------------------- |
+| `server.go:1772` | 阻塞路径，`errors.Is(f, engine.ErrPoolExhausted)`      | **503** + `Retry-After: 1`                        |
+| `server.go:1964` | 流式路径，`errors.Is(it.err, engine.ErrPoolExhausted)` | 响应已开始，只能作为末块 `finish_reason: "error"` |
+
+帮助文本原文只说了一种：
+
+> Requests refused with 503 because the KV pool had no room, in cumulative total.
+
+**第二处根本不可能回 503。** `streamResponse` 先调 `newEventWriter`，它在
+`server.go:3596` 就 `w.WriteHeader(http.StatusOK)` 了；到 `writeItem` 看到 `it.err != nil` 时，
+代码自己的注释写着「The response has already started, so a status code is no longer available」。
+也就是说，计数器在增加，而帮助文本描述的那个机制已经不存在了。
+
+这条不是「措辞不够全」，是**指错了方向**：运维按帮助文本去日志里找 503，那条日志里一个都没有，
+而流内的 `finish_reason: "error"` 又不在他找的地方。
+
+## 兄弟指标是对的，别一起改
+
+`requests_refused_queue_full_total` 只有一处 `Add(1)`（`server.go:1644`），它来自 `Submit`，
+发生在任何响应存在之前，所以每一笔都真的是 503 + `Retry-After`。两条计数器长得像、含义不同：
+
+- 队列满 = 提交阶段就拒绝，必然有状态码。
+- 池耗尽 = 可能在提交阶段，也可能在流开始之后，后者没有状态码可发。
+
+所以修法不是把两句改成一样长，而是各自说自己那部分。现在池那句写明两条路径
+（`503 with Retry-After` 与 `stream ended with finish_reason error`），队列那句保持原样。
+
+## 守卫要读运行时的值，且要能被注入打红
+
+新增 `TestPoolRefusalHelpNamesBothDeliveries`，断言帮助文本同时提到 503 路径和流内路径。
+与上一条守卫共用 `helpTextOf`（读 `metrics.go`、切到 `))\n`、把字面量拼回运行时的字符串）——
+上一轮已经吃过一次亏：帮助文本是三段字面量相加，`strings.Contains` 对着源码找短语会漏。
+`helpTextOf` 里保留了 `help == ""` 的分支，文本若挪进常量会明说「跟不上了」。
+
+注入验证：把 `503 with Retry-After when the` 改成 `503 when the `，守卫红：
+
+```text
+the requests_refused_pool_total help text does not mention "Retry-After", which names the header
+that tells the client to back off; without it the only channel the help describes is the one the
+streaming path cannot use
+```
+
+恢复后绿。
+
+## 又一次被自己的注释绊倒
+
+加了那段解释协议差异的注释，`handleMetrics` 从 108 行涨到 **117**，`just check` 随即红了——
+不是新守卫，而是架构评审的两个快照：尺寸表 `internal/server` 5656→**5665**、
+测试行 15303→**15338**、合计 31383→**31392** / 84139→**84174**，长函数清单里也要改
+`server.handleMetrics` 108→**117**（个数仍是 23，变的是行数不是集合）。
+
+这次没有再手算：`go run ./scripts/count.go -table` 与 `-long` 打出什么就写什么，
+因为文档自己的复算命令和守卫跑的是同一条。
+
+## 同一个计数，两个来路，两种交付
+
+**同一个计数的两个来路，可能连「怎么告诉调用方」都不一样。** 写帮助文本时不能只看计数器的名字
+（"refused" 听起来都是 503），要看每一处 `Add(1)` 落在协议的哪个位置：状态码还能不能发出去。
+把协议的阶段差写进指标文本，比事后在日志里找一条不存在的状态码便宜得多。

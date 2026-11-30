@@ -1350,32 +1350,7 @@ func docNumber(s string) (int, bool) {
 // This is a name-list guard, which AGENTS.md asks for separately from number guards: the count
 // can stay identical while one of the causes silently drops out of the sentence.
 func TestTraceDroppedHelpNamesEveryCause(t *testing.T) {
-	src, err := os.ReadFile("metrics.go")
-	if err != nil {
-		t.Fatalf("read metrics.go: %v", err)
-	}
-	text := string(src)
-
-	i := strings.Index(text, `"trace_spans_dropped_total"`)
-	if i < 0 {
-		t.Fatal("metrics.go no longer registers trace_spans_dropped_total; update this test " +
-			"with the name it uses now")
-	}
-	// The help string is the argument after the name, which may be written as one literal or as
-	// adjacent ones joined by +. Take the rest of the call, then join its literals, because a
-	// phrase that spans a + boundary is not present in the raw source: written as
-	// `"...or a span could " + "not be built..."`, "could not be built" only exists at run time.
-	// Measured: matching the source text reported "the phrase \"could not be built\" is gone" for a
-	// help text that contains it.
-	rest := text[i:]
-	if end := strings.Index(rest, "))\n"); end > 0 {
-		rest = rest[:end]
-	}
-	help := joinStringLiterals(rest)
-	if help == "" {
-		t.Fatalf("no string literal in the trace_spans_dropped_total call; if the help text moved " +
-			"to a variable or a constant, this guard can no longer follow it and needs rewriting")
-	}
+	help := helpTextOf(t, "trace_spans_dropped_total")
 
 	for _, want := range []struct{ phrase, cause string }{
 		{"queue was full", "a full queue (exporter.Record)"},
@@ -1389,6 +1364,66 @@ func TestTraceDroppedHelpNamesEveryCause(t *testing.T) {
 				"diagnosis differs for each", want.cause, want.phrase)
 		}
 	}
+}
+
+// TestPoolRefusalHelpNamesBothDeliveries holds requests_refused_pool_total's help text to the two
+// places it is incremented.
+//
+// The counter rises in two spots that cannot answer the same way. When the pool is found exhausted
+// while the response is still being assembled, the caller gets 503 with Retry-After. When it runs
+// out after the stream has begun -- newEventWriter has already written the 200 by then -- the only
+// channel left is a final chunk carrying finish_reason "error". The help text used to say "refused
+// with 503", which describes the first and cannot describe the second: an operator reading it would
+// look for status codes in a log where the protocol never sent one.
+//
+// requests_refused_queue_full_total keeps the shorter wording on purpose and is not covered here:
+// Submit decides that refusal before a response exists, so every one of its increments really is a
+// 503. Two counters, two shapes, because the two refusals are not discovered at the same point.
+func TestPoolRefusalHelpNamesBothDeliveries(t *testing.T) {
+	help := helpTextOf(t, "requests_refused_pool_total")
+
+	for _, want := range []struct{ phrase, delivery string }{
+		{"503", "the refusal before the response starts"},
+		{"Retry-After", "the header that tells the client to back off"},
+		{"finish_reason", "the in-band ending once the stream has begun"},
+		{"stream", "the streaming case, named so the second path is not read as a typo"},
+	} {
+		if !strings.Contains(help, want.phrase) {
+			t.Errorf("the requests_refused_pool_total help text does not mention %q, which names %s; "+
+				"without it the only channel the help describes is the one the streaming path cannot "+
+				"use", want.phrase, want.delivery)
+		}
+	}
+}
+
+// helpTextOf returns the run-time text of one metric's help argument, read from metrics.go.
+//
+// It joins the literal pieces first, because the help is often written as several literals joined
+// by + and a phrase that spans a + boundary is not present in the raw source: `"...or a span could "
+// + "not be built..."` reads as "could not be built" only after concatenation. Measured: matching
+// the source text reported "the phrase \"could not be built\" is gone" for a help text that contains it.
+func helpTextOf(t *testing.T, name string) string {
+	t.Helper()
+	src, err := os.ReadFile("metrics.go")
+	if err != nil {
+		t.Fatalf("read metrics.go: %v", err)
+	}
+	text := string(src)
+
+	i := strings.Index(text, `"`+name+`"`)
+	if i < 0 {
+		t.Fatalf("metrics.go no longer registers %s; update this guard with the name it uses now", name)
+	}
+	rest := text[i:]
+	if end := strings.Index(rest, "))\n"); end > 0 {
+		rest = rest[:end]
+	}
+	help := joinStringLiterals(rest)
+	if help == "" {
+		t.Fatalf("no string literal in the %s call; if the help text moved to a variable or a "+
+			"constant, this guard can no longer follow it and needs rewriting", name)
+	}
+	return help
 }
 
 // joinStringLiterals concatenates the double-quoted Go literals in src, which is how a help text

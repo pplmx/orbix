@@ -1199,7 +1199,6 @@ func TestValidateServeFlagsRefusesEachBadValue(t *testing.T) {
 			maxActive: 8,
 			maxQueued: 0,
 			cache:     cacheFlags{blocks: &blocks, blockSize: &blockSize, workers: &workers},
-			policy:    engine.PriorityFIFO,
 		}
 	}
 	if err := validateServeFlags(base()); err != nil {

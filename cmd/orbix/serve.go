@@ -144,9 +144,7 @@ func cmdServe(args []string) error {
 		cache:         cache,
 		prefixCache:   *prefixCache,
 		otlpEndpoint:  *otlpEndpoint,
-		logFormat:     *logFormat,
 		shutdownGrace: grace,
-		policy:        schedPolicy,
 	}); err != nil {
 		return err
 	}
@@ -637,9 +635,7 @@ type serveFlags struct {
 	cache         cacheFlags
 	prefixCache   bool
 	otlpEndpoint  string
-	logFormat     string
 	shutdownGrace time.Duration
-	policy        engine.Priority
 }
 
 // validateServeFlags checks every flag that can be wrong before anything is loaded.
@@ -739,10 +735,6 @@ func validateServeFlags(v serveFlags) error {
 			"requests that omit max_tokens, and 0 there would quietly become the 256-token " +
 			"default rather than a zero-token reply")
 	}
-	// The policy name is parsed here rather than after the model is opened, where it used to
-	// be: a typo cost a full checkpoint load first, and the error then arrived from
-	// engine.New rather than naming the flag. ParsePriority has no dependency on the model, so
-	// there is nothing to gain by checking it late; schedPolicy below is reused as-is.
 	if v.prefixCache && (*v.cache.blocks) == 0 {
 		return fmt.Errorf("serve: --prefix-cache needs a paged cache; add --blocks (and " +
 			"optionally --block-size), or drop --prefix-cache")

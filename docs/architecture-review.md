@@ -13,7 +13,7 @@
 | `internal/server`   | 5640      | 121            | 60       | 15229     | 2.70      |
 | `internal/tokenize` | 4898      | 139            | 110      | 7415      | 1.51      |
 | `internal/llama`    | 5119      | 139            | 42       | 14853     | 2.90      |
-| `cmd/orbix`         | 4102      | 91             | 86       | 9567      | 2.33      |
+| `cmd/orbix`         | 4094      | 91             | 86       | 9566      | 2.34      |
 | `internal/chat`     | 3747      | 90             | 49       | 5904      | 1.58      |
 | `internal/engine`   | 2140      | 48             | 21       | 6708      | 3.13      |
 | `internal/gguf`     | 1516      | 51             | 14       | 3307      | 2.18      |
@@ -23,7 +23,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 9360      | 668.57    |
-| **合计**            | **30751** | **798**        | **455**  | **82046** | **2.67**  |
+| **合计**            | **30743** | **798**        | **455**  | **82045** | **2.67**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -580,7 +580,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 ## 十、函数级失控：本轮按当下代码做的分解
 
 第九节的三项是小时的清理，第三节到第七节是结构问题。这件事两者都不是，却是最影响阅读的：
-**23 个函数在 100 行以上**（2026-11-26 复算；本轮拆分前是 18，详见本节末尾的清单；
+**22 个函数在 100 行以上**（2026-11-30 复算；本轮拆分前是 18，详见本节末尾的清单；
 用 AST 按 `FuncDecl` 的起止行数，不用括号计数——注释里的花括号会把
 统计骗成几千行；798 个函数）。本轮按当下代码逐个处理，每改一个都核对错误字符串
 与字段赋值是否逐字保留。
@@ -590,19 +590,19 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 | `llama.LoadConfig`        | 315  | 45   | 六个阶段方法 + `configParser`（`get` 一个必填正整数读取器）                         |
 | `server.generate`         | 282  | 208  | `resolvePrompt`（预算校验、按端点编码、窗口检查）                                   |
 | `cli.cmdBench`            | 279  | 246  | `validateBenchFlags`（拆分时 59 行，2026-11-29 是 69 行；9 条错误串逐字一致）       |
-| `cli.cmdServe`            | 307  | 275  | `validateServeFlags`（94 行，9 条错误串逐字一致）                                   |
+| `cli.cmdServe`            | 307  | 273  | `validateServeFlags`（97 行，9 条错误串逐字一致）                                   |
 | `server.blockingResponse` | 201  | 141  | `choiceObject`（拆分时 68 行，2026-11-29 是 96 行；两种 schema / echo / stop 截断） |
 | `server.streamResponse`   | 168  | 96   | `eventWriter`（帧头、对象名、usage 标记、编码、flush）                              |
 
 `cmdServe` 与 `cmdBench` 仍在 200 行以上：剩下的部分是"装配 + 运行"，是一条连续流程，再切只会
 把一步拆成两半而不减少读者要在脑中持有的东西。
 
-**现存 23 个 >=100 行函数**（`go run ./scripts/count.go -long` 实测，798 个函数）：`chat.evalExpr`
-316、`cli.cmdServe` 275、`tokenize.preFamilyOf` 277、`cli.cmdBench` 246、`server.streamOneChoice`
+**现存 22 个 >=100 行函数**（`go run ./scripts/count.go -long` 实测，798 个函数）：`chat.evalExpr`
+316、`cli.cmdServe` 273、`tokenize.preFamilyOf` 277、`cli.cmdBench` 246、`server.streamOneChoice`
 333、`server.generate` 208、`cli.runTo` 182、`tokenize.loadPreTokenization` 157、`server.blockingResponse`
 141、`cli.chatSession` 135、`llama.attentionBatch` 127、`tokenize.splitKimiK2` 123、`engine.Submit`
 127、`server.handleChat` 122、`gguftest.kvs` 123、`server.resolvePrompt` 108、`gguf.Read` 107、
-`chat.lex` 103、`cli.validateServeFlags` 101、`chat.parseCompare` 105、
+`chat.lex` 103、`chat.parseCompare` 105、
 `chat.evalStringMethod` 112、`chat.evalFilter` 118、`chat.collectReads` 102。
 
 **这份清单按总行数排，会误导一部分判断。** 2026-11-29 量了一次注释占比：`streamOneChoice` 的

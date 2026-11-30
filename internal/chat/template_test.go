@@ -2999,6 +2999,52 @@ func TestLengthRefusesANumberAndABool(t *testing.T) {
 //
 // The two subscriptable shapes are asserted alongside, so a fix that refused everything would
 // fail here rather than pass.
+// TestPlusRefusesToJoinAContainer covers the join half of +.
+//
+// + adds two numbers and joins anything else as text, which is the documented divergence from
+// jinja2 and what the marker-plus-field templates need. A container has no text -- print() gives
+// "" for both a list and a mapping -- so the join emitted nothing: `{{ xs + xs }}` rendered the
+// empty string and `{{ xs + n }}` rendered "5", dropping the sequence without a word. jinja2
+// raises for those (and concatenates two lists, which this subset does not implement).
+//
+// The text joins that the templates actually write are asserted alongside, so a fix that
+// refused every non-numeric pair would fail here rather than pass.
+func TestPlusRefusesToJoinAContainer(t *testing.T) {
+	vars := map[string]any{"n": 5, "xs": []any{1, 2, 3}, "m": map[string]any{"k": 1},
+		"s": "text", "z": nil}
+
+	for _, src := range []string{
+		`{{ xs + xs }}`, `{{ m + m }}`, `{{ xs + n }}`, `{{ n + xs }}`,
+		`{{ xs + s }}`, `{{ m + s }}`,
+	} {
+		tpl, err := Parse(src)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", src, err)
+		}
+		out, err := tpl.Render(nil, Inputs{Variables: vars})
+		if err == nil {
+			t.Errorf("%q rendered %q, want a refusal: a container has no text to join, and "+
+				"joining it silently drops it", src, out)
+			continue
+		}
+		if !strings.Contains(err.Error(), "cannot join") {
+			t.Errorf("%q said %q, want it to say the operands cannot be joined", src, err)
+		}
+	}
+
+	for _, c := range []struct{ src, want string }{
+		{`{{ n + n }}`, "10"},
+		{`{{ s + s }}`, "texttext"},
+		{`{{ s + n }}`, "text5"},
+		{`{{ 1 + 2 + 3 }}`, "6"},
+		{`{{ "role: " + s }}`, "role: text"},
+	} {
+		if got := render(t, c.src, nil, Inputs{Variables: vars}); got != c.want {
+			t.Errorf("%q rendered %q, want %q", c.src, got, c.want)
+		}
+	}
+}
+
 func TestSliceRefusesANonSubscriptable(t *testing.T) {
 	vars := map[string]any{"n": 5, "xs": []any{1, 2, 3}, "m": map[string]any{"k": 1},
 		"s": "abcd", "z": nil, "b": true}

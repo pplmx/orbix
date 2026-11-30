@@ -546,6 +546,74 @@ VARIABLES = {
 }
 
 
+# MATRIX_OPERANDS is the value behind each name a matrix template uses.
+#
+# One representative per shape the value type carries -- number, fraction, sequence, mapping,
+# string, boolean, null -- because the defects this matrix exists for were all one shape: a
+# branch handling a string and letting the other five through. Six rounds of those were found by
+# pointing a hand-written probe at one operation at a time; this table generates them all.
+MATRIX_OPERANDS = {
+    "v_num": "n",
+    "v_frac": "r",
+    "v_seq": "xs",
+    "v_map": "m",
+    "v_str": "s",
+    "v_bool": "b",
+    "v_none": "z",
+}
+
+# MATRIX_FORMS are the operations applied to one operand, and pairs of them.
+#
+# Each entry is (label, template) with @@a@@ standing for the operand name. Both sides of a binary
+# form are run for every ordered pair, so `n < xs` and `xs < n` are separate cases: a defect that
+# only refuses one direction is real, and `{{ 5 in "a5b" }}` versus `{{ "a5b" in 5 }}` is exactly
+# that shape.
+MATRIX_UNARY = [
+    ("len", "{{ @@a@@ | length }}"),
+    ("str", "{{ @@a@@ | string }}"),
+    ("json", "{{ @@a@@ | tojson }}"),
+    ("trim", "{{ @@a@@ | trim }}"),
+    ("first", "{{ @@a@@ | first }}"),
+    ("last", "{{ @@a@@ | last }}"),
+    ("list", "{{ @@a@@ | list | length }}"),
+    ("strip", "{{ @@a@@.strip() }}"),
+    ("split", "{{ @@a@@.split(',') | length }}"),
+    ("startswith", "{{ @@a@@.startswith('t') }}"),
+    ("items", "{{ @@a@@.items() | length }}"),
+    ("slice", "{{ @@a@@[0:2] | length }}"),
+    ("index", "{{ @@a@@[0] }}"),
+    ("not", "{% if not @@a@@ %}T{% else %}F{% endif %}"),
+    ("defined", "{% if @@a@@ is defined %}T{% else %}F{% endif %}"),
+    ("none", "{% if @@a@@ is none %}T{% else %}F{% endif %}"),
+    ("string_test", "{% if @@a@@ is string %}T{% else %}F{% endif %}"),
+    ("mapping_test", "{% if @@a@@ is mapping %}T{% else %}F{% endif %}"),
+    ("iterable_test", "{% if @@a@@ is iterable %}T{% else %}F{% endif %}"),
+]
+
+MATRIX_BINARY = [
+    ("eq", "{{ @@a@@ == @@b@@ }}"),
+    ("ne", "{{ @@a@@ != @@b@@ }}"),
+    ("lt", "{{ @@a@@ < @@b@@ }}"),
+    ("gt", "{{ @@a@@ > @@b@@ }}"),
+    ("add", "{{ @@a@@ + @@b@@ }}"),
+    ("sub", "{{ @@a@@ - @@b@@ }}"),
+    ("mod", "{{ @@a@@ % @@b@@ }}"),
+    ("in", "{{ @@a@@ in @@b@@ }}"),
+]
+
+
+def subst(template, a, b):
+    """Fills the matrix placeholders without str.format.
+
+    str.format cannot be used here: a Jinja template is full of braces, and every one of them
+    would have to be doubled. A delimiter that cannot appear in a template is simpler and
+    fails loudly if it ever does.
+    """
+    out = template.replace("@@a@@", a)
+    if b is not None:
+        out = out.replace("@@b@@", b)
+    return out
+
 def build_cases(repo_root="."):
     cases = asset_cases(repo_root)
     for name, tmpl in TEMPLATES.items():
@@ -563,6 +631,28 @@ def build_cases(repo_root="."):
             "tools": TOOLS, "add_generation_prompt": True,
             "bos_token": "<s>", "eos_token": "</s>", "kind": "template",
         })
+    # The operation-by-shape matrix. Generated rather than listed so a new operation or a new
+    # shape multiplies automatically -- the six defects this is built for were each found by
+    # pointing one hand-written probe at one operation, which is a rate of one per round.
+    for shape, var in MATRIX_OPERANDS.items():
+        for label, tmpl in MATRIX_UNARY:
+            cases.append({
+                "name": f"matrix/{shape}/{label}", "template": subst(tmpl, var, None),
+                "messages": MESSAGES["user"], "add_generation_prompt": False,
+                "variables": VARIABLES, "bos_token": "", "eos_token": "",
+                "kind": "subset",
+            })
+    for left, lvar in MATRIX_OPERANDS.items():
+        for right, rvar in MATRIX_OPERANDS.items():
+            for label, tmpl in MATRIX_BINARY:
+                cases.append({
+                    "name": f"matrix/{left}/{label}/{right}",
+                    "template": subst(tmpl, lvar, rvar),
+                    "messages": MESSAGES["user"], "add_generation_prompt": False,
+                    "variables": VARIABLES, "bos_token": "", "eos_token": "",
+                    "kind": "subset",
+                })
+
     for name, tmpl in SUBSET.items():
         # Every message shape, not just the two ASCII ones: the length filter counted bytes
         # instead of characters, and the only case that shows it is 'expr_len' over a

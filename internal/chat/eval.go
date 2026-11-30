@@ -766,23 +766,7 @@ func evalExpr(e expr, sc *scope) (value, error) {
 		// The fold is left to right over the accumulated value, so 1 + 2 + 3 is 6 and not "12"
 		// then "123": each step decides on the running result rather than on the original
 		// operands, which is what Python's own left-to-right evaluation does.
-		var acc *value
-		for _, part := range t.parts {
-			v, err := evalExpr(part, sc)
-			if err != nil {
-				return value{}, err
-			}
-			if acc == nil {
-				acc = &v
-				continue
-			}
-			sum, ok := addValues(*acc, v)
-			if !ok {
-				sum = strValue(acc.print() + v.print())
-			}
-			acc = &sum
-		}
-		return *acc, nil
+		return evalConcat(t.parts, sc)
 	case arithExpr:
 		left, err := evalExpr(t.left, sc)
 		if err != nil {
@@ -1252,6 +1236,44 @@ func evalBinary(b binaryExpr, sc *scope) (value, error) {
 	default:
 		return value{}, fmt.Errorf("chat: unsupported operator %q", b.op)
 	}
+}
+
+// evalConcat folds the parts of a + chain, left to right.
+//
+// The fold decides on the running result rather than on the original operands, so 1 + 2 + 3 is 6
+// and not "12" then "123", which is what Python's own left-to-right evaluation does.
+func evalConcat(parts []expr, sc *scope) (value, error) {
+	var acc *value
+	for _, part := range parts {
+		v, err := evalExpr(part, sc)
+		if err != nil {
+			return value{}, err
+		}
+		if acc == nil {
+			acc = &v
+			continue
+		}
+		sum, ok := addValues(*acc, v)
+		if !ok {
+			// Joining is the documented second reading of +, but it is joining *text*. A
+			// container has no text -- print() gives "" for both a list and a mapping -- so
+			// `{{ xs + xs }}` and `{{ m + m }}` rendered the empty string, and `{{ xs + n }}`
+			// rendered "5", silently dropping the sequence. jinja2 raises for these (and
+			// concatenates two lists, which this package does not do).
+			//
+			// Refused rather than special-cased: a template adding two containers is asking
+			// for concatenation this subset does not implement, and empty output is the answer
+			// that hides it.
+			if acc.isList || acc.isMap || v.isList || v.isMap {
+				return value{}, fmt.Errorf("chat: cannot join %s and %s; + concatenates text "+
+					"and adds numbers, and neither side here has text",
+					orderShape(*acc), orderShape(v))
+			}
+			sum = strValue(acc.print() + v.print())
+		}
+		acc = &sum
+	}
+	return *acc, nil
 }
 
 // evalIn answers the `in` operator over the three containers a template tests.

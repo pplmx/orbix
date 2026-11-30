@@ -6419,3 +6419,40 @@ Parse("中文中文{% endif %}")   // 字节 12，字符 4
 
 可检查的形式：**文档里的每个示例值，要么出自一个能指名道姓的输入，要么由一条对着格式化器的断言
 钉住。** 两者都没有的示例，写的时候合理，之后就只是一段没人验证过的文字。
+
+### `Decode` 的报错是唯一一个不说「支持什么」的，而 loader 的注释正指着它，2026-11-30
+
+同一个包里两条拒绝路径，标准不一样：
+
+```text
+loader.go:139  quant: tensor "odd.weight" has unsupported type IQ1_S: this build cannot
+               decode it; it decodes BF16, F16, F32, …
+dequant.go:60  quant: cannot decode Q8_1
+```
+
+**loader 那条被修过**——它的注释原话是：
+
+> only to fail in Decode with "cannot decode Q8_1", which names neither the tensor nor what
+> this build does support.
+
+修的人把 loader 自己的拒绝改成点名 tensor + 类型 + 支持集，**但被他指着的那条消息没改**。
+于是注释描述的那个缺陷，一字不差地继续存在于注释指向的地方。
+
+`supportedList()` 早就写好并在 loader 里用着，`Decode` 只要调用它。改完：
+
+```text
+quant: cannot decode Q8_1: this build decodes BF16, F16, F32, IQ4_NL, Q2_K, …
+```
+
+测试原来只覆盖 loader 那半（`TestTensorRefusesAnUndecodableTypeBeforeReading` 断言
+`"Q4_0"` 出现）。新加 `TestDecodeNamesTheTypeAndWhatIsSupported`，支持的名单**从 `codecs`
+表现读**而不是抄一份，所以加一个格式不会让这条过期。注入：改回裸消息，断言报
+`does not list Q4_0 ... a reader told only what failed has nothing to switch to`。
+
+### 判据：一条注释描述的缺陷，要确认它描述的那个地方被修了
+
+这条和前面几轮都不同。前面是「数字取自错误的位置」「单位没钉住」「例子不可证伪」，这条是
+**注释准确地记下了一个缺陷，然后修复只做了一半——做在注释自己所在的那一半。**
+
+可检查的形式：**看到「X 会被 Y 这样拒绝」这种句子，去 Y 那里看一眼。** 注释里的缺陷描述是
+一份待办，写它的人可能已把它当成历史。

@@ -57,7 +57,12 @@ var codecs = map[gguf.QuantType]codec{
 func Decode(t gguf.QuantType, src []byte, dst []float32) error {
 	c, ok := codecs[t]
 	if !ok {
-		return fmt.Errorf("quant: cannot decode %s", t)
+		// The list is included because this is the message a caller reaches when it skipped
+		// Supported, and "cannot decode Q8_1" leaves them nothing to try. loader.go's comment
+		// already describes this message as the one that "names neither the tensor nor what
+		// this build does support" -- the loader's own refusal was fixed to name both, and the
+		// message it points at was not.
+		return fmt.Errorf("quant: cannot decode %s: this build decodes %s", t, supportedList())
 	}
 	n := len(dst)
 	if n%c.block != 0 {

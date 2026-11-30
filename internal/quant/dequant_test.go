@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"math"
 	"math/rand"
+	"strings"
 	"testing"
 
 	"github.com/pplmx/orbix/internal/f16"
@@ -23,6 +24,37 @@ func encodeF16(t *testing.T, f float32) []byte {
 		t.Fatalf("test value %v is not representable in binary16 (got %v)", f, got)
 	}
 	return b[:]
+}
+
+// TestDecodeNamesTheTypeAndWhatIsSupported covers the message a caller gets for a type this build
+// cannot decode.
+//
+// It said "cannot decode Q8_1" and stopped, leaving the reader with nothing to try. loader.go's
+// comment describes this exact message as the one that "names neither the tensor nor what this
+// build does support" -- and the loader's own refusal was changed to name both, while the message
+// it points at was not. The loader test asserts "Q4_0" appears; this one asserts the whole set,
+// read from the codecs table rather than written out, so adding a format keeps it true.
+func TestDecodeNamesTheTypeAndWhatIsSupported(t *testing.T) {
+	// IQ4_NL's type has no codec here, so it reaches the missing branch with a name.
+	err := Decode(gguf.QuantType(9999), make([]byte, 8), make([]float32, 4))
+	if err == nil {
+		t.Fatal("Decode accepted a type with no codec")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "9999") {
+		t.Errorf("error %q does not name the type it refused", msg)
+	}
+	for typ := range codecs {
+		if !strings.Contains(msg, typ.String()) {
+			t.Errorf("error %q does not list %s, which this build does decode; a reader told "+
+				"only what failed has nothing to switch to", msg, typ)
+		}
+	}
+	// The whole list, so a message that named one format and stopped would fail: every codec
+	// appears, and they are separated rather than glued together.
+	if !strings.Contains(msg, ", ") {
+		t.Errorf("error %q does not list the supported formats as a delimited set", msg)
+	}
 }
 
 // TestCodecsMatchGGUF pins every decoder to the size table gguf declares.

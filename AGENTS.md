@@ -11,98 +11,24 @@
 
 ## 入口
 
-命令一律走 justfile，不另起入口：
+命令一律走 justfile，不另起入口。配方清单、参数和每条的用途由 `just --list` 给出，本文件不抄第二份。
 
-```bash
-just build   # 编译到 bin/orbix，注入版本信息
-just test    # go test -count=1 ./...
-just test-race # 竞态检测（单独覆盖 CGO_ENABLED=1，仅测试用）
-just lint    # golangci-lint run
-just check   # 本地门槛：vet + test + lint + gofmt
-just docs    # Markdown 门槛：rumdl check .
-just fuzz    # 跑全部 fuzz target，FUZZTIME 控制每个的时长（默认 30s）
-just bench   # 基准测试
-just cross   # 交叉编译到每个声称支持的平台（CGO_ENABLED=0）
-just hooks   # 跑 prek 的 pre-commit 钩子（非 Go 文件的空白、换行、YAML/TOML/JSON 语法）
-just commits # 按 Conventional Commits 校验某段提交信息；改范围用 `just RANGE=base..HEAD commits`
-just release-preview # 看下一次 release 会是什么版本、changelog 写什么，不改任何东西
-just release # 升版本、写 CHANGELOG.md、打 tag（tag 推到远端后由 release.yml 发布产物）
-```
+门槛：`just check`（vet + test + lint + gofmt）、`just docs`（Markdown）、`just hooks`（非 Go 文件的
+空白与语法）。动到非 Go 文件加跑 `hooks`，动到 Markdown 加跑 `docs`。
 
-上面是门槛和发布入口。另外十七个是辅助配方，不进门槛，但会用得上。另有 `default`，不带配方时等价于 `just check`：
+几个容易踩的点：
 
-```bash
-just fmt     # gofmt -w，修 check 报出来的格式问题
-just vet     # go vet，check 的子集；改 PKG 收紧范围：just PKG=./internal/gguf vet
-just clean   # 删 bin/、.rumdl_cache、.cache 和 *.test/*.out/*.prof；不碰 go build 的全局缓存
-just isolate # 测试顺序依赖与状态泄漏：-count=2 -shuffle=on；改测试辅助或包级变量后跑
-just stress  # 竞态版二进制跑混合负载（非流式/SSE/中途取消）；要 MODEL=<真实 gguf>，验 active 归零
-just xcheck  # 用 Python 的 gguf 包独立解析同一文件，逐张量比对类型、维度和 SHA-256；要 MODEL= 和 just build
-             # MODEL 不必是真实 checkpoint：just fixture 造的合成文件同样能跑（39 个张量全对）
-just jinja-diff # 用真实 Jinja2 渲染 chat 模板与本包的输出逐字比对；不需要 checkpoint，语料在脚本里
-just xcheck-pre # 预分词器与 GPT-2 / Llama 3 的上游正则对照；不需要 checkpoint
-just xcheck-quant # 反量化与 ggml quantize.c 的块布局对照，14 种格式、14750 个值（脚本末尾会打印总数）
-just xcheck-rope # RoPE 与 numpy 按 RoFormer 定义算出的旋转对照，8 组参数（2026-11-29 复算，曾写 6）
-just xcheck-fixture # 用 Python gguf 包解析 gguftest 的合成 fixture，比对元数据与张量目录
-just docker  # 本地构建容器镜像并打印里面的版本号；发布镜像是 build-push-action 走 buildx 出的双架构
-             # 清单，这个配方只建本机架构——本地复现双架构要模拟器，换不到什么。它不推任何地方，
-             # 用途是确认 Dockerfile 还能建、且镜像里的 version 与当前 checkout 一致。
-just skips   # 数一次运行里实际跳过了多少个测试，CI 每轮打印的就是这个数。
-             # 它先打一行 `gates set: N of 14`，再打 `skipped: M`：一个数字单独看没有意义，
-             # 只有配上当时设了几个检查点才知道它说的是什么。各档实测值（0 个 → 26、4 个 → 17、
-             # 5 个 → 11、6 个 → 9/10 取决于哪六个）与每一步过期史在 docs/models.md 的阶梯表里，
-             # 本文件只留指针。那张表**没有守卫**（改成 99 套件全绿），有守卫的是旁边那句
-             # `gates set: N of 14` 与 `t.Skip` 计数。
-             # 判据：数字随 gated 测试增删而变，不是常数；**换一个 checkpoint 顶同一门禁会假红**
-             # （Q4_0 当 QWEN2_MODEL 报 layer 0 分叉，因为参考 JSON 由 F32 算出）。
-just coverage # 按函数看覆盖率，每个包都被 instrumented——这是回答「这段代码没人用吗」的那条。
-             # `go test -cover ./pkg` 只 instrument 自己，被别的包的测试调用的函数会显示 0%；
-             # 这条配方给出另一个数。实测引擎各包已无 0% 函数，剩的六个是三个 `main`（测试
-             # 调不到）和 count.go 的另外三个函数（开发工具，不是引擎的一层）。
-             # 比裸的 -cover 慢（约 50s vs 35s），所以不进 check。
-just mutate file pkg # 把一个文件里的 `return true`/`return false` 逐个翻过来、重编、重跑，
-             # 报出哪些翻转测试察觉不到。与 `just coverage` 回答的是两个问题：那条只说明某行
-             # 没跑到，这条说明跑到的时候测试能不能分辨对错。
-             # 它找到过真缺陷：checkModel 的 `return false` 有覆盖，翻成 true 后套件仍全绿，
-             # 而响应体成了错误信封接一个完整 model 对象。存活不等于缺陷：拒绝路径的返回值
-             # 常在写出响应之后才被读，注释写明不可达的分支是已记录的取舍。
-             # **默认只跑同包测试，会误报存活**：`SCOPE=all just mutate file pkg` 跑全仓，实测
-             # `gguftest/isNorm` 包内 2/2 存活、全仓 0/2，因为 fixture 的权重由下游包检验。
-             # 但全仓会跑 internal/arch，它的尺寸表守卫按行数比对文档，能把翻转报成 caught；
-             # 先确认基线是绿的、且失败的是测行为的那个包。
-             # 各文件的存活数与判读见 docs/architecture-review.md 的 mutate 一节；
-             # **存活要逐个读**。
-just check-guard doc pattern with guard # 把文档里的一处说法改错，报出守护它的测试红不红。
-             # 与 `just mutate` 是一对：那条问测试能不能分辨代码改动，这条问守卫能不能分辨
-             # 文档写错。守卫可以还在、还绿、却已不看原来那件事——本会话出现六次，全是靠手工
-             # 改坏文档再看发现的。**最危险的是静默空操作**：pattern 匹配不到时改动等于没做，
-             # 守卫当然还是绿。实测踩过：替换「14 个门禁」报 GREEN，因为文档写的是「由 **14**
-             # 个环境变量控制」。所以 pattern 落空时配方以退出码 2 拒绝继续。
-             # 守卫所在的包也靠自己找：原先写死两个包路径，而 `go test -run` 匹配不到测试时
-             # 退出 0，于是 `internal/llama` 里的守卫和根本不存在的名字都报 GREEN。现在按函数
-             # 声明定位文件、推 package，找不到或没跑起来也退出 2。
-just fixture # 生成一个够大的合成 checkpoint，让 `just stress` 有东西可打断（默认落 .cache/）
-just         # 不带配方等价于 just check
-```
+- **`just hooks` 会改写文件**（`rumdl --fix`、`end-of-file-fixer`、`mixed-line-ending`），改完以非零
+  码退出。所以 `just docs` 红了之后跑 `hooks`，文件可能已被改好，要重新 `git add`。逐条看过再决定
+  要不要，比盲信自动修复安全——`rumdl fmt` 也会重排表格对齐。
+- **提交钩子要 `prek install` 装一次**。`commitizen` 钩子只看写下的那一条，`just commits` 检查一整段；
+  `prek run --all-files` 不触发 commit-msg 阶段，两条路不能互相替代。
+- **`just fuzz` 不进 `check`**（按时间跑），但 seed corpus 由 `just test` 重放，修好的崩溃会一直防住回归。
+- 配置单一事实源：`go.mod`、`.golangci.yml`、`.rumdl.toml`、`.pre-commit-config.yaml`、`.gitattributes`、
+  `.editorconfig`、`justfile`、`.cz.toml`、CI 的两个 workflow。
 
-配置以单一事实源维护：Go 用 `go.mod`，lint 用 `.golangci.yml`，Markdown 用 `.rumdl.toml`，提交钩子用 `.pre-commit-config.yaml`，行尾与二进制标记用 `.gitattributes`，编辑器约定用 `.editorconfig`，命令入口用 `justfile`，版本与 changelog 用 `.cz.toml`，CI 用 `.github/workflows/ci.yml` 和 `.github/workflows/release.yml`。
-
-CI 的 Go 相关 job 调用 just 配方，不另写 `go build` 命令（四处例外：docs 用 rumdl action，prek 用
-`j178/prek-action`，test-darwin 直接 `go test ./...`，docker 手写以验非 root uid 与 healthcheck）。
-其中 cross-build 做 5 个平台的 CGO_ENABLED=0 构建。
-十三个 job 各自验证一件事，逐个分工见 `docs/architecture-review.md`「CI 的十三个 job 各自验证什么」。
-
-本地跑 `just check` 绿了，CI 的 gate 就应该绿；hooks、docs、cross、test-race 需要额外工具或平台，各对应一条 just 配方，动到非 Go 文件加跑 `just hooks`，动到 Markdown 加跑 `just docs`。test-darwin 无配方，就是 `go test ./...`。
-
-这条分工是因为 rumdl 和 prek 都不在 Go 工具链里：把 `docs` 或 `hooks` 塞进 `check` 会让只装了 Go 的贡献者无法通过本地门槛。
-
-提交钩子还要 `prek install` 装一次才生效——它写 `.git/hooks/` 下的 shim，仓库里不落任何东西。装之前 `just hooks` 仍可手动跑，装之后每次 commit 自动跑，两条路径执行的是同一份 `.pre-commit-config.yaml`。
-
-**`just hooks` 会改写文件。** 其中的 `rumdl` 与 `rumdl-fmt` 带 `--fix`，`end-of-file-fixer` 补末尾换行，`mixed-line-ending` 统一成 LF：发现问题时它们直接改工作区，然后以非零码退出，并打印 `files were modified by this hook`。这与 `just docs` 相反——后者跑的是 `rumdl check .`，只报告不改文件。所以「`just docs` 红了」之后跑 `just hooks`，文件可能已经被改好，需要重新 `git add` 再看。把改动逐条看一眼再决定要不要，比盲信自动修复安全：`rumdl fmt` 会重排标题空行和表格对齐，不全是纯格式的小事。
-
-提交信息格式同理但机制不同：`commitizen` 钩子只检查**写下的那一条**，而且只在装了钩子的机器上跑；`just commits` 用 `cz check --rev-range` 检查**一整段**，CI 的 commits job 用它兜底。`prek run --all-files` 不会触发 commit-msg 阶段的钩子（它需要一个 message 文件），所以这两条路不能互相替代。
-
-`just fuzz` 同理不并进 `check`：它按时间跑而不是按用例跑，默认 30 秒一个 target，全套要几分钟。但 **seed corpus 由 `just test` 跑**——`go test` 会重放 `testdata/fuzz/` 里的每个文件，所以一个修好的崩溃会一直防住回归，不需要记得跑 fuzz。
+CI 调用 just 配方，不另写 `go build`。十三个 job 各自验证一件事，分工与四处例外见
+`docs/architecture-review.md`「CI 的十三个 job 各自验证什么」。
 
 ## 目录
 
@@ -191,7 +117,7 @@ README 承诺每层都有 `doc.go` 解释概念和设计取舍。新增包时必
 - **前提变了就自己跳过。** `TestDocsExplainTheirVersionMarkers` 原来在「仓库没有 tag」时检查文档里的版本号是计划，写完直接 `if len(tags) > 0 { t.Skip(...) }`。这个仓打了三个 tag，于是它从第一个 tag 起就不再检查，而两份文档一直写着「no release has been tagged yet」。跳过信息里甚至写着「the markers are now history and could be checked against the tag list」——它知道自己该改成什么，但选择了不做。**前提变化时应该改成新的检查，不是关掉旧的。**
 - **只守了行，没守合计。** 尺寸表逐行比对代码，`**合计**` 行因为不带包名被 `sizeTableRows` 跳过。改一行之后合计停在上一次的读数上，而所有行都是对的。`TestArchitectureReviewSizeTableTotalsAreSummed` 补上之后立刻又红了一次——那次是补它的这个测试让 `internal/arch` 自己的行变长。
 - **合计只守了两格，另外两格一样会过期。** 上一条的守卫只复算代码行与测试行，`顶层函数` 与 `测试/代码` 两格没有任何测试读。2026-11-28 复算发现它们早错了：顶层函数写 448，13 行加起来 451；比例写 2.32，同行两数相除是 2.35。两处都是没人算的，不是当天改坏的。现在五格全查，比例按同行两格重算，逐格注入五次都红。
-- **只守名字，不守参数。** `TestEveryRecipeIsDocumented` 只查配方是否被提到，`justMention` 只抓第一个词，把参数写成大写 `FILE`/`PKG` 也算「提到了 mutate」，而实际参数是位置参数 `file`/`pkg`，照抄得到 `no such file`。
+- **只守名字，不守参数。** 一条只查「配方被提到过」的守卫，遇到把参数写成大写 `FILE`/`PKG` 也算「提到了」，而实际参数是位置参数 `file`/`pkg`，照抄得到 `no such file`。
 - **守卫里写了恒真的条件。** 上一条的守卫第一版用 `strings.CutSuffix(arg, "")` 判断参数是不是 `NAME=value`，而它永远返回 `(arg, true)`，于是所有比较都被 `continue` 跳过——守卫对刚写下的错误文本报绿。
 - **测量方法挡住了被测对象。** `go test -cover ./pkg` 只 instrument 自己，被别的包调用的函数显示 0%。`llama` 的 `DefaultBlockSize` 就是如此，而「`llama` 已无 0% 函数」这句话正是用这个测量得出的。`just coverage` 用 `-coverpkg=./...` 给出另一个数。
 - **数字从没被任何一个工具算出来。** `AGENTS.md` 说 xcheck-quant 对照 17770 个值，脚本只打印逐格式的行和一个不含总数的汇总，实测是 14750。那个数是写的人自己加的。

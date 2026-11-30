@@ -17,13 +17,13 @@
 | `internal/chat`     | 3744      | 90             | 49       | 5904      | 1.58      |
 | `internal/engine`   | 2140      | 48             | 21       | 6708      | 3.13      |
 | `internal/gguf`     | 1516      | 51             | 14       | 3307      | 2.18      |
-| `internal/quant`    | 989       | 28             | 21       | 4743      | 4.80      |
+| `internal/quant`    | 989       | 28             | 21       | 4718      | 4.77      |
 | `internal/gguftest` | 864       | 24             | 14       | 469       | 0.54      |
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 9366      | 669.00    |
-| **合计**            | **30738** | **798**        | **455**  | **82051** | **2.67**  |
+| `internal/arch`     | 14        | 0              | 0        | 9169      | 654.93    |
+| **合计**            | **30738** | **798**        | **455**  | **81829** | **2.66**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -40,7 +40,7 @@
 三个观察：
 
 1. **仓库的重心在 token 与提示词，不在算子。** `tokenize` + `chat` 合计 8642 行，是 `kernel`（737 行）的 11.7 倍；`llama` 里真正属于"数学生成"的部分（attention、feedForward、rope、logprob）约 900 行。这与 README 的自述一致——这是学习工程，难点被有意放在"文件格式与模型格式"上。
-2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（4.80）、`kernel`（3.02）、`engine`（3.13）最高，因为它们和外部参考逐值比对；`tokenize`（1.51）与 `chat`（1.58）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
+2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（4.77）、`kernel`（3.02）、`engine`（3.13）最高，因为它们和外部参考逐值比对；`tokenize`（1.51）与 `chat`（1.58）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
 3. **`cmd/orbix` 的 86 个顶层函数里只有 8 个是命令入口**，其余是渲染、校验与错误解释。CLI 不是薄壳，它持有真实的业务规则（见第五节）。
 
 复算命令：
@@ -400,7 +400,7 @@ Qwen2 F32、gemma-2-2b、gemma-3-270m-it-Q8_0、同 gemma-2 作 `MODEL_KQUANT`�
 
 “本机没有 `.gguf`”是复算当时的环境，不是永久事实：后来本机装上了 checkpoint，本文后面那些与真实权重相关的结论就是在有文件的情况下重测的。
 
-这一处从 74/29 降到 73/28，是因为 `TestEveryRecipeIsDocumented` 的 `t.Skipf` 改成了 `t.Fatalf`：它原先在 `just` 缺席时静默跳过，而 CI 的 `test-darwin` job 只装 Go，于是那个守卫在 macOS 上一直跑着却什么也没检查。改成失败后 `test-darwin` 补装了 just。**这是本轮唯一一个"守卫自己失效"的例子，也是最难从外部发现的一类。**
+这一处从 74/29 降到 73/28，是因为 `TestEveryRecipeHasASummary`（它当时是另一条守卫，后来改写）的 `t.Skipf` 改成了 `t.Fatalf`：它原先在 `just` 缺席时静默跳过，而 CI 的 `test-darwin` job 只装 Go，于是那个守卫在 macOS 上一直跑着却什么也没检查。改成失败后 `test-darwin` 补装了 just。**这是本轮唯一一个"守卫自己失效"的例子，也是最难从外部发现的一类。**
 `ORBIX_REFERENCE_DIR` 与 `ORBIX_PREDUMP`、`ORBIX_QUANTDUMP`、`ORBIX_ROPEDUMP` 不算在这 14 个里：它们
 不是 checkpoint 门禁，而是让跨实现对照脚本拿到输入或 Go 侧输出的开关，没有它们时那几个测试自己跳过。
 
@@ -1434,17 +1434,23 @@ table does not list it」；把 `AGENTS.md` 的「十三个 job」改成「十�
   文档里了，现在删掉守卫只会让它们静默烂掉，不如按第 3 行先合并副本、再考虑删数字本身。
 - 留给下一轮的问题是：第 3 行（job 数、recipe 数）能否也降到第 1 行——即文档完全不写这些数，
   统一指向 `just --list` 与 CI 配置。那样守卫可以一起删掉。**这件事没做，因为它会同时改动
-  `TestEveryRecipeIsDocumented` 等一批守卫的判断依据，值得单独一轮。**
+  `TestEveryRecipeHasASummary` 等一批守卫的判断依据，值得单独一轮。**
 
 ## 复算清单
 
-行尾的数字是**快照**，不是门槛：它们随语料、格式数与 fixture 规模增长，每条命令自己打印当前值，
-所以没有守卫，改语料时按输出更新这里。2026-11-28 一次复算把三处过期的改了过来——jinja 的 967
-实际 1016、预分词器的「2 families, 104 inputs」实际 10 families 1200 inputs、RoPE 的 6 cases
-实际 8——三处都是「没人跑那条命令」，不是跑错了，和第六节说的同一类过期。2026-11-29 复算时
-这条命令的值数又过期了一次：写着 2048，实际 2560，其余三条（pre 10 families/1200 inputs、
-quant 14 formats/14750 values、fixture 18 keys/21 tensors）都还准。值数随用例增长，比 case 数更容易
-过期，因为它也跟着每个 case 的 head_dim 变。
+每条命令自己打印当前值，运行日志里那些数字是**快照**。下表是当前值，**由测试复算**，因为
+`docs/architecture-review.md` 是它们唯一被写下的地方：
+
+| 命令                | 当前值                        | 由哪条测试复算                                     |
+| ------------------- | ----------------------------- | -------------------------------------------------- |
+| `just xcheck-rope`  | RoPE 的 8 cases、2560 值      | `TestAgentDocRopeCrossCheckCountMatchesTheCorpus`  |
+| `just xcheck-quant` | quant 14 formats/14750 values | `TestAgentDocQuantCrossCheckCountMatchesTheCorpus` |
+
+其余几条（jinja 的 1016、预分词器 10 families/1200 inputs、fixture 18 keys/21 tensors）仍是
+**没有守卫的快照**，只在这里记录最近一次实测。2026-11-28 一次复算把三处过期的改了过来——jinja
+的 967 实际 1016、预分词器的「2 families, 104 inputs」实际 10 families 1200 inputs、RoPE 的
+6 cases 实际 8——三处都是「没人跑那条命令」，不是跑错了。值数随用例增长，比 case 数更容易过期，
+因为它也跟着每个 case 的 head_dim 变。
 
 **"0 differ" 本身不是证据，除非知道脚本会报出差异。** 2026-11-29 对 `quant_xcheck.py` 做了一次注入：
 把 dump 里 Q4_K 的**一个值的最低尾数位**翻掉（`bits[100] ^ 1`，能构造出的最小误差），脚本报
@@ -1622,7 +1628,7 @@ cat /tmp/out.log
 
 `internal/arch` 里**没有任何 `t.Skip`**，所以问题不是"静默跳过"，而是"依赖缺失时是红还是假绿"。三个都对：
 
-- `TestEveryRecipeIsDocumented` 用 `exec.Command("just", "--list")`，`just` 不在时是 `t.Fatalf`，消息开头
+- `TestEveryRecipeHasASummary`（当时是另一条同主题的守卫）用 `exec.Command("just", "--list")`，`just` 不在时是 `t.Fatalf`，消息开头
   为 `just is not available`，末尾给出安装办法并说明「本仓每道门槛都是 just 配方」。把 `just` 从 PATH 里
   摘掉实测：FAIL。这条正是 `test-darwin` job 里那两段注释的由来——它曾是 `t.Skip`，于是 macOS job 在
   没有验证过 justfile 任何一条的情况下报绿。
@@ -1850,7 +1856,7 @@ release.yml calls `just inspected` <- "not just inspected"
 
 而代码是 `t.Skip("this build carries no CGO_ENABLED setting, ...")`。**skip 就是它自己说的那种 vacuous pass**：`go test` 报运行成功，那一行只是被列进跳过清单，没有人读。
 
-改成 `t.Fatalf`，与 AGENTS.md 里 `TestEveryRecipeIsDocumented` 从 skip 改成 fatal 的先例同一个理由——一个在不该跳过时闭嘴的守卫，等于没有守卫。
+改成 `t.Fatalf`，与 `TestEveryRecipeHasASummary` 的前身从 skip 改成 fatal 的先例同一个理由——一个在不该跳过时闭嘴的守卫，等于没有守卫。
 
 判别力用对照实验证明。在 `version.go` 里把设置 `CgoEnabled` 的那段删掉（字段带 `omitempty`，于是它回到 nil），同一个注入分别跑新旧两版：
 
@@ -4645,7 +4651,7 @@ docs/cli.md                   8
 
 但没人算过它，而这份文档在同类数字上已经过期两次（`longfuncs_test.go` 的开头就记着一次「说十七、脚本打出来是别的数」）。所以给它加守卫。
 
-`TestAgentsDocStatesTheRealRecipeCounts` 的做法值得说明：**门槛清单从文档里读，不写进测试**。「哪些算门槛」是判断，该留在散文里；把清单抄进测试会让两边由构造而一致，于是加一个配方时两边一起变、守卫什么都不说。
+那条被删掉的「配方计数」守卫的做法值得说明：**门槛清单从文档里读，不写进测试**。「哪些算门槛」是判断，该留在散文里；把清单抄进测试会让两边由构造而一致，于是加一个配方时两边一起变、守卫什么都不说。
 
 三条判据：
 
@@ -5653,7 +5659,7 @@ Dockerfile（1 处）  .golangci.yml（2 处）  .cz.toml（1 处）
 | `just clean` 与 `.gitignore`           | 已有 `TestCleanRecipeCoversEveryIgnoredArtifact`，且 `*.gguf` 等豁免有注释说明理由         |
 | justfile 内配方互相调用                | **这个类别不存在**——全文的 `just xxx` 都在注释或 `echo` 提示里，没有一行真的调用另一个配方 |
 | 配方依赖目标（`check: vet test lint`） | 只有这一条，三个目标都是配方，trivial                                                      |
-| README 提到的配方是否存在              | 只有 `just docker` 一处，反向已由 `TestEveryRecipeIsDocumented` 覆盖                       |
+| README 提到的配方是否存在              | 只有 `just docker` 一处，反向已由 `TestEveryRecipeHasASummary` 覆盖                        |
 | 文档相对链接的锚点                     | **rumdl 的 MD051 已经完整覆盖**                                                            |
 | CI 例外数                              | 上一轮已修                                                                                 |
 
@@ -5706,7 +5712,7 @@ just xcheck         39 tensors compared; all agree on type, shape and SHA-256（
 
 它是**算出来的**，不是谁选的：`3 + 9 × layers`，而 `layers` 来自 `genfixture` 的 `-layers` 默认值 4。改那个默认值，AGENTS.md 就开始描述一个 `just fixture` 不再生成的文件。
 
-`TestAgentsDocFixtureTensorCountMatchesTheGenerator` 从生成器自己的 flag 重算，两条注入 RED：
+`TestFixtureGeneratorTensorCountMatchesTheLayout` 从生成器自己的 flag 重算，两条注入 RED：
 
 ```text
 文档改 38                    → RED
@@ -5800,7 +5806,7 @@ AGENTS.md 说「cross-build（**5 个平台**的 CGO_ENABLED=0 构建）」，�
 把 AGENTS.md 的 14 改成 15 → internal/arch 与 internal/quant 全绿
 ```
 
-`TestAgentsDocStatesTheSameGateCount` 补上，逻辑复用同一个 `modelGateEnvVars`（不另写一份解析，否则两处迟早对同一个包给出不同的门禁集）。注入 14 → 15 变红。
+那条同门禁数的守卫补上，逻辑复用同一个 `modelGateEnvVars`（不另写一份解析，否则两处迟早对同一个包给出不同的门禁集）。注入 14 → 15 变红。它后来随 AGENTS.md 不再引用这句话而删除，`TestModelsDocStatesTheSameGateCount` 与 `TestSkipsRecipeScansEveryGateVariable` 覆盖同一件事。
 
 ## 顺手核对通过的
 

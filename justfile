@@ -1,13 +1,8 @@
 # Orbix development entry points.
 #
-# CGO_ENABLED=0 is exported for every recipe rather than inherited from the environment,
-# because a build that accidentally picks up CGo is the one failure mode this project cannot
-# tolerate. Exporting it here means the recipes stay correct even if the caller exported
-# CGO_ENABLED=1.
-#
-# `set shell` is bash with -u: an unset variable in a recipe is an error rather than an empty
-# string. That is the behaviour the previous Makefile got from `set -e` plus explicit checks,
-# and it is what keeps a typo from turning into a silent no-op.
+# CGO_ENABLED=0 is exported here rather than inherited, so a caller who exported CGO_ENABLED=1
+# cannot make a recipe build with CGo. `set shell` is bash with -u, so a typo in a variable name
+# fails instead of expanding to an empty string.
 
 set shell := ["bash", "-uc"]
 
@@ -91,6 +86,8 @@ isolate:
 # The same generator the test suite uses, scaled up. Random weights, so the generated text is
 # meaningless -- the stress script measures whether a disconnect is handled, not what the model
 # said. Pass FIXTURE= elsewhere to keep it out of the tree; the default lands in .cache.
+
+# Write a synthetic checkpoint big enough for `just stress` to interrupt.
 fixture:
     @mkdir -p "$(dirname {{FIXTURE}})"
     @go run ./scripts/genfixture -out {{FIXTURE}}
@@ -256,6 +253,7 @@ xcheck-fixture:
     @test -x {{BIN}} || { echo "xcheck-fixture: {{BIN}} not found; run \`just build\` first" >&2; exit 1; }
     uv run --with gguf python3 scripts/fixture_xcheck.py
 
+# Run go vet, a subset of `check`. Narrow it with `just PKG=./internal/gguf vet`.
 vet:
     go vet {{PKG}}
 
@@ -271,29 +269,9 @@ lint:
         echo "golangci-lint not found: install it (https://golangci-lint.run/docs/welcome/install/) or run CI's check job"
         exit 1
     }
-    # .golangci.yml is a v2 configuration and golangci-lint v1 refuses to read one. Its own
-    # message is about the config file rather than the toolchain, so a reader has no way to
-    # learn that the fix is a different binary, and `just check` goes red on a clean tree --
-    # the failure mode this gate exists to prevent. Measured with mise resolving v1.64.8
-    # while CI pins v2.15.0: check failed with "you are using a configuration file for
-    # golangci-lint v2 with golangci-lint v1".
-    #
-    # A shebang recipe rather than a plain one: the body is handed to bash verbatim, so `$`
-    # needs no escaping. The first attempt wrote `$$` in a plain recipe and just turned it
-    # into the PID, which made the version probe a file name.
-    #
-    # The check used to look only at `command -v golangci-lint` -- the first match on PATH --
-    # and refuse when it was v1. That is right about what it measures and wrong about what a
-    # contributor can act on: with both versions installed, PATH order decides, and the gate
-    # reported a missing toolchain while a working v2 sat one directory further along.
-    # Measured on this host: mise's shim resolves v1.64.8 first, v2.15.0 third, and
-    # `just check` failed on an otherwise clean tree until the absolute path was typed by hand.
-    #
-    # So: walk every candidate and take the first that reports major 2. `type -ap` is what makes
-    # that possible without guessing install locations, and it is a bash builtin the shebang
-    # already requires. The candidates go into an array because just reads a recipe body by
-    # indentation: a string carrying a literal newline ends the recipe, and a `$(printf ...)`
-    # that would have carried one loses its trailing newline to command substitution.
+    # A shebang recipe so the body reaches bash verbatim. Walk every golangci-lint on PATH and take
+    # the first that reports major 2: .golangci.yml is a v2 configuration, and PATH order decides
+    # which binary a bare `golangci-lint` resolves to.
     mapfile -t candidates < <(type -ap golangci-lint 2>/dev/null || true)
     picked=""
     seen=()
@@ -464,33 +442,21 @@ cross:
         fi
     done
 
-# A skip is not a failure, and a rising count is how coverage disappears without anything going
-# red: every one of these needs a checkpoint or a fixture the runner does not have. The gate cannot
-# show it -- `just test` runs without -v, and a second -v pass inside check would double the
-# suite's time -- so it is its own recipe, for when the question is "what am I not testing"
-# rather than "does it pass".
-#
-# Counts the tests this tree skips, which is the number CI prints on every run.
-#
-# The `|| true` on the old version made the recipe report zero for two different situations:
-# a run that skipped nothing, and a run that failed before reaching any skip. Measured on a
-# throwaway module with one failing and one skipping test: the pipeline printed `count=1 exit=0`
-# while `go test` alone exited 1. The count itself was unaffected here because grep -c still sees
-# the skip line, but the exit status said the suite was fine.
-#
-# So the test exit is captured before the grep rather than after it. A failing suite still prints
-# its skip count -- that number is what this recipe is for -- and then fails, because a recipe
-# whose whole purpose is to report on a suite must not report on one that did not run.
+# A rising skip count is how coverage disappears without anything going red: each skip needs a
+# checkpoint the runner does not have. The gate cannot show it without a second -v pass, so this is
+# its own recipe. The test exit is captured before the grep: a failing suite still prints its skip
+# count and then fails, since a recipe that reports on a suite must not report on one that did not run.
+
+
+# Count the tests this run skipped, and the number of checkpoints that were set.
 skips:
     #!/usr/bin/env bash
     set -euo pipefail
     log=$(mktemp)
     trap 'rm -f "$log"' EXIT
     status=0
-    # The gate count goes with the skip count because the number alone is unreadable: 10 on a
-    # machine with six checkpoints and 10 on a machine that lost one of them are different news,
-    # and the two figures sit in different documents. Printed first, so a run that fails later
-    # still says which shape it was measuring.
+    # A skip count alone is unreadable -- 10 on a machine with six checkpoints and 10 on one that
+    # lost a checkpoint are different news -- so the gate count is printed beside it.
     gates=0
     for v in MODEL QWEN2_MODEL QWEN3_MODEL GEMMA_MODEL GEMMA2_MODEL GEMMA3_MODEL \
              MISTRAL_MODEL MIXTRAL_MODEL MODEL_KQUANT MODEL_Q4_1 MODEL_Q5_0 MODEL_Q5_1 \
@@ -505,24 +471,13 @@ skips:
         exit "$status"
     fi
 
-# Coverage measured the only way it answers "is this dead code": every package instrumented, every
-# package's tests running.
+# The plain form, `go test -cover ./pkg`, instruments only `pkg`, so a function called from another
+# package's tests reads 0%. Measured with -coverpkg=./...: two of the six remaining are `main` in cmd/orbix and scripts/genfixture. The other four are scripts/count.go's own helpers, and that package has no test file.
+# That is why the recipe prints the list instead of asserting it is empty.
 #
-# The plain form, `go test -cover ./pkg`, instruments only `pkg`, so a function called from a test
-# in another package reads 0%. AGENTS.md records that as a trap -- `Float32s` shown at 0% while
-# tokenize's tests call it constantly -- but nothing produced the other number, so each case had to
-# be chased by hand. Measured with -coverpkg=./... no package of the engine has a function at 0%; what remains is
-# three `main` functions and scripts/count.go, which has no test file. Six others that read 0% per package (gguf's Float32s and Int32s,
-# tokenize's FIMMarkerNames and PreName, llama's DefaultBlockSize before it got a test) are all at
-# 100% here.
-#
-# Two of the six remaining are `main` in cmd/orbix and scripts/genfixture -- nothing can call those.
-# The other four are scripts/count.go's own helpers, and that package has no test file at all: it is
-# a development tool, not a layer of the engine. Both groups are why this recipe prints the list
-# rather than asserting it is empty.
-#
-# Slow, because instrumentation applies to every package on every run: about 50s against the plain
-# form's 35s. That is why it is not in `check`.
+# Slow (instrumentation covers every package), which is why it is not in `check`.
+
+# Report per-function coverage with every package instrumented.
 coverage:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -536,52 +491,16 @@ coverage:
     echo "functions at 0%:"
     go tool cover -func="$out" | awk '$3=="0.0%" {print "  " $0}'
 
-# Flips one boolean return at a time in a source file and reports which flips the suite notices.
+# PKG is the test package, FILE the source file. SCOPE=pkg (default) or SCOPE=all picks which tests
+# run; prefer `all` for a package other packages build on, since a survivor under `pkg` may be caught
+# downstream. A survivor is not a defect until the site is read -- a rejection path whose return
+# value is read after the response is written is mutation-equivalent.
 #
-# `just coverage` says a line never ran; this says whether the tests can tell when it changes.
-# They are different questions, and the second is the one that found a handler writing two JSON
-# documents while every test decoded the first: checkModel's `return false` was reachable and
-# covered, and flipping it to true still left the suite green.
-#
-# Every candidate is mutated, rebuilt and rerun on its own, so a file with twenty sites takes
-# twenty passes. Only `return true` and `return false` on a line by themselves are candidates --
-# the narrow shape whose flip cannot change the syntax around it. A flip that fails to build is
-# reported as such rather than counted as caught, because a site the compiler rejects proves
-# nothing about the tests.
-#
-# What a survivor means depends on reading the site: a rejection path whose response was already
-# written before the value is read is mutation-equivalent, and a branch whose comment says it
-# cannot be reached is documented rather than untested. The recipe finds them; it cannot judge
-# them.
-#
-# PKG and FILE pick the target. PKG is the import path used for the test run and FILE the source
-# file, which are not derivable from each other for the top-level cmd package.
-#
-# SCOPE decides which tests run against the flip. `pkg` is the package named by PKG, `all` is
-# everything.
-#
-# The narrow default reports false survivors, and that is not a corner case -- it is what a
-# fixture package looks like. internal/gguftest builds the GGUF files that llama, engine and server
-# test against, and almost nothing in gguftest's own tests reads the weights those fixtures carry:
-# flipping `return true` inside `isNorm` (which decides whether a tensor gets 1s or pseudo-random
-# values) left `go test ./internal/gguftest` green while `go test ./...` failed in internal/llama
-# and internal/server. So both of that function's sites read as survivors under SCOPE=pkg, and a
-# reader would have written them down as a gap in the repository's tests. Measured 2026-11-29.
-#
-# The same applies in reverse: a survivor in internal/llama may be caught by internal/engine's
-# tests, which drive the model end to end. Prefer SCOPE=all when the site is in a package other
-# packages build on, and treat the narrower run as the quick pass rather than the verdict.
-#
-# One caveat about SCOPE=all: it runs internal/arch, whose guards compare documents against line
-# counts. A flip that changes the number of lines in a file -- which is not the flip's point, but is
-# what happens when a `return true` becomes `return false` on a line of its own and stays on one
-# line -- can then be reported as `caught` by a size-table guard rather than by a test of the
-# behaviour. That is a false "caught", the mirror of the false "survived" above, and it cost a
-# round here: a flip in internal/server/server.go read as caught because internal/arch failed with
-# "the document says 3536 test lines, measured 3694" -- a figure that was already stale from an
-# unrelated new test file, not from the flip. Check that the package that failed is the one whose
-# behaviour you meant to test before believing a `caught`, and make sure the tree is green before
-# starting: `just mutate` has no way to tell a pre-existing failure from a flip it caused.
+# SCOPE=all also runs internal/arch, whose guards compare documents against line counts, so a flip
+# can be reported as caught by a size-table guard. Confirm the failing package is the one whose
+# behaviour you meant to test, and start from a green tree.
+
+# Flip each boolean return in a file and report which flips the suite notices.
 mutate file pkg:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -633,48 +552,17 @@ mutate file pkg:
     # whole package, where most survivors are expected and only the reading tells them apart.
     printf '%d of %d survived -- read each site before treating it as a gap\n' "$survived" "$total"
 
-# Breaks a document claim and reports whether its guard notices.
+# DOC is the file, PATTERN the text to replace, WITH the replacement, GUARD the test to run.
 #
-# This is the document-side counterpart of `just mutate`: that one asks whether a test can tell
-# when the code changes, this one asks whether a guard can tell when the document it protects is
-# wrong. Both are needed because a guard can be present, be green, and no longer be looking.
+# A pattern that does not appear, or that matches nothing after the edit, exits 2: a no-op edit
+# leaves the guard green and reports teeth it does not have. GUARD's package is found by looking
+# for the function, since `go test -run` on a name nothing matches exits 0.
 #
-# The recipe exists because that failure was found six times in one session, and each time by hand:
-# deliberately corrupting the claim and watching the test. Doing it by hand is why only three of
-# the twenty-odd document guards had ever been checked this way.
-#
-# The dangerous part of automating it is the silent no-op. A search string that no longer appears
-# makes the edit a no-op, the guard stays green, and the report says the guard has no teeth when in
-# fact nothing was tested. Measured once already: a run that substituted "14 个门禁" reported GREEN
-# because the document actually says "由 **14** 个环境变量控制". So the recipe refuses to continue
-# when the pattern misses, and it reports the byte delta instead of "passed".
-#
-# DOC is the file, PATTERN the text to replace, WITH what to replace it with, and GUARD the test to
-# run. A pattern that matches more than once is replaced only at its first occurrence, which is
-# what a reader changing one claim does too.
-#
-# GUARD's package is found by looking for the function, not by listing directories. The first
-# version named `./internal/arch ./internal/quant` -- the two packages the guards happened to live
-# in when it was written -- and `go test -run` on a name nothing matches exits 0. So a guard in
-# `internal/llama` and a name that does not exist at all both reported GREEN, which reads as "this
-# guard has no teeth" and is a conclusion about a test that never ran. Measured on both:
-# TestModelsDocListsEverySupportedArchitecture and TestNoSuchGuardNamedPromptly each printed
-# `GREEN after breaking it`. A run that cannot see the guard now exits 2 instead of answering.
-#
-# The `=== RUN` line is checked for the same reason one layer down: a package that does not compile
-# exits non-zero without running the test, and that failure would be reported as RED -- a guard
-# with teeth, when nothing was executed.
-#
-# Every argument is read from `$1`..`$4` and none is interpolated with `{{...}}`. just substitutes
-# `{{...}}` into the script text before bash sees it, so a pattern containing an ordinary pair of
-# backticks was evaluated as a command substitution: `just check-guard docs/models.md '`BF16`'
-# 'BF17' TestModelsDocListsEveryDecodableFormat` printed `BF16: command not found`, replaced the
-# empty string with the text `BF17`, and reported GREEN -- "this guard has no teeth" -- about a
-# document that had not been touched. Most claims worth checking in this repository are written
-# inside backticks, so that is the common case rather than an edge one. `set positional-arguments`
-# keeps the words as words.
+# Arguments are positional rather than interpolated with `{{...}}`, which just substitutes before
+# bash sees the script: a claim written inside backticks was then run as a command substitution.
 set positional-arguments
 
+# Break a claim in a doc and report whether the guard watching it turns red.
 check-guard doc pattern with guard:
     #!/usr/bin/env bash
     set -euo pipefail

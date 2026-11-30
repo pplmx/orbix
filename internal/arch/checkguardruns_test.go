@@ -37,9 +37,9 @@ import (
 func TestCheckGuardRecipeReportsBothVerdicts(t *testing.T) {
 	root := repoRoot(t)
 	const (
-		doc    = "AGENTS.md"
-		intact = "14 种格式、14750 个值"
-		broken = "14 种格式、14751 个值"
+		doc    = "docs/architecture-review.md"
+		intact = "quant 14 formats/14750 values"
+		broken = "quant 14 formats/14751 values"
 		guard  = "TestAgentDocQuantCrossCheckCountMatchesTheCorpus"
 	)
 	// An untouched copy, restored after each case. The recipe restores the document itself through
@@ -88,7 +88,7 @@ func TestCheckGuardRecipeReportsBothVerdicts(t *testing.T) {
 	t.Run("GREEN when the guard does not read that claim", func(t *testing.T) {
 		// The rope count is in AGENTS.md too, and the quant guard does not read it. GREEN here is
 		// the recipe telling the truth about a mismatch between the edit and the guard named.
-		code, out := run("check-guard", doc, "8 组参数", "9 组参数", guard)
+		code, out := run("check-guard", doc, "RoPE 的 8 cases", "RoPE 的 9 cases", guard)
 		if code != 1 {
 			t.Fatalf("a guard that cannot see the edit exited %d, want 1 (GREEN); output:\n%s",
 				code, out)

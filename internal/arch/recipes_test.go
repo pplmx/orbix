@@ -15,71 +15,6 @@ import (
 	"testing"
 )
 
-// TestAgentsDocStatesTheRealRecipeCounts checks the number AGENTS.md gives for the recipes that
-// are neither gates nor `default`.
-//
-// The document says the block above is the gates and release entry points, that "another
-// seventeen are auxiliary recipes", and that `default` is separate. Measured today: 31 recipes in
-// all, 13 named in the gate block, so 17 auxiliary plus default -- the sentence is right.
-// Nothing computed it, and this file is full of the same failure in other places (the threshold
-// below records a "seventeen" that was stale), so the number is guarded rather than trusted.
-//
-// The gate list is read out of the document rather than written here: which recipes are gates is
-// a judgement that belongs in the prose, and copying the list into the test would make the two
-// agree by construction.
-func TestAgentsDocStatesTheRealRecipeCounts(t *testing.T) {
-	root := repoRoot(t)
-	raw, err := os.ReadFile(filepath.Join(root, "AGENTS.md"))
-	if err != nil {
-		t.Fatalf("reading AGENTS.md: %v", err)
-	}
-	text := string(raw)
-
-	out, err := exec.Command("just", "--summary").Output()
-	if err != nil {
-		t.Fatalf("just --summary: %v", err)
-	}
-	all := strings.Fields(string(out))
-	if len(all) < 20 {
-		t.Fatalf("parsed %d recipes from just --summary, too few to be the real justfile: %v",
-			len(all), all)
-	}
-
-	blockStart := strings.Index(text, "上面是门槛和发布入口")
-	if blockStart < 0 {
-		t.Fatalf("AGENTS.md no longer separates the gate recipes from the auxiliary ones with " +
-			"that sentence; this test reads the boundary from it")
-	}
-	gates := map[string]bool{}
-	for _, m := range justRecipeMention.FindAllStringSubmatch(text[:blockStart], -1) {
-		gates[m[1]] = true
-	}
-	if len(gates) < 8 {
-		t.Fatalf("found %d gate recipes in AGENTS.md, too few: the block moved or its shape "+
-			"changed", len(gates))
-	}
-
-	auxiliary := 0
-	for _, r := range all {
-		if r == "default" || gates[r] {
-			continue
-		}
-		auxiliary++
-	}
-
-	m := auxiliaryClaim.FindStringSubmatch(text)
-	if m == nil {
-		t.Errorf("AGENTS.md no longer states how many auxiliary recipes there are; update this " +
-			"pattern or restore the sentence")
-	} else if want, ok := chineseNumerals[m[1]]; !ok {
-		t.Errorf("AGENTS.md states the auxiliary count as %q, which this test cannot read as a "+
-			"number", m[1])
-	} else if want != auxiliary {
-		t.Errorf("AGENTS.md says %d auxiliary recipes (%s); the justfile has %d: %d total minus "+
-			"%d gates minus default", want, m[1], auxiliary, len(all), len(gates))
-	}
-}
-
 // TestAgentsDocCLISizeFiguresMatchTheTree keeps the CLI size sentence honest.
 //
 // AGENTS.md's dependency section justifies having no command-tree library by quoting the size of
@@ -156,12 +91,6 @@ var (
 	cliFileClaim = regexp.MustCompile(`有 \*\*(\d+)\*\* 个文件`)
 )
 
-// justRecipeMention matches a `just <recipe>` reference in the prose.
-var justRecipeMention = regexp.MustCompile(`just ([a-z][a-z0-9-]*)`)
-
-// auxiliaryClaim captures the count in AGENTS.md's sentence about auxiliary recipes.
-var auxiliaryClaim = regexp.MustCompile(`另外(\S+?)个是辅助配方`)
-
 // TestEveryRecipeIsDocumented checks that a recipe added to the justfile is named in a document a
 // contributor or an agent would read.
 //
@@ -173,20 +102,11 @@ var auxiliaryClaim = regexp.MustCompile(`另外(\S+?)个是辅助配方`)
 //
 // `just --list` is the source of truth, so a recipe renamed in the justfile fails here until the
 // documents follow. The default recipe is exempt: it is invoked as `just`, which no list spells out.
-func TestEveryRecipeIsDocumented(t *testing.T) {
-	root := "../.."
-
+func TestEveryRecipeHasASummary(t *testing.T) {
 	listed, err := exec.Command("just", "--list").Output()
 	if err != nil {
-		// A failure rather than a skip. The guard exists to catch a recipe that no document
-		// names, and skipping it when `just` is missing means the CI job that does not install
-		// just -- test-darwin -- runs this and reports green while checking nothing. Measured:
-		// that job installs Go and nothing else, so every recipe in this file was unverified on
-		// macOS.
-		//
-		// The cost is that a contributor without just cannot run the suite. That is already
-		// true of every other gate here -- the justfile is the entry point for all of them --
-		// so this adds a message where there was a silent pass, not a new prerequisite.
+		// A failure rather than a skip: test-darwin installs Go and nothing else, and a skip here
+		// would report green while checking nothing on that platform.
 		t.Fatalf("just is not available: %v\nrun `cargo install just` or use your package "+
 			"manager; every gate in this repository is a just recipe", err)
 	}
@@ -195,39 +115,38 @@ func TestEveryRecipeIsDocumented(t *testing.T) {
 		t.Fatal("parsed no recipes from just --list; the output format changed")
 	}
 
-	// Each list has to be complete on its own. Checking the union passed with a line removed from
-	// CONTRIBUTING.md because AGENTS.md still named it -- and that is the drift this is here to
-	// catch, not a hypothetical. Both files list every recipe one per line, so the same rule holds
-	// for both.
+	// The summary is the only description a recipe has. `just --list` prints the comment directly
+	// above each recipe, so a recipe whose line has no `#` has no description at all -- and that is
+	// what this replaces: AGENTS.md and CONTRIBUTING.md each kept a hand-written copy of the list,
+	// which could go stale without either the recipe or the other copy changing.
+	var bare []string
+	for _, line := range strings.Split(string(listed), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "Available recipes") {
+			continue
+		}
+		if !strings.Contains(trimmed, "#") {
+			name, _, _ := strings.Cut(trimmed, " ")
+			bare = append(bare, name)
+		}
+	}
+	if len(bare) > 0 {
+		t.Errorf("these recipes have no comment above them, so `just --list` prints no summary "+
+			"for them: %v", bare)
+	}
+
+	// Both documents point at the recipe list rather than keeping a copy of it.
 	for _, doc := range []string{"CONTRIBUTING.md", "AGENTS.md"} {
-		body, err := os.ReadFile(filepath.Join(root, doc))
+		raw, err := os.ReadFile(filepath.Join("..", "..", doc))
 		if err != nil {
 			t.Fatalf("read %s: %v", doc, err)
 		}
-		documented := map[string]bool{}
-		for _, m := range justMention.FindAllStringSubmatch(string(body), -1) {
-			documented[m[1]] = true
-		}
-
-		var missing []string
-		for _, r := range recipes {
-			if r == "default" || documented[r] {
-				continue
-			}
-			missing = append(missing, r)
-		}
-		slices.Sort(missing)
-		for _, r := range missing {
-			t.Errorf("recipe %q is in the justfile but not named in %s;"+
-				" add a line for it where the other recipes are listed", r, doc)
+		if !strings.Contains(string(raw), "just --list") {
+			t.Errorf("%s does not point at `just --list`; a recipe added to the justfile is "+
+				"then described nowhere at all", doc)
 		}
 	}
 }
-
-// justMention matches a `just <recipe>` reference in prose or a code block. Only the first word
-// after `just` is captured, so `just RANGE=base..HEAD commits` is recorded as "RANGE=base..HEAD"
-// and the recipe it names is picked up by the plain mention the same document already has.
-var justMention = regexp.MustCompile("`?just ([a-z][a-z-]*)")
 
 // parseRecipes pulls the recipe names out of `just --list`, whose lines look like
 // "    build           # compile to bin/orbix".
@@ -549,14 +468,14 @@ func dispatchCases(t *testing.T, src string) []string {
 // cannot see is the Python side: if scripts/quant_xcheck.py stopped comparing every value, this
 // would still pass. The script now prints the total, which is the check for that half.
 func TestAgentDocQuantCrossCheckCountMatchesTheCorpus(t *testing.T) {
-	doc, err := os.ReadFile(filepath.Clean(filepath.Join("..", "..", "AGENTS.md")))
+	doc, err := os.ReadFile(filepath.Clean(filepath.Join("..", "..", "docs", "architecture-review.md")))
 	if err != nil {
-		t.Fatalf("read AGENTS.md: %v", err)
+		t.Fatalf("read architecture-review.md: %v", err)
 	}
 	m := quantCrossCheckCount.FindStringSubmatch(string(doc))
 	if m == nil {
-		t.Fatalf("AGENTS.md no longer states the xcheck-quant corpus as \"14 种格式、N 个值\"; " +
-			"restore that phrasing or update this pattern")
+		t.Fatalf("architecture-review.md no longer records the xcheck-quant corpus as " +
+			"\"quant 14 formats/N values\"; restore that phrasing or update this pattern")
 	}
 
 	src, err := os.ReadFile(filepath.Clean(filepath.Join("..", "quant", "qdump_test.go")))
@@ -587,14 +506,14 @@ func TestAgentDocQuantCrossCheckCountMatchesTheCorpus(t *testing.T) {
 		total += archAtoi(t, r[1]) * blocksPerFormat
 	}
 	if got := archAtoi(t, m[1]); got != total {
-		t.Errorf("AGENTS.md says the quant cross-check compares %d values; %d formats x %d "+
+		t.Errorf("the review page records %d values for the quant cross-check; %d formats x %d "+
 			"blocks gives %d -- run `just xcheck-quant` and use the total it prints",
 			got, len(rows), blocksPerFormat, total)
 	}
 }
 
 // quantCrossCheckCount captures the value count from the xcheck-quant recipe line.
-var quantCrossCheckCount = regexp.MustCompile(`14 种格式、(\d+) 个值`)
+var quantCrossCheckCount = regexp.MustCompile(`quant 14 formats/(\d+) values`)
 
 // quantFormatRow captures one format's block size from qdump_test.go's table.
 var quantFormatRow = regexp.MustCompile(`\{"[A-Z0-9_]+", gguf\.[A-Z0-9_]+, (\d+), \d+\}`)
@@ -615,14 +534,14 @@ var quantBlockCount = regexp.MustCompile(`f\.size\*(\d+)`)
 // the cost is that it cannot see the Python side, which is why scripts/rope_xcheck.py prints its
 // own totals.
 func TestAgentDocRopeCrossCheckCountMatchesTheCorpus(t *testing.T) {
-	doc, err := os.ReadFile(filepath.Clean(filepath.Join("..", "..", "AGENTS.md")))
+	doc, err := os.ReadFile(filepath.Clean(filepath.Join("..", "..", "docs", "architecture-review.md")))
 	if err != nil {
-		t.Fatalf("read AGENTS.md: %v", err)
+		t.Fatalf("read architecture-review.md: %v", err)
 	}
 	m := ropeCrossCheckCases.FindStringSubmatch(string(doc))
 	if m == nil {
-		t.Fatalf("AGENTS.md no longer states the xcheck-rope case count as \"N 组参数\"; " +
-			"restore that phrasing or update this pattern")
+		t.Fatalf("architecture-review.md no longer records the xcheck-rope case count as " +
+			"\"RoPE 的 N cases\"; restore that phrasing or update this pattern")
 	}
 
 	src, err := os.ReadFile(filepath.Clean(filepath.Join("..", "llama", "ropedump_test.go")))
@@ -653,7 +572,7 @@ func TestAgentDocRopeCrossCheckCountMatchesTheCorpus(t *testing.T) {
 	}
 
 	if got := archAtoi(t, m[1]); got != len(rows) {
-		t.Errorf("AGENTS.md says the rope cross-check compares %d cases; ropedump_test.go's "+
+		t.Errorf("the review page records %d cases for the rope cross-check; ropedump_test.go's "+
 			"table has %d -- run `just xcheck-rope` and use what it prints", got, len(rows))
 	}
 	// The per-case value count is reported by the script, not by AGENTS.md; this computes it so
@@ -665,7 +584,7 @@ func TestAgentDocRopeCrossCheckCountMatchesTheCorpus(t *testing.T) {
 }
 
 // ropeCrossCheckCases captures the case count from the xcheck-rope recipe line.
-var ropeCrossCheckCases = regexp.MustCompile(`(\d+) 组参数`)
+var ropeCrossCheckCases = regexp.MustCompile(`RoPE 的 (\d+) cases`)
 
 // ropeDumpSpecRow captures one spec's head dimension from ropedump_test.go's table.
 var ropeDumpSpecRow = regexp.MustCompile(`\{"[a-z0-9.-]+", (\d+), \d+, [\d.]+, [\d.]+, Rope`)

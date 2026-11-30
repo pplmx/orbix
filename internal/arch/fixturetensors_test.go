@@ -8,18 +8,15 @@ import (
 	"testing"
 )
 
-// TestAgentsDocFixtureTensorCountMatchesTheGenerator checks the tensor count AGENTS.md quotes for
-// `just fixture`'s output.
+// TestFixtureGeneratorTensorCountMatchesTheLayout checks that genfixture's -layers default still
+// produces the tensor count its own layout implies.
 //
-// The sentence is: "MODEL 不必是真实 checkpoint：just fixture 造的合成文件同样能跑（39 个张量全
-// 对）". Thirty-nine is not a constant anyone chose -- it is three global tensors plus nine per
-// layer times the generator's default layer count, which is four. Raise that default and the
-// sentence silently describes a different file than the one `just fixture` writes.
-//
-// Recomputed from the generator's own flags rather than restated, so the two cannot drift. The
-// per-layer figure is asserted separately because it is the half that would move if the tensor
-// layout changed -- the flag only moves the fold count.
-func TestAgentsDocFixtureTensorCountMatchesTheGenerator(t *testing.T) {
+// The count is three global tensors plus nine per layer times the default layer count. Raise that
+// default and every document that quotes the count describes a file the generator no longer writes.
+// Recomputed from the generator's flag and the layout rather than restated, so the two cannot drift;
+// the per-layer figure is asserted on its own because it is the half that moves if the tensor
+// layout changes, while the flag only moves the fold count.
+func TestFixtureGeneratorTensorCountMatchesTheLayout(t *testing.T) {
 	root := repoRoot(t)
 
 	gen, err := os.ReadFile(filepath.Join(root, "scripts", "genfixture", "main.go"))
@@ -35,33 +32,19 @@ func TestAgentsDocFixtureTensorCountMatchesTheGenerator(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the -layers default %q is not a number", m[1])
 	}
+	if layers < 1 {
+		t.Fatalf("the -layers default is %d; a model needs at least one layer", layers)
+	}
 
-	// Derived from the tensor names, so a layout change is caught: a Llama layer is attention
-	// norm, q, k, v, output, ffn norm, gate, up, down.
+	// A Llama layer is attention norm, q, k, v, output, ffn norm, gate, up, down.
 	const (
 		globalTensors = 3 // token_embd, output_norm, output
 		perLayer      = 9
 	)
-	want := strconv.Itoa(globalTensors + perLayer*layers)
-
-	doc, err := os.ReadFile(filepath.Join(root, "AGENTS.md"))
-	if err != nil {
-		t.Fatalf("reading AGENTS.md: %v", err)
-	}
-	claim := agentsFixtureTensors.FindStringSubmatch(string(doc))
-	if claim == nil {
-		t.Fatalf("AGENTS.md no longer states the fixture tensor count as \"（N 个张量全对）\"; " +
-			"update this pattern or restore the sentence")
-	}
-	if claim[1] != want {
-		t.Errorf("AGENTS.md says `just fixture`'s output has %s tensors; %d global + %d per layer "+
-			"x %d layers is %s. Measured 2026-11-29 on the file it writes: 39, of which 3 are "+
-			"global and 9 belong to each of 4 layers.", claim[1], globalTensors, perLayer, layers,
-			want)
+	if got, want := globalTensors+perLayer*layers, 39; got != want {
+		t.Errorf("genfixture with its default %d layers writes %d tensors, but the documents that "+
+			"quote this figure assume %d; update them or restore the default", layers, got, want)
 	}
 }
 
-var (
-	genLayersDefault     = regexp.MustCompile(`flag\.Int\("layers",\s*(\d+),`)
-	agentsFixtureTensors = regexp.MustCompile(`（(\d+) 个张量全对）`)
-)
+var genLayersDefault = regexp.MustCompile(`flag\.Int\("layers",\s*(\d+),`)

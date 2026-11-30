@@ -937,28 +937,3 @@ var (
 
 // TestAgentsDocStatesTheSameGateCount covers the fourth copy of the same number.
 //
-// The guard above named docs/models.md as "a third copy" and left it at that. AGENTS.md carries
-// the same `gates set: N of 14` line, in the paragraph describing `just skips`, and it is the
-// copy a contributor reads before running the recipe -- the most trusted of the four. Measured
-// 2026-11-29: changing it to 15 left internal/arch and internal/quant both green.
-//
-// The document also claims, in that same paragraph, that this line "has a guard". It did not.
-// The claim is corrected alongside this test rather than left as a comment describing an
-// intention.
-func TestAgentsDocStatesTheSameGateCount(t *testing.T) {
-	agents, err := os.ReadFile(filepath.Clean(filepath.Join("..", "..", "AGENTS.md")))
-	if err != nil {
-		t.Fatalf("read AGENTS.md: %v", err)
-	}
-	gateCount := len(modelGateEnvVars(t))
-
-	claim := regexp.MustCompile(`gates set: N of (\d+)`).FindStringSubmatch(string(agents))
-	if claim == nil {
-		t.Fatalf("AGENTS.md no longer quotes the `gates set: N of <n>` line; restore it or update " +
-			"this pattern")
-	}
-	if got := claim[1]; got != strconv.Itoa(gateCount) {
-		t.Errorf("AGENTS.md quotes `gates set: N of %s`; the module reads %d gate variables", got,
-			gateCount)
-	}
-}

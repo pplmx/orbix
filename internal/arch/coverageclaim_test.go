@@ -44,7 +44,6 @@ func TestCoverageClaimsMatchTheUncallableFunctions(t *testing.T) {
 			"is unchecked")
 	}
 
-	checkAgentDocCoverageClaim(t, root, facts)
 	checkJustfileCoverageComment(t, root, facts)
 }
 
@@ -134,51 +133,6 @@ func declaredFuncs(t *testing.T, path string) []string {
 	return names
 }
 
-// checkAgentDocCoverageClaim reads AGENTS.md's sentence: the total, how many are `main`, and how
-// many are count.go's other functions.
-func checkAgentDocCoverageClaim(t *testing.T, root string, facts coverageFacts) {
-	t.Helper()
-	doc, err := os.ReadFile(filepath.Join(root, "AGENTS.md"))
-	if err != nil {
-		t.Fatalf("read AGENTS.md: %v", err)
-	}
-	// The sentence wraps across three lines of a recipe listing, and the wrap is not stable:
-	// it moves whenever the prose around it is edited. Joining the block first means an edit
-	// that only reflows the text does not read as "the sentence disappeared".
-	m := agentDocCoverageClaim.FindStringSubmatch(recipeBlock(string(doc), "just coverage "))
-	if m == nil {
-		t.Fatalf("AGENTS.md no longer states the coverage list as \"剩的N个是M个 `main`（测试调" +
-			"不到）和 scripts/count.go 的K个函数\"; restore that shape or update this pattern")
-	}
-	gotTotal := coverageCount(t, m[1])
-	gotMains := coverageCount(t, m[2])
-	gotOthers := coverageCount(t, m[3])
-
-	if gotTotal != facts.total {
-		t.Errorf("AGENTS.md says %d functions are left at 0%%; %d are unreachable from a test "+
-			"(%d `main` plus %d in packages with no test file)", gotTotal, facts.total,
-			facts.mains, facts.total-facts.mains)
-	}
-	if gotMains != facts.mains {
-		t.Errorf("AGENTS.md says %d of the remaining functions are `main`; the tree has %d, in %s",
-			gotMains, facts.mains, strings.Join(facts.mainIn, ", "))
-	}
-	// The sentence divides the total between two groups, so the halves have to add up to the
-	// whole. This is the arithmetic that failed: count.go's `main` was counted in both groups, so
-	// the sentence described seven functions in a list of six.
-	if gotMains+gotOthers != gotTotal {
-		t.Errorf("AGENTS.md splits %d functions into %d `main` and %d more in count.go; that is "+
-			"%d, not the %d it also states", gotTotal, gotMains, gotOthers, gotMains+gotOthers,
-			gotTotal)
-	}
-	// count.go's functions include its `main`, so a sentence that names its helpers separately
-	// has to leave that one out of the count.
-	if gotOthers != facts.countGo-1 {
-		t.Errorf("AGENTS.md says scripts/count.go contributes %d functions besides its `main`; "+
-			"the file declares %d in total", gotOthers, facts.countGo)
-	}
-}
-
 // checkJustfileCoverageComment reads the same figures out of the comment above the coverage
 // recipe, which states them the other way round: two named `main` files, then count.go's helpers.
 func checkJustfileCoverageComment(t *testing.T, root string, facts coverageFacts) {
@@ -226,16 +180,6 @@ func checkJustfileCoverageComment(t *testing.T, root string, facts coverageFacts
 	}
 }
 
-// agentDocCoverageClaim captures the three counts in AGENTS.md's sentence.
-//
-// The trailing phrase allows "另外" and an optional "scripts/" prefix: both are wording, and the
-// numbers are what the guard is about. Requiring the exact wording would make an edit that only
-// improved the prose turn into a failure about the pattern, which teaches people to loosen the
-// guard rather than to trust it.
-var agentDocCoverageClaim = regexp.MustCompile(
-	"剩的([0-9一二三四五六七八九十]+)个是([0-9一二三四五六七八九十]+)个 `main`" +
-		"（测试调不到）和 (?:scripts/)?count\\.go 的(?:另外)?([0-9一二三四五六七八九十]+)个函数")
-
 // justfileCoverageTotal captures both figures in the comment's first sentence: how many of the
 // remaining functions are `main` in the two files it names, and how long the whole list is.
 var justfileCoverageTotal = regexp.MustCompile(
@@ -268,9 +212,18 @@ func justfileRecipeComment(t *testing.T, root, recipe string) string {
 	if at < 0 {
 		t.Fatalf("the justfile has no %q recipe", recipe)
 	}
+	// The block above a recipe may be split in two: a detail paragraph, then a blank line, then
+	// the one-line summary `just --list` shows. The figures live in the detail half, so the walk
+	// steps over the blank line rather than stopping at it -- but only one run of blank lines, so
+	// it cannot reach the previous recipe's comment.
 	var block []string
+	skippedBlank := false
 	for i := at - 1; i >= 0; i-- {
 		if !strings.HasPrefix(lines[i], "#") {
+			if strings.TrimSpace(lines[i]) == "" && !skippedBlank {
+				skippedBlank = true
+				continue
+			}
 			break
 		}
 		block = append(block, lines[i])
@@ -280,42 +233,6 @@ func justfileRecipeComment(t *testing.T, root, recipe string) string {
 		block[i], block[j] = block[j], block[i]
 	}
 	return strings.Join(block, "\n")
-}
-
-// recipeBlock returns the recipe-listing block that starts with the given line, with the comment
-// markers and line breaks joined into one line.
-//
-// AGENTS.md's recipes are documented as an indented block of `#` comments, and the sentences in
-// them wrap wherever the writer's editor happened to break. Matching a sentence against the raw
-// text would fail on a reflow that changed nothing a reader cares about, which is the same trap
-// this file's guards report elsewhere: a guard that reports "the sentence is gone" when it was
-// only rewrapped teaches people to skip the failure.
-func recipeBlock(doc, startLine string) string {
-	lines := strings.Split(doc, "\n")
-	at := -1
-	for i, line := range lines {
-		if strings.HasPrefix(line, startLine) {
-			at = i
-			break
-		}
-	}
-	if at < 0 {
-		return ""
-	}
-	var parts []string
-	for i := at; i < len(lines); i++ {
-		line := lines[i]
-		trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "#"))
-		if trimmed == "" {
-			continue
-		}
-		// The block ends at the next recipe, which starts at column zero.
-		if i > at && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "#") {
-			break
-		}
-		parts = append(parts, trimmed)
-	}
-	return strings.Join(parts, "")
 }
 
 // coverageCount parses a count written as digits, as a Chinese numeral, or as an English word.

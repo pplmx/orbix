@@ -98,6 +98,55 @@ A test's discriminating power comes from changing the code and rerunning, not fr
 `just mutate` automates the first half of this for boolean returns; `just check-guard` does it for
 the document guards. Both are described in [`just --list`](../justfile).
 
+## When CI is red and everything is green locally
+
+Check whether the two environments differ in something a test reads, rather than in the code.
+
+The longest instance of this: four guards read git data -- `TestReviewedCommitsExist` runs
+`git cat-file` on every hash a document cites, and three guards read `git tag`. A developer
+checkout has full history and the tags; `actions/checkout` defaults to a depth-1 clone with no
+tags. CI was red for three days across five runs while every local `just check` passed, because
+nothing compared the two conditions.
+
+Reproducing it takes one command:
+
+```bash
+git clone --depth 1 file:///path/to/repo /tmp/shallow
+cd /tmp/shallow && go test -count=1 ./internal/arch/
+```
+
+To confirm the cause rather than guess it, `git fetch --unshallow --tags` in that clone and run
+the same test again.
+
+`TestCIJobsThatRunTheSuiteFetchTagsAndHistory` now fails if a job that reaches `go test` does not
+set `fetch-depth: 0`, and a second check lists the jobs that do so that adding one is a visible
+edit. Writing them found the same defect in `release.yml`'s pre-publish gate, which would have
+failed the first release pushed after it.
+
+The general shape: **before concluding a test is wrong, check whether it is being given what it
+reads.** A guard that passes locally and fails in CI is usually reading the environment.
+
+## When a test's bound is really a measurement of the machine
+
+`TestTCPResetStopsGeneration` asserted that fewer than `budget/4` tokens were generated after a
+client sent a TCP reset. It passed on linux (2 tokens) and failed on darwin (26).
+
+The engine was not at fault. Writing to a reset socket keeps succeeding until the peer's RST is
+processed, so the engine can finish batched rounds and count those tokens as delivered. How many
+fit depends on the socket buffer and how fast the loopback is.
+
+Raising the bound does not fix this, and the first attempt at it looked reasonable: the whole
+budget instead of a quarter. Injecting `Cancel: nil` then showed the run stops at the *window*,
+32 of 40 -- under the new bound, so a broken engine would have passed. **A bound that the
+injection cannot cross is not a bound.**
+
+What separates the two cases without depending on timing is which way the sequence ended:
+cancelled ends `FinishCancel`, not cancelled ends `FinishLength`. Measured both ways after two
+chunks each. The test asserts the reason now.
+
+The general shape: **when a test's number changes with the machine, assert a state instead of a
+quantity.** Enum values, flags and recorded reasons do not move when the hardware does.
+
 ## A note on what "no production caller" means
 
 Zero callers is a question, not a conclusion. Three normal explanations cover most of them:

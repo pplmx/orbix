@@ -7996,3 +7996,86 @@ labelShape[name] = shape
 
 判据：**逐行合法的正文，整页不一定合法。** 一个解析器级的守卫要检查的不只是每一行的形状，还有
 行与行之间的关系——声明的集合、样本的集合、标签的集合，三处都要有地方落笔。
+
+## 两个声明表，只守了一个,2026-12-01
+
+补了三轮 `parseMetrics` 之后，换个问法：这个函数里有哪些**成对**的结构，我是不是只守了其中一半？
+
+函数里有两张声明表：
+
+```go
+helped := map[string]bool{}
+typed := map[string]bool{}
+```
+
+`helped` 记出现过的 HELP，`typed` 记出现过的 TYPE。它们结构相同、用途对称，代码也只差几行。但重复检查只有一份：
+
+```go
+case strings.HasPrefix(line, "# HELP "):
+    …
+    if helped[name] {
+        t.Errorf("line %d: duplicate HELP for %s", lineno, name)
+    }
+    helped[name] = true
+case strings.HasPrefix(line, "# TYPE "):
+    …
+    typed[name] = true          // 没有对应的那三行
+```
+
+## 实测
+
+喂一个声明两次 TYPE 的正文：
+
+```text
+# HELP orbix_a doc
+# TYPE orbix_a counter
+# TYPE orbix_a counter
+orbix_a 1
+```
+
+```text
+accepted duplicate TYPE: map[orbix_a:1]
+```
+
+全过。这时才想起来查一下 Prometheus 会怎样：重复 HELP 和重复 TYPE 是同一个错误的两面，抓取端对两者都拒绝整页。
+
+## 为什么这轮特别容易漏
+
+前几轮盯的都是「跨样本」的性质——样本有没有、标签一致不一致。这轮的性质是「同一份清单里的对称项」：它甚至不需要跨行推理，只需要在写 `helped` 那条检查的时候顺手往 `typed` 补一遍。
+
+漏掉的原因不是难，是**两个分支长得太像，以至于看起来已经一样了**。读代码时扫过去，`helped[name] = true` 和 `typed[name] = true` 排在同一列，很自然以为上面也各有一条检查。它们没有。
+
+``git log -S"duplicate HELP"`` 只找到一处添加记录，那一次就只写了 HELP 分支。
+
+## 修法
+
+把对称的那半补上，并按仓库习惯把「量过」写进注释：
+
+```go
+// helped rejects a second HELP for one name; typed is the parallel map and
+// used to accept a second TYPE, which Prometheus rejects the same way. Measured:
+// a body with two TYPE lines for orbix_a parsed green before this check.
+if typed[name] {
+    t.Errorf("line %d: duplicate TYPE for %s", lineno, name)
+}
+typed[name] = true
+```
+
+## 让 requests_finished_total 声明两次
+
+让 `handleMetrics` 把 `requests_finished_total` 的帮助发两遍：
+
+```text
+--- FAIL: TestMetricsExpositionIsParseable (0.02s)
+    metrics_test.go:400: line 18: duplicate TYPE for orbix_requests_finished_total
+```
+
+恢复后整个包绿。代价是六行测试代码，`internal/server` 从 15537 行测试到 15543 行、合计 84536 行，比率还是 **2.74**，数字依然来自 `count.go -table`。
+
+## 先找对照物再补守卫
+
+**加守卫之前先找对照物。** 同一次改动里出现第二张同构的表、第二个同形的分支、第二个同名的方法时，
+问一句「上面那份守了没有」。对称结构里漏掉的一半，比写错的一整段更难发现——因为读的时候它看起来已经在那儿了。
+
+三种都补过之后，`parseMetrics` 现在守的是：每条声明的 family 都有样本、每个 family 只有一个标签集、
+每个名字只声明一次 TYPE。都是整页的属性，不是单行的属性。

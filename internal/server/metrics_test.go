@@ -292,6 +292,12 @@ func parseMetrics(t *testing.T, body string) map[string]string {
 			default:
 				t.Errorf("line %d: %s has type %q, want counter or gauge", lineno, name, typ)
 			}
+			// helped rejects a second HELP for one name; typed is the parallel map and
+			// used to accept a second TYPE, which Prometheus rejects the same way. Measured:
+			// a body with two TYPE lines for orbix_a parsed green before this check.
+			if typed[name] {
+				t.Errorf("line %d: duplicate TYPE for %s", lineno, name)
+			}
 			typed[name] = true
 			if !helped[name] {
 				t.Errorf("line %d: TYPE for %s came before its HELP", lineno, name)

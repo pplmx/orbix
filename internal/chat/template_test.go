@@ -1824,17 +1824,23 @@ func TestEmptySequenceIsFalse(t *testing.T) {
 //
 // Both directions and both edges are asserted, so a check that rejected only one end cannot
 // pass, and so the messages name the index rather than panicking on a slice bound.
+//
+// The want column is the index **as written**, which is not what this test asserted until it
+// was compared against Jinja2. The error used to report the converted value, so `messages[-9]`
+// on a one-message list said "index -8" -- a number that appears nowhere in the template the
+// author is looking at. Jinja2 says "list object has no element -9". The two name the same
+// position and only one of them can be found by searching the file.
 func TestRenderIndexOutOfRange(t *testing.T) {
 	msgs := []Message{{Role: "user", Content: "only"}}
 	cases := []struct {
 		name string
 		src  string
-		want string // the index the error must name, after negative conversion
+		want string // the index the error must name: what the template wrote
 	}{
 		{"one past the end", `{{ messages[1].content }}`, "1"},
 		{"far past the end", `{{ messages[9].content }}`, "9"},
-		{"one before the start", `{{ messages[-2].content }}`, "-1"},
-		{"far before the start", `{{ messages[-9].content }}`, "-8"},
+		{"one before the start", `{{ messages[-2].content }}`, "-2"},
+		{"far before the start", `{{ messages[-9].content }}`, "-9"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1855,10 +1861,32 @@ func TestRenderIndexOutOfRange(t *testing.T) {
 				t.Errorf("error %q does not say the index is outside the sequence", err)
 			}
 			if !strings.Contains(err.Error(), " "+c.want+" ") {
-				t.Errorf("error %q does not name the converted index %s", err, c.want)
+				t.Errorf("error %q does not name the index the template wrote, %s", err, c.want)
 			}
 		})
 	}
+
+	// A longer list, where the conversion moves the index by more than one. The old message
+	// reported the converted value, so -9 against three messages said "-6"; the written index is
+	// the same -9 and is what the template author can grep for.
+	t.Run("a longer list reports the same written index", func(t *testing.T) {
+		longer := []Message{{Role: "user", Content: "a"}, {Role: "assistant", Content: "b"},
+			{Role: "user", Content: "c"}}
+		tpl, err := Parse(`{{ messages[-9].content }}`)
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		_, err = tpl.Render(longer, Inputs{})
+		if err == nil {
+			t.Fatal("a negative index past the start rendered")
+		}
+		if !strings.Contains(err.Error(), " -9 ") {
+			t.Errorf("error %q does not name the index the template wrote (-9)", err)
+		}
+		if strings.Contains(err.Error(), " -6 ") {
+			t.Errorf("error %q names the converted index instead of the written one", err)
+		}
+	})
 
 	// The legal edges still work, so the test cannot be satisfied by rejecting everything.
 	if got := render(t, `{{ messages[0].content }}`, msgs, Inputs{}); got != "only" {

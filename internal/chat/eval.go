@@ -669,11 +669,20 @@ func evalExpr(e expr, sc *scope) (value, error) {
 		}
 		// A negative index counts from the end, which templates use to look at the
 		// previous message.
+		//
+		// The refusal names the index the template wrote, not the converted one. This reported
+		// the converted value until it was measured against Jinja2: `messages[-9]` on one
+		// message said "index -8 outside a sequence of 1", and a template author reading that
+		// has no -8 anywhere in their file to go and fix. Jinja2 says "list object has no
+		// element -9". The two numbers are the same position, and only one of them can be
+		// found by searching the template.
+		written := i
 		if i < 0 {
 			i += len(base.list)
 		}
 		if i < 0 || i >= len(base.list) {
-			return value{}, fmt.Errorf("chat: index %d outside a sequence of %d", i, len(base.list))
+			return value{}, fmt.Errorf("chat: index %d outside a sequence of %d", written,
+				len(base.list))
 		}
 		return base.list[i], nil
 	case sliceExpr:

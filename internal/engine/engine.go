@@ -962,7 +962,12 @@ const abandonGrace = 2 * time.Second
 
 // cancelled reports whether the sequence's cancel channel is closed.
 //
-// A nil channel is never ready, so a request without Cancel never cancels.
+// The nil check is redundant and kept on purpose. A receive on a nil channel is never ready, so
+// the select's default arm already answers false for a request that set no Cancel -- verified,
+// not assumed: deleting the branch leaves every test green. It stays because it states the rule
+// at the top of the function instead of leaving it to be inferred from the select below, and
+// because TestNilCancelNeverFires is named for this case and would otherwise be asserting a
+// property of the language rather than of this function.
 func (s *sequence) cancelled() bool {
 	if s.req.Cancel == nil {
 		return false

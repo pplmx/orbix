@@ -152,6 +152,19 @@ func TestVariablesRenderLikeJinja2(t *testing.T) {
 		{"trim of a null", `{{ z|trim }}`, map[string]any{"z": nil}, "None"},
 		{"trim of a number", `{{ n|trim }}`, map[string]any{"n": 5}, "5"},
 		{"trim still strips", `{{ s|trim }}`, map[string]any{"s": "  x  "}, "x"},
+		// A number equals only a number. Comparing text made 5 == "5" true, where Jinja2 answers
+		// False because the operands are an int and a str -- the same strictness the boolean arm
+		// of equalValues already had, left out of the numeric one.
+		{"a number is not its spelling", `{{ n == "5" }}`, map[string]any{"n": 5}, "False"},
+		{"and the other way", `{{ "5" == n }}`, map[string]any{"n": 5}, "False"},
+		{"not-equal agrees", `{{ n != "5" }}`, map[string]any{"n": 5}, "True"},
+		{"two numbers still equal", `{{ n == 5 }}`, map[string]any{"n": 5}, "True"},
+		{"a number equals itself", `{{ n == m }}`, map[string]any{"n": 5, "m": 5}, "True"},
+		{"different numbers differ", `{{ n == r }}`, map[string]any{"n": 5, "r": 0.5}, "False"},
+		// Python's 5 == 5.0 is True, so two numeric spellings compare by value rather than text.
+		{"an integer equals an integral float", `{{ n == m }}`,
+			map[string]any{"n": 5, "m": float64(5)}, "True"},
+		{"a string still equals a string", `{{ s == "5" }}`, map[string]any{"s": "5"}, "True"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

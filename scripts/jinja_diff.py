@@ -194,6 +194,16 @@ SUBSET = {
     # And the string case still works, so a fix that refused everything would fail here.
     "var_method_strip_str": """{{ s.strip() }}""",
     "var_method_startswith_str": """{{ s.startswith('t') }}""",
+    # A number against its own spelling. equality compared text, so 5 == "5" was True where
+    # jinja2 answers False.
+    "var_cmp_num_str": """{{ n == '5' }}""",
+    "var_cmp_str_num": """{{ '5' == n }}""",
+    "var_cmp_num_ne": """{{ n != '5' }}""",
+    "var_cmp_num_lit": """{{ n == 5 }}""",
+    "var_cmp_two_nums": """{{ n == five }}""",
+    "var_cmp_float_int": """{{ n == fivef }}""",
+    # loop.index0 against an integer literal, which is what llama3's template branches on.
+    "var_cmp_loop_index": """{% for m in messages %}{{ loop.index0 == 0 }}{% endfor %}""",
     # Both spellings of the indent argument. Jinja2 renders them identically, and the Go side
     # dropped the positional one for a while: it was parsed and then ignored.
     "expr_tojson_indent_kw": """{{ messages[0] | tojson(indent=2) }}""",
@@ -503,6 +513,8 @@ VARIABLES = {
     "b": True,
     "z": None,
     "zs": [None, 1],
+    "five": 5,
+    "fivef": 5.0,
 }
 
 

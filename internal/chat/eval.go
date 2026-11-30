@@ -545,17 +545,24 @@ func bindForNames(sc *scope, names []string, item value) (*scope, error) {
 
 // loopValue builds the loop object for one iteration.
 func loopValue(i, n int) value {
+	// The four counters are numbers, not digit strings. Jinja2's loop.index0 is an int, and
+	// llama3's template compares it to an integer literal -- `{% if loop.index0 == 0 %}` decides
+	// whether to emit the BOS token. Built with strValue they compared equal only as long as
+	// equality was textual; once a number stopped equalling a string, that comparison turned
+	// False and the BOS token silently vanished from every llama3 prompt.
+	//
+	// Measured: the llama3 render lost "<|begin_of_text|>" until these were marked.
 	fields := map[string]value{
-		"index0": strValue(strconv.Itoa(i)),
-		"index":  strValue(strconv.Itoa(i + 1)),
+		"index0": numberValue(strconv.Itoa(i)),
+		"index":  numberValue(strconv.Itoa(i + 1)),
 		"first":  boolValue(i == 0),
 		"last":   boolValue(i == n-1),
-		"length": strValue(strconv.Itoa(n)),
+		"length": numberValue(strconv.Itoa(n)),
 		// Counting down is what "how many remain" means in Jinja, and the two are what
 		// templates reach for when a separator depends on the position. Checked against
 		// jinja2 3.1.6 with two items: revindex is "21" and revindex0 is "10".
-		"revindex":  strValue(strconv.Itoa(n - i)),
-		"revindex0": strValue(strconv.Itoa(n - i - 1)),
+		"revindex":  numberValue(strconv.Itoa(n - i)),
+		"revindex0": numberValue(strconv.Itoa(n - i - 1)),
 	}
 	return value{fields: fields, isMap: true}
 }
@@ -1002,7 +1009,7 @@ func evalFilter(f filterExpr, sc *scope) (value, error) {
 		return evalSelectAttr(f, v, sc)
 	case "length":
 		if v.isList {
-			return strValue(strconv.Itoa(len(v.list))), nil
+			return numberValue(strconv.Itoa(len(v.list))), nil
 		}
 		if v.isMap {
 			// A mapping's length is its number of keys, which is Python's len for a dict.
@@ -1010,7 +1017,7 @@ func evalFilter(f filterExpr, sc *scope) (value, error) {
 			// mapping's text form is empty -- measured against Jinja2 3.1.6, where a
 			// three-field dict is 3 and this said 0. A template that measures a tool's
 			// arguments before deciding how to print them took the wrong branch.
-			return strValue(strconv.Itoa(len(v.fields))), nil
+			return numberValue(strconv.Itoa(len(v.fields))), nil
 		}
 		// A number or a boolean has no length. Both used to reach the text branch below and
 		// answer by counting characters -- `5|length` was 1 and `true|length` was 4 -- where
@@ -1027,7 +1034,7 @@ func evalFilter(f filterExpr, sc *scope) (value, error) {
 		// Runes, not bytes: Jinja2's length is Python's len, which counts characters.
 		// Measured against Jinja2 -- "中文" is 2 there and was 6 here, so a template
 		// branching on a length threshold would have taken the other arm.
-		return strValue(strconv.Itoa(utf8.RuneCountInString(v.text))), nil
+		return numberValue(strconv.Itoa(utf8.RuneCountInString(v.text))), nil
 	default:
 		return value{}, fmt.Errorf("chat: unsupported template filter %q", f.name)
 	}
@@ -1296,6 +1303,22 @@ func equalValues(a, b value) bool {
 	if a.isList != b.isList {
 		return false
 	}
+	// A number equals only a number, by value. Comparing text instead made 5 == "5" true, where
+	// Jinja2 answers False because the operands are an int and a str -- the same strictness the
+	// boolean arm above was given, for the same reason, and this arm was left behind. Python's
+	// 5 == 5.0 is True, so the two numeric spellings still compare by value rather than by text:
+	// parse them, and fall back to text when either does not parse (NaN, and anything that is
+	// not a number at all).
+	if a.isNumber != b.isNumber {
+		return false
+	}
+	if a.isNumber && b.isNumber {
+		x, xerr := strconv.ParseFloat(a.text, 64)
+		y, yerr := strconv.ParseFloat(b.text, 64)
+		if xerr == nil && yerr == nil {
+			return x == y
+		}
+	}
 	return a.text == b.text
 }
 
@@ -1343,7 +1366,7 @@ func evalArithmetic(op, left, right string) (value, error) {
 		if (b > 0 && a < math.MinInt64+b) || (b < 0 && a > math.MaxInt64+b) {
 			return value{}, fmt.Errorf("chat: arithmetic overflow: %d - %d", a, b)
 		}
-		return strValue(strconv.Itoa(a - b)), nil
+		return numberValue(strconv.Itoa(a - b)), nil
 	case "%":
 		// Modulo by zero is an error rather than a panic or a zero, and the sign follows Go's
 		// truncating division, which is not what Jinja (and Python's %) do for negative
@@ -1357,7 +1380,7 @@ func evalArithmetic(op, left, right string) (value, error) {
 			return value{}, fmt.Errorf("chat: modulo of a negative operand (%d %% %d) is not "+
 				"supported; Jinja's result differs from Go's for those operands", a, b)
 		}
-		return strValue(strconv.Itoa(a % b)), nil
+		return numberValue(strconv.Itoa(a % b)), nil
 	default:
 		return value{}, fmt.Errorf("chat: unsupported arithmetic operator %q", op)
 	}

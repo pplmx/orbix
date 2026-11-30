@@ -6021,3 +6021,56 @@ stronger of the two checks.
 第三次注入是「改写文档」方向：把那句从句整个删掉，守卫报
 `doc.go no longer introduces the reference-less families with a -- a, b and c among them -- clause`，
 而不是静默读不到东西就通过。这条是 AGENTS.md 明确要求的形态。
+
+### `quant/doc.go` 隔三十行说了两遍相反的话，2026-11-30
+
+同一个文件里：
+
+```text
+第 59 行  Neither check compares expanded values against another implementation, and that
+          gap was closed once by hand: ...
+第 92 行  scripts/quant_xcheck.py decodes the same bytes from ggml's published layout in
+          Python and compares bit patterns. Every format this package registers is covered
+          -- all fourteen
+```
+
+**第二段描述的正是第一段说「不存在」的那件事。** 59 行写于 `e655a8e`（2026-11-22，只加了 8 行
+文档），而 `quant_xcheck.py` 后来落地时没有人回去改它。第一段还有一句
+`a re-run needs the gguf package and a few lines of glue` —— 那里的 `gguf` 指的是 **Python 的
+gguf 包**（`gguf.quants.dequantize`，实测存在），不是 `internal/gguf`，后者根本没有反量化器。
+我第一次读成后者，差点判成「引用了不存在的东西」。
+
+修法是把 59 行改成「这两项检查各自看字节和扩散，都不看展开后的值，所以下面那个脚本才有必要」，
+把否认句撤掉。**只撤否认不够**——我第一版把句子改成 `Neither of those two compares ...`，
+换了个说法，否认还在。守卫第二次注入时立刻抓到了，报的正是这句。
+
+### 守卫：两份清单 + 一句话
+
+`TestCrossCheckCoversEveryCodec`（`internal/quant/xcheckcover_test.go`）三段：
+
+```text
+每个 codec 在 quant_xcheck.py 的 DECODERS 里有对应项   ← 加格式忘了加对照时红
+每个 Python decoder 在 codecs 表里有对应项             ← 脚本测了不存在的格式时红
+doc.go 的 "covers all fourteen formats" 与实际相等
+doc.go 不得再出现「没有检查比较展开值」的断言
+```
+
+前两段是双向的，各覆盖一种漂移。第三段里的数量用**英文字**读（`fourteen`），所以改写句子会让它
+fail 而不是静默找不到。
+
+第三段还有一个陷阱：doc.go 里那句「本段曾经否认过这件事」**引用了旧措辞**。守卫如果不理会引号，
+就会在解释上开火。解法是比对前先剥掉双引号内的内容——这样「断言回来了」与「有人把旧断言抄下来
+说它错了」才分得开。
+
+四次注入，先 `go build`：
+
+```text
+covers all fourteen → ten            → 红：「this package has 14 codecs」
+把否认句原样放回                      → 红：「the two paragraphs contradict each other」
+从脚本删掉 IQ4_NL 的 decoder          → 红：「IQ4_NL has a codec here but no decoder」
+（未注入）                            → 绿
+```
+
+第二条第一次没红，因为我的正则写的是 `\bother implementation`，而原文是 `another`；
+`\b` 在 `another` 内部不成立。改成同时接受两种拼写才红。**注入没红时先怀疑正则，再怀疑代码**——
+这是本文件记过的同类错误第四次出现。

@@ -1456,3 +1456,36 @@ func joinStringLiterals(src string) string {
 	}
 	return b.String()
 }
+
+// TestActiveGaugeHelpSaysItCountsTheQueue holds requests_active's help text to what the number
+// actually is.
+//
+// The value is engine.Stats.Active, which is len(e.active): every accepted request that has not
+// finished. While the help called that "Sequences being advanced right now", a deployment
+// reading requests_active beside round_max_active saw the count exceed the cap as soon as
+// anything queued -- measured with --max-active 2 and five submissions, requests_active 5 and
+// requests_queued 3 -- which reads as a limit that is not being enforced. The numbers were
+// right; the sentence was wrong. Both halves have to be nameable from the text: the count
+// includes the queue, and subtracting requests_queued gives the part a round advances.
+func TestActiveGaugeHelpSaysItCountsTheQueue(t *testing.T) {
+	help := helpTextOf(t, "requests_active")
+
+	for _, want := range []struct{ phrase, why string }{
+		{"queued", "the help has to say the count includes requests waiting for a slot; " +
+			"without it the number can exceed round_max_active and read as a broken limit"},
+		{"subtract", "the help has to say how to get the advancing count back out"},
+		{"round_max_active", "the help has to name the cap the advancing count cannot exceed, " +
+			"otherwise a reader cannot check the claim"},
+	} {
+		if !strings.Contains(help, want.phrase) {
+			t.Errorf("the requests_active help text does not mention %q: %s", want.phrase, want.why)
+		}
+	}
+
+	// The old wording is the failure this guard exists for, so it must not come back.
+	if strings.Contains(help, "being advanced right now") {
+		t.Error(`the requests_active help text says "being advanced right now" again, but the ` +
+			`value counts queued requests too; that wording beside round_max_active makes an ` +
+			`enforced cap look violated`)
+	}
+}

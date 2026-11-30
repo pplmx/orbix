@@ -44,12 +44,17 @@ type Stats struct {
 	// output, and it is a round rate rather than a completion rate.
 	Rounds uint64
 
-	// Active is how many sequences are being advanced right now.
+	// Active is how many accepted requests have not finished yet: the ones this round
+	// advances plus the ones Queued describes. It is len(e.active), not the number being
+	// advanced, because a sequence joins the map at Submit and leaves it at finish -- and
+	// naming it after the advancing subset would put a number above MaxActive beside the
+	// cap, which reads as a broken limit rather than as a backlog.
 	Active int
 
-	// Queued is how many accepted requests are waiting for a slot, which is Active minus
-	// what a round can hold. It is the number to watch when latency rises: a growing
-	// queue with a steady round rate is a capacity problem, not a slow model.
+	// Queued is how many accepted requests are waiting for a slot: Active minus what a
+	// round can hold, so Active-Queued is what is actually advanced and never exceeds
+	// MaxActive. It is the number to watch when latency rises: a growing queue with a
+	// steady round rate is a capacity problem, not a slow model.
 	Queued int
 
 	// MaxActive echoes the round limit, so a dashboard can plot the queue against the

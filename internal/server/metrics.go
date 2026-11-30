@@ -59,7 +59,9 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 		"Prompt positions served from a shared KV prefix instead of a forward pass, in cumulative total.",
 		"counter", st.PrefixReused)
 
-	b.gauge("requests_active", "Sequences being advanced right now.",
+	b.gauge("requests_active", "Accepted requests that have not finished, counting both "+
+		"the ones a round is advancing and the ones queued behind it; subtract "+
+		"requests_queued for the advancing count, which never exceeds round_max_active.",
 		"gauge", float64(st.Active))
 	b.gauge("requests_queued", "Accepted requests waiting for a slot.",
 		"gauge", float64(st.Queued))

@@ -3895,3 +3895,84 @@ func TestPrefixReuseAcrossDivergingPrompts(t *testing.T) {
 		}
 	}
 }
+
+// TestStatsActiveMinusQueuedIsTheAdvancingCount holds the one relation the exported gauges
+// promise: Active counts every accepted request that has not finished, so the part a round can
+// reach is Active-Queued, and that part can never exceed MaxActive.
+//
+// This is worth a test because the names invite the opposite reading. requests_active beside
+// round_max_active looks like load against capacity, and while Active was len(e.active) it
+// read above the cap as soon as anything queued -- measured with MaxActive 2 and five
+// submissions, Active 5, Queued 3. An operator reading that pair concludes the limit is not
+// being enforced. The numbers were right and the sentence was wrong, so the sentences moved;
+// this pins the relation those sentences now state.
+func TestStatsActiveMinusQueuedIsTheAdvancingCount(t *testing.T) {
+	const maxActive = 2
+	e, tok, _ := loadModelPath(t, Options{MaxActive: maxActive})
+	prompt := tok.Encode("Once upon a time", true)
+
+	// An idle engine advances nothing and owes nothing.
+	if st := e.Stats(); st.Active != 0 || st.Queued != 0 {
+		t.Fatalf("idle: %d active, %d queued; want 0, 0", st.Active, st.Queued)
+	}
+
+	var chans []<-chan Event
+	for range maxActive + 3 {
+		ch, err := e.Submit(Request{Prompt: prompt, MaxTokens: 2})
+		if err != nil {
+			t.Fatalf("Submit: %v", err)
+		}
+		chans = append(chans, ch)
+	}
+
+	st := e.Stats()
+	if st.Active != maxActive+3 {
+		t.Fatalf("Active = %d, want %d; it counts accepted and unfinished requests",
+			st.Active, maxActive+3)
+	}
+	if st.Queued != 3 {
+		t.Fatalf("Queued = %d, want 3", st.Queued)
+	}
+	// The relation is implied by the two values just pinned, so on its own it cannot fail:
+	// measured by injecting a Queued that was off by one, the idle check above fired first.
+	// It is stated anyway because it is the claim the help text makes, and the loop below is
+	// where it gets independent reach.
+	if got := st.Active - st.Queued; got != maxActive {
+		t.Errorf("Active-Queued = %d, want %d (MaxActive); the advancing count cannot exceed "+
+			"the cap", got, maxActive)
+	}
+
+	// Draining is where the relation is checked against values nothing else pins. Measured
+	// over one drain with MaxActive 2: (Active, Queued) went (5,3) (3,1) (1,0) (0,0), so the
+	// relation held at two counts below the cap that no assertion above names.
+	partial := 0
+	for {
+		left := e.Pump()
+		st := e.Stats()
+		if got := st.Active - st.Queued; got > st.MaxActive {
+			t.Errorf("after a round: Active-Queued = %d, exceeds MaxActive %d (Active %d, queued %d)",
+				got, st.MaxActive, st.Active, st.Queued)
+		}
+		if got := st.Queued; got < 0 {
+			t.Errorf("after a round: Queued = %d, want non-negative", got)
+		}
+		if st.Active > 0 && st.Active < st.MaxActive {
+			partial++
+		}
+		if left == 0 {
+			break
+		}
+	}
+	// Without this the loop could pass having only ever seen the full and empty states,
+	// which the assertions above already cover: the relation would then be untested exactly
+	// where it can differ.
+	if partial == 0 {
+		t.Error("the drain never reported a partially filled round, so the relation above was " +
+			"only checked at states the earlier assertions already pinned; the drain is not " +
+			"exercising what this loop is for")
+	}
+	for _, ch := range chans {
+		for range ch {
+		}
+	}
+}

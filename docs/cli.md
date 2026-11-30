@@ -219,7 +219,7 @@ The full set, in the order the handler writes them:
 | `orbix_tokens_generated_total`            | counter | always            | Tokens the engine produced, including a cancelled stream's    |
 | `orbix_rounds_total`                      | counter | always            | Scheduling rounds that advanced at least one sequence         |
 | `orbix_prefix_positions_reused_total`     | counter | always            | Prompt positions served from a shared KV prefix               |
-| `orbix_requests_active`                   | gauge   | always            | Sequences being advanced right now                            |
+| `orbix_requests_active`                   | gauge   | always            | Accepted and unfinished: advancing plus queued                |
 | `orbix_requests_queued`                   | gauge   | always            | Accepted requests waiting for a slot                          |
 | `orbix_round_max_active`                  | gauge   | always            | Sequences a round can advance                                 |
 | `orbix_requests_refused_queue_full_total` | counter | always            | 503s because the backlog was full                             |

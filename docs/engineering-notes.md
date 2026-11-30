@@ -7709,3 +7709,91 @@ family, so the document describes a number that is never exported
 一半守一半不守，比两边都假装守住更诚实：把描述也钉死，测试会因为改好文案而红，几次之后
 所有人都会绕过它。名字那一半烂掉时，`/metrics` 会导出一个文档从未提过的 family，
 告警面板按文档配的查询会静默返回空——这种缺陷没有任何运行时症状。
+
+## 导出的名字说它在推进，其实它也在排队,2026-12-01
+
+`orbix_requests_active` 的帮助文本原本写着 "Sequences being advanced right now."。它的值是
+`engine.Stats.Active`，即 `len(e.active)`——**所有已接受但没结束的请求**，包含还在排队的那些。
+名字和数字不是一回事。
+
+## 两个数摆在一起，就成了另一个断言
+
+面板上 `requests_active` 和 `round_max_active` 挨着放，读者自然当成「当前并发 / 上限」。
+实测 `--max-active 2`、连着提交 5 个：
+
+```text
+MaxActive=2 Active=5 Queued=3 advancing-is-at-most=2
+```
+
+`Active` 5 大于上限 2。数字全对，但这一对读起来是「上限没生效」——排障的人会去查准入逻辑，
+而真正的问题是那句帮助文本把「未结束」说成了「正在推进」。
+
+`Queued` 的字段注释其实早就写清了：「It is Active minus what a round can hold」。
+两份措辞，一份对一份错，错的那份在导出面上——运维只看得到错的那份。
+
+## 只改句子，数字不动
+
+数字是对的，`Active` 就该是 `len(e.active)`：`Submit` 把序列插进 `e.active` 之后才返回，
+`finish` 才把它取出，中间无论是否被本轮调度都在集合里。所以改的是三处句子：
+
+| 位置                | 原                                    | 现                                                                 |
+| ------------------- | ------------------------------------- | ------------------------------------------------------------------ |
+| `Stats.Active` 注释 | "being advanced right now"            | 已接受未结束 = 本轮推进的 + 排队的                                 |
+| Prometheus 帮助     | "Sequences being advanced right now." | 明确说要减 `requests_queued` 才是推进数，且不超 `round_max_active` |
+| `docs/cli.md` 表格  | "Sequences being advanced right now"  | "Accepted and unfinished: advancing plus queued"                   |
+
+## 守卫，以及一条自己证明不了的断言
+
+两条守卫：
+
+- `TestStatsActiveMinusQueuedIsTheAdvancingCount`：引擎侧，钉住 `Active-Queued <= MaxActive`。
+- `TestActiveGaugeHelpSaysItCountsTheQueue`：导出侧，要求帮助文本说出 `queued`、
+  `subtract`、`round_max_active` 三个词，并禁止旧措辞回潮。注入旧文本时四条消息同时报出。
+
+第一条里有一处必须承认的事：**独立的 `Active-Queued != maxActive` 这条断言自己证明不了自己**。
+它不是「碰巧通过」——`Active` 和 `Queued` 刚刚都被精确值钉死了，`Active-Queued == maxActive`
+是它们的算术后果。注入 `Queued` 差一的变体，先红的是上面那条 idle 精确值断言：
+
+```text
+engine_test.go:3916: idle: 0 active, -1 queued; want 0, 0
+```
+
+按仓库规则，一条对着错误值仍然绿的守卫要写清为什么。这里的理由是「被前两条蕴含」，
+写进了注释。同时把真正有独立判据力的部分交给排空循环：它走过 `(5,3) (3,1) (1,0) (0,0)`，
+其中 `(3,1)` 和 `(1,0)` 是任何断言都没钉的状态。
+
+光走还不够——一个永远只在「满」和「空」两个状态之间跳的排空，会让关系式退化成已被覆盖的情形。
+所以加了一条 `partial == 0` 的失败：排空过程中必须出现过一次「已接受的请求少于槽位但大于零」。
+注入 `if false && …` 让它永远数不到，红了：
+
+```text
+engine_test.go:3970: the drain never reported a partially filled round, so the relation above was
+only checked at states the earlier assertions already pinned; the drain is not exercising what this
+loop is for
+```
+
+## 改一帮助文本，动了三个快照
+
+帮助文本变长，`server.handleMetrics` 从 **117** 行变成 **119** 行，于是 `internal/arch` 的三条
+快照守卫同一次全红：尺寸表、长函数清单、正文观察。三个数字都来自实跑：
+
+```text
+| internal/server | 5667 | 121 | 60 | 15488 | 2.73 |
+| internal/engine | 2145 | 48 | 21 | 6865  | 3.20 |
+| 合计            |31399 | 813 | 465| 84481 | 2.69 |
+```
+
+`engine` 的测试/代码比从 3.17 涨到 3.20，正文那句观察跟着改；`handleMetrics` 进了长函数清单，
+117 改成 119。这一次没有一处是手算的——`count.go -table` 打出什么就写什么。
+
+## 数字配错一句话，比没有这个数字更危险
+
+**一个导出的数字，配一句说错它含义的话，比没有这个数字更危险。**
+没有它，运维去找别的地方看；有了它，运维会相信一个刚好相反的结论，而且在排障时最有信心。
+名字要能减法：读者看到 A 和 B 挨着，就会做 A-B——要么让这个差有意义，要么说清它没意义。
+
+## 数字可测，也可自己打脸
+
+同一个提交里：新增的两条测试把测试行数推高，帮助文本变长把 `handleMetrics` 推过长函数阈值。
+两件事都让守卫变红，两件事都只能靠复算解决。守卫红的原因不是「守卫错了」，
+而是「快照确实变了」——这对每一份快照都成立，所以复算命令必须写在文档里，且必须是同一条。

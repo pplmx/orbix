@@ -3021,15 +3021,65 @@ func TestPlusAddsNumbersAndJoinsEverythingElse(t *testing.T) {
 		{"two strings", `{{ "a" + "b" }}`, "ab"},
 		{"literal and field", `{% for m in messages %}{{ "role: " + m.role }}{% endfor %}`, "role: user"},
 		{"number and field", `{% for m in messages %}{{ loop.index + m.content }}{% endfor %}`, "1hi"},
-		// A number on only one side is a join, not a sum: the string that looks numeric stays
-		// text on both sides, which is what keeps `{{ "1" + m.content }}` from surprising a
-		// template that meant to concatenate.
+		// A quoted digit string is a number here, where Jinja2 raises TypeError. The decision is
+		// made from the text, because that is where a number lives in this value type, so
+		// `{{ "5" + 1 }}` is 6. doc.go records it as a divergence and this row is what pins it.
+		//
+		// A comment used to sit here saying the opposite -- that a numeric-looking string "stays
+		// text on both sides" -- attached to the subtraction row below, which tests neither.
+		{"a quoted digit string adds", `{{ "5" + 1 }}`, "6"},
+		{"two quoted digit strings add", `{{ "3" + "4" }}`, "7"},
 		{"subtraction still subtracts", `{{ 1 - 2 }}`, "-1"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			if got := render(t, c.src, msgs, Inputs{}); got != c.want {
 				t.Errorf("%s rendered %q, want %q", c.src, got, c.want)
+			}
+		})
+	}
+}
+
+// TestPlusOverflowIsAJoinNotAnError covers what + does past int64.
+//
+// Subtraction refuses an overflow (TestArithmeticDetectsOverflow). Addition has a second valid
+// reading that subtraction does not: + is also the join operator, so a sum it cannot compute
+// falls through to concatenation rather than failing the render. That is a choice, and this
+// pins the consequence, which is not pretty: `{{ n + 1 }}` with n = MaxInt64 renders
+// "92233720368547758071", and `{{ -9223372036854775808 + -1 }}` renders
+// "-9223372036854775808-1". Both look like numbers and are not the ones the template computed.
+//
+// The asymmetry is reachable from a request: a message whose content is a long integer reaches
+// this through `{{ messages[0].content + 1 }}`. It is recorded rather than changed because the
+// alternatives are worse in a different way -- wrapping is what the int32 bound used to do (and
+// produced a plausible-looking wrong number silently), and refusing would make + fail on the
+// marker-plus-field joins every template in the corpus writes. A big-integer dependency would
+// settle it; that is a decision about the dependency table, not about this operator.
+//
+// No test asserted any of this before. The subtraction half had a thorough one and the addition
+// half had none, which is how the asymmetry stayed invisible.
+func TestPlusOverflowIsAJoinNotAnError(t *testing.T) {
+	msgs := []Message{{Role: "user", Content: "9223372036854775807"}}
+	for _, c := range []struct{ name, src, want string }{
+		{"max plus one", `{{ 9223372036854775807 + 1 }}`, "92233720368547758071"},
+		{"min plus a negative", `{{ -9223372036854775808 + -1 }}`, "-9223372036854775808-1"},
+		{"a message field", `{{ messages[0].content + 1 }}`, "92233720368547758071"},
+		// Just inside the bound still adds, so a check that refused everything near a limit
+		// would fail here rather than pass.
+		{"max minus one, plus one", `{{ 9223372036854775806 + 1 }}`, "9223372036854775807"},
+		{"min plus one", `{{ -9223372036854775807 + -1 }}`, "-9223372036854775808"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tpl, err := Parse(c.src)
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			got, err := tpl.Render(msgs, Inputs{})
+			if err != nil {
+				t.Fatalf("Render: %v", err)
+			}
+			if got != c.want {
+				t.Errorf("%q rendered %q, want %q", c.src, got, c.want)
 			}
 		})
 	}

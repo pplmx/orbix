@@ -61,6 +61,14 @@
 //     Qwen2.5's tool branch subscripts messages[loop.index0 + 1] -- and the join is what every
 //     template in the corpus writes, a marker concatenated with a field.
 //
+//     A pair whose sum exceeds int64 is joined rather than refused, because + already has a
+//     documented non-numeric reading and wrapping is the one answer that cannot be noticed.
+//     MaxInt64 plus 1 renders "92233720368547758071", and MinInt64 plus -1 renders
+//     "-9223372036854775808-1". Subtraction refuses the same overflow instead, having no second
+//     reading, and the two operators disagreeing is the price of that. It is reachable from a
+//     request -- a message whose content is a long integer -- so the shape is recorded here
+//     rather than left to be discovered from a prompt that came out wrong.
+//
 //   - Slices of a sequence or a string, in the forms Python writes: [n:], [:n], [a:b], and a
 //     step as [a:b:c]. The step is not decoration -- Qwen3 0.6B's released template opens with
 //     {% for message in messages[::-1] %} to walk a conversation backwards for the last real

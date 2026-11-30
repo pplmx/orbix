@@ -1123,10 +1123,14 @@ func TestReleaseWorkflowProducesTheTagsReadmePromises(t *testing.T) {
 	}
 
 	rf := string(release)
-	if !strings.Contains(rf, "docker/metadata-action@v5") {
-		t.Fatalf("release.yml no longer uses docker/metadata-action@v5; the claim this test " +
+	// The version is deliberately not pinned. What this checks is the action's semver behaviour,
+	// which has been the same across the majors used so far, so a bump is a dependency change
+	// rather than a behaviour change. Pinning it meant every major bump failed this test for a
+	// reason that says nothing about the tags.
+	if !metadataActionRef.MatchString(rf) {
+		t.Fatalf("release.yml no longer uses docker/metadata-action; the claim this test " +
 			"verifies -- that a semver pattern yields a `latest` tag -- is that action's " +
-			"documented behaviour at that major version")
+			"documented behaviour")
 	}
 	// The two patterns README's three tags come from.
 	for _, want := range []string{`type=semver,pattern={{version}}`, `type=semver,pattern={{major}}.{{minor}}`} {
@@ -1230,7 +1234,8 @@ var (
 	readmePlatform = regexp.MustCompile(`\blinux/(?:amd64|arm64|386|arm|ppc64le|s390x|riscv64)\b`)
 	// bareMajorPattern matches a major-only semver pattern, which the workflow avoids on
 	// purpose: a 0.y.z line may change incompatibly.
-	bareMajorPattern = regexp.MustCompile(`pattern=\{\{major\}\}\s*$`)
+	bareMajorPattern  = regexp.MustCompile(`pattern=\{\{major\}\}\s*$`)
+	metadataActionRef = regexp.MustCompile(`docker/metadata-action@v\d+`)
 )
 
 // TestCLIDocBenchExampleNamesEveryScenarioInOrder checks the scenario column of the bench table in

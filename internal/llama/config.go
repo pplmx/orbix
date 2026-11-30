@@ -431,7 +431,6 @@ func (p configParser) dimensions(cfg *Config) error {
 // headGeometry reads how the attention heads are laid out.
 func (p configParser) headGeometry(cfg *Config) error {
 	arch, f := p.arch, p.file
-	_, _ = arch, f
 	// GQA models list fewer KV heads than query heads. When the key is absent
 	// the model is multi-head, which is the same thing with equal counts.
 	if kv, ok := f.Get[int](arch + ".attention.head_count_kv"); ok {
@@ -475,7 +474,6 @@ func (p configParser) headGeometry(cfg *Config) error {
 // rotation reads every rope key.
 func (p configParser) rotation(cfg *Config) error {
 	arch, f := p.arch, p.file
-	_, _ = arch, f
 	cfg.RopeDim = cfg.HeadDim
 	if v, ok := f.Get[int](arch + ".rope.dimension_count"); ok {
 		if v <= 0 || v > cfg.HeadDim {
@@ -547,7 +545,6 @@ func (p configParser) rotation(cfg *Config) error {
 // experts reads the mixture-of-experts counts.
 func (p configParser) experts(cfg *Config) error {
 	arch, f := p.arch, p.file
-	_, _ = arch, f
 	// A file states its expert counts under the architecture namespace. The
 	// tensors decide whether they are used, because some converters emit the counts
 	// for a model that then stores a dense FFN; validate enforces that the two agree.
@@ -578,7 +575,6 @@ func (p configParser) experts(cfg *Config) error {
 // window reads the sliding window and its per-layer pattern.
 func (p configParser) window(cfg *Config) error {
 	arch, f := p.arch, p.file
-	_, _ = arch, f
 	// The sliding window is per-architecture, and a missing key means unbounded: a
 	// Mistral fine-tune that trained with full attention sets it to 0 or omits it.
 	//
@@ -792,11 +788,11 @@ func (p configParser) localLayers(cfg *Config) error {
 
 // vocabulary reads what the tokenizer namespace and the embedding tensor say.
 //
-// arch and f are aliased here because this stage mixes both namespaces: the vocabulary comes
-// from a tensor and the special tokens from tokenizer.ggml.*, so it does not go through p.get.
+// f is aliased because this stage reaches for a tensor and for tokenizer.ggml.* keys directly
+// rather than through p.get: the vocabulary comes from the embedding tensor, which has no
+// metadata key, and the special tokens live under the tokenizer namespace.
 func (p configParser) vocabulary(cfg *Config) error {
-	arch, f := p.arch, p.file
-	_, _ = arch, f
+	f := p.file
 	// The vocabulary size comes from the embedding tensor, not from a
 	// hyperparameter: GGUF does not store one, and the tokenizer length can
 	// legitimately differ from the padded embedding rows.

@@ -12,7 +12,7 @@
 | ------------------- | --------- | -------------- | -------- | --------- | --------- |
 | `internal/server`   | 5640      | 121            | 60       | 15229     | 2.70      |
 | `internal/tokenize` | 4900      | 139            | 110      | 7415      | 1.51      |
-| `internal/llama`    | 5123      | 139            | 42       | 14853     | 2.90      |
+| `internal/llama`    | 5119      | 139            | 42       | 14853     | 2.90      |
 | `cmd/orbix`         | 4102      | 91             | 86       | 9567      | 2.33      |
 | `internal/chat`     | 3747      | 90             | 49       | 5904      | 1.58      |
 | `internal/engine`   | 2135      | 48             | 21       | 6708      | 3.14      |
@@ -23,7 +23,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 9360      | 668.57    |
-| **合计**            | **30752** | **798**        | **455**  | **82046** | **2.67**  |
+| **合计**            | **30748** | **798**        | **455**  | **82046** | **2.67**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -6286,3 +6286,41 @@ pre_xcheck      quant_xcheck rope_xcheck
 先跑 `grep -c <script> justfile .github/workflows/*.yml`，`hf_to_gguf.py` 得 0，几乎要判它孤儿。实际它在 `docs/models.md` 里被引用四次，包括一条完整的复现命令（`hf_to_gguf.py <src> <out>` 与脚本读的 `sys.argv[1]`/`sys.argv[2]` 对得上）。
 
 **搜索范围只有 justfile 和 workflow，而文档也是消费者。** 这是 AGENTS.md 那条「范围错误的输出和确实没有长得一模一样」的又一次具体形态。
+
+### `_, _ = arch, f`：`LoadConfig` 拆分时留下的五处空操作，2026-11-30
+
+`c7520a0` 把 `LoadConfig` 拆成六个命名阶段时，五个阶段函数开头各留了一行：
+
+```go
+func (p configParser) headGeometry(cfg *Config) error {
+	arch, f := p.arch, p.file
+	_, _ = arch, f          // ← 空操作
+	// ...下面每一行都在用 arch 和 f
+```
+
+`_, _ = arch, f` 把一个已经声明并会被使用的变量再赋值给空标识符，编译后完全消失，读起来
+却像在抑制「声明未使用」。**它抑制的是一个不存在的问题**：这五处紧接着都用了 `arch` 和 `f`。
+第六个阶段 `localLayers` 没有这一行——它直接使用两个变量，说明这行为从来不是必需的模式。
+
+删掉五行之后 `go build` 报 `config.go:794: declared and not used: arch`，暴露出第六处：
+`vocabulary` 里 `arch` 真的没被用，是这行空操作在替它挡住编译器。那一段的注释也一并过时了——
+它说「arch 和 f are aliased here because this stage mixes both namespaces」，而这个阶段只读
+`f`（词表来自张量、特殊 token 来自 `tokenizer.ggml.*`，两者都不看架构名）。改成一个 `f := p.file`
+加一句说明它为什么绕过 `p.get`。
+
+**这类残留为什么值得单独记：它不触发任何门槛，而且这是实测的，不是推断的。** 把
+`_, _ = arch, f` 加回 `headGeometry` 之后跑 `just lint`，输出 `0 issues`。再狠一点：让 `arch`
+在加了这行之后确实不被使用（这正是 `vocabulary` 删掉空操作后编译器报的那个错），同时把空操作
+留着，`go build` 与 `just lint` 同样都过。`.golangci.yml` 是 `default: standard`，不含
+`ineffassign`，而 `unused` 在 `_ = x` 这里看到的一次引用就满足了它。删掉这五行之前 vet、lint、
+测试全绿，删掉之后也全绿——**唯一的信号是读代码时那行说不通**。
+
+判据：一个 `_ = x` 只有在两种情况下成立，一是真在丢弃一个会返回错误或值的调用结果
+（`_ = f.Close()`），二是显式标明某个参数或变量有意不用。给它挂一个下一秒就被读的变量，
+它不是抑制警告，是把警告藏起来。
+
+顺带记一条工具行为：`rg '^func [A-Z]'` 之类的形状搜索找不到这类东西，因为它在函数体里且不带
+任何可搜索的语义。这一处是靠 `rg '_ = '` 逐条读出来的，十二条命中里十一是合理的
+（`Close`、`Fprintln`、`release`），第十二条是这五处里的第一处。
+
+`internal/llama` 代码行 5123 → 5119，比例 2.90（14853/5119 仍是 2.90），合计 30752 → 30748。

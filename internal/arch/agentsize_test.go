@@ -79,8 +79,8 @@ func TestAgentsDocFitsTheLoadBudget(t *testing.T) {
 	// The floor is well under the budget rather than a fixed fraction of it. AGENTS.md is
 	// meant to be a short rulebook pointing at docs/, so shrinking toward the floor is the
 	// intended direction; this check only has to catch the file being gutted.
-	if len(body) < agentDocBudget/4 {
-		t.Errorf("AGENTS.md is %d bytes, under a quarter of the %d-byte budget; "+
+	if len(body) < agentDocBudget/8 {
+		t.Errorf("AGENTS.md is %d bytes, under an eighth of the %d-byte budget; "+
 			"that is more likely a truncated file than a rewrite", len(body), agentDocBudget)
 	}
 
@@ -91,7 +91,7 @@ func TestAgentsDocFitsTheLoadBudget(t *testing.T) {
 	//
 	// This is not a second budget check: it fails if someone reorders the file so the important
 	// section moves to the back, which is a real risk the byte count cannot see.
-	const lastSection = "## 注入验证要确认打到了目标"
+	const lastSection = "## 本地跑起来时的坑"
 	if !strings.Contains(string(body), lastSection) {
 		t.Errorf("AGENTS.md no longer contains %q; the budget check assumes the tail is the "+
 			"section a reader would notice losing, so if the order changed, say which section is "+

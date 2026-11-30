@@ -1,0 +1,113 @@
+# Troubleshooting
+
+Things that went wrong often enough to be worth writing down. Most are about running Orbix
+locally; the last two are about verifying changes to it.
+
+## Downloading a checkpoint
+
+`dl` wraps `aria2c -c -x 16 -s 16 -k 1M`.
+
+**Do not write "it is N times faster than curl".** The same 18.2 MiB file measured four times on
+one host gave `dl` 12 s and 257 s, `curl` 32.8 s and 133 s — in one of those windows `curl` was
+faster. Link variance dwarfs the difference between the tools, so a single comparison says nothing.
+
+Two properties are reproducible, and they are the reason to use it:
+
+- **`-c` resumes.** Interrupting with `timeout 6 dl` leaves an `.aria2` control file; running it
+  again finishes the download, and the result matched the complete file byte for byte at
+  19,077,344 bytes. `curl` without `-C -` throws away 18 MB and starts over.
+- **Multiple connections survive a bad link.** `dl`'s `CN:` count falls from 16 to 2–7 as Hugging
+  Face's CDN limits concurrency, but it recovers after hitting 0. A single `curl` connection
+  fails outright on `CONNECT tunnel failed, response 503` and downloads nothing.
+
+Two traps:
+
+- **`-o` is relative to the working directory.** `dl -o /tmp/x.gguf URL` writes to
+  `$PWD/tmp/x.gguf`, not `/tmp/x.gguf`. Use `dl -d /tmp -o x.gguf`, or `cd` to the target first.
+- **`-q` swallows the progress line.** While debugging, drop it so `CN:` and `DL:` are visible.
+
+Hugging Face's `models/` paths redirect through `models-moved/` to a CDN. The redirect log is
+long and does not indicate failure; check for the final `STATUS:OK` and the file's byte count.
+
+## Stopping a server you started
+
+**Do not use `pkill -f`.** It matches the full command line, and the shell that runs the cleanup
+has the pattern in its own command line — `bin/orbix serve`, and even `bin/orbix ser[v]e`, still
+contains the literal `serve` that bash passes to `-c`. The pattern matches itself and kills the
+shell before any later command runs.
+
+Find the pid by listening port instead:
+
+```bash
+ss -ltnp 2>/dev/null | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u |
+while read p; do
+    case "$(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null)" in
+        *orbix*) kill "$p" ;;
+    esac
+done
+```
+
+Or record the pid when starting (`nohup ... & echo $! > /tmp/orbix.pid`) and
+`kill "$(cat /tmp/orbix.pid)"`.
+
+## Starting a server in a script
+
+Start with `nohup ... &`, then poll `/healthz` rather than sleeping for a fixed time. Give the
+port a literal or compute it (`$((19000 + w))`); `--addr 127.0.0.1:193$w` looks fine for a
+one-digit `w` and produces port `193128` when `w=128`. Set `--blocks` and `--block-size`
+explicitly to match what the test intends.
+
+**A readiness loop needs a way to fail.** This one reports success unconditionally:
+
+```bash
+for i in $(seq 1 120); do curl -sf A && curl -sf B && break; sleep 1; done
+echo ready
+```
+
+`break` only runs on success, so falling out of the loop after 120 attempts reaches the same
+`echo`. A mistyped port meant server B never started, every `curl` failed, and the script still
+printed "ready" — the next step then compared against a peer that did not exist. Either `exit 1`
+after the loop, or track whether `break` ran:
+
+```bash
+ok=0
+for i in $(seq 1 120); do curl -sf "$url" && { ok=1; break; }; sleep 1; done
+[ "$ok" = 1 ] || { echo "server did not become healthy" >&2; exit 1; }
+```
+
+Printing "ready" is not evidence that anything is ready.
+
+## Verifying that a test can tell right from wrong
+
+A test's discriminating power comes from changing the code and rerunning, not from reading it.
+
+- **`go build` before `go test`.** An injection that does not compile makes `go test` report the
+  previous binary's result. Two rounds once concluded "the test does not catch this" when the
+  package had simply failed to build.
+- **Confirm the injection hit its target.** `str.replace` without a qualifier hits the first
+  occurrence, so a construction that appears twice can be tested in the wrong place. Run
+  `git diff` before trusting the result.
+- **The injected change must be observable.** `_ = make([]byte, 64)` is removed by the compiler,
+  so a green suite means nothing was injected. Writing to a package-level variable was what made
+  an allocation assertion fail as intended.
+- **Do not assert against the same constant the code uses.** Changing the constant moves both
+  sides and the test passes. Write the literal value.
+- **Restore immediately**, in the same command, and confirm with `git status --short`. Keep the
+  original with `cp file /tmp/file.bak` rather than relying on `git stash`.
+
+`just mutate` automates the first half of this for boolean returns; `just check-guard` does it for
+the document guards. Both are described in [`just --list`](../justfile).
+
+## A note on what "no production caller" means
+
+Zero callers is a question, not a conclusion. Three normal explanations cover most of them:
+
+- **A serial reference for a parallel path.** `kernel.MatMul`, `MatVec` and `Dot` exist so the
+  parallel versions have something to compare against.
+- **Exported for tests, and documented as such.** `gguf.OpenCount` says so in its first line.
+- **Called by a test helper.** `f16.FromFloat32` looks uncalled until you notice that
+  `dequant_test.go`'s `encodeF16` is a caller; a scan that excludes `_test.go` from "production"
+  cannot see it.
+
+Before deleting an exported API, run `grep -rn "<name>(" --include=*.go` across the whole tree,
+tests included, and rule out all three.

@@ -66,16 +66,17 @@ measured timings, under "Behind a reverse proxy".
 
 ## Documentation
 
-| Document                                  | What it covers                                               |
-| ----------------------------------------- | ------------------------------------------------------------ |
-| [Architecture](docs/architecture.md)      | How the layers fit, the interfaces, and the reading order    |
-| [Usage](docs/usage.md)                    | Serving, reverse proxies, CORS, cross-compiling              |
-| [CLI reference](docs/cli.md)              | Every command, benchmark suites, the access log              |
-| [Models and quantization](docs/models.md) | Supported architectures and formats, checkpoint-gated tests  |
-| [Performance](docs/performance.md)        | What the numbers are, the roadmap, and the design principles |
-| [Configuration](docs/configuration.md)    | Every flag and what it controls                              |
-| [Go 1.27](docs/go127.md)                  | The three new language features and which one this repo uses |
-| [Contributing](CONTRIBUTING.md)           | Build commands, the gates, and the constraints CI enforces   |
+| Document                                   | What it covers                                                   |
+| ------------------------------------------ | ---------------------------------------------------------------- |
+| [Architecture](docs/architecture.md)       | How the layers fit, the interfaces, and the reading order        |
+| [Usage](docs/usage.md)                     | Serving, reverse proxies, CORS, cross-compiling                  |
+| [CLI reference](docs/cli.md)               | Every command, benchmark suites, the access log                  |
+| [Models and quantization](docs/models.md)  | Supported architectures and formats, checkpoint-gated tests      |
+| [Performance](docs/performance.md)         | What the numbers are, the roadmap, and the design principles     |
+| [Configuration](docs/configuration.md)     | Every flag and what it controls                                  |
+| [Go 1.27](docs/go127.md)                   | The three new language features and which one this repo uses     |
+| [Troubleshooting](docs/troubleshooting.md) | Downloads, stopping servers, and verifying a test actually tests |
+| [Contributing](CONTRIBUTING.md)            | Build commands, the gates, and the constraints CI enforces       |
 
 ## At a glance
 

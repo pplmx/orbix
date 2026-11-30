@@ -348,7 +348,7 @@ tied 模型的投影矩阵该用 embedding 还是 Output、同长不同内容的
 | `go vet ./...`                           | 通过                                                                                                                                                                  |
 | `go test -count=1 ./...`                 | 通过，24 秒；engine 占 22.7 秒                                                                                                                                        |
 | `just lint`                              | 通过，0 issues（自动选中 v2.15.0）                                                                                                                                    |
-| `just docs`（rumdl）                     | 通过，13 个文件（含本文）                                                                                                                                             |
+| `just docs`（rumdl）                     | 通过，14 个文件（含本文）                                                                                                                                             |
 | `just hooks`（prek）                     | 通过                                                                                                                                                                  |
 | `just cross`（5 目标）                   | 通过；2026-11-29 复跑时另外查了产物本身：三个平台的二进制里都能 `grep` 到 `CGO_ENABLED=0`，`ldd` 报 `not a dynamic executable`——静态链接，不是"编译过了就叫 CGo-free" |
 | `just check` 整体                        | **通过**（本文写完后修好了下面两条）                                                                                                                                  |

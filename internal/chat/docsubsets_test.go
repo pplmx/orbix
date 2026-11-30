@@ -173,6 +173,48 @@ func TestDocumentedSubsetMatchesTheImplementation(t *testing.T) {
 			}
 		}
 	})
+
+	// doc.go said "the two of those [filters] answer none for an empty sequence" while naming
+	// eight of them in the sentence before, so the words pointed at trim and tojson -- one of
+	// which refuses a sequence outright and neither of which yields none. The sentence used to
+	// list five filters, where the first two really were first and last; adding selectattr, list
+	// and string to the front of the sentence left the ordinal behind.
+	t.Run("first and last are the filters that answer none", func(t *testing.T) {
+		// An empty slice of a one-message conversation, not an empty messages list: the latter
+		// would make `messages[0:0]` and `messages` the same value and leave it ambiguous which
+		// one the filter was given.
+		one := []Message{{Role: "user", Content: "a"}}
+		for name := range supportedFilters {
+			if name == "trim" {
+				continue // refuses a sequence by design, so there is no value to ask about
+			}
+			operand := name
+			if name == "selectattr" {
+				operand = `selectattr("role")`
+			}
+			src := `{{ messages[0:0]|` + operand + ` is none }}`
+			tpl, err := Parse(src)
+			if err != nil {
+				t.Errorf("Parse(%q): %v", src, err)
+				continue
+			}
+			got, err := tpl.Render(one, Inputs{})
+			if err != nil {
+				t.Errorf("Render(%q): %v", src, err)
+				continue
+			}
+			want := "False"
+			if name == "first" || name == "last" {
+				want = "True"
+			}
+			if got != want {
+				t.Errorf("an empty sequence through %s answers `is none`: got %s, want %s. "+
+					"doc.go names first and last as the two filters that answer none for an "+
+					"empty sequence; a filter that starts doing it too belongs in that sentence",
+					name, got, want)
+			}
+		}
+	})
 }
 
 // flattenedDocGo reads doc.go with its comment markers and line wrapping removed.

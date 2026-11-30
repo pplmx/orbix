@@ -49,8 +49,8 @@
 //
 //   - {{ expression }} with string and variable operands, +, - subtraction and % modulo between
 //     integers, and eight filters: trim, tojson, length, first, last, list, string and
-//     selectattr. The first two of those answer none for an empty sequence rather than failing --
-//     Qwen3's template writes `content.split('</think>')|last` on a reply that may not contain the
+//     selectattr. first and last answer none for an empty sequence rather than failing -- Qwen3's
+//     template writes `content.split('</think>')|last` on a reply that may not contain the
 //     marker at all. selectattr is what Mistral's published templates use to pick the turns they
 //     render, `messages|selectattr("role", "equalto", "user")|list`, and without it those
 //     templates did not parse at all. + adds two integers and joins anything

@@ -5701,3 +5701,53 @@ usage.md 删掉 `defined`             → 红：is 测试名单里没有它
 判据：**「两份文档写同一件事，只有一份有守卫」本身就是缺陷**，即使没有漂移也值得补。上次是这个
 仓库在 is 测试上踩过的（`docs/usage.md` 全、doc.go 缺两个），这次的形态是反过来，而两次的共同点是
 补守卫之后才有人能确认它们一致。
+
+### doc.go 里「前两个过滤器」这句话，指向的已经不是 first 和 last，2026-11-30
+
+`internal/chat/doc.go` 的过滤器那一节写着：
+
+> eight filters: trim, tojson, length, first, last, list, string and selectattr. **The first two of
+> those** answer none for an empty sequence rather than failing -- Qwen3's template writes
+> `content.split('</think>')|last` …
+
+「前两个」指的是 `trim` 和 `tojson`。`trim` 对序列直接拒绝（"trim is a string filter"），
+`tojson` 永远不返回 none。**这句话从 `2cb2763` 起就是错的**，而它写下的那一刻是对的：
+
+```text
+five filters: trim, tojson, length, first and last. The last two answer none ...
+```
+
+`2cb2763` 把过滤器从五个扩到八个，`selectattr`、`list`、`string` 插在 `first`、`last` 后面，
+同时把「The last two」改成了「The first two」——位置词跟着插进来的元素一起挪错了方向。
+两处改动在同一个提交里，改完两边都不对。
+
+这件事值得记，因为**它不触发任何防线**：八个过滤器逐个都在 `supportedFilters` 里，名单守卫
+（`TestDocumentedFiltersMatchTheParser`）双向全绿，因为那句话根本不提名字，只提位置。位置词是
+文档里唯一一种「不会拼错、也不会少一个」的断言形态。
+
+修法是把位置词换成语义：`first and last answer none for an empty sequence`。同时补一条守卫，
+因为它有可执行的形态——**「哪个过滤器对空序列返回 none」是个能问八次的问题**：
+
+```go
+for name := range supportedFilters {          // trim 除外，它对序列按设计拒绝
+    {{ messages[0:0]|<name> is none }}        // first/last 必须 True，其余必须 False
+}
+```
+
+用 `messages[0:0]` 而不是 `messages` 加一个空列表，是因为后者让两个操作数变成同一个值，
+读的人分不清过滤器拿到的是哪一个。
+
+三次注入，都先 `go build`：
+
+```text
+first/last 的 len==0 分支返回 strValue("")     → 红：got False, want True
+length 的 list 分支在 len==0 时返回 none       → 红：got True, want False
+（把这条守卫改回只读 doc.go 的位置词）         → 它读不出「前两个」是谁，这条防线就不存在
+```
+
+第三条是这条守卫存在的理由：`doc.go` 写的若是位置，没有任何机械办法判断它指的是谁；写成名字之后，
+守卫才有一个可以逐项验证的断言。
+
+判据：**文档里少用位置词，多用名字。** 位置词在列表增长时会静默指错，而它错的方式（一个拒绝、
+一个返回 `[]`）都不会让任何一条既有断言变红。同一轮里 `internal/chat/doc.go` 的另一处
+`loop` 字段清单也是同样的形态，只是那边列的是名字。

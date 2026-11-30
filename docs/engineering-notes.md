@@ -8490,3 +8490,88 @@ which no _test.go file defines: the command it appears in exits 0 having run not
 
 判据：一个守 `见 X` 类交叉引用的守卫，先列出仓库里所有出现该写法的文件，再逐个决定
 「查」还是「有理由不查」。只查第一个出现的地方，等于假设其余地方不会写——这个假设没人验证过。
+
+## 页面枚举不递归，子目录就是盲区,2026-12-01
+
+`TestMarkdownLinksResolve` 守的是文档之间的相对链接：文件在不在、锚点在不在。它列页面的方式是
+
+```go
+entries, err := os.ReadDir(filepath.Join(root, "docs"))
+```
+
+`os.ReadDir` 只读一层。仓库里 `docs/` 当时有十个 `*.md`，加上根目录的 `AGENTS.md`、`README.md`、
+`CONTRIBUTING.md`，共十三页——而 `find docs -name '*.md'` 数出来是十一。差值就是
+`docs/history/usage-validation-2026-11-25.md`：它在子目录里，从来没被这项检查看过一眼。
+
+### 先证明盲区是真的
+
+给那个页面加一条指向不存在文件的链接：
+
+```text
+一条指向不存在的 `not-there.md` 的链接（方括号套圆括号那种写法）
+```
+
+测试仍然是绿的（`ok … 0.014s`）。这不是推断，是那一页根本不在 `pages` 里，所以它的 `mdLink`
+一条都没被匹配过。守卫诚实、绿色、对根目录那些页面也确实有判别力，但它守的范围比「文档之间的链
+接」这句话小了一整层目录。
+
+### 改成走树
+
+仓库里已有 `filepath.WalkDir` 的写法（`internal/quant` 的两个检查都在用），照它改：
+
+```go
+err := filepath.WalkDir(filepath.Join(root, "docs"), func(path string, d fs.DirEntry, err error) error {
+	if err != nil {
+		return err
+	}
+	if d.IsDir() {
+		return nil
+	}
+	if strings.HasSuffix(path, ".md") {
+		pages = append(pages, path)
+	}
+	return nil
+})
+```
+
+注释写明为什么：`os.ReadDir` 不递归，`docs/history/` 就这样无声地掉出了清单。走树之后，新的子目录
+在它出现的那天就被覆盖，而不是等到有人发现这项检查从来没往那里看过。
+
+### 两个方向都要红
+
+递归之后先确认原来是绿的还是绿的（`ok … 0.016s`），再把同一条坏链接放回去：
+
+```text
+--- FAIL: TestMarkdownLinksResolve (0.01s)
+    mdlinks_test.go:62: usage-validation-2026-11-25.md links to not-there.md, which does not exist
+```
+
+上半截（文件在不在）通了。下半截是锚点，另验一次，指向一个存在但没有那个标题的文件：
+
+```text
+一条指向 `../cli.md` 的链接，锚点写作 `#no-such-heading`
+```
+
+```text
+--- FAIL: TestMarkdownLinksResolve (0.01s)
+    mdlinks_test.go:70: usage-validation-2026-11-25.md links to ../cli.md#no-such-heading, but the target has no heading with that anchor
+```
+
+两条报错都带着页面名和具体目标。只验第一条不够：锚点那条走的是另一个分支（`hasAnchor`），
+枚举修好之后它也可能因为别的原因仍然够不到子目录页面。
+
+### 十一行测试代码
+
+`internal/arch` 的测试行从 9959 涨到 9970，比率 711.36 → 712.14，归档总数 84667 → 84678，全部来自
+`go run ./scripts/count.go -table`。包行与合计行一起动，因为
+`TestArchitectureReviewSizeTableTotalsAreSummed` 要求十三行相加等于合计。
+
+### 一层目录也是一句没人验证的假设
+
+上一轮的教训是「守卫的射程就是它 ReadFile 的那几个文件名」，这一轮更窄：射程没问题，是**枚举方式**
+只覆盖了一层。`os.ReadDir`、`filepath.Glob("docs/*.md")`、`ls docs/*.md` 都只读一层，而且都不会报
+「我少看了一层」——它们照常返回、照常让检查变绿。
+
+判据：凡是「扫一遍某目录下的文件」的守卫，先回答两件事——这棵树有没有子目录；如果有，递归还是在
+注释里写清为什么只该看一层。答不上来就先跑一次 `find <dir> -name '<pattern>'` 和枚举数量对一下，两个
+数字不相等就说明有盲区。这次是 11 对 10。

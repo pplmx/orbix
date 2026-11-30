@@ -1,6 +1,7 @@
 package arch
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -27,14 +28,24 @@ func TestMarkdownLinksResolve(t *testing.T) {
 			pages = append(pages, filepath.Join(root, name))
 		}
 	}
-	entries, err := os.ReadDir(filepath.Join(root, "docs"))
-	if err != nil {
-		t.Fatalf("read docs/: %v", err)
-	}
-	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".md") {
-			pages = append(pages, filepath.Join(root, "docs", e.Name()))
+	// Every page under docs/, including subdirectories. os.ReadDir here was not recursive, so
+	// docs/history/ dropped out of the list without anything saying so: a broken link on that page
+	// passed. Walking the tree means a new subdirectory is covered the day it appears, rather than
+	// the day someone notices this check never looked there.
+	err := filepath.WalkDir(filepath.Join(root, "docs"), func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
 		}
+		if d.IsDir() {
+			return nil
+		}
+		if strings.HasSuffix(path, ".md") {
+			pages = append(pages, path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk docs/: %v", err)
 	}
 
 	checked := 0

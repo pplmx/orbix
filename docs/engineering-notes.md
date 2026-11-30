@@ -8194,3 +8194,127 @@ if bad != "" {
 
 前几轮修的是「守卫该守什么」，这一轮修的是「守卫能不能看见」。两者都要，顺序上后者更靠前：
 先保证输入不被吃掉，再谈比较什么。
+
+## 守卫的名字指向了一个已经搬走的文件,2026-12-01
+
+前几轮查的是「守卫守得对不对」。这一轮查一个更早的问题：**守卫还在守它名字说的那件事吗？**
+
+## 一个只读 justfile 的文档守卫
+
+`internal/arch/crosstargets_test.go` 里那个测试叫
+`TestAgentsDocCrossTargetCountMatchesTheJustfile`，注释第一句是：
+
+> checks the count AGENTS.md gives for `just cross`
+
+注释接着引用了那句话，并解释为什么两边要对得上。读到这里，任何人都会认为它比对两个文件。
+
+函数体里没有 `AGENTS.md`：
+
+```go
+justfile, err := os.ReadFile(filepath.Join(root, "justfile"))
+...
+targets := slices.Collect(strings.FieldsSeq(m[1]))
+if len(targets) < 3 { t.Fatalf(...) }
+for _, tgt := range targets {
+    if n := strings.Count(tgt, "/"); n != 1 { t.Errorf(...) }
+}
+```
+
+读一次 `justfile`，解析 `CROSS_TARGETS`，检查每一项恰好一个斜杠。**结束。** 那个下限
+`len(targets) < 3` 只防「正则没读到」，不防「文档说 3 个、实际 5 个」。
+
+## 那句话去哪了
+
+```text
+$ grep -n "cross" AGENTS.md
+（退出码 1，无输出）
+
+$ git log --oneline -S"cross-build" -- AGENTS.md
+c9e9ad4 refactor: move recipe facts out of AGENTS.md, and cut the comments around them
+b217d54 ci: verify the README's claims on every push
+```
+
+`b217d54` 把句子写进 AGENTS.md，`c9e9ad4` 又把它搬走了——那句「cross-build（**5 个平台**的
+CGO_ENABLED=0 构建）」现在在 `docs/engineering-notes.md` 的 job 表里（第 136 行）。
+守卫没跟着改。它继续绿着，继续什么都不比对。
+
+这正是 AGENTS.md 说的那种失效：**守卫还在跑、还是绿的，但它已经不看原来那件事了**。
+
+## 探针
+
+```go
+p := regexp.MustCompile("(\\d+) 个平台的 `CGO_ENABLED=0`")
+t.Logf("claims of the form the guard would need to read: %v", p.FindAllStringSubmatch(notes, -1))
+```
+
+```text
+claims of the form the guard would need to read: [[5 个平台的 `CGO_ENABLED=0` 5]]
+CROSS_TARGETS in the justfile holds 5; no guard compares them
+```
+
+正文里那个数字完全可读，只是没人读。
+
+## 补上缺的那一半
+
+`recipes_test.go` 里已经有正确的形状：读权威来源、下限防误读、正则读文档、读不到就报错、
+数字不符就报错。照抄：
+
+```go
+d := crossDocCount.FindStringSubmatch(string(notes))
+if d == nil {
+    t.Fatalf("docs/engineering-notes.md no longer states the cross-build target count as a " +
+        "row of the CI job table; restore that phrasing or update crossDocCount")
+}
+...
+if documented != len(targets) {
+    t.Errorf("docs/engineering-notes.md says %d platforms; the justfile's CROSS_TARGETS "+
+        "holds %d (%v)", documented, len(targets), targets)
+}
+```
+
+## 两个方向都要注入
+
+文档数字守卫有两个独立的坏方向，必须分别证明。
+
+数字错：
+
+```text
+$ sed -i '136s/5 个平台的/6 个平台的/' docs/engineering-notes.md
+--- FAIL: TestAgentsDocCrossTargetCountMatchesTheJustfile (0.00s)
+    crosstargets_test.go:72: docs/engineering-notes.md says 6 platforms; the justfile's
+    CROSS_TARGETS holds 5 ([linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64])
+```
+
+原文被改写：
+
+```text
+$ sed -i '136s/`CGO_ENABLED=0` 构建/CGO 关闭构建/' docs/engineering-notes.md
+--- FAIL: TestAgentsDocCrossTargetCountMatchesTheJustfile (0.01s)
+    crosstargets_test.go:63: docs/engineering-notes.md no longer states the cross-build target
+    count as a row of the CI job table; restore that phrasing or update crossDocCount
+```
+
+第二个才是这次真正的收获。只做第一个方向的守卫，在有人重写那一行时又变回沉默——
+也就是回到这一轮发现的老问题。
+
+## 二十九行测试代码
+
+二十九行测试代码。`internal/arch` 从 84547 行测试到 84576 行，该包路径从 9839 到 9868 行，
+测试/代码比率 702.79 变 704.86。快照用 `go run ./scripts/count.go -table` 重算。
+
+顺带记一个只改合计行会漏的地方：`TestArchitectureReviewSizeTableTotalsAreSummed` 会把 13 行相加
+跟合计比，所以只补合计行会让两条守卫互相矛盾——
+
+```text
+longfuncs_test.go:361: the document's total row says 84576 test lines; its own 13 rows add up
+to 84547 -- recompute the total when a row changes
+```
+
+## 名字对不上代码时要改名字，不是改代码
+
+这条守卫本可以老实改名——比如叫「cross 目标每项一个斜杠」——因为那就是它实际做的事。
+但我选了另一条路：**让它配上原来的名字**。理由是那个数字值得被守——删掉一个平台会让句子
+声称覆盖它已经不具备的能力，而读者正是靠这句话判断平台支持。
+
+判据：**当一个守卫的名字描述的行为和它实际的行为不一致时，先问哪个是想要的。** 如果名字是对的，
+缺的是代码；如果代码是对的，名字在撒谎，而一个撒谎的名字比没有守卫更糟——它会让下一个人以为那里有人看着。

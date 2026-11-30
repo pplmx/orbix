@@ -1,9 +1,11 @@
 package arch
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"testing"
 )
 
@@ -67,26 +69,38 @@ func TestJustfileConfigFilesExist(t *testing.T) {
 		t.Fatalf("reading justfile: %v", err)
 	}
 
-	seen := 0
+	// Every distinct name is recorded, not just counted. A count threshold cannot see one mention
+	// renamed: the justfile's four mentions sit above three, so renaming .cz.toml dropped the count
+	// to three and this check stayed green while the reference it was supposed to guard vanished.
+	names := map[string]bool{}
 	for _, m := range justRootConfig.FindAllStringSubmatch(string(justfile), -1) {
-		seen++
+		names[m[1]] = true
 		if _, err := os.Stat(filepath.Join(root, m[1])); err != nil {
 			t.Errorf("the justfile names %s, which is not in the tree; whatever the sentence says "+
 				"about it now points at nothing", m[1])
 		}
 	}
-	// Measured: four mentions across three files. A drop to zero would mean this pattern stopped
-	// matching rather than that the justfile stopped naming them.
-	if seen < 3 {
-		t.Fatalf("found %d root configuration files named in the justfile, too few to be the real "+
-			"text; update this pattern or restore the mentions", seen)
+	// Measured: three distinct names, four mentions. A drop means this pattern stopped matching
+	// rather than that the justfile stopped naming them.
+	if len(names) < 3 {
+		t.Fatalf("found %d distinct root configuration files named in the justfile (%v), too few "+
+			"to be the real text; update this pattern or restore the mentions", len(names),
+			slices.Sorted(maps.Keys(names)))
 	}
 }
 
 // justRootConfig captures a repository-root configuration file the justfile names.
+//
+// The pattern matches the shape, not a list of names it already knows. An enumerated list cannot
+// report a rename: change .cz.toml to .cz-moved.toml and the old list simply stops matching, which
+// looks exactly like the justfile having nothing to say -- so the reference becomes invisible
+// instead of broken. Matching any dotted name with a configuration extension, plus the two
+// extension-less ones, means the renamed reference is still read and then reported missing.
+//
 // \b is wrong at the front: a leading dot has no word boundary before it, so \b matched only the
 // one name without a dot and reported the other three as absent. Go's RE2 has no lookbehind, so the
 // leading boundary is a consumed character class plus the match itself.
 var justRootConfig = regexp.MustCompile(
-	`(?:^|[^\w.])(Dockerfile|\.golangci\.yml|\.rumdl\.toml|\.cz\.toml|\.pre-commit-config\.yaml|` +
-		`\.gitattributes|\.editorconfig|go\.mod)(?:[^\w]|$)`)
+	`(?:^|[^\w./-])(Dockerfile|go\.mod|go\.sum|` +
+		`\.[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*\.(?:yml|yaml|toml|ini|cfg|conf|json|mod|sum))` +
+		`(?:[^\w]|$)`)

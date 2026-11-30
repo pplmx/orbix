@@ -8575,3 +8575,132 @@ err := filepath.WalkDir(filepath.Join(root, "docs"), func(path string, d fs.DirE
 判据：凡是「扫一遍某目录下的文件」的守卫，先回答两件事——这棵树有没有子目录；如果有，递归还是在
 注释里写清为什么只该看一层。答不上来就先跑一次 `find <dir> -name '<pattern>'` 和枚举数量对一下，两个
 数字不相等就说明有盲区。这次是 11 对 10。
+
+## 白名单里没列的名字，改名就等于删除,2026-12-01
+
+`TestJustfileConfigFilesExist` 守的是 justfile 里提到的根配置文件名：`Dockerfile`、`.golangci.yml`、
+`.cz.toml` 这些。它原来这样匹配：
+
+```go
+var justRootConfig = regexp.MustCompile(
+	`(?:^|[^\w.])(Dockerfile|\.golangci\.yml|\.rumdl\.toml|\.cz\.toml|\.pre-commit-config\.yaml|` +
+		`\.gitattributes|\.editorconfig|go\.mod)(?:[^\w]|$)`)
+```
+
+正则里把八个名字逐个列了出来。这正是它看不见问题的原因。
+
+### 先做三次注入，全部是绿的
+
+把 justfile 里的 `.golangci.yml` 改成 `.golangci-moved.yml`：
+
+```text
+ok  	github.com/pplmx/orbix/internal/arch	0.008s
+```
+
+把 `.cz.toml` 改成 `.cz-moved.toml`：还是绿的。把 `Dockerfile` 改成 `Containerfile`：还是绿的。
+守卫没报错，也没有迹象表明它少看了一条。
+
+原因是改名把引用挪出了列举集合。正则在文件里找不到 `.cz-moved.toml`，于是它**不匹配任何东西**——
+而「不匹配」和「justfile 没提过这个文件」在检查看来完全一样。所以引用不是变成坏的，是变成不可见的。
+
+### 下限挡不住，因为它差一
+
+这个测试原本还有一条计数下限：
+
+```go
+if seen < 3 {
+	t.Fatalf("found %d root configuration files named in the justfile, too few to be the real text", seen)
+}
+```
+
+`seen` 是**出现次数**，不是名字数：`Dockerfile` 一次、`.golangci.yml` 两次、`.cz.toml` 一次，共 4。
+改掉 `.cz.toml` 之后是 3——正好落在下限上，`< 3` 不成立。差一次，下限看不见。
+
+这条是实测出来的，不是推的。临时加一个探针把匹配逐条打印：
+
+```text
+match: "Dockerfile"
+match: ".golangci.yml"
+match: ".golangci.yml"
+match: ".cz.toml"
+seen=4
+```
+
+注入 `.cz-moved.toml` 之后：
+
+```text
+match: "Dockerfile"
+match: ".golangci.yml"
+match: ".golangci.yml"
+seen=3
+```
+
+4 降到 3，下限是 3。一处引用消失，守卫一个字都没说。
+
+### 两个改动，一个原因
+
+两个洞的根是同一个：**检查的对象写死成了它已经知道的名字**。所以两个都得改。
+
+正则改成认形状，不再认名单：
+
+```go
+var justRootConfig = regexp.MustCompile(
+	`(?:^|[^\w./-])(Dockerfile|go\.mod|go\.sum|` +
+		`\.[A-Za-z][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)*\.(?:yml|yaml|toml|ini|cfg|conf|json|mod|sum))` +
+		`(?:[^\w]|$)`)
+```
+
+点号开头的名字加一个配置扩展名，或者那两个没有扩展名的。改名的引用现在仍然被读到，然后被报「文件不
+存在」——这才是它该有的样子。
+
+下限改成记名字而不是记次数：
+
+```go
+names := map[string]bool{}
+// …names[m[1]] = true…
+if len(names) < 3 {
+	t.Fatalf("found %d distinct root configuration files named in the justfile (%v), too few "+
+		"to be the real text; update this pattern or restore the mentions", len(names),
+		slices.Sorted(maps.Keys(names)))
+}
+```
+
+改名去掉一个名字，`len(names)` 就少一个，与出现次数无关。
+
+放宽之前先量了一遍会不会误伤：新正则在这份 justfile 上仍然是 4 次匹配、3 个名字，与旧的完全一致。
+没有多出候选，所以改动不会凭空制造红色。
+
+### 三个方向
+
+改名：`.cz-moved.toml` 现在这样报：
+
+```text
+justscripts_test.go:79: the justfile names .cz-moved.toml, which is not in the tree;
+whatever the sentence says about it now points at nothing
+```
+
+文件真的不在：把 `.cz.toml` 临时移走，同一行报 `.cz.toml`。同一个断言的另一条路。
+
+正则失效：把扩展名那一串改成不匹配任何东西，下限报：
+
+```text
+justscripts_test.go:86: found 1 distinct root configuration files named in the justfile
+([Dockerfile]), too few to be the real text; update this pattern or restore the mentions
+```
+
+括号里是它实际看到的名字。这条很重要——守卫失效时要说得出自己看见了什么，否则读的人只能猜是文件
+变了还是正则坏了。
+
+### 十四行测试代码
+
+`internal/arch` 的测试行从 9970 涨到 9984，比率 712.14 → 713.14，归档总数 84678 → 84692，全部来自
+`go run ./scripts/count.go -table`。包行与合计行一起动。
+
+### 列举出来的名单是一条会过期的知识
+
+判别式：**一个守卫的正则里如果写着一串文件名，它就只能检查它已经知道的那几个**。改名把引用挪出去，
+正则不匹配，检查读到的是「没有这件事」。这类正则必须改成认形状——扩展名、命名约定、位置——或者
+在注释里写明为什么这个名单是封闭的、改名一定会同时改守卫。
+
+计数下限也一样：**数出现次数挡不住「少一处」**，因为阈值下面还有余量。要么数去重后的名字，要么把
+下限写成恰好等于实测值。这次的余量是 4 对 3，一次改名正好填平。

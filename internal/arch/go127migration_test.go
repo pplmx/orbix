@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// TestGo127DocCountsTheUnmarshalTypeErrorSites holds docs/go127.md's migration note to the code.
+// TestGo127DocCountsTheUnmarshalTypeErrorSites holds docs/modern-go.md's migration note to the code.
 //
 // The section on switching to encoding/json v2 ends by saying the change is not an import swap:
 // v2 reports type failures as *json.SemanticError, so the errors.As sites have to be rebuilt
@@ -22,9 +22,9 @@ import (
 // version of this test did.
 func TestGo127DocCountsTheUnmarshalTypeErrorSites(t *testing.T) {
 	root := repoRoot(t)
-	doc, err := os.ReadFile(filepath.Join(root, "docs", "go127.md"))
+	doc, err := os.ReadFile(filepath.Join(root, "docs", "modern-go.md"))
 	if err != nil {
-		t.Fatalf("reading docs/go127.md: %v", err)
+		t.Fatalf("reading docs/modern-go.md: %v", err)
 	}
 	src, err := os.ReadFile(filepath.Join(root, "internal", "server", "server.go"))
 	if err != nil {
@@ -44,7 +44,7 @@ func TestGo127DocCountsTheUnmarshalTypeErrorSites(t *testing.T) {
 
 	counts := go127TypeCheckCount.FindAllStringSubmatch(string(doc), -1)
 	if len(counts) != 2 {
-		t.Fatalf("docs/go127.md states the number of errors.As sites in %d places, want 2; "+
+		t.Fatalf("docs/modern-go.md states the number of errors.As sites in %d places, want 2; "+
 			"restore both sentences or update go127TypeCheckCount", len(counts))
 	}
 	for _, m := range counts {
@@ -52,13 +52,13 @@ func TestGo127DocCountsTheUnmarshalTypeErrorSites(t *testing.T) {
 		if !ok {
 			n, err := strconv.Atoi(strings.TrimSpace(m[1]))
 			if err != nil {
-				t.Fatalf("a count in docs/go127.md is %q, neither a word this test knows nor an "+
+				t.Fatalf("a count in docs/modern-go.md is %q, neither a word this test knows nor an "+
 					"integer; add it to smallNumbers", m[1])
 			}
 			want = n
 		}
 		if want != len(declLines) {
-			t.Errorf("docs/go127.md says %d errors.As sites need to change with v2; server.go "+
+			t.Errorf("docs/modern-go.md says %d errors.As sites need to change with v2; server.go "+
 				"has %d", want, len(declLines))
 		}
 	}
@@ -67,7 +67,7 @@ func TestGo127DocCountsTheUnmarshalTypeErrorSites(t *testing.T) {
 	// argument read as "five places, one of which no longer exists".
 	named := go127TypeCheckLine.FindAllStringSubmatch(string(doc), -1)
 	if len(named) < 3 {
-		t.Fatalf("docs/go127.md no longer cites the sites by line number (%d found); restore "+
+		t.Fatalf("docs/modern-go.md no longer cites the sites by line number (%d found); restore "+
 			"them or update go127TypeCheckLine", len(named))
 	}
 	for _, n := range named {
@@ -80,7 +80,7 @@ func TestGo127DocCountsTheUnmarshalTypeErrorSites(t *testing.T) {
 			continue
 		}
 		if !declLines[line] {
-			t.Errorf("docs/go127.md cites server.go:%d as a site that needs changing for v2, and "+
+			t.Errorf("docs/modern-go.md cites server.go:%d as a site that needs changing for v2, and "+
 				"no *json.UnmarshalTypeError declaration is there any more", line)
 		}
 	}

@@ -71,11 +71,11 @@ read to do something, what you look things up in, and what records how a decisio
 
 **Understand**
 
-| Document                                   | What it covers                                               |
-| ------------------------------------------ | ------------------------------------------------------------ |
-| [Architecture](docs/architecture.md)       | How the layers fit, the interfaces, and the reading order    |
-| [Performance](docs/performance.md)         | What the numbers are, the roadmap, and the design principles |
-| [Go 1.27](docs/go127.md)                   | The three new language features and which one this repo uses |
+| Document                             | What it covers                                               |
+| ------------------------------------ | ------------------------------------------------------------ |
+| [Architecture](docs/architecture.md) | How the layers fit, the interfaces, and the reading order    |
+| [Performance](docs/performance.md)   | What the numbers are, the roadmap, and the design principles |
+| [Modern Go](docs/modern-go.md)       | Which newer language features are used, when to adopt one    |
 
 **Do**
 

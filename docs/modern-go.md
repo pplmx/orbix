@@ -1,4 +1,27 @@
-# Go 1.27 的三个新语法，以及这个仓库用了哪一个
+# 现代 Go 写法：用了哪些，为什么
+
+「现代化」不是「只用最新一版才有的东西」。只要一个特性仍是最佳选择、还没被官方标为不推荐或
+被更清晰的写法取代，它就该用——不管它来自 1.21 还是 1.27。
+
+这份文档记两件事：本仓库在用的现代写法分别来自哪一版，以及几项**评估后没有采用**的决定
+（`encoding/json/v2`、`simd`、`crypto/mldsa`）。
+
+工具链 `go1.27.4 linux/amd64`，最近一次核对 2026-11-29。
+
+## 本仓库在用的写法与引入版本
+
+| 写法                             | 引入版本    | 本仓用法                                                        |
+| -------------------------------- | ----------- | --------------------------------------------------------------- |
+| `min` / `max` / `clear` 内置函数 | 1.21        | 广泛使用（`math.Min` 与方法调用不算）                           |
+| `slices` / `maps` 泛型包         | 1.21        | 52 个文件用 `slices`，11 个用 `maps`                            |
+| `for range N`                    | 1.22        | 48 处，没有可替换的 `for i := 0; i < N; i++` 遗留               |
+| `iter.Seq` / `iter.Seq2`         | 1.23        | `gguf.File.All()` / `Tensors()`                                 |
+| `sync.WaitGroup.Go`              | 1.25        | 34 处，无一处 `wg.Add(1)`                                       |
+| `strings.Cut` / `CutLast`        | 1.18 / 1.27 | `CutLast` 用于切最后一个分隔符                                  |
+| 泛型方法                         | 1.27        | `gguf.File.Get[T]` / `GetArray[T]`，也是 `go 1.27.0` 的硬性原因 |
+
+**判断标准是「有没有更好的」，不是「有多新」。** 被官方标明不推荐、或有更清晰替代的，换掉，
+不管它多新；仍是最佳选择的，继续用，不管它多旧。
 
 `go.mod` 声明 `go 1.27.0`。这份文档记录 Go 1.27 相对 1.26 新增的三处**语言**变更、各自的实跑结果，以及本仓库为什么只用了其中一个。工具链是 `go1.27.4 linux/amd64`，验证日期 2026-11-29。
 
@@ -120,7 +143,7 @@ ch := make(chan IntFormatter, 1); ch <- GenericFormatter // channel 发送
 | 提升字段作字面量 key | 零收益（AST 扫过，没有适用位置）                                          |
 | 泛型函数类型推断推广 | 零收益（没有具名函数类型）                                                |
 
-前几版 Go 引入、本仓库已在用的：`iter.Seq`（`File.All()` / `File.Tensors()`）、`slices.Sorted(maps.Keys(...))`、`strings.CutLast`（`gguf.go:625`）、`sync.WaitGroup.Go`（5 处，无一处 `wg.Add(1)`）、`for range N`（没有可替换的 `for i := 0; i < N; i++` 遗留）。这些是 `AGENTS.md` 的「Go 版本与现代化写法」一节要求的内容，本轮逐条 grep 核对过，没有遗漏。
+前几版 Go 引入、本仓库已在用的：`iter.Seq`（`File.All()` / `File.Tensors()`）、`slices.Sorted(maps.Keys(...))`、`strings.CutLast`（`gguf.go:625`）、`sync.WaitGroup.Go`（5 处，无一处 `wg.Add(1)`）、`for range N`（没有可替换的 `for i := 0; i < N; i++` 遗留）。这些是 `AGENTS.md` 的「现代化写法」一节要求的内容，本轮逐条 grep 核对过，没有遗漏。
 
 ## 迁移到 `encoding/json/v2` 的代价，实测
 

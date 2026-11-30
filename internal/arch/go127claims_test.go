@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// TestGo127DocStatesWhereTheNamedFuncTypeIs keeps docs/go127.md honest about a claim it makes
+// TestGo127DocStatesWhereTheNamedFuncTypeIs keeps docs/modern-go.md honest about a claim it makes
 // about this repository rather than about Go.
 //
 // The section on generic function type inference ends with "本仓库用不上" and gives a reason: no
@@ -21,9 +21,9 @@ import (
 // added the sentence's "唯一一处" becomes false, and this fails.
 func TestGo127DocStatesWhereTheNamedFuncTypeIs(t *testing.T) {
 	root := repoRoot(t)
-	doc, err := os.ReadFile(filepath.Join(root, "docs", "go127.md"))
+	doc, err := os.ReadFile(filepath.Join(root, "docs", "modern-go.md"))
 	if err != nil {
-		t.Fatalf("reading docs/go127.md: %v", err)
+		t.Fatalf("reading docs/modern-go.md: %v", err)
 	}
 	text := string(doc)
 
@@ -53,7 +53,7 @@ func TestGo127DocStatesWhereTheNamedFuncTypeIs(t *testing.T) {
 		}
 	}
 	if prod != 0 {
-		t.Errorf("production code declares %d named function types; docs/go127.md's section on "+
+		t.Errorf("production code declares %d named function types; docs/modern-go.md's section on "+
 			"generic function type inference says there are none, and its conclusion that this "+
 			"repository cannot use the feature rests on that", prod)
 	}
@@ -79,15 +79,15 @@ func TestGo127DocStatesWhereTheNamedFuncTypeIs(t *testing.T) {
 	// The one the document names has to still be there, and it has to be the only one.
 	m := go127WriterFunc.FindStringSubmatch(text)
 	if m == nil {
-		t.Fatalf("docs/go127.md no longer names the named function type that exists in test code; " +
+		t.Fatalf("docs/modern-go.md no longer names the named function type that exists in test code; " +
 			"restore that sentence or update go127WriterFunc")
 	}
 	if !all[m[1]] {
-		t.Errorf("docs/go127.md says the only named function type is %q, and no such declaration "+
+		t.Errorf("docs/modern-go.md says the only named function type is %q, and no such declaration "+
 			"exists any more", m[1])
 	}
 	if len(all) != 1 {
-		t.Errorf("%d named function types exist in test code (%v) and docs/go127.md says there is "+
+		t.Errorf("%d named function types exist in test code (%v) and docs/modern-go.md says there is "+
 			"one; either the sentence or the code changed", len(all), slices2(all))
 	}
 }

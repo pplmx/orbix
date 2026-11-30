@@ -249,7 +249,7 @@ AGENTS.md 的「测试」一节只留判据，每条判据背后的失败案例�
 
 **靠调度器竞争才走到的分支，先放弃真实时间，再看 `testing/synctest`。** `engine.emit` 的 select 有
 三条臂，真实时间下第三条测了两轮都够不到——缓冲区满之后关闭 cancel，只有**下一次** emit 才看得见
-这个关闭，而那时两秒的 deadline 往往已经赢了 select。`docs/go127.md` 记的正是这条路：Go 1.27 的
+这个关闭，而那时两秒的 deadline 往往已经赢了 select。`docs/modern-go.md` 记的正是这条路：Go 1.27 的
 `synctest` 让虚拟时钟只在所有 goroutine 都阻塞时才前进，两条臂于是不再竞争，
 `TestEmitTakesTheCancelArmBeforeTheDeadline` 还能断言耗时分别为 0 和恰好 `abandonGrace`。判据：
 放弃一条臂之前，先问「是不是缺少一个可控时钟」，而不是「是不是要靠运气」。
@@ -5174,7 +5174,7 @@ AGENTS.md 里「39 个张量全对」说的是后者（`just xcheck`），而 `x
 
 `internal/arch` 测试行 8693 → 8774，比例 626.71，合计 81460。
 
-### `docs/go127.md` 说「全仓没有具名函数类型」，实际有一处，2026-11-29
+### `docs/modern-go.md` 说「全仓没有具名函数类型」，实际有一处，2026-11-29
 
 那份文档讲 Go 1.27 的第三个语言特性（泛型函数类型推断推广到所有赋值语境）时，结论是「本仓库用不上」，理由是：
 
@@ -5206,7 +5206,7 @@ AGENTS.md 里「39 个张量全对」说的是后者（`just xcheck`），而 `x
 
 `internal/arch` 测试行 8774 → 8891，比例 635.07，合计 81577。
 
-### `go127.md` 里「5 处 errors.As」这个数写了两遍，只守了一处，2026-11-29
+### `modern-go.md` 里「5 处 errors.As」这个数写了两遍，只守了一处，2026-11-29
 
 那份文档讲迁移到 `encoding/json` v2 时，说 v2 把类型错误换成 `*json.SemanticError`，所以
 

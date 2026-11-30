@@ -11,24 +11,15 @@
 
 ## 入口
 
-命令一律走 justfile，不另起入口。配方清单、参数和每条的用途由 `just --list` 给出，本文件不抄第二份。
+命令一律走 justfile，不另起入口。配方清单、参数与每条的用途由 `just --list` 给出，本文件不抄第二份；
+各配方在什么情况下该跑、哪些不进 `check`、`hooks` 会改写文件这些事，见
+[`CONTRIBUTING.md`](CONTRIBUTING.md) 的 "The gates, and where they differ"。
 
-门槛：`just check`（vet + test + lint + gofmt）、`just docs`（Markdown）、`just hooks`（非 Go 文件的
-空白与语法）。动到非 Go 文件加跑 `hooks`，动到 Markdown 加跑 `docs`。
+agent 需要记住的只有两条：**改完跑 `just check`（vet + test + lint + gofmt）**，动到 Markdown 或
+非 Go 文件再跑 `just docs`、`just hooks`。配置各自有单一事实源（`go.mod`、`.golangci.yml`、`.rumdl.toml`、
+`.pre-commit-config.yaml`、`justfile`、`.cz.toml`、两个 CI workflow），不要另建一份。
 
-几个容易踩的点：
-
-- **`just hooks` 会改写文件**（`rumdl --fix`、`end-of-file-fixer`、`mixed-line-ending`），改完以非零
-  码退出。所以 `just docs` 红了之后跑 `hooks`，文件可能已被改好，要重新 `git add`。逐条看过再决定
-  要不要，比盲信自动修复安全——`rumdl fmt` 也会重排表格对齐。
-- **提交钩子要 `prek install` 装一次**。`commitizen` 钩子只看写下的那一条，`just commits` 检查一整段；
-  `prek run --all-files` 不触发 commit-msg 阶段，两条路不能互相替代。
-- **`just fuzz` 不进 `check`**（按时间跑），但 seed corpus 由 `just test` 重放，修好的崩溃会一直防住回归。
-- 配置单一事实源：`go.mod`、`.golangci.yml`、`.rumdl.toml`、`.pre-commit-config.yaml`、`.gitattributes`、
-  `.editorconfig`、`justfile`、`.cz.toml`、CI 的两个 workflow。
-
-CI 调用 just 配方，不另写 `go build`。十三个 job 各自验证一件事，分工与四处例外见
-`docs/architecture-review.md`「CI 的十三个 job 各自验证什么」。
+CI 的十三个 job 各自验证一件事，分工与四处例外见 `docs/engineering-notes.md`。
 
 ## 目录
 
@@ -89,7 +80,7 @@ README 承诺每层都有 `doc.go` 解释概念和设计取舍。新增包时必
 - 断言错误消息时断言**消息里的数据**（数字、上限、原因短语、计数），不要断言它周围的模板文字。
 - 新增测试前先搜完所有测试文件：`grep -rn "func Test" <包>` 列出测试名，按被测函数与断言性质筛。
   判定「这里没有测试」之前，说得出这条命令看过哪些路径。
-- 细节与失败案例见 `docs/architecture-review.md`「测试方法的几次教训」一节。
+- 细节与失败案例见 `docs/engineering-notes.md`「测试方法的几次教训」一节。
 
 ## 文档
 - README 是门面和索引，权威正文放在各包 `doc.go`。
@@ -118,7 +109,7 @@ README 承诺每层都有 `doc.go` 解释概念和设计取舍。新增包时必
   说不清就说明它坏了。
 - **守卫要对「文档被改写」本身报错**，否则重构文档时它自己先失效。
 
-失败案例见 `docs/architecture-review.md`「守卫失效的七种形态」。
+失败案例见 `docs/engineering-notes.md`「守卫失效的七种形态」。
 
 ## 依赖
 
@@ -128,7 +119,7 @@ README 承诺每层都有 `doc.go` 解释概念和设计取舍。新增包时必
 
 1. 标准库已经覆盖的，用标准库。`flag`、`encoding/json`、`net/http`、`crypto/rand` 覆盖了 CLI 参数、GGUF 中的 JSON、HTTP 服务端和追踪 id。
 2. 库的能力要有实际去处。viper 的价值在多格式配置文件和配置来源合并；本项目只有 `ORBIX_MODEL` 一个环境变量、没有配置文件，引入它等于让库承担它无从发挥的工作。
-3. 规模匹配。**8** 个命令（`run`/`bench`/`chat`/`serve`/`healthcheck`/`model`/`version`/`help`）、**4087** 行非测试代码的 CLI 不需要命令树框架；`serve` 的 13 个 flag 是单命令最多的一处。命令数或单命令参数数显著增长时重新评估。复算史见 `docs/architecture-review.md`「CLI 体量的复算史」。
+3. 规模匹配。**8** 个命令（`run`/`bench`/`chat`/`serve`/`healthcheck`/`model`/`version`/`help`）、**4087** 行非测试代码的 CLI 不需要命令树框架；`serve` 的 13 个 flag 是单命令最多的一处。命令数或单命令参数数显著增长时重新评估。复算史见 `docs/engineering-notes.md`「CLI 体量的复算史」。
 
 4. 维护状态看**默认分支的最新提交**，不看 `pushed_at`（它会被无关推送刷新）。2026-11 核对：
 
@@ -169,11 +160,11 @@ README 承诺每层都有 `doc.go` 解释概念和设计取舍。新增包时必
 - **重构前先量它要改善的那个指标**，不要先相信结构更干净。判据要写成等式（「拼起来必须等于」），
   不要写成印象（「看起来没问题」）。
 - 被数据否掉的方向要连注释一起撤，`git checkout` 整个文件比逐段删安全。
-- 案例见 `docs/architecture-review.md`「测量的几次教训」。
+- 案例见 `docs/engineering-notes.md`「测量的几次教训」。
 
 ## 本地跑起来时的坑
 
 起服务、清进程、验证测试有没有判别力，这些操作细节和踩过的坑在
 [`docs/troubleshooting.md`](docs/troubleshooting.md)。
 
-CI 十三个 job 的逐个核对记录（哪个在干净 clone 里真跑了、打印了什么、哪两个这台机器验不了）放在 `docs/architecture-review.md` 的「复算清单」一节——那是审计记录该待的地方，本文件只留指针。
+CI 十三个 job 的逐个核对记录（哪个在干净 clone 里真跑了、打印了什么、哪两个这台机器验不了）放在 `docs/engineering-notes.md` 的「复算清单」一节——那是审计记录该待的地方，本文件只留指针。

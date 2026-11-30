@@ -65,7 +65,7 @@ func TestEveryGoVersionDeclarationAgreesWithGoMod(t *testing.T) {
 				"form, add it here rather than deleting the check", name)
 		}
 		// The count, not only the values. The numbers "ten in ci.yml, two in release.yml" are
-		// quoted above and in docs/architecture-review.md, and a job added without a go-version
+		// quoted above and in docs/engineering-notes.md, and a job added without a go-version
 		// line leaves every remaining value correct while the quoted count goes stale. Both
 		// spellings are counted together, which is what the sentence means by "declarations".
 		if want := quotedPinCount(t, name, root); want > 0 && found != want {
@@ -129,7 +129,7 @@ func atoiOrZero(s string) int {
 }
 
 // pinnedPinCount reads the count each workflow is documented to pin in
-// docs/architecture-review.md's paragraph about go-version drift.
+// docs/engineering-notes.md's paragraph about go-version drift.
 //
 // The source of truth for "how many" is the audit page, because that is where the claim a reader
 // can check lives; keeping a copy here would be a third place to go stale. The paragraphs read
@@ -142,9 +142,9 @@ func quotedPinCount(t *testing.T, name, root string) int {
 	if stem != "ci" && stem != "release" {
 		return 0 // the Dockerfile's one FROM line has no quoted count
 	}
-	raw, err := os.ReadFile(filepath.Join(root, "docs", "architecture-review.md"))
+	raw, err := os.ReadFile(filepath.Join(root, "docs", "engineering-notes.md"))
 	if err != nil {
-		t.Fatalf("reading the audit page: %v", err)
+		t.Fatalf("reading the notes page: %v", err)
 	}
 	// The sentence names the file, the count and the word job in that order.
 	want := 0
@@ -154,7 +154,7 @@ func quotedPinCount(t *testing.T, name, root string) int {
 		}
 		n, ok := chineseNumerals[hit[2]]
 		if !ok {
-			t.Fatalf("the audit page states the %s pin count as %q, which this test cannot read",
+			t.Fatalf("the notes page states the %s pin count as %q, which this test cannot read",
 				name, hit[2])
 		}
 		if want != 0 && want != n {
@@ -164,7 +164,7 @@ func quotedPinCount(t *testing.T, name, root string) int {
 		want = n
 	}
 	if want == 0 {
-		t.Fatalf("the audit page states no pin count for %s; the sentence naming it was "+
+		t.Fatalf("the notes page states no pin count for %s; the sentence naming it was "+
 			"rewritten or removed", name)
 	}
 	return want

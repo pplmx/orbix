@@ -209,8 +209,8 @@ func TestArchitectureReviewCIJobCountMatchesTheWorkflow(t *testing.T) {
 	}{
 		{"AGENTS.md", ciJobCount},
 		{"AGENTS.md", ciJobPointerCount},
-		{filepath.Join("docs", "architecture-review.md"), ciJobHeadingCount},
-		{filepath.Join("docs", "architecture-review.md"), ciJobProseCount},
+		{filepath.Join("docs", "engineering-notes.md"), ciJobHeadingCount},
+		{filepath.Join("docs", "engineering-notes.md"), ciJobProseCount},
 	} {
 		raw, err := os.ReadFile(filepath.Join(root, c.file))
 		if err != nil {
@@ -468,13 +468,13 @@ func dispatchCases(t *testing.T, src string) []string {
 // cannot see is the Python side: if scripts/quant_xcheck.py stopped comparing every value, this
 // would still pass. The script now prints the total, which is the check for that half.
 func TestAgentDocQuantCrossCheckCountMatchesTheCorpus(t *testing.T) {
-	doc, err := os.ReadFile(filepath.Clean(filepath.Join("..", "..", "docs", "architecture-review.md")))
+	doc, err := os.ReadFile(filepath.Clean(filepath.Join("..", "..", "docs", "engineering-notes.md")))
 	if err != nil {
-		t.Fatalf("read architecture-review.md: %v", err)
+		t.Fatalf("read engineering-notes.md: %v", err)
 	}
 	m := quantCrossCheckCount.FindStringSubmatch(string(doc))
 	if m == nil {
-		t.Fatalf("architecture-review.md no longer records the xcheck-quant corpus as " +
+		t.Fatalf("engineering-notes.md no longer records the xcheck-quant corpus as " +
 			"\"quant 14 formats/N values\"; restore that phrasing or update this pattern")
 	}
 
@@ -534,13 +534,13 @@ var quantBlockCount = regexp.MustCompile(`f\.size\*(\d+)`)
 // the cost is that it cannot see the Python side, which is why scripts/rope_xcheck.py prints its
 // own totals.
 func TestAgentDocRopeCrossCheckCountMatchesTheCorpus(t *testing.T) {
-	doc, err := os.ReadFile(filepath.Clean(filepath.Join("..", "..", "docs", "architecture-review.md")))
+	doc, err := os.ReadFile(filepath.Clean(filepath.Join("..", "..", "docs", "engineering-notes.md")))
 	if err != nil {
-		t.Fatalf("read architecture-review.md: %v", err)
+		t.Fatalf("read engineering-notes.md: %v", err)
 	}
 	m := ropeCrossCheckCases.FindStringSubmatch(string(doc))
 	if m == nil {
-		t.Fatalf("architecture-review.md no longer records the xcheck-rope case count as " +
+		t.Fatalf("engineering-notes.md no longer records the xcheck-rope case count as " +
 			"\"RoPE 的 N cases\"; restore that phrasing or update this pattern")
 	}
 

@@ -37,7 +37,7 @@ import (
 func TestCheckGuardRecipeReportsBothVerdicts(t *testing.T) {
 	root := repoRoot(t)
 	const (
-		doc    = "docs/architecture-review.md"
+		doc    = "docs/engineering-notes.md"
 		intact = "quant 14 formats/14750 values"
 		broken = "quant 14 formats/14751 values"
 		guard  = "TestAgentDocQuantCrossCheckCountMatchesTheCorpus"

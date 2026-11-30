@@ -265,7 +265,7 @@ var (
 // reader cannot check.
 func TestArchitectureReviewForwardEntriesMatchTheCode(t *testing.T) {
 	root := repoRoot(t)
-	raw, err := os.ReadFile(filepath.Join(root, "docs", "architecture-review.md"))
+	raw, err := os.ReadFile(filepath.Join(root, "docs", "engineering-notes.md"))
 	if err != nil {
 		t.Fatalf("reading architecture-review.md: %v", err)
 	}
@@ -296,14 +296,14 @@ func TestArchitectureReviewForwardEntriesMatchTheCode(t *testing.T) {
 
 	// The note's two numbers have to match those sets.
 	if m := forwardScalarClaim.FindStringSubmatch(doc); m == nil {
-		t.Errorf("the audit page no longer states the scalar forward entries as \"标量 N 条\"; " +
+		t.Errorf("the notes page no longer states the scalar forward entries as \"标量 N 条\"; " +
 			"update this pattern or restore the sentence")
 	} else if got := smallNumeral(t, m[1]); got != len(scalar) {
 		t.Errorf("the page says %d scalar forward entries (%s); llama has %d: %v",
 			got, m[1], len(scalar), scalar)
 	}
 	if m := forwardBatchedClaim.FindStringSubmatch(doc); m == nil {
-		t.Errorf("the audit page no longer states the batched entries as \"批量 N 条\"; " +
+		t.Errorf("the notes page no longer states the batched entries as \"批量 N 条\"; " +
 			"update this pattern or restore the sentence")
 	} else if got := smallNumeral(t, m[1]); got != len(batched) {
 		t.Errorf("the page says %d batched entries (%s); decodeBatch has %d: %v",

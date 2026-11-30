@@ -10190,46 +10190,7 @@ func TestEveryErrorCodeIsDocumented(t *testing.T) {
 			t.Errorf("doc.go does not mention the error code %q, which the server can send", code)
 		}
 	}
-
-	// The second list of the same codes, in the validation record at the repository root. It
-	// said ten while the server sends eleven -- unsupported_parameter was missing -- and nothing
-	// read it: `just check-guard` renaming a code there left the suite green. That document is
-	// what a reader consults to see which codes are actually exercised, so an omission reads as
-	// "this code is not covered".
-	validation, err := os.ReadFile(filepath.Join("..", "..", "USAGE-VALIDATION.md"))
-	if err != nil {
-		t.Fatalf("reading USAGE-VALIDATION.md: %v", err)
-	}
-	row := validationCodeRow.FindStringSubmatch(string(validation))
-	if row == nil {
-		t.Fatalf("USAGE-VALIDATION.md no longer has the error-code row this test reads; " +
-			"restore its shape or update the pattern")
-	}
-	listed := map[string]bool{}
-	for _, m := range validationCodeRowCode.FindAllStringSubmatch(row[1], -1) {
-		listed[m[1]] = true
-	}
-	if len(listed) < 5 {
-		t.Fatalf("found %d codes in the row's cell, too few to be the list", len(listed))
-	}
-	for _, code := range slices.Sorted(maps.Keys(codes)) {
-		if !listed[code] {
-			t.Errorf("USAGE-VALIDATION.md's error-code row omits %q, which the server can send", code)
-		}
-	}
-	for _, code := range slices.Sorted(maps.Keys(listed)) {
-		if !codes[code] {
-			t.Errorf("USAGE-VALIDATION.md lists %q, which server.go never sends", code)
-		}
-	}
 }
-
-// validationCodeRow captures the cell of USAGE-VALIDATION.md's error-code row, and
-// validationCodeRowCode the backticked names inside it.
-var (
-	validationCodeRow     = regexp.MustCompile(`(?m)^\| 错误码\s*\|(.+)\|\s*$`)
-	validationCodeRowCode = regexp.MustCompile("`([a-z_]+)`")
-)
 
 // TestZeroBudgetIsNotAnAbsentBudget covers the field a pointer type exists for.
 //

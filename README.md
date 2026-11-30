@@ -66,17 +66,42 @@ measured timings, under "Behind a reverse proxy".
 
 ## Documentation
 
-| Document                                   | What it covers                                                   |
-| ------------------------------------------ | ---------------------------------------------------------------- |
-| [Architecture](docs/architecture.md)       | How the layers fit, the interfaces, and the reading order        |
-| [Usage](docs/usage.md)                     | Serving, reverse proxies, CORS, cross-compiling                  |
-| [CLI reference](docs/cli.md)               | Every command, benchmark suites, the access log                  |
-| [Models and quantization](docs/models.md)  | Supported architectures and formats, checkpoint-gated tests      |
-| [Performance](docs/performance.md)         | What the numbers are, the roadmap, and the design principles     |
-| [Configuration](docs/configuration.md)     | Every flag and what it controls                                  |
-| [Go 1.27](docs/go127.md)                   | The three new language features and which one this repo uses     |
-| [Troubleshooting](docs/troubleshooting.md) | Downloads, stopping servers, and verifying a test actually tests |
-| [Contributing](CONTRIBUTING.md)            | Build commands, the gates, and the constraints CI enforces       |
+Grouped the way the four modes of technical writing are: what you read to understand, what you
+read to do something, what you look things up in, and what records how a decision was reached.
+
+**Understand**
+
+| Document                                   | What it covers                                               |
+| ------------------------------------------ | ------------------------------------------------------------ |
+| [Architecture](docs/architecture.md)       | How the layers fit, the interfaces, and the reading order    |
+| [Performance](docs/performance.md)         | What the numbers are, the roadmap, and the design principles |
+| [Go 1.27](docs/go127.md)                   | The three new language features and which one this repo uses |
+
+**Do**
+
+| Document                                   | What it covers                                               |
+| ------------------------------------------ | ------------------------------------------------------------ |
+| [Usage](docs/usage.md)                     | Serving, reverse proxies, CORS, cross-compiling              |
+| [Troubleshooting](docs/troubleshooting.md) | Downloads, stopping servers, verifying a test actually tests |
+
+**Look up**
+
+| Document                                   | What it covers                                               |
+| ------------------------------------------ | ------------------------------------------------------------ |
+| [CLI reference](docs/cli.md)               | Every command, benchmark suites, the access log              |
+| [Configuration](docs/configuration.md)     | Every flag and what it controls                              |
+| [Models and quantization](docs/models.md)  | Supported architectures and formats, checkpoint-gated tests  |
+
+**Record**
+
+| Document                                           | What it covers                                             |
+| -------------------------------------------------- | ---------------------------------------------------------- |
+| [Architecture review](docs/architecture-review.md) | A structural audit of the codebase, with its measurements  |
+| [Engineering notes](docs/engineering-notes.md)     | Method lessons: what misled a measurement, and why         |
+| [Contributing](CONTRIBUTING.md)                    | Build commands, the gates, and the constraints CI enforces |
+| [Changelog](CHANGELOG.md)                          | What changed in each release                               |
+
+`docs/history/` holds one-off reports kept for their evidence rather than as reference.
 
 ## At a glance
 

@@ -13,45 +13,13 @@ release binary. Each recipe is a short shell command; the justfile is the readab
 git clone https://github.com/pplmx/orbix
 cd orbix
 
-just test      # CGO_ENABLED=0 go test ./...
-just lint      # golangci-lint run
-just check     # the local gate: vet, test, lint, gofmt
-just docs      # rumdl check: Markdown is code here too
-just hooks     # prek: whitespace, final newlines, and YAML/TOML/JSON syntax
-just commits   # cz check: commit subjects across a range; override RANGE=base..HEAD first
-just release-preview # what the next release would be; changes nothing
-just fuzz      # run every fuzz target; FUZZTIME sets the per-target budget
-just build     # CGO_ENABLED=0 go build -o bin/orbix ./cmd/orbix
-just bench     # run kernel and engine benchmarks
-just cross     # build every supported platform with CGo disabled
-just test-race # the suite under the race detector; needs cgo, so it is separate
-just xcheck    # compare a GGUF file against the Python gguf parser, tensor by tensor
-just jinja-diff # compare the chat template subset against real Jinja2; no checkpoint needed
-just xcheck-pre # compare the pre-tokenizer against the regex GPT-2 and Llama 3 publish
-just xcheck-quant # compare every dequantizer against ggml's block layouts
-just xcheck-rope # compare RoPE against numpy's rotation from the RoFormer definition
-just xcheck-fixture # parse gguftest's fixture with the Python gguf package and compare
-just stress    # race binary under mixed load: plain, SSE, and clients that hang up; needs MODEL=
-just fixture   # write a synthetic checkpoint big enough for just stress to interrupt
-just skips     # count the tests that skip for want of a checkpoint, which CI reports too
-just coverage  # per-function coverage with every package instrumented, which is what answers
-               # "is this dead": `go test -cover ./pkg` reports 0% for a function another
-               # package calls
-just mutate file pkg # flip each boolean return in file and report which flips the suite misses,
-                     # which answers "can the tests tell": the complement of coverage
-just check-guard doc pattern with guard # break a documented claim and report whether its guard
-                     # notices; refuses to continue when pattern no longer appears, when no test
-                     # file declares that name, or when the test did not actually run
-just isolate   # run the suite twice with shuffling, to catch order dependence
-just fmt       # gofmt -w, to fix whatever just check reported
-just vet       # go vet on one package: just PKG=./internal/gguf vet
-just clean     # remove bin/, .cache and the profiles; leaves the module cache alone
-just docker    # build the container image locally and print its version; needs docker
-just release   # bump the version, write the changelog, tag; a person decides this, not CI
-               # pushing the tag leaves a DRAFT release with the binaries attached; the notes
-               # are written by hand (`gh release edit vX.Y.Z --notes-file <file>`) and then
-               # `gh release edit vX.Y.Z --draft=false`. See "Writing release notes" below.
+just test    # CGO_ENABLED=0 go test ./...
+just check   # the local gate: vet, test, lint, gofmt -- run this before pushing
+just build   # CGO_ENABLED=0 go build -o bin/orbix ./cmd/orbix
 ```
+
+`just --list` prints every recipe with a one-line description; that command is the reference, and
+this file does not keep a copy of it. The rest of this section is about which of them to run when.
 
 ## Writing release notes
 

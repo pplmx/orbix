@@ -7430,3 +7430,76 @@ got := rankCandidates([]choiceResult{a, b}, []int{2, 2}, 2)
 
 覆盖率数字不能替代这一步：92.9% 看起来像缺口，查完参数才发现那一支故意够不到；而 100% 也不等于
 被测对了，`TestBestOfRanksOnTheTokensItReports` 手写 `shown` 值就是例子。
+
+## 一个计数器四条来路，帮助文本只说了两条,2026-12-01
+
+`orbix_trace_spans_dropped_total` 暴露的是 `Exporter.Dropped()`，而它等于
+`e.dropped + tracer.Dropped()`。前一半有三个增加点，后一半有两个：
+
+| 增加点                                    | 何时                                    | 生产可达                                          |
+| ----------------------------------------- | --------------------------------------- | ------------------------------------------------- |
+| `exporter.go:165` `e.dropped++`           | 队列满（`Record` 丢弃最新的一条）       | 是                                                |
+| `exporter.go:233` `e.dropped += n`        | 发送失败                                | 是                                                |
+| `exporter.go:276` `e.dropped += rejected` | **收集器回 200，但在响应体里拒绝 span** | 是                                                |
+| `trace.go:190` `noteDropped()`            | `StartChild` 拒绝零 `TraceID` 的父级    | 是，但本仓没有生产调用方                          |
+| `trace.go:164/169/195`                    | ID 生成失败                             | **否**，`crypto/rand.Read` 不返回错误而是中止进程 |
+
+帮助文本原文只写了两种：
+
+> Spans discarded because the export queue was full or a send failed, in cumulative total.
+
+**漏掉的第三条恰好是最该说的一条。** 上游收集器配额超了会回 **200** 并在
+`partialSuccess.rejectedSpans` 里报数——`exporter.send` 专门解析这个字段，`TestExporterCountsRejectedSpans`
+用 `{"rejectedSpans":"5","errorMessage":"quota exceeded"}` 断言 `Dropped()==5`。所以运维看到这个计数器非零，
+按帮助文本会把网络和队列翻一遍，而部署其实在「收集器活着、应答 200、就是不收」的状态里。
+旁边的注释也写着「非零就是收集器宕了或慢了」——**配额拒绝恰恰是没宕也没慢**。
+
+## 三处文本，一处代码
+
+同一件事在三处写得不一样：
+
+- `metrics.go` 的帮助文本：两种原因（漏了拒绝）。
+- `exporter.go` 的 `Dropped` 文档注释：四种原因，但说最后一种「没有调用方能触发」——
+  零父级那条是调用方**能**触发的，只是本仓没这么用。
+- `otel_test.go` 的 `TestDroppedSumsBothCounters`：注释写「没有可达的失败路径」，
+  失败消息写「2 次 id 失败」，而那两次是直接调 `noteDropped()`，既不是 id 失败也不是可达路径。
+
+修法是让三处各自说清自己的那部分，并加一条守卫。
+
+## 守卫第一版就被自己骗了
+
+`TestTraceDroppedHelpNamesEveryCause` 第一版对**源码文本**做 `strings.Contains`，立刻红了：
+
+```text
+the phrase "could not be built" is gone from it
+```
+
+而运行时那句话里明明有。原因是帮助文本写成三个字面量相加：
+
+```go
+"…or a span could " + "not be built at all."
+```
+
+`could not be built` 在源码里被 `"+` 和换行切开了。改成先用 `strconv.Unquote` 把字面量拼回值、
+再做匹配（`joinStringLiterals`），并保留 `help == ""` 的失败分支——帮助文本若被挪进常量或变量，
+这条守卫会明说「跟不上了」而不是静默通过。
+
+修好后再注入：把 `rejected` 那一句删掉，守卫红并指名缺的是哪条理由；恢复后绿。
+
+## 顺带被自己绊倒：加注释让函数跨过了 100 行
+
+`just check` 随后红了，报的不是新守卫，而是架构评审的两个快照：
+
+- 尺寸表：`internal/server` 5656/15303/2.71、`internal/otel` 834/1820/2.18，合计 31383/84139。
+- 长函数清单：**`handleMetrics` 因为那段注释加到了 108 行**，而文档还写着 22 个。
+
+后者正好印证了那份文档自己的告诫：`>=100 行` 是个会自我复发的阈值。我这轮一行逻辑没改，
+只是把理由写清楚，函数就越线了。两个数字（22→23）和名单（加 `server.handleMetrics` 108）
+都按 `longfuncs_test.go` 的解析规则补齐——它要求导语和清单标题两处的四个数字彼此一致，
+再逐个比对名字和行数，「数字和名单都要守」在这里是两条独立的检查。
+
+## 一个计数器的帮助文本就是它的接口
+
+**一个计数器的帮助文本就是它的接口。** 列不全的理由不是措辞问题：运维照着它去查，会被指到
+相反的方向。要么把每一条来路都写上，要么把它拆成几个计数器——只写一部分比不写更危险，
+因为非零值看起来已经有解释了。

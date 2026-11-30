@@ -170,13 +170,17 @@ func (e *Exporter) Record(s Span) {
 
 // Dropped reports how many spans were discarded: for a full queue, for a failed send, because
 // the collector acknowledged the request while rejecting spans inside it, or because the tracer
-// could not build one at all -- the sum below is the two counters that record those. The last of
-// the four is the one no caller can provoke: it needs crypto/rand to fail while constructing an
-// id, which is why it is counted rather than logged. TestDroppedSumsBothCounters reaches it by
-// raising the tracer's counter directly, which is what pins the addition -- returning only
-// e.dropped would satisfy every other assertion in the package. A non-zero value means a trace is
-// incomplete, whether or not the export itself succeeded -- a collector over quota answers 200 and
-// keeps nothing.
+// could not build one at all -- the sum below is the two counters that record those. A non-zero
+// value means a trace is incomplete, whether or not the export itself succeeded -- a collector
+// over quota answers 200 and keeps nothing.
+//
+// The tracer's counter has two increments, and only one of them is caller-provokable: StartChild
+// refuses a zero parent TraceID (TestStartChildRefusesAZeroParent drives it), while StartTrace's
+// id generation cannot fail in practice -- crypto/rand.Read does not return an error, it aborts the
+// process. That second increment is therefore defensive, which is why it is counted rather than
+// logged and why no test reaches it through the public API. TestDroppedSumsBothCounters raises the
+// counter directly to pin the addition itself: returning only e.dropped would satisfy every other
+// assertion in the package, because nothing else here can make the tracer's half non-zero.
 func (e *Exporter) Dropped() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()

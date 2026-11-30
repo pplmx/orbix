@@ -10,7 +10,7 @@
 
 | 包                  | 代码行    | 函数（含方法） | 顶层函数 | 测试行    | 测试/代码 |
 | ------------------- | --------- | -------------- | -------- | --------- | --------- |
-| `internal/server`   | 5646      | 121            | 60       | 15215     | 2.69      |
+| `internal/server`   | 5656      | 121            | 60       | 15303     | 2.71      |
 | `internal/tokenize` | 4904      | 139            | 110      | 7419      | 1.51      |
 | `internal/llama`    | 5119      | 139            | 42       | 14853     | 2.90      |
 | `cmd/orbix`         | 4093      | 91             | 86       | 9592      | 2.34      |
@@ -19,11 +19,11 @@
 | `internal/gguf`     | 1516      | 51             | 14       | 3307      | 2.18      |
 | `internal/quant`    | 1000      | 28             | 21       | 4912      | 4.91      |
 | `internal/gguftest` | 864       | 24             | 14       | 469       | 0.54      |
-| `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
+| `internal/otel`     | 834       | 35             | 14       | 1820      | 2.18      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 9839      | 702.79    |
-| **合计**            | **31369** | **813**        | **465**  | **84048** | **2.68**  |
+| **合计**            | **31383** | **813**        | **465**  | **84139** | **2.68**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -583,7 +583,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 ## 十、函数级失控：本轮按当下代码做的分解
 
 第九节的三项是小时的清理，第三节到第七节是结构问题。这件事两者都不是，却是最影响阅读的：
-**22 个函数在 100 行以上**（2026-11-30 复算；本轮拆分前是 18，详见本节末尾的清单；
+**23 个函数在 100 行以上**（2026-11-30 复算；本轮拆分前是 18，详见本节末尾的清单；
 用 AST 按 `FuncDecl` 的起止行数，不用括号计数——注释里的花括号会把
 统计骗成几千行；813 个函数）。本轮按当下代码逐个处理，每改一个都核对错误字符串
 与字段赋值是否逐字保留。
@@ -600,11 +600,11 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 `cmdServe` 与 `cmdBench` 仍在 200 行以上：剩下的部分是"装配 + 运行"，是一条连续流程，再切只会
 把一步拆成两半而不减少读者要在脑中持有的东西。
 
-**现存 22 个 >=100 行函数**（`go run ./scripts/count.go -long` 实测，813 个函数）：`chat.evalExpr`
+**现存 23 个 >=100 行函数**（`go run ./scripts/count.go -long` 实测，813 个函数）：`chat.evalExpr`
 318、`cli.cmdServe` 273、`tokenize.preFamilyOf` 277、`cli.cmdBench` 246、`server.streamOneChoice`
 333、`server.generate` 208、`cli.runTo` 182、`tokenize.loadPreTokenization` 157、`server.blockingResponse`
 141、`cli.chatSession` 135、`llama.attentionBatch` 127、`tokenize.splitKimiK2` 123、`engine.Submit`
-127、`server.handleChat` 122、`gguftest.kvs` 123、`server.resolvePrompt` 108、`gguf.Read` 107、
+127、`server.handleChat` 122、`gguftest.kvs` 123、`server.resolvePrompt` 108、`server.handleMetrics` 108、`gguf.Read` 107、
 `chat.lex` 103、`chat.parseCompare` 105、
 `chat.evalStringMethod` 124、`chat.evalFilter` 161、`chat.collectReads` 102。
 

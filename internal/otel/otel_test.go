@@ -1708,11 +1708,14 @@ func TestDroppedSumsBothCounters(t *testing.T) {
 		t.Fatalf("after one failed send Dropped = %d, want 1", got)
 	}
 
-	// Now the tracer's, which has no reachable failure path. It is the exporter's own tracer,
-	// reached as a field because NewExporter builds it.
+	// Now the tracer's half, raised through the field NewExporter builds rather than through an
+	// API call: StartChild's zero-parent refusal is the reachable increment (it has its own test),
+	// and StartTrace's id failure is defensive -- crypto/rand.Read aborts the process instead of
+	// returning an error. Two increments here stand for "the tracer's counter is added in", which
+	// is the only thing this assertion is about.
 	exp.tracer.noteDropped()
 	exp.tracer.noteDropped()
 	if got := exp.Dropped(); got != 3 {
-		t.Errorf("Dropped = %d after 1 export failure and 2 id failures, want 3", got)
+		t.Errorf("Dropped = %d after 1 failed send and 2 tracer-side increments, want 3", got)
 	}
 }

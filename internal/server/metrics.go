@@ -101,11 +101,21 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 
 	// Tracing is exported only when it is on, for the same reason the pool counts are:
 	// a zero would read as "no spans were dropped" when the truth is "nothing is being
-	// traced". A non-zero value here is the signal that a collector is down or slow, and
-	// it is otherwise invisible -- requests keep succeeding and the traces just have gaps.
+	// traced". It is otherwise invisible -- requests keep succeeding and the traces just
+	// have gaps. A non-zero value means a trace is incomplete, and the help text below names
+	// every cause because the diagnosis differs: a collector that is down refuses the
+	// connection, one that is slow fills the queue, and one that is *healthy* still loses
+	// spans when it answers 200 and rejects them inside the body (quota, sampler, too-large
+	// attributes). Reading only the first two sends an operator looking at the network for a
+	// problem the response code says is not there.
+	//
+	// exporter.Dropped's doc comment carries the same list; TestTraceDroppedHelpNamesEveryCause
+	// holds this text to it.
 	if s.cfg.Trace != nil {
 		b.help("trace_spans_dropped_total",
-			"Spans discarded because the export queue was full or a send failed, in cumulative total.",
+			"Spans discarded, in cumulative total: the export queue was full, a send failed, "+
+				"the collector answered but rejected spans inside the response, or a span could "+
+				"not be built at all.",
 			"counter", uint64(s.cfg.Trace.Dropped()))
 	}
 

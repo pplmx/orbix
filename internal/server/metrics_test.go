@@ -1333,3 +1333,91 @@ func docNumber(s string) (int, bool) {
 	}
 	return 0, false
 }
+
+// TestTraceDroppedHelpNamesEveryCause holds the operator-facing help text to the counter it
+// describes.
+//
+// orbix_trace_spans_dropped_total is e.dropped + tracer.dropped, and those rise for four reasons:
+// a full queue, a failed send, a collector that answered 200 while rejecting spans inside the
+// body, and a span the tracer could not build. The help text used to name the first two only.
+//
+// The omission was not cosmetic. A collector over quota is up and answering 200 -- the very
+// reason exporter.send parses partialSuccess.rejectedSpans -- so an operator reading "queue was
+// full or a send failed" looks for a network problem, while the deployment losing spans at 200
+// looks healthy from every other angle. TestExporterCountsRejectedSpans shows that path moving
+// the same counter by 5 with "quota exceeded" in the body.
+//
+// This is a name-list guard, which AGENTS.md asks for separately from number guards: the count
+// can stay identical while one of the causes silently drops out of the sentence.
+func TestTraceDroppedHelpNamesEveryCause(t *testing.T) {
+	src, err := os.ReadFile("metrics.go")
+	if err != nil {
+		t.Fatalf("read metrics.go: %v", err)
+	}
+	text := string(src)
+
+	i := strings.Index(text, `"trace_spans_dropped_total"`)
+	if i < 0 {
+		t.Fatal("metrics.go no longer registers trace_spans_dropped_total; update this test " +
+			"with the name it uses now")
+	}
+	// The help string is the argument after the name, which may be written as one literal or as
+	// adjacent ones joined by +. Take the rest of the call, then join its literals, because a
+	// phrase that spans a + boundary is not present in the raw source: written as
+	// `"...or a span could " + "not be built..."`, "could not be built" only exists at run time.
+	// Measured: matching the source text reported "the phrase \"could not be built\" is gone" for a
+	// help text that contains it.
+	rest := text[i:]
+	if end := strings.Index(rest, "))\n"); end > 0 {
+		rest = rest[:end]
+	}
+	help := joinStringLiterals(rest)
+	if help == "" {
+		t.Fatalf("no string literal in the trace_spans_dropped_total call; if the help text moved " +
+			"to a variable or a constant, this guard can no longer follow it and needs rewriting")
+	}
+
+	for _, want := range []struct{ phrase, cause string }{
+		{"queue was full", "a full queue (exporter.Record)"},
+		{"send failed", "a failed send (exporter.send)"},
+		{"rejected", "the collector rejecting spans inside a 200 response (partialSuccess)"},
+		{"could not be built", "a span the tracer could not construct"},
+	} {
+		if !strings.Contains(help, want.phrase) {
+			t.Errorf("the trace_spans_dropped_total help text no longer names %s: the phrase %q "+
+				"is gone from it. Every one of the four increments has to appear, because the "+
+				"diagnosis differs for each", want.cause, want.phrase)
+		}
+	}
+}
+
+// joinStringLiterals concatenates the double-quoted Go literals in src, which is how a help text
+// written as "a" + "b" reads at run time rather than in the source. Non-literals and malformed
+// literals are skipped rather than failing the caller: this exists to make one comparison read the
+// value, not to be a Go parser.
+func joinStringLiterals(src string) string {
+	var b strings.Builder
+	for i := 0; i < len(src); i++ {
+		if src[i] != '"' {
+			continue
+		}
+		j := i + 1
+		for ; j < len(src); j++ {
+			if src[j] == '\\' {
+				j++
+				continue
+			}
+			if src[j] == '"' {
+				break
+			}
+		}
+		if j >= len(src) {
+			break
+		}
+		if s, err := strconv.Unquote(src[i : j+1]); err == nil {
+			b.WriteString(s)
+		}
+		i = j
+	}
+	return b.String()
+}

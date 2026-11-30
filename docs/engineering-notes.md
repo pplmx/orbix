@@ -7368,7 +7368,65 @@ the dump is missing 9 of the 10 families this script has a pattern for:
 （unknown family → exit 1，缺族 → exit 2），且实测十族名称逐个比对完全一致，`just xcheck-pre`
 与 `just xcheck-quant` 仍分别报 1200 inputs / 14750 values。
 
-### 判据
+### 这一轮真正的教训
 
 **一个以外部输入为准的循环，必须拿自己的清单反向核一次。** 否则「这次跑了什么」由输入决定，
 而报告只描述跑过的那部分——漏掉的部分不会留下任何痕迹。
+
+## 查了四轮 `best_of`，答案是一条已有的 grep,2026-12-01
+
+起因是上一批工作的尾巴：`max_token`（少个 s）被当成未知成员静默忽略，而 `server.go` 里有一句
+
+> Ignoring a limit is the one silent omission this file keeps refusing to make.
+
+于是顺着「限制」这条线查下去，连着四轮在 `best_of` 上做端到端探测：起服务、发请求、量返回的
+choice 数、比对 `completion_tokens`。四轮都通过。
+
+**第五轮才想起来跑仓库 AGENTS.md 里写着的那条命令：**
+
+```text
+grep -rn "func Test" internal/server/ | grep -i "bestof\|best_of"
+server_test.go:4373:func TestBestOfReturnsTheBestCandidates(t *testing.T)
+server_test.go:4592:func TestBestOfIsValidated(t *testing.T)
+server_test.go:9057:func TestBestOfRanksOnTheTokensItReports(t *testing.T)
+```
+
+三条测试，覆盖的正是我手工量的那些：返回的是不是最好的候选、`best_of <= n` 和各种越界是否被拒、
+排名用的是不是响应里报告的那部分 token。**四轮探测基本是在重新发现已有的测试。**
+
+## 唯一看起来像缺口的地方，也不是
+
+`TestBestOfRanksOnTheTokensItReports` 用**手写的** `shown` 值调 `rankCandidates`：
+
+```go
+got := rankCandidates([]choiceResult{a, b}, []int{2, 2}, 2)
+```
+
+它测的是「给定可见长度，排序对不对」，不测「`shownTokens` 算出来的长度对不对」。按覆盖率看，
+`bestof.go` 的 `rankCandidates` 是 92.9%，缺的是 `if keep > len(order)` 那一支。
+
+差点为它写一条测试。查了调用方才停：
+
+| 函数             | 生产调用点            | 参数                     |
+| ---------------- | --------------------- | ------------------------ |
+| `rankCandidates` | `server.go:1825` 一处 | `keep = p.choiceCount()` |
+
+而 `best_of > n` 是强制要求（`checkBestOf` 里 `bestOf <= n` 直接 400），`choiceCount()` 返回 `n`，
+所以 `keep` 恒小于候选数，**这条分支不可达**。AGENTS.md 说判「不可达」要看**函数的参数**，不要凭
+调用链推断——这里正好反过来用：看参数才确认它真的够不到。
+
+而 `shownTokens` 在 `server_test.go:9620` 就有直接测试（含 stop 列表把全文切光 → 0、
+不匹配的 stop → 全长），四个函数里三个是 100%。
+
+## 这一轮真正的教训
+
+**动手探测之前，先跑仓库自己写着的那条 grep。** AGENTS.md 的「测试」一节原文：
+
+> 新增测试前先搜完所有测试文件：`grep -rn "func Test" <包>` 列出测试名，按被测函数与断言性质筛。
+> 判定「这里没有测试」之前，说得出这条命令看过哪些路径。
+
+我这条命令在第 42 轮就能跑，却到了第 46 轮。四轮的工作里，有价值的部分只有一句结论——
+`best_of` 无缺陷——而它本来一分钟就能拿到。
+
+覆盖率数字不能替代这一步：92.9% 看起来像缺口，查完参数才发现那一支故意够不到；而 100% 也不等于
+被测对了，`TestBestOfRanksOnTheTokensItReports` 手写 `shown` 值就是例子。

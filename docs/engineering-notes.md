@@ -5970,3 +5970,54 @@ serve --model /tmp/q2b.gguf                     # 横幅: chat: model template
 一条被自己的记录骗过的：`/tmp/r.json` 里有一条「pool holds 64 (1024 positions)」的错误，
 而我起的服务器是 512 blocks。那是**上一个会话留下的文件**（`ls -la` 显示 03:47），`curl -o`
 覆盖失败时才被我读到。判据同上：**读一个文件之前先看它的时间。**
+
+### `tokenize/doc.go` 把「检查最充分」的三个族写成了「没有外部对照」，2026-11-30
+
+这一节接的是本文件早先那条判据：**同一份事实写在两份文件里，有守卫的那份不会烂，没有的那份会。**
+这次腐烂的那份是包参考页，而守卫在脚本的自述里。
+
+`internal/tokenize` 有两个对照工具：
+
+| 工具                          | 覆盖          | 期望值从哪来                    |
+| ----------------------------- | ------------- | ------------------------------- |
+| `pre_reference_cases.go`      | 34 族里的 16  | llama.cpp 表达式逐 pass 套用    |
+| `scripts/pre_xcheck.py`       | 34 族里的 10  | 各族上游自己发布的正则，Python  |
+
+doc.go 原文：
+
+> Two families have a second instrument, scripts/pre_xcheck.py … gpt2 … and llama3.
+
+**实际是十个。** 更糟的是上一段：
+
+> The other eighteen -- **llama3, qwen2 and gpt2 among them** -- have no such table.
+
+llama3、qwen2、gpt2 这三个族恰恰是 `pre_xcheck.py` 覆盖的、证据最强的那批。参考页把最好的三个
+当成了「只有间接证据」的例子。读者据此决定信多少，结论正好反了。
+
+**已有的守卫守错了文件。** `TestPreCrossCheckDocstringCountsTheFamiliesItCovers` 早就在守同一件事，
+但守的是 `pre_xcheck.py` 自己的 docstring（那句曾经写「Four families are covered」而实际是十）。
+教训被用在了脚本上，没用在我们自己读的参考页上。
+
+修法两步，顺序要紧：
+
+1. 先改文档：数量改成 Ten，例子从那十八个里取真的（bloom、falcon、whitespace、mbert）。
+2. 再加 `TestTokenizeDocStatesTheCrossCheckFamilies`：族数与名字都从脚本现读，不另抄一份。
+
+### 第一版守卫对着缺陷是绿的
+
+我第一版写的检查是「cross-check 那一段里出现的族名必须都在脚本里」。把原始缺陷放回去
+（`-- llama3, qwen2 and gpt2 among them --`）之后，**它照样绿**——那三个名字在**上一段**，不在
+我盯的那一段。
+
+判据：**守卫要对着它声称抓的那个缺陷做注入，不是对着邻近的缺陷。** 改成正则抓
+`-- a, b and c among them --` 这个从句本身之后，注入立刻红：
+
+```text
+doc.go gives "llama3" as an example of a family with no external reference,
+but pre_xcheck.py covers it; the reader is told to distrust a rule that has the
+stronger of the two checks.
+```
+
+第三次注入是「改写文档」方向：把那句从句整个删掉，守卫报
+`doc.go no longer introduces the reference-less families with a -- a, b and c among them -- clause`，
+而不是静默读不到东西就通过。这条是 AGENTS.md 明确要求的形态。

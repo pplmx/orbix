@@ -65,10 +65,9 @@
 //
 // Sixteen of the thirty-four have a reference table (pre_reference_cases.go, 126 cases) whose
 // expectations come from applying llama.cpp's own expressions as sequential passes. The other
-// eighteen -- llama3, qwen2 and gpt2 among them -- have no such table. They are not unverified,
-// but what verifies them is a different instrument: direct assertions, a fuzz target over every
-// family, and the round-trip sweep in roundtrip_test.go, which encodes and decodes every valid
-// code point against a real vocabulary. That sweep is what found two escaping-table bugs the
+// eighteen -- bloom, falcon, whitespace and mbert among them -- have no such table. They are not
+// unverified, but what verifies them is a different instrument: direct assertions, a fuzz target over every family, and the round-trip sweep in
+// roundtrip_test.go, which encodes and decodes every valid code point against a real vocabulary. That sweep is what found two escaping-table bugs the
 // fixture-based tests could not see.
 //
 // The gap that leaves is narrower than "unverified" but real: a chunk boundary that differs from
@@ -76,12 +75,19 @@
 // the only check that compares where a rule cuts, which is why a family's absence from it is
 // worth knowing when deciding how much to trust one this package has not been run against.
 //
-// Two families have a second instrument, scripts/pre_xcheck.py: the same inputs are split by the
+// Ten families have a second instrument, scripts/pre_xcheck.py: the same inputs are split by the
 // pattern their own upstream publishes, in Python, and compared. gpt2 uses GPT-2's pattern from
-// openai/gpt-2 src/encoder.py and llama3 uses the one llama.cpp spells for it. Those expectations
-// are written from the other side rather than transcribed from llama.cpp like the table, so a
-// misreading of a rule cannot agree with itself. Measured by changing the digit grouping:
-// preGPT2's 0 to 2 gives ['12','34','5'] for "12345" against GPT-2's ['12345'], and preLlama3's 3
+// openai/gpt-2 src/encoder.py, Llama 3's and Qwen2's as llama.cpp spells them, and so on for the
+// rest. Those expectations are written from the other side rather than transcribed from
+// llama.cpp like the table, so a misreading of a rule cannot agree with itself. It is the
+// stronger of the two instruments where it applies, and it reaches four families the table
+// does not: bailingmoe, gpt2, llama3 and qwen2. This paragraph used to call it a check on
+// "two families ... gpt2 ... and llama3", while the paragraph above introduced the eighteen
+// as "llama3, qwen2 and gpt2 among them" -- so the reference page named the three
+// best-checked families as examples of ones with no external reference at all. The count and
+// the families are read out of the script now by TestTokenizeDocStatesTheCrossCheckFamilies.
+//
+// Measured by changing the digit grouping: preGPT2's 0 to 2 gives ['12','34','5'] for "12345" against GPT-2's ['12345'], and preLlama3's 3
 // to 0 gives ['12345'] against the published ['123','45'] — each reported by name, and neither
 // affecting the other family.
 //

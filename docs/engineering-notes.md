@@ -1912,19 +1912,28 @@ out := captureStdout(t, func() {
 - `performance.md` 的 `v0.4` 说 `Q8_K` 是「唯一未解码的 K-quant」。实测 `Decode(Q8_K, ...)` 返回 `quant: cannot decode Q8_K`——明确拒绝，不是静默跳过。
 - `performance.md` 的 `v1.0` 说「A CI matrix building five targets and testing two」。CI 里只有 `ubuntu-latest` 与 `macos-latest` 两个 job 在运行测试，`cross-build` job 在 ubuntu 上交叉编译五个目标，与「five targets and testing two」吻合。
 
-也核了 `performance.md` 的快照纪律：第 11 行与第 268 行给出的都是带 `-benchtime=3s -count=3` 的完整复算命令，符合 `AGENTS.md` 那条「快照要写明复算命令」。这两个数本轮没有再跑（一次要几分钟，且 `AGENTS.md` 记过同一份对比用不同 benchtime 会差 19%），只核对它们**声称的复算方法**是否写清。
+也核了 `performance.md` 的快照纪律：两处基准表格都给出了带 `-benchtime=3s -count=3` 的完整复算命令，符合 `AGENTS.md` 那条「快照要写明复算命令」。这两个数本轮没有再跑（一次要几分钟，且 `AGENTS.md` 记过同一份对比用不同 benchtime 会差 19%），只核对它们**声称的复算方法**是否写清。
 
 四处门槛、两处路线图声明、一处快照纪律，全部成立。这一轮没有改动。
 
 ### 「现在是 N 例」这类写法会自己过期，2026-11-29
 
-实跑 `just jinja-diff` 得到 `1016 cases compared, 1003 agree with Jinja2, 4 diverge by design, 9 unsupported constructs refused, 1 skipped`，与「复算清单」两处记录（第 1217、1676 行）逐字一致。
+实跑 `just jinja-diff` 得到 `1016 cases compared, 1003 agree with Jinja2, 4 diverge by design, 9 unsupported constructs refused, 1 skipped`，与本文件里几处记录一致。
 
-但同一份文档的第 529 行还写着另一种说法：「门槛从 exit 1 回到 exit 0（当时 598 例，后来 712 例，Qwen3 的构造补进来之后是 908 例，**现在是 967 例**）。」
+**那句本来写的是「与『复算清单』两处记录（第 1217、1676 行）逐字一致」，而 `architecture-review.md`
+当时只有 1138 行。** 两个行号都在文件外，所以「逐字一致」是拿一个不可能存在的引用核对的——和它上一段
+正在处理的问题（指向不存在的章节）是同一个形状，只是这次出错的是行号。数字本身没问题，核对方式
+是空的。行号会随文档增长漂移，指针要么指向章节名，要么指向命令。
+
+但同一份文档的建议清单里还写着另一种说法：「门槛从 exit 1 回到 exit 0（当时 598 例，后来 712 例，Qwen3 的构造补进来之后是 908 例，**现在是 967 例**）。」
 
 **同一份文档里两个「当前值」，一个 967 一个 1016。** 三段数字（598 → 712 → 908）是历史，最后那个「现在」在写下时正确，之后语料增长就没人回来改。
 
 改成「598 例 → 712 例 → 908 例 → 967 例；此后再长，当前值见「复算清单」的实跑记录」——保留演化史，把「当前」指向唯一一处会被实跑更新的地方。
+
+**这句修正自己也是错的**：那个「复算清单」章节并不存在，所以它把一个过期的数字换成了一个悬空的
+指针。后来才改成指向 `just jinja-diff` 这条命令。教训与正在处理的问题完全一样——**「指向单一事实源」
+必须是能打开的**，否则只是把「会过期的数字」换成「永远打不开的门」。
 
 判据：**「现在是 X」是一个会过期的断言，而且过期时不报错。** 要么写成带日期的历史（「2026-11 时为 967 例」），要么指向单一事实源。这一处两者都没做，所以它同时是对的（写的时候）和错的（现在）。
 
@@ -2050,7 +2059,7 @@ $ gofmt -d m.go
 
 ### CHANGELOG 的开头说「这是第一个 tag 发布」，而文件里列着三个，2026-11-29
 
-`CHANGELOG.md` 第 3 行：
+`CHANGELOG.md` 顶部那条：
 
 > **this is its first tagged release**
 
@@ -3092,7 +3101,7 @@ if m, ok := measuredQwenParams(); ok && strings.HasPrefix(...) {
 
 ### `--policy` 的默认值写在散文里，两个方向都没人查，2026-11-29
 
-`docs/configuration.md` 的 flag 表里 `--policy` 只有一句定义，默认值写在下面第 199 行的散文里：「`fifo`, the default, is submission order」。已有的 `TestConfigurationStatesDefaultsThatTheCommandsUse` 只认四种 flag 的默认值（`shutdown-grace`、`addr`、`max-active`、`timeout`），**`--policy` 不在其中**，而它的默认值就是调度行为。
+`docs/configuration.md` 的 flag 表里 `--policy` 只有一句定义，默认值写在同一节后面的散文里：「`fifo`, the default, is submission order」。已有的 `TestConfigurationStatesDefaultsThatTheCommandsUse` 只认四种 flag 的默认值（`shutdown-grace`、`addr`、`max-active`、`timeout`），**`--policy` 不在其中**，而它的默认值就是调度行为。
 
 加进去时发现匹配器的三个句式都吃不到这句话：「`fifo`, the default,」是值在前、`default` 在后，与三种（`X by default`、`default X`、`; X,`）都不同。补了第四个句式。
 
@@ -3888,7 +3897,7 @@ FinishReason string
 
 实际有 **5** 种：`stop`、`length`、`cancel`、`abandoned`、`error`。`cancel` 和 `abandoned` 是后来加的，注释没跟着改。
 
-**`docs/cli.md` 那边是对的**（第 243 行列全了五个），而且它把这件事当成一个卖点：「the two cannot drift: `stop`, `length`, `cancel`, `abandoned` and `error`」——说的是指标标签与 HTTP `finish_reason` 字段来自同一个 `FinishReason.String`，因此不会分叉。
+**`docs/cli.md` 那边是对的**（五处 finish reason 一个不少地列出来），而且它把这件事当成一个卖点：「the two cannot drift: `stop`, `length`, `cancel`, `abandoned` and `error`」——说的是指标标签与 HTTP `finish_reason` 字段来自同一个 `FinishReason.String`，因此不会分叉。
 
 所以是**同一份事实写了三处**（`stats.go` 的 `String()` 实现、`engine.go` 的字段注释、`cli.md` 的句子），只有中间那处烂了。
 
@@ -7171,3 +7180,61 @@ jinja_diff.py --template-file /tmp/qwen2-tiny.gguf → 18 cases compared, 18 agr
 ```
 
 **这张表是对的**，因为每行都有命令。问题只出在没给命令的那两句上。
+
+### 上一轮修的那处，是更早一轮「修」出来的，而且核对方是空的，2026-12-01
+
+上轮发现 `architecture-review.md` 两次指向不存在的「复算清单」。这轮往上追这处是怎么来的：
+
+```text
+engineering-notes.md:1927（2026-11-29）
+改成「…此后再长，当前值见「复算清单」的实跑记录」——保留演化史，把「当前」指向唯一一处会被实跑更新的地方。
+```
+
+**那一轮的意图是对的**（别把「现在是 X」写死），但指向的目标从不存在。于是它把「会过期的数字」
+换成了「永远打不开的门」——两种都让读者拿到过期信息，只是后者更安静。
+
+同一段还写着：
+
+```text
+实跑 just jinja-diff 得到 1016 cases …，与「复算清单」两处记录（第 1217、1676 行）逐字一致。
+```
+
+而 `architecture-review.md` **当时只有 1138 行**。两个行号都在文件外，「逐字一致」是拿一个
+不可能存在的引用核对的。数字本身没错（1016/1003 在本文件多处一致），**核对方式是空的**。
+
+## 这轮修掉的三个漂移指针
+
+| 位置                                      | 写成                       | 实际                   |
+| ----------------------------------------- | -------------------------- | ---------------------- |
+| `configuration.md` 第 199 行              | 指向 `--policy` 默认值那句 | 已移到 **209** 行      |
+| `performance.md` 第 11、268 行            | 两处基准复算命令           | 已移到 **20、282** 行  |
+| `architecture-review.md` 第 1217、1676 行 | 「复算清单两处记录」       | 该文件当时只有 1138 行 |
+
+前两处内容都是真的，只是行号漂了 9~10 行；第三处的引用根本不存在，而且被引用的章节也不存在。
+
+改法：前两处去掉行号改成内容锚点（「带 `-benchtime=3s -count=3` 的完整复算命令」
+「五处 finish reason 一个不少地列出来」），第三处如实记下它出错的方式。
+
+## 守卫
+
+`TestDocumentedLineReferencesStillPointAtTheirFile`：查 `` `file.go` … 第 N 行 `` 这种形式，
+把文件名在仓库里解析出来（先试 docs/、根目录、同目录，再全树找后缀），然后核对 N 不超过该文件行数。
+
+两个注入方向：
+
+```text
+把 第 248 行 改成 第 2480 行 → "prefix.go 第 2480 行, but that file has 318 lines"
+干净文档                       → PASS
+```
+
+**只查范围，不查内容**——判断「第 N 行是不是还讲着那件事」需要语义，测不了；能机械判的是
+「这个行号还在文件里吗」。行号指向别的内容时会漏过，但指向文件外这种彻底失效的情况能抓住。
+
+### 写在文档里的忠告，自己没照做
+
+`architecture-review.md:1044` 有一句：
+
+> （写这段时它在第 215 行，2026-11-29 在第 261 行；**按调用找，别按行号**。）
+
+同一份笔记里有三处在按行号找。**一条写着「别这么做」的经验，不能只写在文档里就指望自己遵守**——
+这次给它配了守卫，下次漂了会红。

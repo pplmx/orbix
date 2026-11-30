@@ -323,7 +323,12 @@ func parseMetrics(t *testing.T, body string) map[string]string {
 				if !strings.Contains(sample, `="`) {
 					t.Errorf("line %d: label value is not quoted: %q", lineno, sample)
 				}
-				shape = labelNames(labelPart)
+				var bad string
+				shape, bad = labelNames(labelPart)
+				if bad != "" {
+					t.Errorf("line %d: label %q is not name=\"value\", so the family's label "+
+						"set cannot be read and a scraper rejects the whole scrape", lineno, bad)
+				}
 			}
 			if prev, seen := labelShape[name]; seen && prev != shape {
 				t.Errorf("line %d: %s appears with labels %s and with labels %s, so the family "+
@@ -359,17 +364,23 @@ func parseMetrics(t *testing.T, body string) map[string]string {
 }
 
 // labelNames reduces a `{a="x",b="y"}` suffix to its sorted label names, so two samples
-// compare equal exactly when Prometheus would accept them in the same family.
-func labelNames(labelPart string) string {
+// compare equal exactly when Prometheus would accept them in the same family. It refuses a
+// pair that is not name="value" instead of dropping it: the first version skipped anything
+// without an "=", so `{="x"}` produced an empty shape -- the same value as "no labels" -- and
+// a family pairing it with a bare sample slipped past the label-set check below.
+func labelNames(labelPart string) (string, string) {
 	inner := strings.TrimSuffix(strings.TrimPrefix(labelPart, "{"), "}")
 	var names []string
 	for _, pair := range strings.Split(inner, ",") {
-		if k, _, ok := strings.Cut(pair, "="); ok {
-			names = append(names, k)
+		pair = strings.TrimSpace(pair)
+		k, v, ok := strings.Cut(pair, "=")
+		if !ok || k == "" || v == "" {
+			return "", pair
 		}
+		names = append(names, k)
 	}
 	slices.Sort(names)
-	return strings.Join(names, " ")
+	return strings.Join(names, " "), ""
 }
 
 // shapeLabelSet renders an empty shape as the words a reader needs, not as an empty string.

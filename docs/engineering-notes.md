@@ -8079,3 +8079,118 @@ typed[name] = true
 
 三种都补过之后，`parseMetrics` 现在守的是：每条声明的 family 都有样本、每个 family 只有一个标签集、
 每个名字只声明一次 TYPE。都是整页的属性，不是单行的属性。
+
+## 归一化器把畸形的吃掉了，守卫就瞎了,2026-12-01
+
+上一轮给 `parseMetrics` 加了「一个 family 只能有一个标签集」的守卫。这一轮问一个更难的问题：
+**守卫看得见它该看的东西吗？**
+
+## 守卫的输入是别人算出来的
+
+标签集守卫比较的是两个字符串：
+
+```go
+if prev, seen := labelShape[name]; seen && prev != shape {
+    t.Errorf("… has no single label set …", …)
+}
+labelShape[name] = shape
+```
+
+`shape` 不是从原始文本直接取的，是 `labelNames(labelPart)` 算的。守卫的判断力上限，
+就是它的输入归一化器的保真度。
+
+而我写的归一化器是：
+
+```go
+for _, pair := range strings.Split(inner, ",") {
+    if k, _, ok := strings.Cut(pair, "="); ok {
+        names = append(names, k)
+    }
+}
+```
+
+**没有 `=` 的键值对，直接丢掉。** 一个字都没说。
+
+## 代价
+
+`{="x"}` 这种空标签名，`strings.Cut` 是能切开的（`k=""`、`v="\"x\""`），于是
+`names` 里加进一个空串。只有一个元素时 `strings.Join` 给出 `""`——和「这个 family 没有标签」
+**完全相同**的字符串。
+
+于是这个正文：
+
+```text
+# HELP orbix_b doc
+# TYPE orbix_b counter
+orbix_b 1
+orbix_b{="x"} 2
+```
+
+第一个样本 `shape == ""`，第二个也是 `""`，比较相等，守卫沉默。而 Prometheus 会拒绝这个抓取：
+空标签名非法，且同一 family 一个带标签一个不带标签。
+
+实测三种畸形一起喂进去：
+
+```text
+label with no name       accepted: map[orbix_b{="x"}:2]
+comma inside a value     accepted: map[orbix_c{reason="a,b"}:3]
+label with no value      accepted: map[orbix_a{reason}:1]
+```
+
+第一种是真缺口（撞成「无标签」）；第二种纯属侥幸——值里的逗号让 split 出 `reason="a` 和 `b"`，
+后一段被丢掉、前一段的键恰好正确；第三种早被「标签值没有引号」那条抓到了。
+
+## 修法：让归一化器拒绝，而不是消化
+
+签名从「返回 shape」变成「返回 shape 和它不认的那一段」：
+
+```go
+func labelNames(labelPart string) (string, string) {
+    …
+    for _, pair := range strings.Split(inner, ",") {
+        pair = strings.TrimSpace(pair)
+        k, v, ok := strings.Cut(pair, "=")
+        if !ok || k == "" || v == "" {
+            return "", pair
+        }
+        names = append(names, k)
+    }
+    …
+}
+```
+
+调用点：
+
+```go
+var bad string
+shape, bad = labelNames(labelPart)
+if bad != "" {
+    t.Errorf("line %d: label %q is not name=\"value\", so the family's label "+
+        "set cannot be read and a scraper rejects the whole scrape", lineno, bad)
+}
+```
+
+同时收了 `TrimSpace`——`{a="x", b="y"}` 这种带空格的写法现在也能读，且计入同一个 shape。
+
+## 来源自证的注入
+
+在 `model_info` 前面插一行空标签名的样本：
+
+```text
+--- FAIL: TestMetricsExpositionIsParseable (0.02s)
+    metrics_test.go:411: line 40: label "=\"x\"" is not name="value", so the family's label
+    set cannot be read and a scraper rejects the whole scrape
+```
+
+错误消息里带着**那一段原文**，不只是行号——因为归一化器的价值就在于它是唯一知道原文长什么样的地方。
+
+代价十一条测试代码，`internal/server` 从 15543 行测试到 15554 行、合计 84547 行，比率仍 **2.74**。
+
+## 守卫的强度不能超过它的输入
+
+**守卫的强度 ≤ 它输入来源的保真度。** 当守卫比较的是派生值，先问那个派生函数对畸形输入是
+报错、还是消化。消化型归一化器会把两种不同的坏输入映射成同一个合法值——守卫于是比较两个相等的
+东西，然后安静地通过。
+
+前几轮修的是「守卫该守什么」，这一轮修的是「守卫能不能看见」。两者都要，顺序上后者更靠前：
+先保证输入不被吃掉，再谈比较什么。

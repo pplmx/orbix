@@ -5655,3 +5655,49 @@ unrenderedMethods 里每个方法仍被拒绝            ← 悄悄实现一个�
 顺带把 `docs/architecture-review.md` 的尺寸表改成当前值：`internal/chat` 代码行 3744 → 3767、
 测试行 5904 → 6104（新增的这个测试文件），合计 30744 → 30767、82025 → 82225；观察 1 的 8642/11.7
 变成 8665/11.8，观察 2 的 chat 比值 1.58 → 1.62。这些是快照，守卫只验它们与 `count.go` 一致。
+
+### `docs/usage.md` 的三份名单是第二份副本，没有守卫，2026-11-30
+
+上一节给 `internal/chat/doc.go` 的构造清单补了守卫。同一个事实在 `docs/usage.md` 的
+「The chat endpoint」一节还有一份，用一段 773 字的句子写成：八个过滤器、七个 is 测试、
+六个字符串方法各列一遍。**只有 doc.go 那份有守卫。**
+
+这次实测三份名单当时都是对的——但这是运气，不是结构。判断依据是那次改动本身：加一个过滤器要改
+`supportedFilters`、`evalFilter`、doc.go、usage.md 四处，前两处由编译器和上一节的测试盯着，
+doc.go 由守卫盯着，usage.md 一个字都不会变。
+
+`TestUsageDocTemplateSubsetMatchesTheCode`（`internal/chat/usagesubset_test.go`）补上，用三段：
+
+```text
+段内按分隔词切出三份名单，各与代码表双向比：
+  过滤器    ↔ supportedFilters
+  is 测试   ↔ parser 本身（每个名字 Parse 一次）
+  字符串方法 ↔ stringMethods
+```
+
+几个具体的选择：
+
+- **按分隔词切段，不按正则整段抓。** 第一版用一条正则 `and the … filters` 抓过滤器，
+  它匹配到句子中间的 `and the` 就结束了，名单只剩七个名字里的六个，报的是「doc.go 少了 trim」——
+  一条看起来像文档错、实际是正则写宽了的失败。改成先定位整句（从 `evaluates a subset of it`
+  到结尾的 `filters.`），再按分隔词切成三段，每段只含一份名单。
+- **切不出段就 fatal，不返回空列表。** 空列表会让双向比较把每个名字都报成「文档没写」，
+  读起来像整段被删，实际只是措辞改了。现在报的是「no longer states ... in the form this test reads」
+  并打印整句。
+- **is 测试的名单写在测试里。** parser 没有对应的表——`parseCompare` 的 switch 就是清单。
+  上一节的 doc.go 守卫双向锁着它，所以这里手写七个名字是安全的：代码里多一个而这里没跟上，
+  那条守卫会先红。
+
+五种注入，每次先 `go build`：
+
+```text
+usage.md 加一个 `map` 过滤器        → 红：「promises something a checkpoint using it would be refused for」
+usage.md 删掉 `string`              → 红：「implements the "string" filter but ... does not name it」
+把 ", the string methods" 改成 ", the text methods" → 红：「no method list; the paragraph was rewritten」
+给 stringMethods 加 upper           → 红：方法名单里没有它
+usage.md 删掉 `defined`             → 红：is 测试名单里没有它
+```
+
+判据：**「两份文档写同一件事，只有一份有守卫」本身就是缺陷**，即使没有漂移也值得补。上次是这个
+仓库在 is 测试上踩过的（`docs/usage.md` 全、doc.go 缺两个），这次的形态是反过来，而两次的共同点是
+补守卫之后才有人能确认它们一致。

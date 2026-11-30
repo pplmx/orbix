@@ -27,7 +27,11 @@
 
 三处变更的权威出处在 <https://go.dev/doc/go1.27>（"Changes to the language" 一节）。本地安装的 `$(go env GOROOT)/doc/initial/2-language.md` **是一份空骨架**，只有一个标题——不要拿它当依据，它看起来像有内容而在这一版里是空的。
 
-## 一、泛型方法
+## Go 1.27 的语言变更
+
+三处语法变更各自实跑过，只有一处用得上。
+
+### 泛型方法
 
 方法可以声明自己的类型参数。接口方法不行，接口方法也不能由泛型方法实现。
 
@@ -63,7 +67,7 @@ $ sed -i 's/go 1.27.0/go 1.26.0/' go.mod && go build ./...
 
 所以 `go.mod` 那行 `go 1.27.0` 无法下调——删掉这两个方法才能支持 1.26，而那正是这个包的主要接口。
 
-## 二、结构体字面量的 key 可以是提升字段
+### 结构体字面量的 key 可以是提升字段
 
 嵌入结构体的字段可以直接当 key 用：
 
@@ -89,7 +93,7 @@ g := Gopher{Name: "Gopher", Burrow: "Burrow #42"}
 
 用 AST 扫过所有非测试复合字面量，没有一处出现非标识符 key（只命中两处 map 字面量的数字 key）。也就是说：**这个特性对本仓库是零收益**，不需要为了用它而改造结构。
 
-## 三、泛型函数类型推断推广到所有赋值语境
+### 泛型函数类型推断推广到所有赋值语境
 
 泛型函数赋给匹配的函数类型时可以省略类型实参，复合字面量、类型转换、channel 发送都算：
 
@@ -106,9 +110,9 @@ ch := make(chan IntFormatter, 1); ch <- GenericFormatter // channel 发送
 
 **本仓库用不上。** 生产代码里没有具名函数类型定义（`type X func(...)`），`internal/llama/generate.go` 的 `NextFloat func() float64` 与 `OnToken func(token int32) error` 是结构体字段上的匿名函数类型，不参与泛型推断。全仓唯一一处具名函数类型是测试里的 `cmd/orbix/bench_suite_test.go` 的 `writerFunc`，它不参与泛型推断，所以本仓库确实用不上这个特性。
 
-## 标准库里另外几处 1.27 的变化，实跑记录
+## 标准库与工具链的变化
 
-这些不是语法，但和这个仓库的判断有关。
+这些不是语法，但影响这个仓库的判断。
 
 ### `encoding/json` 换了 v2 后端，但 v1 API 的语义没变
 
@@ -135,7 +139,7 @@ ch := make(chan IntFormatter, 1); ch <- GenericFormatter // channel 发送
 
 **没有引入**，两条理由：需要 `GOEXPERIMENT` 构建标签；而 `internal/kernel` 的定位是「纯 Go 参考实现，读得懂比跑得快重要」（见 `docs/architecture.md` 与 README）。宽度依架构而定这一点也与「同一份代码在每个平台上都能跑」冲突。
 
-## 小结
+## 语言变更小结
 
 | 1.27 的语言变更      | 本仓库                                                                    |
 | -------------------- | ------------------------------------------------------------------------- |
@@ -215,13 +219,13 @@ so the request ran with the default budget instead
 
 这正是迁移到 v2 之后会发生的事。
 
-## `goroutineleak` profile：在独立程序里有用，在 `go test` 里不能断言 0
+## `goroutineleak`：在独立程序里有用，在 `go test` 里不能断言 0
 
 Go 1.27 把 1.26 的实验特性 `goroutineleak` 转正了，`runtime/pprof` 里多出一个 profile，`net/http/pprof` 也多了 `/debug/pprof/goroutineleak`。它报告的是「阻塞在一个并发原语上、且 GC 能证明该原语从任何可运行 goroutine 都不可达」的 goroutine——也就是永远醒不过来的那些。
 
 这个形状和本仓库的取消路径正好相关：`engine.emit` 的 select 里，一个丢掉的 send 会阻塞在那里而不留别的症状，所以值得试。
 
-（写这段时 `abandonGrace` 那条臂**没有测试**，真实时间里够不到。后来这一节的 `synctest` 办法把它变成了可测的——见下文「synctest 同样能把已有的等待型测试从秒级降到毫秒级」。2026-11-29 又补了 `emit` 另外两条缺用例的成功出口，`just mutate internal/engine/engine.go` 随之从 3 个存活降到 0。）
+（写这段时 `abandonGrace` 那条臂**没有测试**，真实时间里够不到。后来这一节的 `synctest` 办法把它变成了可测的——见下文「synctest 把等待型测试从秒级降到毫秒级」。2026-11-29 又补了 `emit` 另外两条缺用例的成功出口，`just mutate internal/engine/engine.go` 随之从 3 个存活降到 0。）
 
 ### 在独立程序里它工作得准确
 
@@ -269,7 +273,7 @@ main.main()
 
 **没有采纳。** 按 `AGENTS.md` 那条「一条时灵时不灵的测试比没有更糟」，一个基线随测试数量变化的断言不该进套件。这里记下测量值与栈，下次有人想用它时不必重新撞一遍。`kind` 这一类「先证明检测器有效再断言零」的思路是对的（`internal/arch` 里多处守卫都这么做），只是这个 profile 的作用域是进程而不是测试。
 
-## synctest 同样能把已有的等待型测试从秒级降到毫秒级
+## synctest 把等待型测试从秒级降到毫秒级
 
 上一节记了它让一条「无法测试」的分支变得可测。这一节记它更普通的用处：已经写对的测试，只要等的是 `abandonGrace` 这类真实时长，就可以整个搬进 bubble，语义不变而耗时归零。
 

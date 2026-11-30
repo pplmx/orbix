@@ -179,6 +179,20 @@ def main() -> int:
     with open(sys.argv[1]) as f:
         go = json.load(f)
 
+    # An empty or truncated dump compared nothing, and "0 differ" would then mean "no
+    # comparison" while reading as "every input agrees". Measured: an empty object printed
+    # "0 families, 0 inputs, 0 agree, 0 differ" and exited 0. The same rule the notes state for
+    # the quant check -- a zero is evidence only if the script can report a difference -- has to
+    # hold for the zero that comes from having no inputs at all.
+    if not go:
+        print("the dump holds no families, so nothing was compared", file=sys.stderr)
+        return 2
+    for family, cases in go.items():
+        if not cases:
+            print(f"the dump holds no inputs for {family!r}, so nothing was compared",
+                  file=sys.stderr)
+            return 2
+
     total = differ = 0
     for family, cases in go.items():
         pattern = PATTERNS.get(family)

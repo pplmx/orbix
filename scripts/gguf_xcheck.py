@@ -117,12 +117,20 @@ def main():
             bad += 1
 
     compared = len(reader.tensors)
-    if bad:
-        print(f"{compared} tensors compared; {bad} disagree", file=sys.stderr)
-        return 1
     # Say what was compared rather than only that it passed: a run over zero tensors would
     # otherwise report success, which is the failure mode the stress script's self-check
     # exists to prevent.
+    #
+    # The comment said that and the code did not do it. Measured: a file with a valid header and
+    # no tensors printed "0 tensors compared; all agree" and exited 0, so a truncated or
+    # wrong-file argument read as a pass. Zero is now a refusal rather than a vacuous agreement.
+    if compared == 0:
+        print(f"{sys.argv[1]}: the file declares no tensors, so nothing was compared",
+              file=sys.stderr)
+        return 2
+    if bad:
+        print(f"{compared} tensors compared; {bad} disagree", file=sys.stderr)
+        return 1
     print(f"{compared} tensors compared; all agree on type, shape and SHA-256")
     return 0
 

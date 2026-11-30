@@ -343,6 +343,14 @@ def main() -> int:
     with open(sys.argv[1]) as f:
         go = json.load(f)
 
+    # An empty or truncated dump compared nothing, and "0 differ" would then mean "no
+    # comparison" while reading as "every value agrees". The pre-tokenizer check had exactly that
+    # hole -- an empty object printed "0 differ" and exited 0 -- and the notes state the rule in
+    # the same words for this script, so it has to hold here too.
+    if not go:
+        print("the dump holds no formats, so nothing was compared", file=sys.stderr)
+        return 2
+
     differ = 0
     total = 0
     for name, case in go.items():

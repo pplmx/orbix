@@ -7238,3 +7238,51 @@ engineering-notes.md:1927（2026-11-29）
 
 同一份笔记里有三处在按行号找。**一条写着「别这么做」的经验，不能只写在文档里就指望自己遵守**——
 这次给它配了守卫，下次漂了会红。
+
+### 三个交叉验证脚本，「什么都没比」时都返回成功，2026-12-01
+
+上两轮查的是文档里的指针。这轮查文档反复引用的一条原则，在脚本里有没有落实：
+
+> **「0 differ」本身不是证据，除非知道脚本会报出差异。**
+
+2026-11-29 对 `quant_xcheck.py` 做过一次注入，证明它能报出差异，然后这条原则被推广到全部
+交叉验证脚本。**但那一次注入只证明了 quant 那一个。** 于是换个角度问：如果**什么都没比**呢？
+
+```text
+pre_xcheck.py   + 空 dump        → "0 families, 0 inputs, 0 agree, 0 differ"   exit 0
+quant_xcheck.py + 空 dump        → "0 formats, 0 agree, 0 differ"             exit 0
+gguf_xcheck.py  + 零张量文件      → "0 tensors compared; all agree"            exit 0
+```
+
+三个全部 vacuous pass。一个截断的 dump、一个传错的文件，读起来和「全部一致」一模一样。
+
+**第三个最讽刺**：`gguf_xcheck.py` 的注释原文就写着
+
+> Say what was compared rather than only that it passed: a run over zero tensors would otherwise
+> report success, **which is the failure mode the stress script's self-check exists to prevent**.
+
+**它描述了这个失效模式，然后没有阻止它。** 和前面几轮「注释记录了缺陷但没修」是同一个形状。
+
+## 修法与验证
+
+三个脚本都在比较之前拒绝空输入，返回 **2**（区别于「发现差异」的 1）。实跑三条都仍然通过：
+
+```text
+just xcheck-pre      → 10 families, 1200 inputs, 1200 agree, 0 differ
+just xcheck-quant    → 14 formats, 14 agree, 0 differ, 14750 values
+just xcheck (MODEL)  → 290 tensors compared; all agree on type, shape and SHA-256
+```
+
+守卫 `TestCrossCheckScriptsRefuseAnEmptyComparison` 查三件事：消息在、消息之后是 `return 2`、
+三个脚本都有。注入（把 `return 2` 改成 `return 0`）后红。
+
+**第一版守卫在短语缺失时自己 panic 了**——`strings.Index` 返回 -1，`text[i:]` 直接越界。改成
+先判 `i < 0` 再 `continue`：**守卫自己的错误路径也要走一遍**，否则它会在最需要它说话的时候崩。
+
+## 本轮还核实、判断不改的
+
+`engineering-notes.md` 那张表说 jinja/预分词器/fixture 三个数字是「没有守卫的快照」，实测
+1016→（现在 1485）、10 families/1200 inputs、18 keys/21 tensors **当前都还对**，且文档明说它们
+是快照。表里另外两行（RoPE 8 cases/2560 值、quant 14 formats/14750 值）**有守卫**，
+`TestAgentDocRopeCrossCheckCountMatchesTheCorpus` 注入 9 cases 后立刻报
+`the review page records 9 cases ... ropedump_test.go's table has 8`。

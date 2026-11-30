@@ -11,8 +11,12 @@
 // This package is not a Jinja implementation. It evaluates a subset chosen from what
 // published templates actually use:
 //
-//   - {% if %} / {% elif %} / {% else %} / {% endif %} with ==, !=, not, and, or,
-//     in, and seven is-tests: defined, none, mapping, iterable, string, true and false.
+//   - {% if %} / {% elif %} / {% else %} / {% endif %} with ==, !=, <, >, <=, >=, not, and,
+//     or, in, and seven is-tests: defined, none, mapping, iterable, string, true and false.
+//     The four ordering operators compare numbers numerically and text lexically, which is
+//     Python 3's rule; Qwen3's template is what needed them (`{% if start_pos < 0 %}`), and
+//     before them the parser stopped at the "<" and refused the whole template rather than
+//     that one comparison.
 //     `is not` negates four of the seven -- none, true, false and defined -- and rejects the
 //     other three at parse time with a message listing the four it takes. That is the state
 //     rather than a rule: each negation was added when a template needed it, and no template
@@ -20,8 +24,14 @@
 //     `not (x is mapping)` works today for those three, so the gap costs a spelling, not a
 //     capability.
 //
-//   - {% for %} with loop.index0, loop.index, loop.first, loop.last, loop.length,
-//     loop.revindex, and loop.revindex0
+//   - {% for %}, whose header may carry a filter and may bind two names. The filter runs before
+//     the body sees the items, and it is not the ternary form: Mistral writes
+//     `{% for key, val in tool.items() if key != "return" %}`, where a refused filter would
+//     have cost the whole template. Two names unpack a two-element sequence, which is what a
+//     mapping's items() yields and what nothing else in the corpus produces; three names are
+//     refused. The loop object carries loop.index0, loop.index, loop.first, loop.last,
+//     loop.length, loop.revindex and loop.revindex0; a field of it that is not one of those
+//     reads as empty rather than failing, which the last paragraph of this file explains.
 //
 //   - {% set %}, including assigning to a name another statement reads. Scoping follows
 //     Jinja2: a for body is a frame of its own, so an assignment there does not escape the loop
@@ -29,6 +39,13 @@
 //     The distinction is not decoration -- Qwen2.5's tool-call branch rebinds its loop variable
 //     with {% set tool_call = tool_call.function %}, and a rule that wrote to the outermost frame
 //     made every call render with an empty name
+//
+//   - namespace(...), the one piece of mutable state: {% set ns = namespace(x=1) %} binds a bag
+//     and {% set ns.x = ... %} writes through it, so a value assigned inside a for body outlives
+//     that body's frame. Qwen3 and DeepSeek-R1 both carry state out of a loop this way, which a
+//     plain set there cannot do. Its fields start from the keyword arguments it is called with;
+//     the bag itself renders as nothing, and printing it is refused rather than emitting Go's
+//     map formatting.
 //
 //   - {{ expression }} with string and variable operands, +, - subtraction and % modulo between
 //     integers, and eight filters: trim, tojson, length, first, last, list, string and
@@ -58,6 +75,12 @@
 //     endswith. The predicates guard Qwen3 0.6B's tool-response branch. Python also accepts a
 //     tuple of prefixes there; this package has no tuple type and no published template passes
 //     one, so a second argument is refused rather than silently compared against the first.
+//
+//   - items(), the one method that is not about text: on a mapping it yields one two-element
+//     sequence per field, which is what a two-name for header unpacks. Mistral's templates walk
+//     a tool's arguments that way. The pairs come out sorted by key, because Go's map order is
+//     not stable and a prompt has to be reproducible; Python iterates in insertion order, which
+//     no template can tell apart from any other fixed order.
 //
 //   - raise_exception, which is the one global implemented
 //

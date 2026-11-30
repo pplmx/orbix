@@ -5600,3 +5600,58 @@ func (p configParser) headGeometry(cfg *Config) error {
 想让它有判别力——注入验证（去掉 nil 守卫后重跑）显示新断言照样通过，因为它验的是 Go 语言行为：
 nil channel 在 select 里永远不 ready，`default` 直接返回 false。这条改动整体撤销，没有提交。
 最后只改注释，说明守卫是冗余的、删掉后全套测试仍绿（实测），保留是因为它把规则写在函数开头。
+
+### `internal/chat/doc.go` 的清单漏了四个构造，而它们全在 `docs/usage.md` 里，2026-11-30
+
+`internal/chat/doc.go` 自称是这一层的参考页，逐个枚举它实现的构造。七个 loop 字段、六个字符串
+方法、八个过滤器、七个 is-test 都有守卫盯着（`TestDocumentedFiltersMatchTheParser`、
+`TestDocumentedIsTestsMatchTheParser`）。但清单漏了四项，而**这四项都已经实现**：
+
+| 构造                                        | 代码位置                                  | doc.go | usage.md |
+| ------------------------------------------- | ----------------------------------------- | ------ | -------- |
+| `namespace(...)` / `{% set ns.x = ... %}`   | `eval.go` 的 `if t.name == "namespace"`   | 无     | 有       |
+| `.items()` 与双名 `for` 头                  | `evalStringMethod` 的 `items` 分支        | 无     | 有       |
+| `for` 头级的 `if` 过滤                      | `parse.go` 的 `parseFor`                  | 无     | 有       |
+| `<`、`>`、`<=`、`>=`                        | `evalBinary` 的排序分支                   | 无     | 有       |
+
+发现方式是一段临时探针：把每个怀疑的构造 `Parse` + `Render` 一遍，再 `rg` doc.go 找它的名字。
+七项全部渲染成功，四项在 doc.go 里一个都搜不到。**「代码有、参考页没有」是这份文档最不容易
+自查的方向**——读者按 doc.go 判断能伺候哪些 checkpoint，会得出比实际更窄的结论；而这四处漏掉
+的正好是 Qwen3 与 Mistral 的模板能不能渲染的关键。
+
+判据：同一份事实写在两份文件里，有守卫的那份不会烂，没有的那份会。usage.md 每次加构造都更新，
+doc.go 没有对应的守卫，于是它落后了四个版本。
+
+## 新守卫：把清单和实现都变成可执行的
+
+`TestDocumentedSubsetMatchesTheImplementation`（`internal/chat/docsubsets_test.go`）用四段检查：
+
+```text
+每行的探针仍渲染出期望输出        ← 构造被删或行为改变时红
+每行的 marker 仍出现在 doc.go     ← 文档被改写、丢掉这项时红
+loopValue 的字段 ∪ stringMethods  ⊆ 表里的名字  ← 往代码加构造而不能不进表
+unrenderedMethods 里每个方法仍被拒绝            ← 悄悄实现一个方法时红
+```
+
+第三段是从代码现读的，不是又抄一份清单：`loopValue(0, 2).fields` 和 `stringMethods` 就是实现
+自己的表，加一项就要求表里也有一行。第四段补的是反方向——`evalStringMethod` 的 switch 里加一个
+方法对字符串立刻可用，而 `stringMethods` 加不加都不影响它能用，所以只查那一张表会放过「实现了
+却没进文档」。
+
+六种注入全部先 `go build` 再跑，各自红在不同的断言上：
+
+```text
+删掉 doc.go 的 namespace 那一条              → "doc.go no longer contains \"namespace(\""
+删掉 loopValue 的 revindex0                   → "rendered \"\", want \"10\""
+把 items() 分支改成 items_disabled            → "does not render: method \"items\" is not implemented"
+给 evalStringMethod 加一个 upper 分支         → "upper() rendered \"AB\""
+给 loopValue 加一个 depth 字段                → "loopValue sets \"loop.depth\" but ... no row"
+给 stringMethods 加一个 upper 名字            → "stringMethods implements \"upper\" but ... no row"
+```
+
+这张表的价值不在它列了多少行，在于**每一行都是可执行的**。「doc.go 说支持 X」这句话没法验，
+`{% for k, v in tool.items() if k != "return" %}` 渲染出 `role=user;` 可以。
+
+顺带把 `docs/architecture-review.md` 的尺寸表改成当前值：`internal/chat` 代码行 3744 → 3767、
+测试行 5904 → 6104（新增的这个测试文件），合计 30744 → 30767、82025 → 82225；观察 1 的 8642/11.7
+变成 8665/11.8，观察 2 的 chat 比值 1.58 → 1.62。这些是快照，守卫只验它们与 `count.go` 一致。

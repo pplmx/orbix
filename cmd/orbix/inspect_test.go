@@ -159,6 +159,32 @@ func TestJSONValueKeepsTheDeclaredWidth(t *testing.T) {
 	if _, ok := got.(string); !ok {
 		t.Errorf("an array projected to %T, want the summary string", got)
 	}
+
+	// And the shape of that summary, which docs/cli.md spells out with examples a reader takes
+	// as real. "[151936 string]" is the form: a bracketed count, a space, the element type. The
+	// check above only proved it was *a* string, so a rewrite to "151936 ints" passed it.
+	//
+	// This is asserted against the formatter rather than against a checkpoint, because the doc's
+	// examples are only reachable with a vocabulary-sized array and building one per element type
+	// is what this table does.
+	for _, c := range []struct {
+		elem gguf.ValueType
+		want string
+	}{
+		{gguf.TypeString, "[151936 string]"},
+		{gguf.TypeInt32, "[151936 int32]"},
+		{gguf.TypeFloat32, "[262144 float32]"},
+	} {
+		n := 151936
+		if c.elem == gguf.TypeFloat32 {
+			n = 262144 // the SentencePiece scores array docs/cli.md names
+		}
+		v := gguf.Value{Type: gguf.TypeArray, ElemType: c.elem, Array: make([]gguf.Value, n)}
+		if got := jsonValue(v); got != c.want {
+			t.Errorf("a %d-element %v array projected to %#v, want %q -- docs/cli.md shows this "+
+				"form and a reader copies it", n, c.elem, got, c.want)
+		}
+	}
 }
 
 // TestErrWriterRemembersTheFirstFailure covers the "check once instead of at every call site"

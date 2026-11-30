@@ -96,17 +96,25 @@ whitespace is skipped before it becomes a turn, so the model is never asked to a
 In the `--json` output a scalar keeps its GGUF type: integers stay numbers, strings stay
 strings, booleans stay booleans, and a non-finite float becomes the string `"NaN"` or `"+Inf"`
 because JSON has no token for either. An **array** does not: it is rendered as the summary string
-the human table shows, such as `"[151387 uint32]"` for a 151387-element `uint32` array. That is a
-count and an element type, not the elements, which is deliberate for vocabularies whose
-token list runs to six figures -- but it means a script that wants the entries cannot read them
-from this output, and `--json` is not a full fidelity dump of the file.
+the human table shows, such as `"[151936 string]"` for the token list of a Qwen2 vocabulary or
+`"[262144 float32]"` for a SentencePiece model's scores. That is a count and an element type, not
+the elements, which is deliberate for vocabularies whose token list runs to six figures -- but it
+means a script that wants the entries cannot read them from this output, and `--json` is not a
+full fidelity dump of the file.
+
+Both examples are from checkpoints this repository was run against: `qwen2-tiny.gguf` gives
+`[151936 string]` for `tokenizer.ggml.tokens` and `[151936 int32]` for `tokenizer.ggml.token_type`,
+and `gemma-3-270m-it-Q8_0.gguf` gives `[262144 string]` and `[262144 float32]`. An earlier version
+of this paragraph used `"[151387 uint32]"`, which no file here produces -- 151387 is the length of
+the *merges* array, a string array, so the example paired a real count with the wrong element type
+and neither checkpoint could have contradicted it.
 
 `orbix model inspect` prints the GGUF layout readably. Its tables cut a metadata value or tensor
 name at 60 bytes with a rune-safe `...`, since one long name otherwise pushes the later columns
 off screen; `--json` carries the whole name. `--json` also keeps each value the type the file
 declares, with two exceptions: a NaN or infinite float becomes the string `"NaN"`, `"+Inf"` or
 `"-Inf"` because JSON has no token for either and one such key would otherwise fail the whole
-document, and an array becomes a summary string like `"[151387 uint32]"` rather than a JSON array
+document, and an array becomes a summary string like `"[151936 string]"` rather than a JSON array
 -- see the note above on what that costs a script.
 
 `orbix bench --suite` prints every scenario as one table, pairing each mechanism with a control

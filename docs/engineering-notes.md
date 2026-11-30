@@ -8704,3 +8704,97 @@ justscripts_test.go:86: found 1 distinct root configuration files named in the j
 
 计数下限也一样：**数出现次数挡不住「少一处」**，因为阈值下面还有余量。要么数去重后的名字，要么把
 下限写成恰好等于实测值。这次的余量是 4 对 3，一次改名正好填平。
+
+## 排除名单写成了另一种形状，于是它只是注释,2026-12-01
+
+`TestCleanRecipeCoversEveryIgnoredArtifact` 守的是「`.gitignore` 列出的产物，`just clean` 都得清掉」。
+它两边读：一边解析 `.gitignore`，一边解析 clean recipe，逐条比对。
+
+它有一份「不归 clean 管」的豁免名单，用来排除编辑器和模型的条目：
+
+```go
+excluded := []string{"*.gguf", "models/", ".DS_Store", ".idea/", "*.swp"}
+```
+
+其中 `models/` 和 `.idea/` 带了尾斜杠。而读取 `.gitignore` 的那一侧，每个条目都先做了规范化：
+
+```go
+entry := strings.TrimSuffix(strings.TrimPrefix(trimmed, "/"), "/")
+```
+
+`/models/` 变成 `models`，`.idea/` 变成 `.idea`。拿去和 `models/` 比，永远不相等。这两条豁免从
+写下的那天起就没有生效过一行。
+
+### 先证明它真的匹配不上
+
+临时加个探针，把「原始条目、规范化结果、是否命中豁免名单」三项一起打出来：
+
+```text
+raw="/models/" entry="models" matches excluded=false
+raw=".idea/"  entry=".idea"  matches excluded=false
+raw="*.gguf"  entry="*.gguf" matches excluded=true
+```
+
+前两条是豁免名，后一条是通配名。带斜杠的两条永远是 `false`——不是这次没命中，是结构上不可能命中。
+
+### 为什么此前一直是绿的
+
+因为还有第二道闸：区段判断。`.gitignore` 里 `/models/` 落在 `# Local model files` 这一段下，
+`.idea/` 落在 `# Editor and OS noise` 下，而解析器遇到这两类标题就把整段标成「不计」。所以豁免名单
+没生效也不出事——区段先把它们挡掉了。
+
+两个机制各自都能挡住同一件事，其中一个是死的，绿色的测试不会告诉你。
+
+### 抽掉第一道闸，缺陷立刻现身
+
+把 `# Local model files; models are downloaded, never committed.` 这一行注释删掉：
+
+```text
+cleanrecipe_test.go:53: `just clean` does not remove models, which .gitignore lists as an artifact:
+the file is ignored by git and left on disk, so the repository silently accumulates it
+```
+
+`models` 被当成「该被 clean 掉的产物」。而这正是守卫自己的注释写明**不**归 clean 管的东西——删掉
+贡献者的模型目录不是 clean 的职责。
+
+区段标题是文档措辞，任何人重排 `.gitignore` 都可能动它。豁免名单本该是不依赖措辞的那层保险，
+结果它是个摆设。
+
+### 修法：两边的形状要对齐
+
+```go
+// The names carry no trailing slash: entry has already had its slash trimmed above, so an
+// entry written as "models/" could never match and the exclusion would be a comment rather
+// than a rule.
+excluded := []string{"*.gguf", "models", ".DS_Store", ".idea", "*.swp"}
+```
+
+比对发生在规范化之后，那么名单也必须写成规范化之后的形状。
+
+### 两个方向
+
+修完之后重新验，两个方向都要成立：
+
+- 去掉 `# Local model files` 和 `# Editor and OS noise` 两个区段标题 → 不再误报。说明豁免真的接住了。
+- 删掉 recipe 里 `find . -name 'coverage.*' -type f -delete` 这一行 → 仍然报红：
+
+```text
+cleanrecipe_test.go:53: `just clean` does not remove coverage.*, which .gitignore lists as an artifact
+```
+
+只验第一个方向是不够的：豁免生效可能是「它把什么都豁免了」，那这条守卫就等于关掉了。第二个方向证明
+真正的产物漏清时它照旧会喊。
+
+### 五行测试代码
+
+`internal/arch` 的测试行从 9984 涨到 9989，比率 713.14 → 713.50，归档总数 84692 → 84697，全部来自
+`go run ./scripts/count.go -table`。
+
+### 规范化之后再做比较，名单就得跟着规范化
+
+判别式：**只要比较前有一侧被规范化，「豁免 / 白名单 / 映射键」都必须写成规范化之后的形状**。否则
+它匹配不到任何东西，而且不报错——名单本身不会因为「一条都没命中」而失败。
+
+这类缺陷特别难看出来，因为豁免集合通常还有别的路径能挡住同一件事（这里是区段标题）。两条路都通向
+正确结果时，测试是绿的，谁也不会去问其中一条是不是死的。**要问的不是「结果对吗」，是「这条规则
+本身有没有被走到」**——把另一条路堵掉再验一次，就知道它是不是真在承重。

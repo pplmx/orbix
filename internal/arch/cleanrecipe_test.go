@@ -73,7 +73,12 @@ func ignoredArtifactPatterns(t *testing.T, gitignore string) []string {
 	// that removal line then passed. Excluding by name is the reading that survives
 	// re-commenting: what the recipe should not be responsible for is editor and OS state and
 	// downloaded models, whichever section those happen to sit in.
-	excluded := []string{"*.gguf", "models/", ".DS_Store", ".idea/", "*.swp"}
+	// The names carry no trailing slash: entry has already had its slash trimmed above, so an
+	// entry written as "models/" could never match and the exclusion would be a comment rather
+	// than a rule. Measured 2026-12-01 -- dropping the "# Local model files" header made
+	// /models/ fall into the artifact set and `just clean` was reported as not removing "models",
+	// which it is not supposed to remove.
+	excluded := []string{"*.gguf", "models", ".DS_Store", ".idea", "*.swp"}
 	var out []string
 	inExcluded := false
 	for _, line := range strings.Split(gitignore, "\n") {

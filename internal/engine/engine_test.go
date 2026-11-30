@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -1340,15 +1343,14 @@ func TestFinishReasonStringFallsBackToUnknown(t *testing.T) {
 	}
 }
 
-// TestFinishReasonsMatchTheEventStream keeps the enum and the events in step.
+// TestFinishReasonsMatchTheEventStream keeps the enum's names honest against a copy of them.
 //
-// It restates the five strings rather than reading them out of engine.go, which is worth being
-// honest about: the map below is a second copy, so a rename in finish does not fail this test
-// on its own. What it does catch is the enum growing a reason the events never produce, or
-// losing one they do -- the case where /metrics would report a label that no traffic reaches,
-// or silently under-count. Pairing it with the round-trip test, which fails if the two switches
-// disagree, covers the rename case indirectly: a renamed string in reasonIndex would stop
-// matching String(), and that is the test that fires.
+// Both sides are FinishReason.String(): the map below is a second copy of the five names, and
+// `got` is built from the enum. So this catches the enum gaining a name the copy lost, or losing
+// a name the copy still has -- and nothing more. A rename at a finish call site leaves it green,
+// because it never reads engine.go. Pairing it with TestFinishReasonStringsRoundTrip covers a
+// rename inside String() or reasonIndex (the two switches stop agreeing, which that test reports).
+// The call sites are covered by TestEveryFinishCallSiteNamesAReasonMetricsReports below.
 func TestFinishReasonsMatchTheEventStream(t *testing.T) {
 	// Copied from the FinishReason values in engine.go; see the note above on what that costs.
 	want := map[string]bool{"stop": true, "length": true, "cancel": true, "abandoned": true, "error": true}
@@ -1364,6 +1366,80 @@ func TestFinishReasonsMatchTheEventStream(t *testing.T) {
 	for name := range got {
 		if !want[name] {
 			t.Errorf("the enum defines %q but no event carries it", name)
+		}
+	}
+}
+
+// TestEveryFinishCallSiteNamesAReasonMetricsReports reads engine.go rather than asking it.
+//
+// The enum's names and the strings finish is called with are two separate copies, and only the
+// first has a guard: TestFinishReasonStringsRoundTrip walks FinishReason.String() through
+// reasonIndex in both directions, and TestFinishedByReasonSumsToRequestsFinished checks that the
+// buckets sum to the total -- but only for the reasons a fixture can reach at run time. Measured:
+// that test produces "length" and "cancel", so changing the "abandoned", "error" or "stop" literal
+// at a call site left every package green while /metrics would have silently lost that reason from
+// requests_finished_by_reason_total and kept counting it in requests_finished_total.
+//
+// Parsing instead of grepping keeps a mention in a comment or a differently shaped expression from
+// being mistaken for a call, and lets the failure name the file and line.
+func TestEveryFinishCallSiteNamesAReasonMetricsReports(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatalf("glob: %v", err)
+	}
+	fset := token.NewFileSet()
+	seen := map[string]string{}
+	callSites := 0
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			kv, ok := n.(*ast.KeyValueExpr)
+			if !ok {
+				return true
+			}
+			if key, ok := kv.Key.(*ast.Ident); !ok || key.Name != "FinishReason" {
+				return true
+			}
+			lit, ok := kv.Value.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				// A computed reason has to be checked by hand; say so rather than pass silently.
+				t.Errorf("%s: FinishReason is set from an expression rather than a literal, so this "+
+					"guard cannot follow it; either use a literal or extend the guard",
+					fset.Position(kv.Pos()))
+				return true
+			}
+			callSites++
+			reason, err := strconv.Unquote(lit.Value)
+			if err != nil {
+				t.Errorf("%s: unquote %s: %v", fset.Position(lit.Pos()), lit.Value, err)
+				return true
+			}
+			if _, ok := reasonIndex(reason); !ok {
+				t.Errorf("%s: finish is called with %q, which reasonIndex does not accept: the "+
+					"request still counts in requests_finished_total but lands in no bucket of "+
+					"requests_finished_by_reason_total, so the two stop summing to each other",
+					fset.Position(lit.Pos()), reason)
+			}
+			seen[reason] = fset.Position(lit.Pos()).String()
+			return true
+		})
+	}
+	if callSites == 0 {
+		t.Fatal("found no FinishReason call sites; this guard would pass without checking anything")
+	}
+
+	// Every name the enum defines has to be produced somewhere, or /metrics publishes a label that
+	// no request can reach -- the same defect as an unaccepted name, from the other side.
+	for _, r := range FinishReasons() {
+		if _, ok := seen[r.String()]; !ok {
+			t.Errorf("no call site produces %q, which the enum defines; requests_finished_by_reason_total "+
+				"would publish a label no request reaches", r.String())
 		}
 	}
 }

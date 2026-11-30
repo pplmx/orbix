@@ -7569,3 +7569,79 @@ streaming path cannot use
 **同一个计数的两个来路，可能连「怎么告诉调用方」都不一样。** 写帮助文本时不能只看计数器的名字
 （"refused" 听起来都是 503），要看每一处 `Add(1)` 落在协议的哪个位置：状态码还能不能发出去。
 把协议的阶段差写进指标文本，比事后在日志里找一条不存在的状态码便宜得多。
+
+## 枚举的名字，和它实际写下的字符串，是两份拷贝,2026-12-01
+
+`FinishReason` 有一套名字，`finish` 的调用点另有一套字符串字面量。指标标签取自第一套：
+
+| 位置                                        | 写的是什么                                             | 谁在守                                                      |
+| ------------------------------------------- | ------------------------------------------------------ | ----------------------------------------------------------- |
+| `stats.go` `FinishReason.String()`          | `"stop"` `"length"` `"cancel"` `"abandoned"` `"error"` | `TestFinishReasonStringsRoundTrip`（与 `reasonIndex` 双向） |
+| `engine.go:666/735/765/769/779/792/857/867` | 同样五个字符串，**手写**                               | 先前无人                                                    |
+
+`finish` 里的那八处传的是字面量，不是 `FinishReason.String()` 的结果。所以改一处字面量，
+`String()` 与 `reasonIndex` 都不动，两个方向的 round-trip 仍然是绿的。
+
+## 已有两条守卫，各自守不到这里
+
+- `TestFinishReasonStringsRoundTrip`：枚举 → `reasonIndex` → 枚举，反向还拒绝 `""`/`"Stop"`/
+  `content_filter`。它守的是**两个 switch 是否一致**，不读 `engine.go`。
+- `TestFinishedByReasonSumsToRequestsFinished`：跑真 fixture，断言各桶之和等于
+  `RequestsFinished`。它守的是**求和等式**，但只在运行时跑到 `length` 与 `cancel` 两种原因。
+
+也就是说 `abandoned`、`error`、`stop` 三个字面量改错了，`/metrics` 会让
+`requests_finished_by_reason_total` 少一个标签而 `requests_finished_total` 照常加一，**没有任何测试会红**。
+
+## `TestFinishReasonsMatchTheEventStream` 的注释骗了我
+
+它的注释原来写着：改掉 `finish` 里的字符串本测试不会红，但「配对 round-trip 测试可以间接覆盖」——
+理由是被改的字符串在 `reasonIndex` 里对不上时 round-trip 会失败。读代码之后发现不成立：
+
+```go
+want := map[string]bool{"stop": true, "length": true, "cancel": true, "abandoned": true, "error": true}
+got := map[string]bool{}
+for r := FinishStop; r < FinishReasonCount; r++ { got[r.String()] = true }
+```
+
+两侧都来自枚举。它从不读 `engine.go`，所以**改调用点的字面量它一次都不会红**。注释说的是
+「`reasonIndex` 被改名」，那确实由 round-trip 抓到；但它把结论扩大到了 `finish` 的调用点。
+现在注释改成它实际做的事，并指向下面这条新守卫。
+
+## 守卫读调用点，拿运行时的 `reasonIndex` 对账
+
+`TestEveryFinishCallSiteNamesAReasonMetricsReports` 用 `go/parser` 扫本包的非测试文件，找
+`FinishReason:` 键且值是字符串字面量的地方，然后：
+
+1. 每个值必须被 `reasonIndex` 接受——否则请求计入总数、落不进任何一个桶；
+2. 枚举定义的每个名字都必须有调用点产出——否则 `/metrics` 发布会话永远走不到的标签；
+3. 值不是字面量（比如拼出来的）时**直接报错**，因为守卫跟不上去，静默通过等于关掉了它；
+4. 一个调用点都没找到时 `t.Fatal`，防止「对着空集合通过」。
+
+用 AST 而不是 grep：注释里提到 `FinishReason` 不该算数，且失败信息能带上 `文件:行:列`。
+
+注入验证：把 `engine.go:666` 的 `"abandoned"` 改成 `"abandon"`，`go build` 通过，然后
+
+```text
+engine_test.go:1424: engine.go:666:47: finish is called with "abandon", which reasonIndex does not accept: …
+engine_test.go:1441: no call site produces "abandoned", which the enum defines; …
+```
+
+两条都报出来了，而 round-trip 与求和两条守卫仍然绿——这正是修复前「改错了没人管」的现场。恢复后绿。
+
+## 顺手撞上：一个数字出现在文档两处
+
+加守卫让 `internal/engine` 的测试行数从 6708 涨到 6784，比值 3.13 → **3.17**。`just check` 随即红了**两条**：
+
+- `TestArchitectureReviewSizeTableMatchesTheCode`：表格里那一行；
+- `TestArchitectureReviewObservationsMatchTheTable`：正文观察第 2 条也引用了 `engine`（3.13）。
+
+后一条这条线跑了十轮从没红过，因为此前没有改动碰过它引用的数字。两处都按
+`go run ./scripts/count.go -table` 的输出改了，没有手算。
+
+## 手抄一遍名字就有了两份事实源
+
+**一个枚举的「名字」如果被手抄到调用点，那它就有两份事实源，而守卫通常只覆盖第一份。**
+要守的不是「两个 switch 一致」，是「写出去的那份字符串，落在运行时认得的集合里」——
+这需要读调用点本身，而不是读枚举。注释里说「间接覆盖」时，去读那段代码：
+
+一份自我表扬的注释，比没有注释更容易让人跳过检查。

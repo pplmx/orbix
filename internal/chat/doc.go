@@ -167,4 +167,11 @@
 // template reaches (a 40-message conversation over a single-level loop evaluates about 200
 // nodes; the budget is 100,000). maxRenderBytes is the second line of defence, for a template
 // that stays within the node count and still emits something enormous.
+//
+// The budget counts loop iterations as well as nodes, and it has to. A body with no nodes
+// charges nothing per node, so `{% for x in s|list %}{% endfor %}` over a long string once ran
+// as long as the string was long for a reading of one node -- and a string is request
+// controlled too, through Inputs.Variables. What bounds a request's reach is therefore the
+// iteration count, not only the message count: the budget is a bound on work, so the thing
+// that repeats is what it has to count.
 package chat

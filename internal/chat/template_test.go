@@ -4767,6 +4767,47 @@ func TestForUnpacksItemsAndFilters(t *testing.T) {
 	}
 }
 
+// TestItemsYieldsKeysInSortedOrder pins the reproducibility guarantee doc.go states.
+//
+// Go's map iteration order is randomised per run, so without a sort every render of the same
+// template and the same tool arguments could produce a different prompt. doc.go says the pairs
+// come out sorted by key for exactly that reason. Nothing asserted it: replacing
+// slices.Sorted(maps.Keys(...)) with slices.Collect left the entire suite green, because the only
+// other test over items() uses a three-key map whose sorted order happens to match the literal
+// order it was written in.
+//
+// The keys here are chosen so that sorted order differs from both the literal order and from any
+// hash order a reader might assume, and the render is repeated because a single pass can match by
+// luck.
+func TestItemsYieldsKeysInSortedOrder(t *testing.T) {
+	tpl, err := Parse(`{% for k, v in tool.items() %}{{ k }};{% endfor %}`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	// Written out of order on purpose, and not alphabetically.
+	tool := map[string]any{"zebra": 1, "apple": 2, "mango": 3, "banana": 4, "cherry": 5}
+	var first string
+	for i := range 20 {
+		out, err := tpl.Render(nil, Inputs{Variables: map[string]any{"tool": tool}})
+		if err != nil {
+			t.Fatalf("Render: %v", err)
+		}
+		if i == 0 {
+			first = out
+			// The assertion is on the value, not on stability alone: a stable but unsorted order
+			// would satisfy a repeat check and still make the prompt depend on map internals.
+			if want := "apple;banana;cherry;mango;zebra;"; out != want {
+				t.Errorf("items() rendered %q, want %q sorted by key", out, want)
+			}
+			continue
+		}
+		if out != first {
+			t.Fatalf("render %d gave %q, the first gave %q -- the order is not stable, so the "+
+				"same request would produce a different prompt", i, out, first)
+		}
+	}
+}
+
 // TestForLoopFilterDoesNotShadowTheBody covers where a loop filter's variables come from.
 //
 // The filter is evaluated per item with the loop names bound, which is what makes `if key != "x"`

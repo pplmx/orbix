@@ -7020,3 +7020,51 @@ none/number/mapping/sequence，字符串落到兜底 `"value"`——而这条消
 ```
 
 判据：**一条「这些都符合文档」的汇总，必须能逐条列出来。** 列不出来的部分，就是你没检查的部分。
+
+### 文档承诺「prompt 可复现」，把那一行删掉整个套件还是绿的，2026-12-01
+
+矩阵干净之后换个角度：**doc.go 里那些「为什么」的说法，有没有一条是能执行的？** 逐条跑（`strip` 的
+字符集、负步长切片、`set` 的作用域、`namespace` 越界、三名 for 头）都对。然后看到这句：
+
+> The pairs come out sorted by key, because Go's map order is not stable and a prompt has to be
+> reproducible.
+
+**Go 的 map 遍历顺序是每轮随机化的。** 所以这不是「排序好看一点」，是「同一个请求会不会产出不同
+的 prompt」。而它没有测试：
+
+```go
+// 注入：slices.Sorted -> slices.Collect
+go test ./...   → 全绿
+```
+
+为什么原来的测试抓不到：唯一用到 `items()` 的用例是
+
+```go
+"tool": map[string]any{"a": "1", "skip": "2", "b": "3"}
+```
+
+**三个键的字面顺序恰好等于排序后的顺序**，而且 `skip` 被 filter 掉了只剩两个。所以无论排不排，
+输出都是 `a=1;b=3;`。
+
+新测试用五个故意打乱的键，并且：
+
+1. **断言具体顺序**（不只是「稳定」）——稳定但不排序照样会让 prompt 取决于 map 内部结构；
+2. **重复 20 次**——单次可能碰巧对。
+
+注入之后两条都红，而且是两种不同的红：
+
+```text
+items() rendered "apple;mango;banana;cherry;zebra;", want "apple;banana;cherry;mango;zebra;" sorted by key
+render 2 gave "cherry;zebra;apple;mango;banana;", the first gave "apple;mango;banana;cherry;zebra;"
+```
+
+第二条正是「同一个请求两次不同 prompt」的样子。
+
+### 判据
+
+**文档里凡是「可复现」「稳定」「有序」这类词，背后必须有一条会随实现改变而变红的断言。**
+`slice.Sorted` 和 `slices.Collect` 在没人看的输出上完全等价——区别只在同一次进程里多跑几次。
+
+顺带确认了 `docs/usage.md` 里同一句承诺（579 行）现在也在这条断言的覆盖下，以及它下一句
+「tool 的 `parameters` 到这里是 JSON 文本，所以 `val is string` 为真」——实测两个字段都是 `True`，
+说法成立。

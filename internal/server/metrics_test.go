@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -260,6 +261,7 @@ func parseMetrics(t *testing.T, body string) map[string]string {
 	helped := map[string]bool{}
 	typed := map[string]bool{}
 	sampled := map[string]bool{}
+	labelShape := map[string]string{}
 
 	for i, line := range strings.Split(strings.TrimRight(body, "\n"), "\n") {
 		lineno := i + 1
@@ -301,16 +303,28 @@ func parseMetrics(t *testing.T, body string) map[string]string {
 			if !ok {
 				t.Fatalf("line %d: sample has no value: %q", lineno, line)
 			}
-			name, _, hasLabel := strings.Cut(sample, "{")
+			name, labelPart, hasLabel := strings.Cut(sample, "{")
 			if !typed[name] {
 				t.Errorf("line %d: sample %s has no preceding TYPE", lineno, name)
 			}
+			// Prometheus requires every sample of a family to carry the same label names,
+			// and a family may not mix labeled and unlabeled samples. Both shapes were
+			// accepted here until measured: bodies with reason="x" beside model="y", and a
+			// bare orbix_b beside orbix_b{reason="x"}, both parsed green.
+			shape := ""
 			if hasLabel {
 				// Only one label shape is emitted; check it is quoted.
 				if !strings.Contains(sample, `="`) {
 					t.Errorf("line %d: label value is not quoted: %q", lineno, sample)
 				}
+				shape = labelNames(labelPart)
 			}
+			if prev, seen := labelShape[name]; seen && prev != shape {
+				t.Errorf("line %d: %s appears with labels %s and with labels %s, so the family "+
+					"has no single label set and a scraper rejects the whole scrape",
+					lineno, name, shapeLabelSet(prev), shapeLabelSet(shape))
+			}
+			labelShape[name] = shape
 			if _, err := strconv.ParseFloat(value, 64); err != nil {
 				t.Errorf("line %d: %s value %q is not a number", lineno, name, value)
 			}
@@ -336,6 +350,28 @@ func parseMetrics(t *testing.T, body string) map[string]string {
 		}
 	}
 	return values
+}
+
+// labelNames reduces a `{a="x",b="y"}` suffix to its sorted label names, so two samples
+// compare equal exactly when Prometheus would accept them in the same family.
+func labelNames(labelPart string) string {
+	inner := strings.TrimSuffix(strings.TrimPrefix(labelPart, "{"), "}")
+	var names []string
+	for _, pair := range strings.Split(inner, ",") {
+		if k, _, ok := strings.Cut(pair, "="); ok {
+			names = append(names, k)
+		}
+	}
+	slices.Sort(names)
+	return strings.Join(names, " ")
+}
+
+// shapeLabelSet renders an empty shape as the words a reader needs, not as an empty string.
+func shapeLabelSet(shape string) string {
+	if shape == "" {
+		return "no labels"
+	}
+	return shape
 }
 
 // num reads one sample as a float.

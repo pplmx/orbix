@@ -7891,3 +7891,108 @@ for name := range typed {
 **一个守卫说「检查过了」，要问它检查了哪个集合的哪些元素。**
 `len(values) == 0` 检查的是「有没有」，不是「齐不齐」——两者只差一个循环，而缺的那个循环
 恰好放过最安静的一种残页：格式全对，内容全缺。
+
+## 标签值加了引号，标签集合没人管,2026-12-01
+
+上一轮给 `parseMetrics` 补的是「声明了 HELP 和 TYPE 却没有样本行」。补完再往下问一层：它还知道哪些
+family 级别的规则？
+
+Prometheus 的文本格式里，一个 family 的所有样本必须带**同一组标签名**，而且不能带标签的和不带标签的
+混在一起。违反任何一条，抓取端会拒绝整个 scrape，不是拒绝那一行。
+
+## 解析器知道什么，不知道什么
+
+`parseMetrics` 里关于标签的检查只有一条：
+
+```go
+if hasLabel {
+    // Only one label shape is emitted; check it is quoted.
+    if !strings.Contains(sample, `="`) {
+        t.Errorf("line %d: label value is not quoted: %q", lineno, sample)
+    }
+}
+```
+
+它把标签部分整个丢掉（`name, _, hasLabel := strings.Cut(sample, "{")`），只确认值带引号。至于这个
+family 出现过哪些标签名，从来没记过。
+
+喂两个正文进去，两个都过：
+
+```text
+# HELP orbix_a doc
+# TYPE orbix_a counter
+orbix_a{reason="x"} 1
+orbix_a{model="y"} 2
+```
+
+```text
+# HELP orbix_b doc
+# TYPE orbix_b counter
+orbix_b 1
+orbix_b{reason="x"} 2
+```
+
+实测输出：
+
+```text
+inconsistent label names in one family   accepted: map[orbix_a{model="y"}:2 orbix_a{reason="x"}:1]
+labeled and unlabeled in one family      accepted: map[orbix_b:1 orbix_b{reason="x"}:2]
+```
+
+第一种是 `reason` 换成了 `model`，第二种是裸样本和带标签样本同族。两个都是格式合法、语义非法的正文。
+
+## 为什么这条比上一条更安静
+
+上一条（声明了但没样本）至少能在抓取结果里看出「这个 family 空着」。这一条相反：all 样本都在，
+数字都对，只是标签集合不一致。抓取端拿到的错误是整次抓取 400，而 `/metrics` 这边返回 200、
+`Content-Type` 正确、每个数字都真实。
+
+排查时会先怀疑 Prometheus 配置，再怀疑网络，最后才回来看编码器——因为没有任何本地信号指向它。
+
+## 修法：记住 family 的标签形态
+
+```go
+shape := ""
+if hasLabel {
+    …
+    shape = labelNames(labelPart)
+}
+if prev, seen := labelShape[name]; seen && prev != shape {
+    t.Errorf("line %d: %s appears with labels %s and with labels %s, so the family "+
+        "has no single label set and a scraper rejects the whole scrape",
+        lineno, name, shapeLabelSet(prev), shapeLabelSet(shape))
+}
+labelShape[name] = shape
+```
+
+`labelNames` 把 `{a="x",b="y"}` 归一成排好序的标签名拼接，这样一个 family 的两个样本可以直接比字符串；
+`shapeLabelSet` 把空串渲染成 `no labels`，因为错误消息里出现「labels 和 labels model」读起来像缺字。
+
+这两个辅助函数是本轮唯一新增的代码之外的部分，注释里都写了它们为什么存在。
+
+## 在 model_info 前面插一个裸样本
+
+在 `model_info` 的带标签样本前面插一个裸 gauge，正好造出「带标签与不带标签混用」：
+
+```text
+--- FAIL: TestMetricsExpositionIsParseable (0.02s)
+    metrics_test.go:394: line 43: orbix_model_info appears with labels no labels and with labels
+    model, so the family has no single label set and a scraper rejects the whole scrape
+--- FAIL: TestMetricsModelLabel (0.01s)
+```
+
+第二个失败是 `TestMetricsModelLabel`——它本来就断言 `model_info` 带 `model` 标签，所以注入同时打到了
+两处。恢复后整个包绿。
+
+## 代价，照旧报出来
+
+三十六条测试代码，`internal/server` 从 15501 行测试到 15537 行、合计 84530 行，比率仍是 **2.74**。
+数字来自 `count.go -table`。这轮只有尺寸表守卫红——长函数和观察表没动，因为新增的都是测试代码。
+
+## 两次补丁合起来说的同一件事
+
+第一条问「每个声明的 family 有样本吗」，第二条问「每个 family 的样本标签一致吗」。都是**跨样本**的
+性质：单看任何一行都合法，看完整页才不合法。`parseMetrics` 原来逐行校验，天然看不到这类问题。
+
+判据：**逐行合法的正文，整页不一定合法。** 一个解析器级的守卫要检查的不只是每一行的形状，还有
+行与行之间的关系——声明的集合、样本的集合、标签的集合，三处都要有地方落笔。

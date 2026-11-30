@@ -212,6 +212,13 @@ SUBSET = {
     "var_ord_str_str": """{{ s < t }}""",
     "var_ord_bool_num": """{{ b < n }}""",
     "var_ord_none_num": """{{ z < n }}""",
+    # in, on a string haystack. A number's spelling was searched for, so 5 in "a5b" was True
+    # where jinja2 raises "'in <string>' requires string as left operand".
+    "var_in_num_str": """{{ n in ab5 }}""",
+    "var_in_bool_str": """{{ b in ab5 }}""",
+    "var_in_str_str": """{{ s in ab5 }}""",
+    "var_in_num_list": """{{ n in xs }}""",
+    "var_in_str_map": """{{ s in m }}""",
     # Both spellings of the indent argument. Jinja2 renders them identically, and the Go side
     # dropped the positional one for a while: it was parsed and then ignored.
     "expr_tojson_indent_kw": """{{ messages[0] | tojson(indent=2) }}""",
@@ -525,6 +532,7 @@ VARIABLES = {
     "fivef": 5.0,
     "ten": 10,
     "t": "9",
+    "ab5": "a5b",
 }
 
 

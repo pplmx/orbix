@@ -2977,6 +2977,52 @@ func TestLengthRefusesANumberAndABool(t *testing.T) {
 // either way, and nothing says the comparison was never made.
 //
 // Both same-type shapes stay working, so a fix that refused every ordering would fail here.
+// TestInStringRefusesANonStringLeft covers the left operand of an in-a-string test.
+//
+// The string branch searched the haystack for the operand's print form, so `{{ 5 in "a5b" }}`
+// answered True -- "5" is in "a5b" -- where jinja2 raises "'in <string>' requires string as left
+// operand, not int". A template asking whether a number occurs in text is asking something with
+// no answer, and True reads like one.
+//
+// The mapping branch is deliberately not part of this: a JSON object's keys are strings, so a
+// numeric left operand can only ever be looked up as its spelling, which is what it means.
+func TestInStringRefusesANonStringLeft(t *testing.T) {
+	vars := map[string]any{"n": 5, "b": true, "z": nil, "s": "5", "hay": "a5b",
+		"xs": []any{5}, "m": map[string]any{"5": 1}}
+
+	for _, src := range []string{
+		`{{ n in hay }}`, `{{ b in hay }}`, `{{ z in hay }}`,
+	} {
+		tpl, err := Parse(src)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", src, err)
+		}
+		out, err := tpl.Render(nil, Inputs{Variables: vars})
+		if err == nil {
+			t.Errorf("%q rendered %q, want a refusal: only a string can be searched for in a "+
+				"string, and searching for a number's spelling answers a different question",
+				src, out)
+			continue
+		}
+		if !strings.Contains(err.Error(), "occurs in a string") {
+			t.Errorf("%q said %q, want it to say what was refused", src, err)
+		}
+	}
+
+	// The three shapes that do have an answer.
+	for _, c := range []struct{ src, want string }{
+		{`{{ "5" in hay }}`, "True"},
+		{`{{ "z" in hay }}`, "False"},
+		{`{{ n in xs }}`, "True"}, // a sequence is searched by equality
+		{`{{ n in m }}`, "True"},  // a mapping by key, and the only key that can exist is text
+		{`{{ s in m }}`, "True"},
+	} {
+		if got := render(t, c.src, nil, Inputs{Variables: vars}); got != c.want {
+			t.Errorf("%q rendered %q, want %q", c.src, got, c.want)
+		}
+	}
+}
+
 func TestOrderingRefusesAMixedPair(t *testing.T) {
 	vars := map[string]any{"n": 9, "m": 10, "s": "10", "t": "9", "b": true, "z": nil}
 

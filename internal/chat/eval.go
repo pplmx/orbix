@@ -1242,40 +1242,60 @@ func evalBinary(b binaryExpr, sc *scope) (value, error) {
 			return boolValue(cmp >= 0), nil
 		}
 	case "in":
-		// A mapping is tested by key, which is what "'tool_calls' in message" means in the
-		// tool-call branches: does this message dict have that field at all.
-		if right.isMap {
-			_, present := right.fields[left.text]
-			return boolValue(present), nil
-		}
-		if !right.isList {
-			// Jinja2 also tests a substring in a string, which is what
-			// "'user' in message['role']" means in the conditional templates write.
-			//
-			// One step, not one per byte. A substring search is linear in the haystack, but the
-			// haystack here is a single string value -- a field of one message -- so the work is
-			// bounded by the request body and not multiplied by anything. Charging its length
-			// refused a legitimate 190 KiB message, and the repetition this budget exists to
-			// catch is the surrounding loop, which is charged separately.
-			if err := sc.budget.spend(1); err != nil {
-				return value{}, err
-			}
-			return boolValue(strings.Contains(right.print(), left.print())), nil
-		}
-		// One step per element compared, because a sequence's length *is* multiplied by the
-		// loops around it -- the sequence comes from the request just as much as the string does.
-		for _, item := range right.list {
-			if err := sc.budget.spend(1); err != nil {
-				return value{}, err
-			}
-			if equalValues(left, item) {
-				return boolValue(true), nil
-			}
-		}
-		return boolValue(false), nil
+		return evalIn(left, right, sc)
 	default:
 		return value{}, fmt.Errorf("chat: unsupported operator %q", b.op)
 	}
+}
+
+// evalIn answers the `in` operator over the three containers a template tests.
+//
+// The three take different answers and different costs, which is why this is one function rather
+// than a branch inside evalBinary: a mapping is looked up by key, a sequence is scanned with
+// equality, and a string is searched for a substring.
+func evalIn(left, right value, sc *scope) (value, error) {
+	// A mapping is tested by key, which is what "'tool_calls' in message" means in the
+	// tool-call branches: does this message dict have that field at all. The lookup is on the
+	// left operand's text because a JSON object's keys are always strings, so a numeric operand
+	// can only ever mean its spelling -- the one reading that exists.
+	if right.isMap {
+		_, present := right.fields[left.text]
+		return boolValue(present), nil
+	}
+	if !right.isList {
+		// Jinja2 also tests a substring in a string, which is what
+		// "'user' in message['role']" means in the conditional templates write.
+		//
+		// The left operand has to be a string. jinja2 raises "'in <string>' requires string as
+		// left operand, not int", and searching for a number's spelling answers a different
+		// question: measured, `{{ 5 in "a5b" }}` was True here because "5" is in "a5b", which
+		// reads as "the number 5 occurs in this text".
+		if left.isNumber || left.isBool || left.isNone || left.isList || left.isMap {
+			return value{}, fmt.Errorf("chat: cannot test whether %s occurs in a string; "+
+				"jinja2 requires the left operand of an in-a-string test to be a string",
+				orderShape(left))
+		}
+		// One step, not one per byte. A substring search is linear in the haystack, but the
+		// haystack here is a single string value -- a field of one message -- so the work is
+		// bounded by the request body and not multiplied by anything. Charging its length
+		// refused a legitimate 190 KiB message, and the repetition this budget exists to catch
+		// is the surrounding loop, which is charged separately.
+		if err := sc.budget.spend(1); err != nil {
+			return value{}, err
+		}
+		return boolValue(strings.Contains(right.print(), left.print())), nil
+	}
+	// One step per element compared, because a sequence's length *is* multiplied by the loops
+	// around it -- the sequence comes from the request just as much as the string does.
+	for _, item := range right.list {
+		if err := sc.budget.spend(1); err != nil {
+			return value{}, err
+		}
+		if equalValues(left, item) {
+			return boolValue(true), nil
+		}
+	}
+	return boolValue(false), nil
 }
 
 // addValues adds two integers, reporting false when either operand is not one.

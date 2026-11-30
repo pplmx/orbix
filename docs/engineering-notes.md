@@ -6074,3 +6074,37 @@ covers all fourteen → ten            → 红：「this package has 14 codecs�
 第二条第一次没红，因为我的正则写的是 `\bother implementation`，而原文是 `another`；
 `\b` 在 `another` 内部不成立。改成同时接受两种拼写才红。**注入没红时先怀疑正则，再怀疑代码**——
 这是本文件记过的同类错误第四次出现。
+
+### `models.md` 引的上游枚举名，在发布的包里查不到，2026-11-30
+
+`docs/models.md` 论证 `mistral` 这个架构名已经退役，证据是 gguf-py 的枚举里已经没有它：
+
+> only `mistral3`, `mistral4` and `mistral-large4`
+
+按这句话去复算，用 `uv run --with gguf` 装上的是 0.19.0（离线缓存与在线最新版都是），枚举里**只有
+前两个**：
+
+```text
+$ uv run --with gguf python3 -c "from gguf.constants import MODEL_ARCH; \
+    print([a.name for a in MODEL_ARCH if 'MISTRAL' in a.name])"
+['MISTRAL3', 'MISTRAL4']
+```
+
+我差点把它写成「文档写错了」。查 llama.cpp 的仓库才知道第三个确实存在：
+
+```text
+$ curl -s .../llama.cpp/master/gguf-py/gguf/constants.py | grep -E '^\s+MISTRAL'
+    MISTRAL3         = auto()
+    MISTRAL4         = auto()
+    MISTRAL_LARGE4   = auto()
+```
+
+**两个都对，差别在读的是哪一份**：仓库里的 `constants.py` 有，发布的 `gguf` 包没有。写的人读的是
+仓库，复算的人装的是包，而句子没有说是哪一份。
+
+判据：**引用上游事实时，写清读的是仓库、tag 还是发布的包。** 这三者在同一个名字上可以相差一个
+版本，而这个差异在本仓库里正是「范围错误」的另一种形态——前几次是搜错了目录，这次是读错了来源。
+
+改法不是把数字改成 2（那样等 0.20.0 一发布就过期），而是把那句话拆成事实和差异两句，并把两条
+复算命令都写进正文。**这条没有守卫，也不该有**：判据来自网络上另一份代码，而单元测试不许联网。
+写在文中让人能跑，比写一条会红的假守卫好——AGENTS.md 对「测试层面不可观测」的处理就是这一条。

@@ -213,8 +213,11 @@ could be wrong in the same way.
 `mistral` is not, and the reason is worth stating because it is not a gap this project can close by
 working harder. The `mistral` architecture string is effectively retired upstream: the current
 llama.cpp converter writes `general.architecture = llama` for every Mistral checkpoint it converts
-(its Mistral class sets that explicitly "for compatibility"), and the arch enum in gguf-py no longer
-contains `mistral` at all -- only `mistral3`, `mistral4` and `mistral-large4`. Four published
+(its Mistral class sets that explicitly "for compatibility"), and the arch enum in gguf-py's
+`constants.py` no longer contains `mistral` at all -- only `mistral3`, `mistral4` and
+`mistral-large4`. That last name is in llama.cpp's repository and not yet in the released `gguf`
+package: 0.19.0, which is what `uv run --with gguf` installs, has the first two only. Read the
+repository's file if you want to check the claim; the command below does it. Four published
 conversions were checked by reading their headers (TheBloke v0.1 instruct and base, second-state,
 Mistral-Nemo) and every one declares `llama` with no sliding-window key. So there is no `mistral`
 checkpoint in circulation to verify against, and this package's `mistral` entry describes a format
@@ -227,6 +230,14 @@ bounding every layer differs from bounding every second one.
 
 A real Mistral checkpoint was read as a check of the GGUF version 2 support instead, since that is
 what it turned out to exercise.
+
+```bash
+# Both, and the difference between them is the paragraph above.
+uv run --with gguf python3 -c \
+  "from gguf.constants import MODEL_ARCH; print([a.name for a in MODEL_ARCH if 'MISTRAL' in a.name])"
+curl -s https://raw.githubusercontent.com/ggml-org/llama.cpp/master/gguf-py/gguf/constants.py |
+  grep -E '^\s+MISTRAL'
+```
 
 `gemma` differs from `llama` in three ways that no packet listing shows, and each one was found
 by comparing against llama.cpp rather than by reading the reference code:

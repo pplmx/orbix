@@ -62,6 +62,13 @@
 //     template in the corpus writes, a marker concatenated with a field.
 //
 //     A pair whose sum exceeds int64 is joined rather than refused, because + already has a
+//     A number in Inputs.Variables reaches tojson as a JSON number, not a quoted string, which
+//     is what json.dumps does: {{ n|tojson }} is 5 for a body that sent 5. It used to be "5" with
+//     the quotes, because isNumber was set only for an integer written in a template and a
+//     caller's value carried no such mark -- so a template round-tripping a value through tojson
+//     changed its JSON type. A non-finite float keeps its quotes, since JSON has no spelling for
+//     NaN or an infinity.
+//
 //     documented non-numeric reading and wrapping is the one answer that cannot be noticed.
 //     MaxInt64 plus 1 renders "92233720368547758071", and MinInt64 plus -1 renders
 //     "-9223372036854775808-1". Subtraction refuses the same overflow instead, having no second

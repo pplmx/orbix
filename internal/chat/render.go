@@ -375,6 +375,23 @@ func writeJSONDepth(b *strings.Builder, v value, st jsonStyle, depth int) {
 		b.WriteByte(']')
 	case v.isBool:
 		b.WriteString(v.text)
+	case v.isNumber:
+		// Emitted bare, as Python's json.dumps does. It used to be quoted for every number:
+		// `{{ x|tojson }}` with x = 5 rendered "5" with the quotes, so a template that
+		// round-tripped a caller's value through tojson sent a string where the request had a
+		// number. Measured against jinja2 3.1.6 -- [{"a": [1, 2]}] on its side, and
+		// [{"a": ["1", "2"]}] here before this branch existed.
+		//
+		// The text is checked rather than trusted. isNumber is set for a fraction too (2.5 is a
+		// number), and JSON spells a fraction as 2.5 rather than "2.5", so both shapes want this
+		// path -- but a NaN or an infinity is also isNumber and JSON has no spelling for either.
+		// Those keep the quoted form, which is what Go's encoding/json does and what this
+		// package's own --json output does for the same reason.
+		if jsonNumberLiteral(v.text) {
+			b.WriteString(v.text)
+			return
+		}
+		writeJSONString(b, v.text)
 	default:
 		writeJSONString(b, v.text)
 	}
@@ -476,6 +493,17 @@ func wrapVariableErr(where string, err error) error {
 	return fmt.Errorf("%s: %w", where, err)
 }
 
+// numberValue wraps a number's spelling as a numeric value.
+//
+// isNumber marks it so `is number` and tojson's bare emission can tell it from a string that
+// happens to hold digits. The text is kept as written: a template comparing or printing it must
+// see "2.5" or "3", not a float64's rendering of either.
+func numberValue(text string) value {
+	v := strValue(text)
+	v.isNumber = true
+	return v
+}
+
 func variableValueAt(v any, depth int) (value, error) {
 	if depth > maxValueDepth {
 		return value{}, errVariableTooDeep
@@ -500,14 +528,22 @@ func variableValueAt(v any, depth int) (value, error) {
 		return strValue(x), nil
 	case bool:
 		return boolValue(x), nil
+	// Numbers carry isNumber, which is what lets tojson emit them bare. It used to be set only
+	// for integer literals in a template, so a caller's number reached tojson as text and was
+	// quoted -- `{"n": 5}` in the request came out as {"n": "5"} in the prompt. A template that
+	// round-trips a value through tojson is the case that cares, and it is a common one for tool
+	// arguments.
+	//
+	// A float sets it too, and writeJSONDepth checks whether the text is an integer before
+	// deciding to emit it bare -- see the comment there for why the two differ.
 	case json.Number:
-		return strValue(x.String()), nil
+		return numberValue(x.String()), nil
 	case int:
-		return strValue(strconv.Itoa(x)), nil
+		return numberValue(strconv.Itoa(x)), nil
 	case int64:
-		return strValue(strconv.FormatInt(x, 10)), nil
+		return numberValue(strconv.FormatInt(x, 10)), nil
 	case float64:
-		return strValue(renderNumber(x)), nil
+		return numberValue(renderNumber(x)), nil
 	case []any:
 		items := make([]value, len(x))
 		for i, item := range x {
@@ -691,4 +727,54 @@ func collectReads(nodes []node, into map[string]bool) {
 	for name := range bound {
 		delete(into, name)
 	}
+}
+
+// jsonNumberLiteral reports whether text is a JSON number literal, which is the test for
+// emitting it unquoted.
+//
+// It accepts what JSON's grammar accepts for a number -- an optional minus, digits, an optional
+// fraction and exponent -- and nothing else. That excludes NaN and the infinities, which Go's
+// strconv can parse in some spellings and which JSON cannot represent at all.
+func jsonNumberLiteral(text string) bool {
+	if text == "" {
+		return false
+	}
+	i := 0
+	if text[i] == '-' {
+		i++
+	}
+	digits := 0
+	for i < len(text) && text[i] >= '0' && text[i] <= '9' {
+		i++
+		digits++
+	}
+	if digits == 0 {
+		return false
+	}
+	if i < len(text) && text[i] == '.' {
+		i++
+		frac := 0
+		for i < len(text) && text[i] >= '0' && text[i] <= '9' {
+			i++
+			frac++
+		}
+		if frac == 0 {
+			return false
+		}
+	}
+	if i < len(text) && (text[i] == 'e' || text[i] == 'E') {
+		i++
+		if i < len(text) && (text[i] == '+' || text[i] == '-') {
+			i++
+		}
+		exp := 0
+		for i < len(text) && text[i] >= '0' && text[i] <= '9' {
+			i++
+			exp++
+		}
+		if exp == 0 {
+			return false
+		}
+	}
+	return i == len(text)
 }

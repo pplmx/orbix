@@ -157,6 +157,16 @@ SUBSET = {
     "expr_tojson_msg": """{{ messages[0] | tojson }}""",
     "expr_tojson_list": """{{ messages | tojson }}""",
     "expr_tojson_scalar": """{{ 'a' | tojson }}""",
+    # tojson on a number, which the corpus never asked about. It rendered every number as a
+    # quoted string, so a template round-tripping a chat_template_kwarg through tojson changed
+    # its JSON type. These cases are the ones that would have caught it: the harness passed no
+    # variables before, so no value a template reaches by name was ever compared.
+    "var_tojson_int": """{{ n | tojson }}""",
+    "var_tojson_float": """{{ r | tojson }}""",
+    "var_tojson_list": """{{ xs | tojson }}""",
+    "var_tojson_map": """{{ m | tojson }}""",
+    "var_tojson_str": """{{ s | tojson }}""",
+    "var_tojson_bool": """{{ b | tojson }}""",
     # Both spellings of the indent argument. Jinja2 renders them identically, and the Go side
     # dropped the positional one for a while: it was parsed and then ignored.
     "expr_tojson_indent_kw": """{{ messages[0] | tojson(indent=2) }}""",
@@ -357,7 +367,7 @@ class JinjaTemplateError(Exception):
     """
 
 
-def oracle(template, messages, tools, add_gen, bos, eos):
+def oracle(template, messages, tools, add_gen, bos, eos, variables=None):
     env = jinja2.Environment(keep_trailing_newline=True)
     # raise_exception is the one global a published template calls, and the caller is what
     # supplies it -- transformers' renderer binds it, and so does this package. Without it in
@@ -376,6 +386,11 @@ def oracle(template, messages, tools, add_gen, bos, eos):
     }
     if tools is not None:
         ctx["tools"] = tools
+    if variables:
+        # A chat_template_kwarg is a top-level name in the template context, not a bag: Qwen3
+        # reads `enable_thinking` directly. Merged after the fixed names so a variable cannot
+        # shadow messages, which the Go side passes separately.
+        ctx.update(variables)
     try:
         return True, env.from_string(template).render(**ctx)
     except Exception as e:  # noqa: BLE001 - the message is what matters
@@ -447,6 +462,21 @@ ASSET_DIVERGENT = {
 }
 
 
+# VARIABLES is the chat_template_kwargs bag every subset case is rendered with.
+#
+# The harness passed no variables at all until a defect made that a gap: tojson rendered every
+# number as a quoted string, and no corpus case could see it because no case named a value the
+# caller supplied. One of each JSON type, so a filter applied to one is applied to all of them.
+VARIABLES = {
+    "n": 5,
+    "r": 0.5,
+    "xs": [1, 2, 3],
+    "m": {"k": 1},
+    "s": "text",
+    "b": True,
+}
+
+
 def build_cases(repo_root="."):
     cases = asset_cases(repo_root)
     for name, tmpl in TEMPLATES.items():
@@ -472,6 +502,7 @@ def build_cases(repo_root="."):
             cases.append({
                 "name": f"subset/{name}/{msgname}", "template": tmpl,
                 "messages": MESSAGES[msgname], "add_generation_prompt": True,
+                "variables": VARIABLES,
                 "bos_token": "<s>", "eos_token": "</s>", "kind": "subset",
             })
     for name, (tmpl, want) in DIVERGENT.items():
@@ -499,7 +530,8 @@ def with_oracle(cases):
     """
     for c in cases:
         ok, out = oracle(c["template"], c["messages"], c.get("tools"),
-                         c["add_generation_prompt"], c["bos_token"], c["eos_token"])
+                         c["add_generation_prompt"], c["bos_token"], c["eos_token"],
+                         c.get("variables"))
         c["oracle"] = out if ok else ""
         c["oracle_ok"] = ok
         # The reason travels with the case so the skip list names it. Before this the report
@@ -553,7 +585,8 @@ func (t openAITool) flat() chat.Tool {
 type tc struct {
 	Name     string         `json:"name"`
 	Template string         `json:"template"`
-	Messages []chat.Message `json:"messages"`
+	Messages  []chat.Message `json:"messages"`
+	Variables map[string]any `json:"variables"`
 	Tools    []openAITool   `json:"tools"`
 	AddGen   bool           `json:"add_generation_prompt"`
 	BOS      string         `json:"bos_token"`
@@ -585,6 +618,7 @@ func main() {
 			BOSToken:            c.BOS,
 			EOSToken:            c.EOS,
 			Tools:               tools,
+			Variables:           c.Variables,
 		})
 		if err != nil {
 			out[i] = res{Error: err.Error()}
@@ -648,6 +682,7 @@ def run_go(cases, repo_root):
                 "tools": dumped_tools(c.get("tools", [])),
                 "add_generation_prompt": c["add_generation_prompt"],
                 "bos_token": c["bos_token"], "eos_token": c["eos_token"],
+                "variables": c.get("variables") or {},
             }
             for c in cases
         ]

@@ -2,6 +2,7 @@ package chat
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 )
@@ -46,9 +47,12 @@ func TestTojsonRendersAnEmptyMapAsBraces(t *testing.T) {
 	// than the only path. Only the braces and the key are asserted: how a number inside is
 	// rendered is TestVariablesRenderLikeJinja2's subject, and pinning it twice would make
 	// this test fail for a reason it is not about.
+	//
+	// The number inside is bare: this row used to expect {"a": "1"} with the quotes, following
+	// the behaviour rather than the rule, and that expectation is what the quoting survived on.
 	if got := renderVars(t, `{{ opts | tojson }}`, map[string]any{
 		"opts": map[string]any{"a": float64(1)},
-	}); got != `{"a": "1"}` {
+	}); got != `{"a": 1}` {
 		t.Errorf("tojson of {a: 1} = %q, want the writer's braced form", got)
 	}
 }
@@ -98,6 +102,33 @@ func TestVariablesRenderLikeJinja2(t *testing.T) {
 		// configured with UseNumber would otherwise lose "3" to "3.0".
 		{"json.Number", `{{ n }}`, map[string]any{"n": json.Number("3")}, "3"},
 		{"json.Number fraction", `{{ n }}`, map[string]any{"n": json.Number("2.50")}, "2.50"},
+		// tojson emits a number bare, as json.dumps does. Every one of these was a quoted
+		// string before, so a template that round-tripped a caller's value sent "5" where the
+		// body sent 5. Measured against jinja2 3.1.6, which gives the bare form for all of them.
+		//
+		// This is the coverage that was missing: the cross-check table exercises tojson on a
+		// string ('a'|tojson) and on a message object, never on a number, so the quoting was
+		// invisible to it.
+		{"tojson of an integer", `{{ n|tojson }}`, map[string]any{"n": 5}, "5"},
+		{"tojson of a negative", `{{ n|tojson }}`, map[string]any{"n": -7}, "-7"},
+		{"tojson of a fraction", `{{ n|tojson }}`, map[string]any{"n": 1.5}, "1.5"},
+		{"tojson of an integral float", `{{ n|tojson }}`, map[string]any{"n": float64(7)}, "7"},
+		{"tojson of a number in a list", `{{ xs|tojson }}`,
+			map[string]any{"xs": []any{1, 2, 3}}, "[1, 2, 3]"},
+		{"tojson of a number in a map", `{{ m|tojson }}`,
+			map[string]any{"m": map[string]any{"n": 5}}, `{"n": 5}`},
+		// A string that looks numeric stays a JSON string. This is the case a rule of "emit
+		// anything that parses as a number" would break, and it is what isNumber distinguishes.
+		{"tojson of a numeric string", `{{ s|tojson }}`, map[string]any{"s": "5"}, `"5"`},
+		{"tojson of a bool", `{{ b|tojson }}`, map[string]any{"b": true}, "true"},
+		// A non-finite float keeps its quotes, which is the case jsonNumberLiteral's grammar
+		// exists for. JSON has no token for NaN or either infinity, and Go's encoding/json
+		// refuses them outright; the quoted form is what this package's --json output does for
+		// the same reason. Nothing reached this before -- the three cases were unasserted, so
+		// making jsonNumberLiteral return true unconditionally left the suite green.
+		{"tojson of NaN", `{{ n|tojson }}`, map[string]any{"n": math.NaN()}, `"NaN"`},
+		{"tojson of +Inf", `{{ n|tojson }}`, map[string]any{"n": math.Inf(1)}, `"+Inf"`},
+		{"tojson of -Inf", `{{ n|tojson }}`, map[string]any{"n": math.Inf(-1)}, `"-Inf"`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

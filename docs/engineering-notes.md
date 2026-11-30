@@ -6483,3 +6483,58 @@ quant: cannot decode Q8_1: this build decodes BF16, F16, F32, IQ4_NL, Q2_K, …
 note 的前提是先把 token 生成完。中途 kill 掉，没有跑完就不写结论。
 
 判据：**「这个用例应该很快」是假设，不是事实。** 在把它当成探针之前，先估一下它要跑多久。
+
+### `tojson` 把每个数字都输出成带引号的字符串，2026-11-30
+
+一个请求可以带 `chat_template_kwargs`，模板用 `{{ x|tojson }}` 把它嵌进 prompt。实测：
+
+```text
+请求体里的 [{"a": [1, 2]}]      → 这里渲染 [{"a": ["1", "2"]}]
+Jinja2 渲染同一个值             → [{"a": [1, 2]}]
+```
+
+**整数字符串化了**，模板把调用方的数字原样回写时，JSON 类型变了。
+
+根因：`isNumber` 只在两处被设置——模板里写死的整数
+（`expr.go:925`）和加法结果（`eval.go:1257`）。**调用方传来的值从不带这个标记**，
+`variableValue` 的 `int` / `int64` / `json.Number` / `float64` 四个分支全都只返回
+`strValue`，于是 `writeJSONDepth` 里没有数字分支，全部落到 `writeJSONString`。
+
+改两处：`numberValue()` 给这四个分支设 `isNumber`；`writeJSONDepth` 增加一个数字分支，
+用 `jsonNumberLiteral()` 判断文本是不是 JSON 数字字面量再裸写。
+
+## 为什么连 jinja2 交叉验证都没发现
+
+`just jinja-diff` 是这个仓用来和 Jinja2 逐字节对比的工具，1058 个用例。但**它从来没有传过
+`Inputs.Variables`**：
+
+```go
+text, err := tmpl.Render(c.Messages, chat.Inputs{
+    AddGenerationPrompt: c.AddGen, BOSToken: c.BOS, EOSToken: c.EOS, Tools: tools,
+})   // ← 没有 Variables
+```
+
+所以「模板按名字取到的值」这条路径，**一个用例都没覆盖过**。而 `tojson` 的用例只有
+`'a' | tojson`（字符串）和 `messages[0] | tojson`（消息对象），没有数字。
+
+补法是把变量打通：`oracle()` 合并 `variables` 到 `ctx`，Go 侧传 `Variables`，
+payload 带 `variables`，新增 6 个 `var_tojson_*` 用例 × 7 种消息形态 = 42 个。
+
+**验证方式是把这个修复撤掉再跑一次交叉验证：**
+
+```text
+有修复：1058 cases compared, 1045 agree with Jinja2
+撤修复：1058 cases compared, 1017 agree with Jinja2
+```
+
+差 28 个，全部是 `{"k": "1"}` vs `{"k": 1}`。**这才是"交叉验证能抓住这个缺陷"的证据**，
+比「我加了个单测」强得多——单测是我知道答案之后写的，交叉验证是独立参考实现判的。
+
+## 一个注入没红，说明那里没有测试
+
+第一次注入 `jsonNumberLiteral` 让它恒返回 `true`，套件全绿。查下去发现：NaN 和 ±Inf
+本来就是带引号输出（JSON 没有这两个记号），而**没有任何用例断言过它们**。补了三条之后
+再注入，红。
+
+判据还是那条：**注入不红，不是"这里不需要检查"，而是"这里没人检查过"。** 恒真的谓词和一个
+正确的谓词，在没有 NaN 用例的套件里长得一样。

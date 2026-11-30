@@ -3453,98 +3453,122 @@ func TestLoopIterationChargeLeavesRealTemplatesAlone(t *testing.T) {
 	}
 }
 
-// TestBulkWalksAreCharged covers the second half of the same hole: work an expression does that
-// is proportional to the sequence it was given, rather than to the expression's own size.
+// TestWalksAreChargedButBigInputsAreNot covers both directions of the evaluator's share of the
+// budget: a walk repeated by a loop is stopped, and a walk over a large request is not.
 //
 // Charging loop iterations closed the empty-body case. It left the other direction open -- a
-// single node or condition whose *own* cost is a function of a request-controlled sequence. Each
-// walk below was measured uncharged at a 190 KiB operand (what a 4096-position model accepts at
-// maxBodyBytes' 48 bytes per position), and none had returned after fifteen seconds:
+// node whose own cost is a function of a request-controlled sequence. Each column below was
+// measured at a 190 KiB operand (what a 4096-position model accepts at maxBodyBytes' 48 bytes per
+// position), and each attack had not returned after fifteen seconds.
 //
-//	for header filter   {% for b in big if false %}{% endfor %}  -- walks, keeps nothing
-//	list filter         {{ text|list }}                          -- one value per rune
-//	in over a sequence  {% if 'q' in big %}                     -- scans the sequence
-//	selectattr          {{ big|selectattr("role") }}            -- one test per item
-//
-// The first is the header's own walk: the filter rejects every item, so the body never runs and
-// the per-iteration charge never applies. Each test here nests that walk inside an outer loop, so
-// the budget's only view of the work is the inner walk -- otherwise the outer charge alone would
-// stop it, and the test would pass with the inner charge removed.
-//
-// The operand is a list supplied as a variable rather than a string read with |list, because the
-// two charges are then separate: with the string form, removing the header charge leaves the
-// |list charge to stop the same template, and the test would stay green. Each case below fails
-// when its own charge is removed.
-//
-// How a request reaches this: chat_template_kwargs carries any JSON, so a 1 MiB body can hold a
-// hundred thousand short strings or a list of small objects, and a string variable becomes one
-// element per rune through |list. messages and tools are bounded by the body too.
-func TestBulkWalksAreCharged(t *testing.T) {
+// The attack and the legitimate case visit the same number of elements, which is why the budget
+// cannot be a fixed step count. `{{ content|list }}` over a 190 KiB message is one pass over the
+// request and must be served; the same expression inside a 200-element loop is that pass times
+// 200 and must not be. So the allowance is maxRenderNodes plus one traversal of everything the
+// caller bound -- see renderBudget. Both halves are asserted here, because a fix for one that
+// breaks the other is not a fix: the first version of these charges refused a single substring
+// test over a 190 KiB message.
+func TestWalksAreChargedButBigInputsAreNot(t *testing.T) {
 	const budget = 5 * time.Second
 
-	// 190,000 elements, and the same size as an object list for selectattr.
-	big := make([]any, 190_000)
-	objects := make([]any, 190_000)
-	for i := range big {
-		big[i] = "a"
-		objects[i] = map[string]any{"role": "user"}
+	// Every legitimate case uses a request of the largest size the body bound allows.
+	bigText := strings.Repeat("a", 190<<10)
+	bigList := make([]any, 190_000)
+	for i := range bigList {
+		bigList[i] = "a"
 	}
-	text := strings.Repeat("a", 190<<10)
+	bigObjects := make([]any, 190_000)
+	for i := range bigObjects {
+		bigObjects[i] = map[string]any{"role": "user"}
+	}
+	// A separator per element, so split produces as many parts as the string has runes/2.
+	bigParts := strings.Repeat("a,", 95<<10)
+	msgs := []Message{{Role: "user", Content: bigText}}
 
-	for _, c := range []struct {
-		name string
-		src  string
-		in   Inputs
-	}{
-		{
-			"for header filter",
-			`{% for a in big %}{% for b in big if false %}{% endfor %}{% endfor %}`,
-			Inputs{Variables: map[string]any{"big": big, "text": text}},
-		},
-		{
-			"list filter",
-			`{% for a in text|list %}{{ text|list|length }}{% endfor %}`,
-			Inputs{Variables: map[string]any{"big": big, "text": text}},
-		},
-		{
-			"in over a sequence",
-			`{% for a in big %}{% if 'q' in big %}{% endif %}{% endfor %}`,
-			Inputs{Variables: map[string]any{"big": big, "text": text}},
-		},
-		{
-			"selectattr",
-			`{% for a in big %}{{ objects|selectattr("role")|length }}{% endfor %}`,
-			Inputs{Variables: map[string]any{"big": big, "objects": objects, "text": text}},
-		},
-	} {
-		t.Run(c.name, func(t *testing.T) {
+	t.Run("one pass over a large request is served", func(t *testing.T) {
+		for _, c := range []struct {
+			name string
+			src  string
+			in   Inputs
+		}{
+			{"in over a message", `{% if 'needle' in messages[0].content %}y{% else %}n{% endif %}`, Inputs{}},
+			{"in over a variable list", `{% if 'q' in big %}y{% else %}n{% endif %}`,
+				Inputs{Variables: map[string]any{"big": bigList}}},
+			{"list over a message", `{{ messages[0].content|list|length }}`, Inputs{}},
+			{"list over a variable", `{{ text|list|length }}`,
+				Inputs{Variables: map[string]any{"text": bigText}}},
+			{"split once", `{{ parts.split(',')|length }}`,
+				Inputs{Variables: map[string]any{"parts": bigParts}}},
+			{"selectattr once", `{{ objects|selectattr("role")|length }}`,
+				Inputs{Variables: map[string]any{"objects": bigObjects}}},
+			{"startswith", `{{ messages[0].content.startswith('a') }}`, Inputs{}},
+		} {
 			tpl, err := Parse(c.src)
 			if err != nil {
-				t.Fatalf("Parse: %v", err)
+				t.Errorf("%s: Parse: %v", c.name, err)
+				continue
+			}
+			if _, err := tpl.Render(msgs, c.in); err != nil {
+				t.Errorf("%s: a single pass over a request-sized operand was refused: %v",
+					c.name, err)
+			}
+		}
+	})
+
+	t.Run("the same walk repeated by a loop is refused", func(t *testing.T) {
+		// little is small; the work is in the walk it repeats.
+		little := make([]any, 200)
+		for i := range little {
+			little[i] = "x"
+		}
+		for _, c := range []struct {
+			name string
+			src  string
+			in   Inputs
+		}{
+			{"list in a loop", `{% for a in little %}{{ text|list|length }}{% endfor %}`,
+				Inputs{Variables: map[string]any{"little": little, "text": bigText}}},
+			{"in in a loop", `{% for a in little %}{% if 'q' in big %}{% endif %}{% endfor %}`,
+				Inputs{Variables: map[string]any{"little": little, "big": bigList}}},
+			{"selectattr in a loop",
+				`{% for a in little %}{{ objects|selectattr("role")|length }}{% endfor %}`,
+				Inputs{Variables: map[string]any{"little": little, "objects": bigObjects}}},
+			{"split in a loop",
+				`{% for a in little %}{{ parts.split(',')|length }}{% endfor %}`,
+				Inputs{Variables: map[string]any{"little": little, "parts": bigParts}}},
+			{"for header filter",
+				`{% for a in little %}{% for b in big if false %}{% endfor %}{% endfor %}`,
+				Inputs{Variables: map[string]any{"little": little, "big": bigList}}},
+		} {
+			tpl, err := Parse(c.src)
+			if err != nil {
+				t.Errorf("%s: Parse: %v", c.name, err)
+				continue
 			}
 			done := make(chan error, 1)
 			start := time.Now()
-			go func() {
+			go func(tpl *Template) {
 				_, err := tpl.Render(nil, c.in)
 				done <- err
-			}()
+			}(tpl)
 			select {
 			case err := <-done:
 				if err == nil {
-					t.Fatal("rendered without an error; the walk was not charged")
+					t.Errorf("%s: rendered without an error; the walk was not charged", c.name)
+					continue
 				}
 				if !errors.Is(err, errRenderTooLarge) {
-					t.Errorf("error %v does not carry errRenderTooLarge", err)
+					t.Errorf("%s: error %v does not carry errRenderTooLarge", c.name, err)
 				}
 				if elapsed := time.Since(start); elapsed > budget {
-					t.Errorf("refused after %v, over the %v a bound is worth",
-						elapsed.Round(time.Millisecond), budget)
+					t.Errorf("%s: refused after %v, over the %v a bound is worth",
+						c.name, elapsed.Round(time.Millisecond), budget)
 				}
 			case <-time.After(budget):
-				t.Fatalf("still rendering after %v: this walk is not charged", budget)
+				t.Errorf("%s: still rendering after %v: this walk is not charged", c.name, budget)
 			}
-		})
-	}
+		}
+	})
 }
 
 // TestBulkWalkChargesLeaveRealTemplatesAlone is the other side of those charges.

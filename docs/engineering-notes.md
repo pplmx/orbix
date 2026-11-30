@@ -5819,8 +5819,49 @@ TestLoopIterationChargeLeavesRealTemplatesAlone 400 轮对话仍渲染
 
 **修法是给求值器同一个计数器。** `renderBudget` 从 `renderer` 挪到一个由 `scope` 持有、
 每个子帧共享的结构体上——求值器没有 renderer 可问，而它才是做这些走查的地方。
-五处计费：节点、循环迭代（上一提交）、头级 filter 每项、`|list` 每 rune、`in` 每元素、
-`selectattr` 每项。
+计费点：节点、循环迭代（上一提交）、头级 filter 每项、`|list` 每 rune、`split` 每段、
+`in` 每元素、`selectattr` 每项。
+
+### 这一步的第一版是个回归：大 prompt 被拒了
+
+按「每元素一步」计费之后，一条完全正常的模板被拒：
+
+```text
+{% if 'needle' in messages[0].content %}     190 KiB 的消息，一次子串查找
+→ refused: more than 100000 steps
+```
+
+**固定的步数上限分不清「输入大」和「重复读输入」。** 一条 190 KiB 的消息读一次，和 200 个元素的
+循环把同一条消息读 200 次，访问的元素数一样多——前者是合法的长 prompt，后者是攻击。
+
+判据：**上界要限的是重复，不是尺寸。** 所以预算改成
+
+```text
+maxRenderNodes（10 万，固定的重复额度）+ 一次遍历调用方绑定内容的量
+```
+
+`value.elements()` 数的是「遍历这个值一次要花几步」：字符串数 rune 数（因为 `|list` 和 `split`
+就是这么遍历它的），容器递归。于是「读一遍请求」永远在额度内，第二遍才开始扣固定额度。
+
+这条是被**反向测试**逼出来的，不是被攻击测试：先只写了攻击的四个用例，全部变红；
+补上「合法大请求」这一列之后，`|list` 和 `in` 的两条立刻红。**只验一条边界会得到一个偏的守卫。**
+
+### 五处计费要五次独立注入
+
+第一版测试把大字符串用 `x|list` 传进去，删掉头级 filter 的计费后仍然绿——同一条模板里 `|list`
+的计费顶上了。改成把 big 作为**列表变量**传入，再把每次走查的**操作数**分开
+（big / little / text / parts），五条计费才各自可验：
+
+```text
+删头级 filter 计费 → for header filter 红（5s 未返回）
+删 |list 计费      → list in a loop 红（无错渲染完）
+删 in 计费         → in in a loop 红
+删 selectattr 计费 → selectattr in a loop 红（5s 未返回）
+删 split 计费      → split in a loop 红
+```
+
+**「注入变红」不证明拦的是那条计费，只证明这条模板被合起来拦住了。** 要证明某一处必需，
+测试里就不能有第二处盖着同一段工作。
 
 **每条计费都要单独注入，否则会互相遮蔽。** 第一版测试用 `x|list` 做操作数，删掉头级 filter 的
 计费后仍然绿——因为同一条模板里 `|list` 的计费顶上了，预算照样爆。改成把 big 作为**列表变量**

@@ -163,8 +163,37 @@ type scope struct {
 }
 
 // newScope returns a root scope holding the render inputs.
+//
+// The budget's allowance is one pass over those inputs. Every name the caller bound is measured
+// once -- see value.elements -- so a render may read the whole request, and is stopped when it
+// reads it again and again.
 func newScope(vars map[string]value) *scope {
-	return &scope{vars: vars, budget: &renderBudget{}}
+	allowance := 0
+	for _, v := range vars {
+		allowance += v.elements()
+	}
+	return &scope{vars: vars, budget: &renderBudget{allowance: allowance}}
+}
+
+// elements is how many steps traversing v once would cost.
+//
+// A string counts its runes, because the constructs that traverse a string do exactly that: the
+// list filter makes one value per rune and split makes one per part. Counting a string as one
+// step refused `{{ content|list }}` over a legitimate 190 KiB message, and counting it as zero
+// would make that filter free.
+//
+// Nested containers are counted recursively, since a sequence of mappings is traversed per field
+// by the filters that walk it.
+func (v value) elements() int {
+	n := 1
+	n += utf8.RuneCountInString(v.text)
+	for _, item := range v.list {
+		n += item.elements()
+	}
+	for _, field := range v.fields {
+		n += field.elements()
+	}
+	return n
 }
 
 // lookup finds a name, walking outward.
@@ -215,7 +244,7 @@ type renderer struct {
 	budget *renderBudget
 }
 
-// maxRenderNodes bounds the node evaluations one render may perform.
+// maxRenderNodes bounds the steps one render may take.
 //
 // The output bound alone is not enough: reaching it costs the work that produced it.
 // Measured over 8 messages on a template nesting for-loops, the output multiplied by the
@@ -223,14 +252,19 @@ type renderer struct {
 // to produce 16 MiB -- and a render that stops *at* the byte bound has already done all
 // that work. Counting evaluations catches the same shape in milliseconds.
 //
-// An evaluation is a node run *or* one iteration of a for loop. The iteration has to count
-// separately, because a loop's body is charged per node it contains: a body with no nodes
-// charges nothing however many times it runs, and re-evaluating the iterable is work the
-// node count never sees. Measured through that hole: a 190 KiB prompt -- what a 4096-position
-// model accepts at the body bound's 48 bytes per position -- spent two nested empty loops
-// converting the same string to a rune list once per element and had not returned after
-// twenty seconds, with the budget untouched at 2 nodes. The same template is now refused in
-// milliseconds.
+// A step is a node run, one iteration of a for loop, one element visited by a walk. The two
+// beyond the node count are needed because the budget has to bound *repetition* and the node
+// count does not see it: a body with no nodes charges nothing however many times it runs.
+// Measured through that hole, a 190 KiB prompt -- what a 4096-position model accepts at the
+// body bound's 48 bytes per position -- spent two nested empty loops and had not returned
+// after twenty seconds with the count at 2.
+//
+// What a step must not be is a unit of size. A walk over a long operand is charged by the
+// element and not by the byte, so a legitimate prompt is not refused for being big: `'x' in
+// content` over a 512 KiB message costs one element, because the haystack is one value. The
+// first version of the walk charges charged by length, and a single substring test over a
+// 190 KiB message was refused -- a regression, caught by asking what a legitimate large
+// request looks like rather than only what an attack does.
 //
 // The budget is generous against real templates: the published ones nest one level, so an
 // eight-message conversation evaluates on the order of a hundred nodes. A hundred thousand
@@ -267,22 +301,32 @@ func (r *renderer) charge() error {
 // the host is, so the same prompt would be refused on a busy machine and served on an idle one.
 // Counting is deterministic, which is what lets a test assert a refusal at all.
 //
-// The unit is one step of work, deliberately coarse: a node evaluation, a loop iteration, one
-// element visited by a filter or an `in` test. What matters is that work proportional to a
-// sequence is charged in proportion to that sequence, because the sequence's length is request
-// controlled and the count is what makes a bound out of it.
+// The unit is one step, deliberately coarse: a node evaluation, a loop iteration, one element
+// visited by a filter or an `in` test.
+//
+// The allowance is maxRenderNodes *plus one pass over the input*, and that addition is the whole
+// design. A fixed step count cannot tell two templates apart that visit the same number of
+// elements: a legitimate 190 KiB message read once, and a 200-element loop that reads the same
+// message once per iteration. The first is what a large prompt is; the second is the attack. What
+// separates them is not the elements, it is how many times the input is traversed -- so the
+// allowance is one traversal, and repetition spends the fixed part.
 type renderBudget struct {
-	spent int
+	spent     int
+	allowance int
 }
 
-// spend charges n steps, failing once the render has done more than maxRenderNodes of them.
+// maxSteps is the most this render may spend: the fixed repetition allowance plus one pass over
+// everything the caller bound.
+func (b *renderBudget) maxSteps() int { return maxRenderNodes + b.allowance }
+
+// spend charges n steps, failing once the render has spent more than its allowance.
 func (b *renderBudget) spend(n int) error {
 	if b == nil {
 		return nil
 	}
 	b.spent += n
-	if b.spent > maxRenderNodes {
-		return fmt.Errorf("%w (more than %d nodes evaluated)", errRenderTooLarge, maxRenderNodes)
+	if b.spent > b.maxSteps() {
+		return fmt.Errorf("%w (more than %d steps)", errRenderTooLarge, b.maxSteps())
 	}
 	return nil
 }
@@ -1116,19 +1160,23 @@ func evalBinary(b binaryExpr, sc *scope) (value, error) {
 		if !right.isList {
 			// Jinja2 also tests a substring in a string, which is what
 			// "'user' in message['role']" means in the conditional templates write.
-			hay := right.print()
-			// Charged by the haystack's length: a substring search is work proportional to
-			// it, and this expression can sit in a loop header or body whose iterations are
-			// bounded but whose operands are as long as the request makes them.
-			if err := sc.budget.spend(len(hay)); err != nil {
+			//
+			// One step, not one per byte. A substring search is linear in the haystack, but the
+			// haystack here is a single string value -- a field of one message -- so the work is
+			// bounded by the request body and not multiplied by anything. Charging its length
+			// refused a legitimate 190 KiB message, and the repetition this budget exists to
+			// catch is the surrounding loop, which is charged separately.
+			if err := sc.budget.spend(1); err != nil {
 				return value{}, err
 			}
-			return boolValue(strings.Contains(hay, left.print())), nil
+			return boolValue(strings.Contains(right.print(), left.print())), nil
 		}
-		if err := sc.budget.spend(len(right.list)); err != nil {
-			return value{}, err
-		}
+		// One step per element compared, because a sequence's length *is* multiplied by the
+		// loops around it -- the sequence comes from the request just as much as the string does.
 		for _, item := range right.list {
+			if err := sc.budget.spend(1); err != nil {
+				return value{}, err
+			}
 			if equalValues(left, item) {
 				return boolValue(true), nil
 			}
@@ -1344,6 +1392,11 @@ func evalStringMethod(t callExpr, recv value, sc *scope) (value, error) {
 			parts = strings.Split(s, sep.text)
 		default:
 			return value{}, fmt.Errorf("chat: split() takes at most one argument")
+		}
+		// Charged by the parts it makes, like the list filter: `split` allocates one value per
+		// part, so a template that calls it inside a loop pays for the whole string each time.
+		if err := sc.budget.spend(len(parts)); err != nil {
+			return value{}, err
 		}
 		out := make([]value, len(parts))
 		for i, part := range parts {

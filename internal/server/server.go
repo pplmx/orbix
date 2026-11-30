@@ -2606,21 +2606,6 @@ func (s *Server) sampler(temp *float64, topK int, topP *float64, seed int64, see
 	return temperatureSampler{temp: float32(t), topK: topK, topP: float32(p), src: newRand(seed)}, float32(t), nil
 }
 
-// stopTokenIDs maps stop strings onto token ids for the engine's early-out.
-//
-// Only a string that encodes to exactly one token is passed on. The engine stops on a
-// token id, so a multi-token string cannot be expressed there, and using its first token
-// is worse than not passing it at all: " Paris" encodes as a space token followed by the
-// word, so the space token fires at the first space of the reply and the response comes
-// back empty. Every stop string is handled correctly regardless, by cutting the decoded
-// text in cutAtStop.
-//
-// The engine-side check is an optimisation: it ends generation a round earlier for the
-// single-token cases ("\n", "###") and costs nothing when it does not apply.
-// cutAtStop returns text up to the first stop string, and whether one was found.
-//
-// The earliest match wins: a client passing several stop strings expects generation to end
-// at whichever appears first in the output, not at whichever was listed first.
 // safePrefixLen reports how much of text can be sent without risking a stop string that is
 // still only partly matched.
 //
@@ -2649,6 +2634,10 @@ func safePrefixLen(text string, stop []string) int {
 	return len(text) - hold
 }
 
+// cutAtStop returns text up to the first stop string, and whether one was found.
+//
+// The earliest match wins: a client passing several stop strings expects generation to end
+// at whichever appears first in the output, not at whichever was listed first.
 func cutAtStop(text string, stop []string) (string, bool) {
 	cut := -1
 	for _, s := range stop {
@@ -2669,6 +2658,17 @@ func cutAtStop(text string, stop []string) (string, bool) {
 	return text[:cut], true
 }
 
+// stopTokenIDs maps stop strings onto token ids for the engine's early-out.
+//
+// Only a string that encodes to exactly one token is passed on. The engine stops on a
+// token id, so a multi-token string cannot be expressed there, and using its first token
+// is worse than not passing it at all: " Paris" encodes as a space token followed by the
+// word, so the space token fires at the first space of the reply and the response comes
+// back empty. Every stop string is handled correctly regardless, by cutting the decoded
+// text in cutAtStop.
+//
+// The engine-side check is an optimisation: it ends generation a round earlier for the
+// single-token cases ("\n", "###") and costs nothing when it does not apply.
 func (s *Server) stopTokenIDs(stop []string) []int32 {
 	var ids []int32
 	for _, text := range stop {
@@ -2834,15 +2834,6 @@ type typeMismatchError struct {
 	want string
 }
 
-// Error renders the failure the way the caller has to read it: the field, the type it sent
-// and the type it should have sent.
-//
-// One case reads badly and is left that way: a number outside the range of the Go type it was
-// being decoded into -- {"max_tokens": 1e20} -- reaches this through the same UnmarshalTypeError
-// as a string in a number field, so the message is "max_tokens must be an integer, but it is
-// number", which is true and unhelpful. Telling the two apart means parsing the raw token again
-// to see whether it is a number at all; the caller still gets a 400 naming the field, and a
-// request with a 10^20 token budget is not one with a plausible intended answer.
 // isNumberType reports whether a JSON type name describes a number, with or without the article
 // the want strings carry ("a number", "an integer").
 func isNumberType(name string) bool {
@@ -3094,6 +3085,15 @@ type paramError struct {
 	code    string
 }
 
+// Error renders the failure the way the caller has to read it: the field, the type it sent
+// and the type it should have sent.
+//
+// One case reads badly and is left that way: a number outside the range of the Go type it was
+// being decoded into -- {"max_tokens": 1e20} -- reaches this through the same UnmarshalTypeError
+// as a string in a number field, so the message is "max_tokens must be an integer, but it is
+// number", which is true and unhelpful. Telling the two apart means parsing the raw token again
+// to see whether it is a number at all; the caller still gets a 400 naming the field, and a
+// request with a 10^20 token budget is not one with a plausible intended answer.
 func (e *paramError) Error() string { return e.message }
 
 // newParamError builds a validation failure naming the field at fault.

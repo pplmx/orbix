@@ -160,7 +160,6 @@ func scenarioList() []scenario {
 	}
 }
 
-// runSuite runs every scenario and prints one table.
 // rowNote builds a row's NOTE cell from its scenario and its measurement.
 //
 // It is a function rather than a few lines inside runSuite so the explanations can be tested:
@@ -208,6 +207,7 @@ func resolveWorkers(workers int) int {
 	return runtime.GOMAXPROCS(0)
 }
 
+// runSuite runs every scenario and prints one table.
 func runSuite(o suiteOptions) error {
 	return runScenarios(o, scenarioList())
 }

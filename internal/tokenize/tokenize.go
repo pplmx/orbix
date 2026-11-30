@@ -354,7 +354,6 @@ type specialToken struct {
 	id   int32
 }
 
-// New builds a Tokenizer from a parsed GGUF file.
 // looksByteLevel reports whether a vocabulary is spelled the way GPT-2's byte-level BPE
 // spells it.
 //

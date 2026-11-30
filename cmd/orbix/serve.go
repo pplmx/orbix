@@ -21,7 +21,6 @@ import (
 	"github.com/pplmx/orbix/internal/server"
 )
 
-// cmdServe implements "orbix serve": the OpenAI-compatible HTTP server.
 // otelResource is the set of attributes describing the process, as opposed to the work it does.
 //
 // service.name is Required by the resource conventions. Nothing from gen_ai.* belongs here: those
@@ -100,6 +99,7 @@ const (
 	logFormatChoices = "text, json, or off"
 )
 
+// cmdServe implements "orbix serve": the OpenAI-compatible HTTP server.
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -468,8 +468,6 @@ func settleHandlers(httpSrv *http.Server) {
 	_ = httpSrv.Shutdown(ctx)
 }
 
-// contiguousMemoryNote describes the KV footprint of the contiguous cache, which is the mode
-// where the reservation is not obvious from a flag.
 // chatFormatNote is the banner line saying which chat format requests will use.
 //
 // It is a function rather than two Printf calls in cmdServe for the same reason
@@ -498,6 +496,8 @@ func kvBytesPerRequest(cfg llama.Config) int64 {
 	return int64(cfg.ContextLen) * int64(cfg.KVHeads) * int64(cfg.HeadDim) * 2 * 4 * int64(cfg.Layers)
 }
 
+// contiguousMemoryNote describes the KV footprint of the contiguous cache, which is the mode
+// where the reservation is not obvious from a flag.
 func contiguousMemoryNote(cfg llama.Config, maxActive, queued int) string {
 	// A sequence reserves its whole context the moment it is accepted, so the worst case is
 	// every slot plus every queued request holding one.

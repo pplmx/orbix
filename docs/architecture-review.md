@@ -11,7 +11,7 @@
 | 包                  | 代码行    | 函数（含方法） | 顶层函数 | 测试行    | 测试/代码 |
 | ------------------- | --------- | -------------- | -------- | --------- | --------- |
 | `internal/server`   | 5640      | 121            | 60       | 15229     | 2.70      |
-| `internal/tokenize` | 4900      | 139            | 110      | 7415      | 1.51      |
+| `internal/tokenize` | 4898      | 139            | 110      | 7415      | 1.51      |
 | `internal/llama`    | 5119      | 139            | 42       | 14853     | 2.90      |
 | `cmd/orbix`         | 4102      | 91             | 86       | 9567      | 2.33      |
 | `internal/chat`     | 3747      | 90             | 49       | 5904      | 1.58      |
@@ -23,7 +23,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 9360      | 668.57    |
-| **合计**            | **30748** | **798**        | **455**  | **82046** | **2.67**  |
+| **合计**            | **30746** | **798**        | **455**  | **82046** | **2.67**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -39,7 +39,7 @@
 
 三个观察：
 
-1. **仓库的重心在 token 与提示词，不在算子。** `tokenize` + `chat` 合计 8647 行，是 `kernel`（737 行）的 11.7 倍；`llama` 里真正属于"数学生成"的部分（attention、feedForward、rope、logprob）约 900 行。这与 README 的自述一致——这是学习工程，难点被有意放在"文件格式与模型格式"上。
+1. **仓库的重心在 token 与提示词，不在算子。** `tokenize` + `chat` 合计 8645 行，是 `kernel`（737 行）的 11.7 倍；`llama` 里真正属于"数学生成"的部分（attention、feedForward、rope、logprob）约 900 行。这与 README 的自述一致——这是学习工程，难点被有意放在"文件格式与模型格式"上。
 2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（4.79）、`kernel`（3.02）、`engine`（3.14）最高，因为它们和外部参考逐值比对；`tokenize`（1.51）与 `chat`（1.58）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
 3. **`cmd/orbix` 的 86 个顶层函数里只有 8 个是命令入口**，其余是渲染、校验与错误解释。CLI 不是薄壳，它持有真实的业务规则（见第五节）。
 
@@ -6324,3 +6324,47 @@ func (p configParser) headGeometry(cfg *Config) error {
 （`Close`、`Fprintln`、`release`），第十二条是这五处里的第一处。
 
 `internal/llama` 代码行 5123 → 5119，比例 2.90（14853/5119 仍是 2.90），合计 30752 → 30748。
+
+### 七处文档注释粘到了下一个函数头上，2026-11-30
+
+一个函数被删、被合并或被移到别处时，它的文档注释可能留在原地，于是下一段 `func` 顶上了两段
+说明。七处都是同一个形状，**注释本身没写错，只是挂错了函数**：
+
+| 文件                        | 注释描述的是                    | 实际挂到了       |
+| --------------------------- | ------------------------------- | ---------------- |
+| `internal/tokenize/pre.go`  | `splitRunsOf`                   | `prevRuneStart`  |
+| `internal/server/server.go` | `cutAtStop`                     | `safePrefixLen`  |
+| `internal/server/server.go` | `stopTokenIDs`（60 行外的方法） | `safePrefixLen`  |
+| `cmd/orbix/serve.go`        | `contiguousMemoryNote`          | `chatFormatNote` |
+| `cmd/orbix/bench_suite.go`  | `runSuite`                      | `rowNote`        |
+| `internal/chat/parse.go`    | `parseFor`                      | `forNames`       |
+| `internal/server/server.go` | `paramError.Error`              | `isNumberType`   |
+
+`splitRunsOf`、`cutAtStop`、`stopTokenIDs`、`contiguousMemoryNote`、`runSuite`、`parseFor`、
+`paramError.Error` 七个函数**完全没有（或只剩一行）文档注释**，因为它们的那段被上面那个函数占着——读者看到的是「一个函数有两段
+说明，下一个函数什么都没有」，而 `go doc` 会把错误的说明归到错误的函数上。
+
+## 怎么找到的
+
+按 Go 惯例，一个函数的文档注释以函数名开头。判据是：**紧邻 `func F` 的注释块，首行应该以 F
+开头**。不满足时报出来，再逐个读。
+
+第一版按「注释块的最后一行」看，报了 200 多处——因为多段注释本来就以句子结尾，这是正常的。
+改成「首行」之后降到 14 个，其中 7 个是真粘连、7 个是首行提到别的函数作对比的正常写法
+（"It is shapeName plus the one case shapeName does not cover"）。**判据的选择比判据的执行更
+重要**：两种写法都满足「不以函数名开头」，区别只有读一遍才看得出来。
+
+## 这处为什么值得修而不只是记
+
+`go doc` 与编辑器悬停都按这条规则取注释。挂错之后，`go doc safePrefixLen` 会先讲一段
+`cutAtStop` 的语义再讲自己，而 `go doc cutAtStop` 什么都不给。这不是风格问题：`cutAtStop` 的
+「earliest match wins」是 stop 列表的关键行为，读者在它的文档里找不到。
+
+**修法只能是移动，不能重写。** 四段被粘的注释都完整（有函数名开头、有理由、有测量），所以
+把上半段剪下来贴回它描述的那个函数即可。只有 `vocabulary` 那段是例外——上一轮删空操作时发现
+它描述的行为本身也过时了（说「mixes both namespaces」而它只读 `f`），那次是重写。
+
+顺带核了两个数：删注释让 `internal/tokenize` 从 4900 行降到 4898，尺寸表守卫与 observation 守卫
+立刻报红（前者说 tokenize 行不符，后者说 8647 应为 8645），改完都对上了。**断行会把一个测试名
+拆成两个**：这里原本在连字符后面换行，守卫报出「cites 前半截, which no _test.go file defines」——
+它读对了，是我把名字拆开了。换行只该落在空格处，不能在标识符内部。

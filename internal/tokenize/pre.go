@@ -163,12 +163,6 @@ func splitDeepseekCoder(text string) []string {
 	return pieces
 }
 
-// splitRunsOf cuts one piece at the runs where pred is true, keeping the text between them.
-//
-// spacePrefix says whether a whitespace character immediately before a run joins that run,
-// which is what an optional \s? in the expression means: " x" is one chunk where "x" is
-// another. The character has to be taken from the gap, which is why the run start is decided
-// before the gap is emitted.
 // prevRuneStart returns the byte offset where the character ending at end begins.
 func prevRuneStart(text string, end int) (int, bool) {
 	if end <= 0 {
@@ -181,6 +175,12 @@ func prevRuneStart(text string, end int) (int, bool) {
 	return p, true
 }
 
+// splitRunsOf cuts one piece at the runs where pred is true, keeping the text between them.
+//
+// spacePrefix says whether a whitespace character immediately before a run joins that run,
+// which is what an optional \s? in the expression means: " x" is one chunk where "x" is
+// another. The character has to be taken from the gap, which is why the run start is decided
+// before the gap is emitted.
 func splitRunsOf(text string, pred func(string) bool, spacePrefix, single bool) []string {
 	var out []string
 	start := 0
@@ -2457,13 +2457,12 @@ func atWordBoundary(s string, i int) bool {
 // letter class -- Arabic, say -- stays whole instead of being cut apart.
 func splitDeepseekLLM(text string) []string {
 	pieces := []string{text}
+	// Same three fields and the same meaning as the named step type in splitDeepseekCoder
+	// above, which is where the single-chunk rule is explained.
 	for _, st := range []struct {
 		pred        func(string) bool
 		spacePrefix bool
-		// single makes each matching character its own chunk, which is what an expression
-		// without a + quantifier means: the newline alternative takes one CR or LF, so a
-		// CRLF pair is two chunks, where the number alternative takes the whole run.
-		single bool
+		single      bool
 	}{
 		{pred: isNewlineAt, single: true},
 		{pred: isDeepseekLLMLetterAt, spacePrefix: true},

@@ -265,12 +265,6 @@ func (x *PrefixIndex) Len() int {
 	return len(x.entries)
 }
 
-// hashTokens hashes a token run with FNV-1a.
-//
-// FNV is chosen because it is in the standard library, has no dependencies, and its
-// collision behaviour is understood: a collision is possible and is handled by
-// comparing the tokens, which is why the cost of a better hash is not worth
-// paying here.
 // chainKey mixes a block's own hash with its continuation link.
 //
 // The result identifies a prefix position, not a token run: the same run appearing at two
@@ -284,6 +278,12 @@ func chainKey(parent, own uint64) uint64 {
 	return h
 }
 
+// hashTokens hashes a token run with FNV-1a.
+//
+// FNV is chosen because it is in the standard library, has no dependencies, and its
+// collision behaviour is understood: a collision is possible and is handled by
+// comparing the tokens, which is why the cost of a better hash is not worth
+// paying here.
 func hashTokens(tokens []int32) uint64 {
 	const (
 		offset = 14695981039346656037

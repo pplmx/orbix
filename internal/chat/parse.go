@@ -203,7 +203,6 @@ func (p *parser) parseIf(condSrc string, start int) (node, error) {
 	}
 }
 
-// parseFor parses a for loop, having consumed the {% for %}.
 // forNames splits what precedes " in " into the loop's bound names.
 //
 // Jinja2 binds either one name or a tuple of them, and the tuple form unpacks each item --
@@ -284,6 +283,7 @@ func joinTokens(toks []token) string {
 	return strings.Join(parts, " ")
 }
 
+// parseFor parses a for loop, having consumed the {% for %}.
 func (p *parser) parseFor(header string, start int) (node, error) {
 	// The header is "names in expression", optionally followed by "if condition".
 	spec, rest, ok := strings.Cut(header, " in ")

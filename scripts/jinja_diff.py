@@ -167,6 +167,15 @@ SUBSET = {
     "var_tojson_map": """{{ m | tojson }}""",
     "var_tojson_str": """{{ s | tojson }}""",
     "var_tojson_bool": """{{ b | tojson }}""",
+    # length applied to a value that has none. Both sides used to answer by counting
+    # characters -- 5 gave "1" and true gave "4" -- where Jinja2 raises. The Go side refuses;
+    # these cases are marked divergent-style through the skip list rather than compared, and
+    # the one that does have a length stays comparable.
+    "var_len_str": """{{ s | length }}""",
+    "var_len_list": """{{ xs | length }}""",
+    "var_len_map": """{{ m | length }}""",
+    "var_len_int": """{{ n | length }}""",
+    "var_len_bool": """{{ b | length }}""",
     # Both spellings of the indent argument. Jinja2 renders them identically, and the Go side
     # dropped the positional one for a while: it was parsed and then ignored.
     "expr_tojson_indent_kw": """{{ messages[0] | tojson(indent=2) }}""",
@@ -826,7 +835,24 @@ def main():
         else:
             wrong.append((c["name"], r["text"], c["oracle"]))
 
+    # Jinja2 refused these, so there is no text to compare -- but that does not mean nothing
+    # is checked. The Go side should refuse them too, and until this ran, "Jinja2 raised" was
+    # reported as a gap with the Go answer never looked at. `5 | length` was the case that
+    # exposed it: Jinja2 raises TypeError, this package answered "1", and the skip list printed
+    # the Jinja2 error while the disagreement sat underneath it.
+    both_refused = 0
+    oracle_refused_go_rendered = []
+    if no_oracle:
+        no_oracle_results = run_go(no_oracle, args.repo)
+        for c, r in zip(no_oracle, no_oracle_results):
+            if r["error"]:
+                both_refused += 1
+            else:
+                oracle_refused_go_rendered.append((c["name"], r["text"], c["oracle_error"]))
+
     print(f"{len(cases)} cases compared, {agree} agree with Jinja2")
+    if both_refused:
+        print(f"{both_refused} cases refused by both sides, as they should be")
     if diverged:
         print(f"{len(diverged)} diverge by design, each producing its documented output")
     if refused_ok:
@@ -851,6 +877,12 @@ def main():
         print(f"\n{len(refused_bad)} unsupported constructs were RENDERED instead of refused:")
         for name, got in refused_bad:
             print(f"  {name}\n    go {got!r}")
+    if oracle_refused_go_rendered:
+        failed = True
+        print(f"\n{len(oracle_refused_go_rendered)} cases Jinja2 REFUSED but this package "
+              f"RENDERED:")
+        for name, got, why in oracle_refused_go_rendered:
+            print(f"  {name}\n    go     {got!r}\n    jinja2 {why}")
     if diverged_bad:
         failed = True
         print(f"\n{len(diverged_bad)} divergent cases did not behave as documented:")

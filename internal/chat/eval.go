@@ -1000,6 +1000,18 @@ func evalFilter(f filterExpr, sc *scope) (value, error) {
 			// arguments before deciding how to print them took the wrong branch.
 			return strValue(strconv.Itoa(len(v.fields))), nil
 		}
+		// A number or a boolean has no length. Both used to reach the text branch below and
+		// answer by counting characters -- `5|length` was 1 and `true|length` was 4 -- where
+		// Jinja2 raises TypeError for either ("object of type 'int' has no len()"). The number
+		// is the dangerous one: 1 is a plausible answer for a template measuring something, so
+		// the wrong arm is taken with nothing to see.
+		//
+		// Refused rather than answered, which is what this package does everywhere a value has
+		// no defined answer: isNumber exists for exactly this distinction, and `is string`
+		// already consults it.
+		if v.isNumber || v.isBool {
+			return value{}, fmt.Errorf("chat: length of %s is not defined", v.print())
+		}
 		// Runes, not bytes: Jinja2's length is Python's len, which counts characters.
 		// Measured against Jinja2 -- "中文" is 2 there and was 6 here, so a template
 		// branching on a length threshold would have taken the other arm.

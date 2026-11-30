@@ -2917,6 +2917,48 @@ func TestTrailingTokensShowWhatWasParsed(t *testing.T) {
 //
 // Both messages carried the name and nothing asserted it; replacing either format with a sentence
 // passed every test.
+// TestLengthRefusesANumberAndABool covers the two shapes length used to answer for.
+//
+// Both fell through to the text branch and counted characters: `5|length` was 1 and
+// `true|length` was 4. Jinja2 raises TypeError for either. The number is the one that matters --
+// 1 is a plausible answer for a template measuring something, so the wrong arm is taken with
+// nothing to see -- and `is string` already consults isNumber for the same distinction.
+//
+// The four shapes that do have a length are asserted alongside, so a fix that refused
+// everything would fail here rather than pass.
+func TestLengthRefusesANumberAndABool(t *testing.T) {
+	vars := map[string]any{"n": 5, "b": true, "xs": []any{1, 2}, "m": map[string]any{"k": 1}}
+
+	for _, src := range []string{`{{ n|length }}`, `{{ 5|length }}`, `{{ (2+3)|length }}`,
+		`{{ b|length }}`} {
+		tpl, err := Parse(src)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", src, err)
+		}
+		out, err := tpl.Render(nil, Inputs{Variables: vars})
+		if err == nil {
+			t.Errorf("%q rendered %q, want a refusal: neither a number nor a boolean has a "+
+				"length, and counting its characters is an answer a template cannot tell from "+
+				"the right one", src, out)
+			continue
+		}
+		if !strings.Contains(err.Error(), "length of") {
+			t.Errorf("%q said %q, want it to say what has no length", src, err)
+		}
+	}
+
+	for _, c := range []struct{ src, want string }{
+		{`{{ "abc"|length }}`, "3"},
+		{`{{ "中文"|length }}`, "2"}, // runes, not bytes
+		{`{{ xs|length }}`, "2"},
+		{`{{ m|length }}`, "1"},
+	} {
+		if got := render(t, c.src, nil, Inputs{Variables: vars}); got != c.want {
+			t.Errorf("%q rendered %q, want %q", c.src, got, c.want)
+		}
+	}
+}
+
 func TestEvalErrorsNameTheVariableAndField(t *testing.T) {
 	t.Run("for over a non-sequence", func(t *testing.T) {
 		tpl, err := Parse(`{% for item in 1 %}{{ item }}{% endfor %}`)

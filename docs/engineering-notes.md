@@ -6538,3 +6538,51 @@ payload 带 `variables`，新增 6 个 `var_tojson_*` 用例 × 7 种消息形�
 
 判据还是那条：**注入不红，不是"这里不需要检查"，而是"这里没人检查过"。** 恒真的谓词和一个
 正确的谓词，在没有 NaN 用例的套件里长得一样。
+
+### `5|length` 是 1，`true|length` 是 4——Jinja2 两个都报错，2026-11-30
+
+上一轮补了变量相关的交叉验证用例，这轮顺着「模板按名字取到的值」继续查，第一个就中了：
+
+```text
+{{ 5|length }}      → "1"        Jinja2: TypeError object of type 'int' has no len()
+{{ b|length }}      → "4"        Jinja2: TypeError object of type 'bool' has no len()
+```
+
+`length` 的三条分支只覆盖 list / map / 文本，**其余全落到文本分支数 rune**。数字 5 的「文本」
+是 `"5"`，长度 1；布尔 `true` 的文本是 `"True"`，长度 4。
+
+数字这条危险：`1` 对「量一下某个东西」的模板来说是个像样的答案，**错了也看不出来**。
+
+修法是 `v.isNumber || v.isBool` 时拒绝。`isNumber` 本来就是为这个区别存在的，`is string`
+已经在用它，只有 `length` 没用。
+
+## 交叉验证的「跳过」桶里藏着没比的答案
+
+`jinja-diff` 里 Jinja2 自己渲染失败的用例会进 `no_oracle`，**只打印名字、从不渲染 Go 侧**。
+于是 `5|length` 这一类：
+
+- Jinja2 抛 TypeError → 进跳过名单
+- Go 侧回答 `"1"` → **从来没被看过**
+
+也就是说，「Jinja2 拒绝」被当成了「这里没得比」，而实际上**这里有个很强的判据：
+Go 侧也应该拒绝**。
+
+改法：把 `no_oracle` 的用例也送进 Go 渲染，分两种结果：
+
+```text
+两边都拒绝              → both refused, as they should be   （现在 15 个）
+Jinja2 拒绝但 Go 渲染了 → 列出来，退出码 1
+```
+
+**撤掉修复重跑作为证据：**
+
+```text
+有修复：1079 cases compared, 1066 agree / 15 cases refused by both sides
+撤修复：28 cases Jinja2 REFUSED but this package RENDERED，exit 1
+```
+
+## 判据
+
+**「跳过」和「没得比」不是一回事。** 一个用例被跳过之前，先问「另一侧在这种情况下应该做什么」——
+如果那个答案可判定，跳过就是在丢判据。这条和之前「注入不红说明没人检查过」是同一类：
+**沉默的路径最容易被当成没有路径。**

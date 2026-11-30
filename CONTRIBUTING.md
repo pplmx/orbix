@@ -23,12 +23,12 @@ just release-preview # what the next release would be; changes nothing
 just fuzz      # run every fuzz target; FUZZTIME sets the per-target budget
 just build     # CGO_ENABLED=0 go build -o bin/orbix ./cmd/orbix
 just bench     # run kernel and engine benchmarks
-just cross     # build all five supported platforms with CGo disabled
+just cross     # build every supported platform with CGo disabled
 just test-race # the suite under the race detector; needs cgo, so it is separate
 just xcheck    # compare a GGUF file against the Python gguf parser, tensor by tensor
 just jinja-diff # compare the chat template subset against real Jinja2; no checkpoint needed
 just xcheck-pre # compare the pre-tokenizer against the regex GPT-2 and Llama 3 publish
-just xcheck-quant # compare the dequantizers against ggml's block layouts; 14 formats
+just xcheck-quant # compare every dequantizer against ggml's block layouts
 just xcheck-rope # compare RoPE against numpy's rotation from the RoFormer definition
 just xcheck-fixture # parse gguftest's fixture with the Python gguf package and compare
 just stress    # race binary under mixed load: plain, SSE, and clients that hang up; needs MODEL=
@@ -127,12 +127,14 @@ Run `prek install` once to make the hooks fire on every commit; it writes shims 
 
 ## Fuzzing
 
-`just fuzz` searches rather than gates. Six targets cover the paths that take input this
-project did not produce: the GGUF container, the quantization decoders, the chat template
-parser, and the tokenizer's pre-split, decode, and encode/decode round trip. Each keeps a seed
-corpus that `go test` replays on every run, so a crash found once stays fixed; reading a file or
-a user's text is the part that runs on someone else's input, and a panic during it takes the
-process down rather than returning an error.
+`just fuzz` searches rather than gates. Its targets cover the paths that take input this project
+did not produce: the GGUF container, the quantization decoders, the hyperparameters the model
+loader reads, the kernel shapes a caller chooses, the chat template parser, the request body's
+content and envelope, and the tokenizer's pre-split, decode, and encode/decode round trip. Each
+keeps a seed corpus that `go test` replays on every run, so a crash found once stays fixed; reading
+a file or a user's text is the part that runs on someone else's input, and a panic during it takes
+the process down rather than returning an error. `just --list` and the `Fuzz` declarations under
+`internal/` are the list; neither this page nor any other restates how many there are.
 
 ## Cross-checking a checkpoint
 

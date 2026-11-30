@@ -5930,3 +5930,43 @@ limit`）。**这不是一条请求失败，是进程退出**——同一个服�
 
 顺带确认了另外四处走查（`value.print`、`equalValues`、`in` 的 map 分支、`selectattr`）遇到环
 都不递归：要么按值比较、要么只看一层字段。
+
+### 一次端到端核对：合成 fixture 与真实 checkpoint 各跑一遍，2026-11-30
+
+本轮前三个提交改的是 `internal/chat` 的渲染预算。那些测试用的都是构造出来的变量，所以这轮
+另外起真服务验了一遍「预算改完之后，真实模板还对不对」。没有发现缺陷，记录是为了下次不必重查。
+
+**真实 checkpoint 这一轮第一次跑通。** `/tmp/qwen2-f32.gguf` 的横幅一直是
+`chat: neutral transcript (the model declares no tokenizer.chat_template)`，看起来像转换器不写
+模板。实际是**那个文件建于 2026-11-28，早于 `7659947`**，重新转换一次即可：
+
+```text
+uv run --offline --with numpy python3 scripts/hf_to_gguf.py /models/Qwen2.5-0.5B-Instruct /tmp/q2b.gguf
+uv run --offline --with gguf python3 -c "..."   # → ['tokenizer.chat_template', 'tokenizer.ggml.model']
+serve --model /tmp/q2b.gguf                     # 横幅: chat: model template
+```
+
+**判断「工具不写某个键」之前，先看产物是什么时候生成的。** 这是「范围错误」的又一种形态：
+我查的是转换器源码（它写这个键），产物却比代码旧。`ls -la` 一行就能分开这两种情况。
+
+跑过的四条，都是合成 fixture 跑不出尺寸：
+
+| 路径               | 请求                 | 结果                                           |
+| ------------------ | -------------------- | ---------------------------------------------- |
+| 真模板，60 轮对话  | 每轮 1500 字节       | 200，`prompt_tokens=11837`，133 s              |
+| 真模板，单条长消息 | 180 KB               | 400 `context_length_exceeded`，`45032 > 32768` |
+| 真模板，500 个工具 | 每个 schema 200 字节 | 400，同上                                      |
+| 无模板模型         | 同一个请求           | `model_not_found` 先于任何模板逻辑             |
+
+第二条是有用的：**它证明预算没有误伤。** 180 KB 的 prompt 先被 tokenizer 变成 45032 个 token，
+再被上下文检查拒掉，全程没碰到渲染预算。前三个提交改的正是「大输入不该被拒」，这条是它的
+真实端点对照。
+
+**另一条查过但没问题的：stop 序列。** `cutAtStop` 是 `O(len(stop) × len(text))`，在每个流式块上
+跑一次。实测 8000 条、每条 100 字节（832 KB body，正好在 `maxBodyBytes` 的 1 MiB 下限以内），
+非流式 1.26 s、流式（1024 个 max_tokens）1.14 s，与 50 条时无差别——因为生成的文本只有几百字节，
+`strings.Index` 对短 haystack 是常数级。把 stop 加到 2000×2000 时先被 413 挡住。**这条不需要改。**
+
+一条被自己的记录骗过的：`/tmp/r.json` 里有一条「pool holds 64 (1024 positions)」的错误，
+而我起的服务器是 512 blocks。那是**上一个会话留下的文件**（`ls -la` 显示 03:47），`curl -o`
+覆盖失败时才被我读到。判据同上：**读一个文件之前先看它的时间。**

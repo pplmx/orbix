@@ -99,6 +99,29 @@ func (v value) printErr() (string, error) {
 // here and should say "none", not "value". Kept separate rather than folded into shapeName because
 // shapeName is also printErr's, and printErr only asks after ruling out isMap || isList -- so
 // "value" is already the right word there.
+// sameOrderShape reports whether two operands may be ordered against each other.
+//
+// Two numbers and two strings may; every other pair is refused, which is Python 3's rule and
+// what jinja2 does. The test is on shape, not on a single flag: comparing the number flags alone
+// let a string be ordered against a null, a boolean, a mapping and a sequence, all of which
+// answered by comparing text against the empty string.
+func sameOrderShape(a, b value) bool {
+	// A boolean orders against a number because Python's bool is an int subclass: `True < 5` is
+	// True there, and refusing the pair would be stricter than the reference. Measured against
+	// jinja2 3.1.6 -- `b < n` is True, `n < b` is False. It does not order against a string or a
+	// null, which the text arm below and the fallthrough already cover.
+	numeric := func(v value) bool { return v.isNumber || v.isBool }
+	if numeric(a) && numeric(b) {
+		return true
+	}
+	return isPlainText(a) && isPlainText(b)
+}
+
+// isPlainText reports whether v is a string: not a number, container, boolean or null.
+func isPlainText(v value) bool {
+	return !v.isNumber && !v.isList && !v.isMap && !v.isBool && !v.isNone
+}
+
 // orderShape names an operand for an ordering refusal.
 //
 // receiverShape is for method and filter receivers, where "value" covers anything that is not a
@@ -147,6 +170,13 @@ func (v value) truthy() bool {
 	}
 	if v.isList {
 		return len(v.list) > 0
+	}
+	// A mapping is truthy when it has fields, which is Python's rule for a dict and what jinja2
+	// does. Without this the test fell to the text arm, and a mapping's text is empty -- so
+	// `{% if not m %}` answered T for a non-empty dict. The matrix found it: the same shape as
+	// length and list, which each needed their own mapping arm.
+	if v.isMap {
+		return len(v.fields) > 0
 	}
 	return v.text != ""
 }
@@ -991,6 +1021,23 @@ func evalFilter(f filterExpr, sc *scope) (value, error) {
 		if v.isList {
 			return v, nil
 		}
+		// A number is not iterable, so list() has nothing to yield: jinja2 raises "'int' object
+		// is not iterable", and this answered 1 by counting the digits as characters.
+		if v.isNumber || v.isBool || v.isNone {
+			return value{}, fmt.Errorf("chat: list of %s is not defined; only a sequence, a "+
+				"mapping or a string can be listed", orderShape(v))
+		}
+		// A mapping yields its keys, which is what `list(d)` is in Python and what jinja2 gives:
+		// measured, `{{ m|list|length }}` is 1 for a one-key dict and this answered 0, because a
+		// mapping's text is empty and the string branch counted its runes.
+		if v.isMap {
+			keys := slices.Sorted(maps.Keys(v.fields))
+			items := make([]value, len(keys))
+			for i, k := range keys {
+				items[i] = strValue(k)
+			}
+			return listValue(items), nil
+		}
 		runes := []rune(v.text)
 		// Charged by the number of elements it makes: this allocates one value per rune, so a
 		// request-sized string becomes a request-sized slice of values, and a template may put
@@ -1205,15 +1252,19 @@ func evalBinary(b binaryExpr, sc *scope) (value, error) {
 	case "!=":
 		return boolValue(!equalValues(left, right)), nil
 	case "<", ">", "<=", ">=":
-		// Ordering compares numbers when both sides are numbers and text when both are text,
-		// which is Python 3's rule. A mixed pair is refused: jinja2 raises TypeError for
-		// `9 < "10"`, and answering it lexically is worse than an error because a comparison
-		// that came back False is indistinguishable from one that was answered.
+		// Ordering compares two numbers or two strings, which is Python 3's rule, and refuses
+		// every other pair. jinja2 raises TypeError for all of them: a string against a number,
+		// and equally a string against a null, a boolean, a mapping or a sequence.
 		//
-		// Measured before this: `{{ n < s }}` with n = 9 and s = "10" answered False here --
-		// "10" sorts before "9" -- where jinja2 raises. Text ordering itself stays: two strings
-		// is a real comparison and no template this package targets relies on the mixed case.
-		if left.isNumber != right.isNumber {
+		// The check compares shapes rather than the number flag alone. Checking only isNumber
+		// refused `9 < "10"` and let `"text" < null` through to the text branch, where every
+		// non-string's text is "" -- so `"text" < null` answered False and `< true` answered
+		// True, both by comparing against an empty string. Measured, and the matrix found 44
+		// of them at once.
+		//
+		// Answering a refused pair with False is worse than an error because False is
+		// indistinguishable from a comparison that was answered.
+		if !sameOrderShape(left, right) {
 			return value{}, fmt.Errorf("chat: cannot order %s against %s; jinja2 refuses the "+
 				"pair rather than comparing their text", orderShape(left), orderShape(right))
 		}
@@ -1362,14 +1413,29 @@ func addValues(a, b value) (value, bool) {
 // equalValues compares two values by their string form, except for booleans and lists.
 func equalValues(a, b value) bool {
 	if a.isBool || b.isBool {
-		// A boolean equals only another boolean, and then by its value. Comparing by truth
-		// value instead -- which is what this did -- throws away the distinction isBool
-		// exists to make: a non-empty string is truthy, so `true == 'false'` came out true.
-		// Jinja2 compares strictly here, because the literals are bool and str.
-		if a.isBool != b.isBool {
-			return false
+		// Two booleans compare by value.
+		if a.isBool && b.isBool {
+			return a.boolean == b.boolean
 		}
-		return a.boolean == b.boolean
+		// A boolean compares equal to a number, because Python's bool is an int subclass:
+		// `True == 1` is True there. Only the numeric partner, though -- `true == 'false'` was
+		// the pair that made this arm strict in the first place, and a string is not a number.
+		// Measured against jinja2 3.1.6: `True == 1`, `False == 0` and `True == 1.0` are all
+		// True, while `true == 'true'` is False. Without this, `{{ b in [1, 2, 3] }}` answered
+		// False for a list holding 1.
+		num, other := a, b
+		if b.isBool && !a.isBool {
+			num, other = b, a
+		}
+		if other.isNumber {
+			n, ok := orderOperand(num)
+			if !ok {
+				return false
+			}
+			m, ok := orderOperand(other)
+			return ok && n == m
+		}
+		return false
 	}
 	if a.isList != b.isList {
 		return false
@@ -1607,7 +1673,39 @@ func evalStringMethod(t callExpr, recv value, sc *scope) (value, error) {
 // Numbers compare numerically, everything else lexically. NaN and a failed parse give false
 // rather than an error: a template comparing those is asking a question with no answer, and
 // Jinja2 answers False for it.
+// orderOperand renders a value for an ordering comparison.
+//
+// A boolean orders as Python's bool does, which is as the integer 1 or 0 -- `True < 5` is True
+// there. Its text is "true", so comparing text put it after every digit and `<` came out the
+// wrong way round. Measured against jinja2 3.1.6: `b < n` is True and `n < b` is False; this
+// answered False and True until the spelling was corrected here.
+func orderOperand(v value) (float64, bool) {
+	if v.isBool {
+		if v.boolean {
+			return 1, true
+		}
+		return 0, true
+	}
+	n, err := strconv.ParseFloat(v.text, 64)
+	return n, err == nil
+}
+
 func compareValues(left, right value) (int, bool) {
+	if (left.isNumber || left.isBool) && (right.isNumber || right.isBool) {
+		l, lok := orderOperand(left)
+		r, rok := orderOperand(right)
+		if !lok || !rok {
+			return 0, false
+		}
+		switch {
+		case l < r:
+			return -1, true
+		case l > r:
+			return 1, true
+		default:
+			return 0, true
+		}
+	}
 	if left.isNumber && right.isNumber {
 		l, lerr := strconv.ParseFloat(left.text, 64)
 		r, rerr := strconv.ParseFloat(right.text, 64)

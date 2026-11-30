@@ -3118,11 +3118,12 @@ func TestInStringRefusesANonStringLeft(t *testing.T) {
 }
 
 func TestOrderingRefusesAMixedPair(t *testing.T) {
-	vars := map[string]any{"n": 9, "m": 10, "s": "10", "t": "9", "b": true, "z": nil}
+	vars := map[string]any{"n": 9, "m": 10, "s": "10", "t": "9", "b": true, "z": nil,
+		"xs": []any{1}, "m2": map[string]any{"k": 1}}
 
 	for _, src := range []string{
 		`{{ n < s }}`, `{{ n > s }}`, `{{ n <= s }}`, `{{ n >= s }}`,
-		`{{ s < n }}`, `{{ b < n }}`, `{{ z < n }}`,
+		`{{ s < n }}`, `{{ z < n }}`, `{{ s < z }}`, `{{ s < m }}`, `{{ s < xs }}`,
 	} {
 		tpl, err := Parse(src)
 		if err != nil {
@@ -3157,6 +3158,12 @@ func TestOrderingRefusesAMixedPair(t *testing.T) {
 		{`{{ s < t }}`, "True"}, // "10" < "9" lexically: confirmed against jinja2 3.1.6
 		{`{{ n < 10 }}`, "True"},
 		{`{{ 9 < 10 }}`, "True"},
+		// A boolean orders against a number, because Python's bool is an int subclass: True is
+		// 1. This test listed `b < n` as a refusal until the operation matrix said otherwise --
+		// jinja2 answers True, so refusing was stricter than the reference.
+		{`{{ b < n }}`, "True"},
+		{`{{ b <= n }}`, "True"},
+		{`{{ b > n }}`, "False"},
 	} {
 		if got := render(t, c.src, nil, Inputs{Variables: vars}); got != c.want {
 			t.Errorf("%q rendered %q, want %q", c.src, got, c.want)

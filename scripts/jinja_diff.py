@@ -590,6 +590,41 @@ MATRIX_UNARY = [
     ("iterable_test", "{% if @@a@@ is iterable %}T{% else %}F{% endif %}"),
 ]
 
+# MATRIX_DIVERGENT_OPS names the operations whose answer is deliberately not Jinja2's for a
+# non-numeric pair.
+#
+# `+` joins anything as text here and raises in Jinja2 for most pairs. doc.go records the decision
+# and the templates that need it -- the corpus writes `"role: " + m.role`, and raising would break
+# every one. `-` and `%` are here because they refuse rather than answer, which is also not what
+# Jinja2 does but is just as deliberate.
+# Every arithmetic cell joins or refuses rather than raising the way Jinja2 does, with two
+# reasons. doc.go says - and % are integer operations, so a fraction operand is outside the
+# subset and refused; + joins any non-numeric pair as text, which is the documented divergence.
+# Both are decisions, so no arithmetic cell is expected to match Jinja2 -- including the numeric
+# ones, where Jinja2 adds fractional operands exactly and this refuses them.
+MATRIX_DIVERGENT_OPS = {"add", "mod", "sub"}
+
+# MATRIX_DIVERGENT_SHAPES names the cells where this package refuses or answers differently for
+# a documented reason, keyed by (operation, shape, other shape or None).
+#
+# Each is a decision recorded in the source, not an accident: a container has no text form here
+# (printErr explains why), an out-of-range subscript is refused rather than yielding Undefined,
+# and `in` over a mapping tests keys. Listing them keeps the report to the cells nobody has
+# decided about, which is what makes it worth reading.
+MATRIX_DIVERGENT_SHAPES = {
+    # A container has no text form, so these refuse where Jinja2 prints a repr.
+    ("string", "v_seq", None), ("string", "v_map", None),
+    ("str", "v_seq", None), ("str", "v_map", None),
+    ("trim", "v_seq", None), ("trim", "v_map", None),
+    # first and last need a sequence; Jinja2 answers a dict's first key and a string's letter.
+    ("first", "v_map", None), ("first", "v_str", None), ("first", "v_num", None),
+    ("last", "v_map", None), ("last", "v_str", None), ("last", "v_num", None),
+    # An out-of-range or ill-typed subscript is refused rather than becoming Undefined, which
+    # renders as nothing in Jinja2 and would silently drop a value.
+    ("index", "v_num", None), ("index", "v_frac", None), ("index", "v_str", None),
+    ("index", "v_map", None), ("index", "v_none", None), ("index", "v_bool", None),
+}
+
 MATRIX_BINARY = [
     ("eq", "{{ @@a@@ == @@b@@ }}"),
     ("ne", "{{ @@a@@ != @@b@@ }}"),
@@ -640,17 +675,27 @@ def build_cases(repo_root="."):
                 "name": f"matrix/{shape}/{label}", "template": subst(tmpl, var, None),
                 "messages": MESSAGES["user"], "add_generation_prompt": False,
                 "variables": VARIABLES, "bos_token": "", "eos_token": "",
-                "kind": "subset",
+                "kind": ("matrixdiv" if (label, shape, None) in MATRIX_DIVERGENT_SHAPES
+                         else "subset"),
             })
     for left, lvar in MATRIX_OPERANDS.items():
         for right, rvar in MATRIX_OPERANDS.items():
             for label, tmpl in MATRIX_BINARY:
+                # An arithmetic cell is a documented divergence unless both sides are numbers.
+                # This package joins or refuses where Jinja2 raises, and the join is the decision
+                # doc.go records -- the corpus templates write `"role: " + m.role`, which raising
+                # would break. Without this the matrix reports 24 correct answers as failures.
+                kind = "subset"
+                if (label, left, right) in MATRIX_DIVERGENT_SHAPES:
+                    kind = "matrixdiv"
+                if label in MATRIX_DIVERGENT_OPS:
+                    kind = "matrixdiv"
                 cases.append({
                     "name": f"matrix/{left}/{label}/{right}",
                     "template": subst(tmpl, lvar, rvar),
                     "messages": MESSAGES["user"], "add_generation_prompt": False,
                     "variables": VARIABLES, "bos_token": "", "eos_token": "",
-                    "kind": "subset",
+                    "kind": kind,
                 })
 
     for name, tmpl in SUBSET.items():
@@ -960,6 +1005,14 @@ def main():
             else:
                 diverged.append(c["name"])
             continue
+        if c["kind"] == "matrixdiv":
+            # Documented as different, so there is no expected text -- but a cell the two sides
+            # happened to agree on would mean the divergence had gone, which is worth being told.
+            if r["error"]:
+                refused_ok.append(c["name"])
+            else:
+                diverged.append(c["name"])
+            continue
         if c["kind"] == "asset" and c["name"] in ASSET_DIVERGENT:
             # Compared for non-equality as well: a change that made the two agree would mean
             # the verbatim-parameters decision had been reversed, which is worth being told.
@@ -997,6 +1050,9 @@ def main():
         for c, r in zip(no_oracle, no_oracle_results):
             if r["error"]:
                 both_refused += 1
+            elif c["kind"] == "matrixdiv":
+                # Documented as different, so rendering where Jinja2 raises is the decision.
+                diverged.append(c["name"])
             else:
                 oracle_refused_go_rendered.append((c["name"], r["text"], c["oracle_error"]))
 

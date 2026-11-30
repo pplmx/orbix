@@ -22,8 +22,8 @@
 | `internal/otel`     | 830       | 35             | 14       | 1817      | 2.19      |
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 9360      | 668.57    |
-| **合计**            | **30738** | **798**        | **455**  | **82045** | **2.67**  |
+| `internal/arch`     | 14        | 0              | 0        | 9366      | 669.00    |
+| **合计**            | **30738** | **798**        | **455**  | **82051** | **2.67**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -1177,6 +1177,201 @@ for tests——`OpenCount` 的文档第一句就是「It is exported for tests�
 `FromFloat32` 的零调用是扫描方式造成的，我的 AST 统计把 `_test.go` 排除在「生产」之外，而
 `internal/quant/dequant_test.go` 的 `encodeF16` 正调着它。第三种最容易误判，因为它读起来和死代码
 一模一样。
+
+## CI 的十三个 job 各自验证什么
+
+AGENTS.md 只留「CI 调用 just 配方」这条规则，逐个 job 的分工与例外在这里。
+
+Go 相关 job 调用 just 配方，不另写 `go build` 命令；**四处例外各有原因**：
+
+- **docs** 用 rumdl 官方 action——它是 linter 本身，不是安装器。
+- **prek** 用 `j178/prek-action`，同上。
+- **test-darwin** 直接跑 `go test ./... -count=1`：`just test` 固定 `CGO_ENABLED=0`，对 macOS 原生
+  测试没有额外价值，该 job 也不需要 justfile 里的其他变量。
+- **docker** 手写 `docker build` 而不用 `just docker`：本地配方只建本机架构并读一次版本号，CI 还要验
+  镜像声明了非 root 的 65534、容器真能转 healthy，那是 sha 与 tag 的差。
+
+十三个 job 各自验证一件事：
+
+| job          | 验证什么                                                                                                                                                                                                                                      |
+| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| gate         | 格式 / vet / 测试 / lint                                                                                                                                                                                                                      |
+| cross-build  | 5 个平台的 `CGO_ENABLED=0` 构建；编译后读回产物里的 `build\tCGO_ENABLED=0` 标记，所以「没带上 cgo」也被验了——不能运行的目标也能这样查，标记在文件里                                                                                           |
+| test-darwin  | 唯一非 Linux 的可执行测试环境                                                                                                                                                                                                                 |
+| test-race    | 需要 cgo，`just test-race` 单独覆盖                                                                                                                                                                                                           |
+| isolate      | `-shuffle=on -count=2`，抓 gate 抓不到的两种失败：依赖前一条测试留下状态的，和不幂等的。配方自己不并进 `check`，因为 shuffle 失败给的是种子不是 bug，而 gate 要回答是或否                                                                     |
+| stress       | `just fixture` 造出够大的合成 checkpoint，再用竞态版二进制跑混合负载；四条判据是 DATA RACE、5xx、active 未归零、以及「什么都没被取消」——最后一条防止在什么都没测到时报 ok                                                                     |
+| prek         | 补 `check` 看不见的非 Go 文件格式问题                                                                                                                                                                                                         |
+| commits      | 按提交范围校验提交信息格式                                                                                                                                                                                                                    |
+| docs         | `just docs`                                                                                                                                                                                                                                   |
+| docker       | 构建 `Dockerfile` 并真的启动容器等它 healthy。`scratch` 镜像没有 shell，`HEALTHCHECK` 跑的就是 `/orbix healthcheck`，所以这个 job 同时验证了镜像能建和那个命令在镜像里能用；静态读 Dockerfile 确认不了 `FROM golang:1.27` 这个 tag 能不能拉到 |
+| xcheck       | 用 Python 的 gguf 包独立解析同一个文件，逐张量比对类型、维度和 SHA-256。用它是因为这是唯一一个不是本项目写的实现对读，与自己的 fixture 构造器互相印证的 reader 遮不住问题                                                                     |
+| jinja-diff   | 用真实 Jinja2 渲染 `internal/chat` 的模板子集并逐字比对。加它是因为这个门槛之前只靠手工跑，`2605ec3` 把期望表弄红之后整整一版都没人发现                                                                                                       |
+| xcheck-parts | `just xcheck-pre`/`-quant`/`-rope`/`-fixture`，把预分词器、反量化、RoPE 和合成 fixture 各自对着仓库外的实现比一遍。四个之前也只在本地跑过；合在一个 job 里是因为每个都只要一两秒，分拆只多出四份 checkout 与 setup                            |
+
+## CLI 体量的复算史
+
+AGENTS.md 的依赖判断只留当前值（8 个命令、4087 行非测试代码、13 个文件、`serve` 13 个 flag），
+历次复算记录在这里。
+
+这句原来写「6 个命令、约 3400 行」，与同句末尾的 3607 行自相矛盾；命令数漏了 `healthcheck` 和
+`model`，而 `model` 还有 `inspect` 子命令。
+
+- **2026-11-26**：`orbix serve -h | grep -cE '^  -[a-z]'` 是 13，未变。行数从记录下的 3607 涨到
+  3951——`ls cmd/orbix/*.go | grep -v _test` 有 **14** 个文件，`model_files.go` 是后来加的；
+  `cgo_enabled.go` 在 `CGO_ENABLED=0` 下不编译，排除它之后是 13 个文件 3951 行，全算上是 3957 行。
+- **2026-11-28**：`inspect` 的超参数表补了若干 key，行数比上一版记录的 3907/3913 各增 23；同日把
+  `--workers` 的帮助文本从一段内部测量记录换成它实际保证的行为，又增 5 行；下一轮发现那段替换文本
+  点名了 `--max-active`，而 `run` 与 `chat` 都没有这个 flag，改成不点名任何 flag 后再增 6 行。
+  这两个数当时没有守卫，靠人复算，所以复算日期写在这里。
+- **同日再两笔**：`healthcheck` 的 `--addr` 拒绝不带 scheme 的值时给出可操作的消息，13 个文件口径
+  变成 3960；`bench --repeat` 的 59 行，变成 4019；`run` 与 `chat` 各自手写的三个采样 flag 与四段
+  校验收进 `registerSamplingFlags`，变成 4056。
+- **2026-11-29**：给 `cmdServe` 的 select 注释补了四行，说明它的语句覆盖为什么没有判别力
+  （`settleHandlers` 换空实现后全套仍绿），变成 4068；`helpFor` 里冗余的 `case "model"` 并进普通分支
+  （行为等价，实测输出逐字节相同），净减 4 行，变成 4072；提成 `chatFormatNote` +13、
+  `kvBytesPerRequest` +11，4096。
+- **2026-11-30**：删 `serveFlags` 两个只写不读的字段与一段悬空注释，4096 → 4088；删 `modelFiles.path`
+  一个字段，4088 → 4087。
+
+两句现在都有守卫：`TestAgentsDocCLISizeFiguresMatchTheTree` 与 `TestAgentDocCLIScaleMatchesTheTree`
+分别读 13 个文件的口径与 4087 这个数。
+
+## 测量的几次教训
+
+AGENTS.md 的「判断一条测量有没有意义」只留判据，案例在这里。
+
+**基线选错，比算术错更常见。** 同一轮里出现三次：(1) 量化 matvec 的 1.68x 加速，基线把「解码」
+算进了每次调用；真实设计只在加载时解码一次，换成按次成本后是**慢 4.14x**，方向相反。
+(2) `--block-size` 对复用的测量，所有请求打同一个 server，计数器把前面 prompt 的复用带了进来；
+每行起独立 server 后结论反了。(3) `-cover` 只看某个包，而该包的函数被别的包的测试调用时仍显示 0%。
+
+**结论对，理由不一定对，而改措辞验不出后者。** 2026-11 给 `cmdServe` 的 `select` 写「为什么这两个
+case 只有一个进得去」，连续四轮都在改理由：(1)「唯一入口是进程信号」；(2)「`Shutdown` 只有信号分支
+调用」——两处都调，事实就错了；(3)「两处都调，但顺序不同」——顺序不是关键；(4) 写了个独立程序实测，
+从外部关掉 listener 后 `Serve` 返回的是 `use of closed network connection` 而不是 `ErrServerClosed`。
+真正的理由是**listener 在本函数内创建、从不外传**，外面关不掉它。四轮结论从没变，变的是理由。
+
+**调参常量的注释要能被一条 benchmark 复现。** `kernel.minParallelWork` 的注释说「27k multiply-adds
+时打平、8k 时慢 1.2x」，而常量是 32768，当时 benchmark 的最小规模是 82944——**它声称的证据覆盖不到
+自己**。补了 8k/27k 两档后实测 parallel 只慢 1.004x/1.005x，且都在阈值以下、`parts()` 返回 1，量的
+是那次检查的开销而非并行对比。`kernel.workPerWorker` 说「41k 时两个 worker 赢 1.18x、十六个会输」，
+仓库里没有任何 benchmark 变动过 worker 数；补上后 1.18x 分毫不差，但发现 `parts()` 的守卫让 41k 永远
+只分 2 份，所以「十六个会输」在新代码里**无法复现**——它是这个常量存在的理由，不是当前行为。
+
+**样本量要够。** 2026-11 用 `-benchtime=50x` 从 34452 ns 和 29127 ns 算出「两个 worker 快 1.18x」，
+写进了注释；换成 `-benchtime=2s` 连跑三次，两个 worker 反而慢 20–40%，方向相反。`-benchtime=1x` 更
+不可用：同一个 serial 用例连跑三次得到 76833、75611、435647 ns，**6 倍方差**。2026-11-28 又一次：
+`just bench` 默认值（`-benchtime=1s -count=1`）报 5.09x，换成 `docs/performance.md` 记录的
+`-benchtime=3s -count=3` 取中位数得 6.84x，文档写的是 6.30x——**默认参数给出的那个数才是错的**。
+
+**跑 benchmark 之前先看机器闲不闲。** 2026-11 在一台 128 核机器上反复测 `Runner` 的并行路径，三次
+结果都对不上：一次 parallel 快 22%，另一次慢 29%，再测持平。`uptime` 是 131.87、CPU 空闲 0.1%——
+机器满载。此前两轮写的「两个 worker 快 1.18x」「慢 20–40%」都出自这台机器，方向互相矛盾，两次都
+不可信。单线程 benchmark 在满载机器上相对可用，多线程的则只在空闲时才有意义。
+
+**重构前先量一次它要改善的那个指标。** 2026-11-28 把 `internal/server` 流式路径的两层闸门
+（`stopGate` 与 `toolCallGate`）换成按字节区间记账的 `tokenLedger`：构建通过、既有测试全绿、注释也
+更清楚，但拿同一组差分矩阵（6 个回复 × 7 个 stop 列表 × 2 种结束原因）去比，**旧代码 6 处不一致，
+新代码 10 处**。如果只看「测试绿了、代码更对称」就提交，这是一次净退步。
+
+## 测试方法的几次教训
+
+AGENTS.md 的「测试」一节只留判据，每条判据背后的失败案例在这里。
+
+**`grep -c` 数的是行数，不是执行次数。** 2026-11-28 想估 fuzz 的 seed 覆盖，跑
+`for f in internal/*/fuzz_test.go; do grep -c 'f.Add' "$f"; done`，得到 `tokenize` 和 `chat` 各 1 个，
+据此写下「各只有 1 个 seed，很少」。实际两个都是 `for _, s := range seeds { f.Add(s) }`，切片长度
+分别是 **23** 和 **35**，是全仓最充分的两个。这类数字（seed 个数、子测试个数、参数组合数）通常
+等于某个切片或表的长度，去读那个表比 grep 可靠。
+
+**「这个测试没有断言」要先查三种写法。** 2026-11-28 写了个脚本扫 `Test*` 函数体找 `t.Error`/`t.Fatal`，
+报出五个「零断言」的测试。五个都有断言，分布在脚本看不到的三个地方：(1) **helper 里**——
+`TestNonASCIILatinSurvivesDecode` 的函数体只有一行 `latin1SurvivesDecode(t, realTokenizer(t))`；
+(2) **子测试里**——`TestMatchesNumPyReferenceOnRealWeights` 在 `t.Run` 循环中断言，父函数体里一个都没有；
+(3) **隐式断言**——`TestStartPumpIsIdempotent` 没有 `t.Error`，它的断言是「在 `-race` 下跑并发请求
+而不报 DATA RACE」。所以判据要改写成「这个测试在实现被改坏时会红吗」——后者只能靠注入回答。
+
+**注入的分配可能被编译器优化掉。** 2026-11 想验证一条分配次数的断言，往 `MatVec` 里加
+`_ = make([]byte, 64)`，测试照常通过，我据此认为断言没有判别力。实际上那行被完全消除了——
+没有被使用的 `make` 不产生任何效果。换成写入包级变量 `sink = make(...)` 之后，分配数从 23 变成 38，
+测试立刻变红。
+
+**注入之后先 `go build`，再跑测试。** 2026-11 两次给 `validateBenchFlags` 注入 `if false`，都得出
+「测试没抓住」的结论。实际上那次编辑让 `ignored` 成了未使用变量，**包没有编译过**，`go test` 跑的是
+上一次的二进制。改成能编译的 `if !usedBySuite[f.Name] && false` 后测试立刻变红。
+
+**有些改动在测试层面根本不可观测。** `server.generate` 里把预算截到窗口那行
+（`ContextLen - len(promptTokens)`）：改成 `ContextLen` 后响应完全不变，实测两种实现都返回
+`completion=253`、`finish_reason="length"`，因为 `engine.decode` 自己也在窗口处停。先写了
+`completion_tokens == 253` 的断言，注入后照样通过，于是删掉它，改为在代码注释里写清这行为什么存在。
+
+**用模型输出验证功能之前，先确认那个模型有能力展示它。** 2026-11-28 手工验 `orbix chat` 的多轮记忆，
+用 gemma-3-270m 问「记住 BANANA」再问「我刚才让你记什么」，它答「我不记得你要我记的词」。读起来像
+历史没传过去。读代码是相反的：`chat.go:373` 每轮都用 `chatTurns(system, history, user)` 从整个历史
+重建 prompt，顺序也是 system → history → 新 user，全对。换成 gemma-2-2b 问同样的问题，它答「4271」。
+所以缺陷在模型不在代码。
+
+**判定「这里没有测试」之前，先搜完所有测试文件。** 曾加过一条「warm prefill 与 cold 结果相同」的测试，
+理由是 `prefix_test.go` 只测了跳过工作。`batch_test.go:1381` 的
+`TestLogitsForCachedMatchesAFreshPrefill` 早就在测同一件事，而且更强——用带 attention bias 的 Qwen2。
+两个证据确认重复：加上和删掉它，`logitsForCached` 的覆盖率都是 71.4%；同一个注入两条都能抓住。
+
+**统计结构体字段的使用率时，`Field:` 和 `x.Field =` 是两种写法。** 只 grep 前一种会漏掉赋值写入的
+地方。2026-11 查 `tinyConfig` 的死字段时，`ropeFreqs` 和 `tied` 都显示 0，实际各有 4 处和 1 处赋值。
+字段也可能通过位置初始化写入（`T{1, 2, 3}`），那时连名字都不出现。
+
+**用模型输出与时序验证之前，先确认被测对象本身具备那种能力。** 同一条也适用于反向：270m 能正确执行
+`--system`（答出了 ZORBLAX），说明模板和系统消息链路是通的，而这一条不依赖它记住任何东西。
+
+**断言错误消息时，断言消息里的数据。** `strings.Contains(err, "tokens")` 对
+`"prompt is too many tokens"` 成立而没有任何尺寸；`strings.Contains(err, "does not implement")` 是
+模板前缀，与它后面拼进去的原因无关。2026-11 连着修了四处这类：上下文溢出只断言 `"tokens"` 没断言两个
+数字，413 只断言 `"too large"` 没断言字节上限，形状字段拒绝只断言字段名没断言原因，词表并行数组的两条
+长度检查则一条都没测。
+
+**靠调度器竞争才走到的分支，先放弃真实时间，再看 `testing/synctest`。** `engine.emit` 的 select 有
+三条臂，真实时间下第三条测了两轮都够不到——缓冲区满之后关闭 cancel，只有**下一次** emit 才看得见
+这个关闭，而那时两秒的 deadline 往往已经赢了 select。`docs/go127.md` 记的正是这条路：Go 1.27 的
+`synctest` 让虚拟时钟只在所有 goroutine 都阻塞时才前进，两条臂于是不再竞争，
+`TestEmitTakesTheCancelArmBeforeTheDeadline` 还能断言耗时分别为 0 和恰好 `abandonGrace`。判据：
+放弃一条臂之前，先问「是不是缺少一个可控时钟」，而不是「是不是要靠运气」。
+
+**逐字段合并的测试辅助函数会静默丢字段。** `newTestServerConfig` 用一串
+`if extra.X != 0 { conf.X = extra.X }` 合并调用方的 `Config`，写法是有意的（测试设一个参数不必重述
+模型名），但列表漏了 `TopP` 和 `ContextLen`——设了这两个字段的测试拿到的是零值，没有任何提示。
+检查方式是把辅助函数处理的字段与被合并类型的字段列表对照一遍。
+
+**批量文本替换会改到字符串字面量里的同名标识符。** 2026-11 把 `tokens` 换成 `t.tokens` 来移动代码，
+同时把两条错误消息改成了 `"1 scores for 3 t.tokens"`；`just check` 全绿，因为那两条测试只断言数字。
+
+**真实模型的交叉验证用独立参考实现**（`uv run --with gguf`）解析同一文件，逐张量比对 SHA-256。
+
+**`internal/chat/testdata/*.jinja` 是 checkpoint 里 `tokenizer.chat_template` 的逐字节副本**，不是源
+文本。标签外的文本会被渲染，所以多一个换行就进了 prompt。`.gitattributes` 标了 `-text`，
+`.pre-commit-config.yaml` 把三个空白钩子排除在该路径外，`TestTemplateAssetsAreExact` 用长度与
+SHA-256 兜底。新增模板资产时沿用这三处，不要为了让钩子通过而裁剪文件。
+
+**`just test-race` 只覆盖测试里出现的并发。** 整机验证用 `just MODEL=<真实 gguf> stress`：编出竞态版
+二进制，起 `serve`（`--max-active 1` + 共享缓存），再打混合负载——非流式、SSE 流式，以及排队中被客户端
+放弃的请求。判据是日志里没有 `DATA RACE`、没有 5xx、且 `orbix_requests_active` 归零。
+
+**验证取消路径时，先确认请求真的在跑。** 2026-11-28 三次尝试三次都没测到取消，每次都看起来像引擎的
+问题：(1) `timeout 0.08 curl …` 在连接建立前就杀掉，`submitted` 一动不动；(2) `max_tokens: 300` 而池
+只有 8 个 block，请求要 20 个，直接 400 拒绝；(3) 换成能装下的 100 token，可小 fixture 只要 72 ms 一个
+请求，`timeout 0.3` 到点时它早已生成完。真正的读数来自第四次：池扩到 64 个 block、`max_tokens: 800`
+（实测 1.37 s）、`timeout 0.3`，这才拿到 `cancel=1` 且 `active` 归零。**判据：先看 `submitted` 有没有加、
+再看 `finished_by_reason` 里是哪个 reason 加了一**——三个计数器分别对应「没发出去」「被拒了」「跑完了」。
+
+**脚本里的每个时间上限，都是按当时用过的那种文件标定的。** 2026-11 用 gemma-2-2b-it（1.5 GB）跑
+`just MODEL=... stress`，三处上限同时不够，每次失败都报成引擎缺陷：(1) 等服务就绪只给 120 s，而 race 版
+冷读这个文件要 155 s；(2) holder 请求给 300 s，但脚本自己排了三个 120-token 客户端在 `--max-active 1`
+后面，实测 414.9 s，于是 503 且 duration 正好 300038 ms；(3) `orbix_requests_active` 只轮询 10 s，而排队
+那三个是在 holder 结束后才开始被推进的，实测 20 s 才归零。三处都改成按最坏规模留余量。
+
+**「零生产调用」是问题而不是结论**，先查三种正常解释：测试对拍基准（`kernel.MatMul`/`MatVec`/`Dot` 是
+并行版的串行参照）、注释写明 for tests（`gguf.OpenCount`）、以及被测试辅助调用（`f16.FromFloat32` 只被
+`dequant_test.go` 的 `encodeF16` 调）。
 
 ## 复算清单
 

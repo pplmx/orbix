@@ -76,9 +76,13 @@ func TestAgentsDocFitsTheLoadBudget(t *testing.T) {
 
 	// A budget test that passes on an empty file is not checking anything, and the file being
 	// emptied is a plausible accident (a bad redirect, a truncated checkout).
-	if len(body) < agentDocBudget/2 {
-		t.Errorf("AGENTS.md is %d bytes, less than half the budget; "+
-			"that is more likely a truncated file than a rewrite", len(body))
+	//
+	// The floor is well under the budget rather than a fixed fraction of it. AGENTS.md is
+	// meant to be a short rulebook pointing at docs/, so shrinking toward the floor is the
+	// intended direction; this check only has to catch the file being gutted.
+	if len(body) < agentDocBudget/4 {
+		t.Errorf("AGENTS.md is %d bytes, under a quarter of the %d-byte budget; "+
+			"that is more likely a truncated file than a rewrite", len(body), agentDocBudget)
 	}
 
 	// The size check above is only a proxy. What a reader loses when the budget is exceeded is
@@ -94,9 +98,11 @@ func TestAgentsDocFitsTheLoadBudget(t *testing.T) {
 			"section a reader would notice losing, so if the order changed, say which section is "+
 			"last now", lastSection)
 	}
-	if idx := strings.Index(string(body), lastSection); idx >= 0 && idx < agentDocBudget/2 {
-		t.Errorf("%q starts at byte %d, in the first half of the file; a truncation would keep it "+
-			"and drop whatever now sits at the end instead", lastSection, idx)
+	// Compared against the file's own length, not the budget: the section is meant to be last,
+	// and the budget is an upper bound the file may sit well under.
+	if idx := strings.Index(string(body), lastSection); idx >= 0 && idx < len(body)/2 {
+		t.Errorf("%q starts at byte %d of %d, in the first half of the file; a truncation would "+
+			"keep it and drop whatever now sits at the end instead", lastSection, idx, len(body))
 	}
 }
 

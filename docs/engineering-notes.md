@@ -6637,3 +6637,39 @@ Jinja2 拒绝但 Go 渲染了 → 列出来，退出码 1
 ```
 
 判据还是那条：**单测是我知道答案后写的，交叉验证是独立参考实现判的。** 两者都有才算这道修完了。
+
+### 字符串方法在数字上悄悄跑起来了，`startswith` 还答 False，2026-11-30
+
+上一轮的方法再推一格：把每个字符串方法套到每种 JSON 类型上。
+
+```text
+{{ n.strip() }}            → "5"       Jinja2: 'int object' has no attribute 'strip'
+{{ n.startswith('a') }}    → "False"   Jinja2: 同上
+{{ b.strip() }}            → 拒绝       ← 这条是对的
+```
+
+`evalStringMethod` 的接收者检查写了 boolean / sequence / mapping / none，**没写 number**。
+数字的 `text` 就是它的字面量，所以字符串实现直接拿 `"5"` 干活。
+
+`strip()` 返回 `"5"` 已经够糟，`startswith()` 返回 **`False`** 更糟——「这个数字不以 a 开头」
+对任何模板都是个说得通的答案，**错了完全看不出来**。
+
+修法：条件里加 `recv.isNumber`，和 `length`、`is string` 用同一个标志。顺带把
+`shapeName()` 加上 number 分支，否则报错是「called on a value, not a string」——「value」
+对什么都成立，读者不知道要改什么。
+
+### 两处修复，两种独立判红
+
+| 判据         | 撤修复后的结果                                        |
+| ------------ | ----------------------------------------------------- |
+| 单测         | `{{ n.startswith('a') }}` rendered "False"，红        |
+| `jinja-diff` | 22 → 28 个 `Jinja2 REFUSED but this package RENDERED` |
+
+这轮交叉验证还顺带涨了覆盖：`refused-by-both` 从 15 涨到 50，因为新加的用例 × 7 种消息形态
+全部走「两边都拒」那条路。
+
+### 这一类已经是第五次了
+
+`length` 有 `isNumber` 可用却没用，字符串方法也有 `isNumber` 可用却没用。**同一个标志，
+三个消费点，修了两个才发现第三个。** 下次再出现「某操作在数字上语义不通」，先 `rg isNumber`
+看所有消费点，而不是等矩阵探针撞上。

@@ -112,6 +112,10 @@ func (v value) shapeName() string {
 		return "mapping"
 	case v.isList:
 		return "sequence"
+	case v.isNumber:
+		// Named so a refusal can say what the receiver was. "called on a value, not a string"
+		// is true of everything and tells a reader nothing about what to change.
+		return "number"
 	}
 	return "value"
 }
@@ -1383,7 +1387,14 @@ func evalStringMethod(t callExpr, recv value, sc *scope) (value, error) {
 	if !recv.isList && !recv.isMap && !recv.isNone && recv.isBool {
 		return value{}, fmt.Errorf("chat: method %q called on a boolean", t.name)
 	}
-	if stringMethods[t.name] && (recv.isList || recv.isMap || recv.isNone) {
+	// A number is not a string either, and the condition above asks about booleans only -- so
+	// `{{ n.strip() }}` reached the string implementation with the text "5" and answered "5",
+	// and `{{ n.startswith('a') }}` answered "False". Jinja2 refuses both ("'int object' has no
+	// attribute 'strip'"). The quiet one is startswith: False is a plausible answer for a
+	// template testing a prefix, so the wrong arm is taken with nothing to see.
+	//
+	// isNumber is what makes the distinction, the same flag length and `is string` consult.
+	if stringMethods[t.name] && (recv.isList || recv.isMap || recv.isNone || recv.isNumber) {
 		return value{}, fmt.Errorf("chat: method %q called on a %s, not a string", t.name,
 			receiverShape(recv))
 	}

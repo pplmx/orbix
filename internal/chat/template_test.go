@@ -2959,6 +2959,52 @@ func TestLengthRefusesANumberAndABool(t *testing.T) {
 	}
 }
 
+// TestStringMethodsRefuseANumber covers the receiver check evalStringMethod was missing.
+//
+// It asked about booleans, sequences, mappings and none -- not numbers. A number's text is its
+// digits, so the string implementation ran on it: `{{ n.strip() }}` answered "5" and
+// `{{ n.startswith('a') }}` answered "False", where jinja2 raises "'int object' has no attribute
+// 'strip'" for either. startswith is the quiet one -- False is a plausible answer for a template
+// testing a prefix, so the wrong arm is taken with nothing to see.
+//
+// The four shapes that are refused for other reasons and the string itself are asserted
+// alongside, so a fix that refused every receiver would fail here rather than pass.
+func TestStringMethodsRefuseANumber(t *testing.T) {
+	vars := map[string]any{"n": 5, "r": 0.5, "s": " a,b ", "xs": []any{1}}
+
+	for _, src := range []string{
+		`{{ n.strip() }}`, `{{ n.startswith('a') }}`, `{{ n.endswith('a') }}`,
+		`{{ n.split(',') }}`, `{{ r.strip() }}`,
+	} {
+		tpl, err := Parse(src)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", src, err)
+		}
+		out, err := tpl.Render(nil, Inputs{Variables: vars})
+		if err == nil {
+			t.Errorf("%q rendered %q, want a refusal: a number is not a string, and running "+
+				"the string implementation on its digits answers a question the template did "+
+				"not ask", src, out)
+			continue
+		}
+		// The message has to name what the receiver was. "called on a value" is true of
+		// everything and says nothing about what to change.
+		if !strings.Contains(err.Error(), "number") {
+			t.Errorf("%q said %q, want it to name the receiver as a number", src, err)
+		}
+	}
+
+	for _, c := range []struct{ src, want string }{
+		{`{{ s.strip() }}`, "a,b"},
+		{`{{ s.startswith(' ') }}`, "True"},
+		{`{{ s.endswith(' ') }}`, "True"},
+	} {
+		if got := render(t, c.src, nil, Inputs{Variables: vars}); got != c.want {
+			t.Errorf("%q rendered %q, want %q", c.src, got, c.want)
+		}
+	}
+}
+
 func TestEvalErrorsNameTheVariableAndField(t *testing.T) {
 	t.Run("for over a non-sequence", func(t *testing.T) {
 		tpl, err := Parse(`{% for item in 1 %}{{ item }}{% endfor %}`)

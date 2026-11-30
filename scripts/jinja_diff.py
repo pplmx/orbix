@@ -183,6 +183,17 @@ SUBSET = {
     "var_tojson_null_in_list": """{{ zs | tojson }}""",
     "var_trim_bool": """{{ b | trim }}""",
     "var_trim_null": """{{ z | trim }}""",
+    # String methods on a value that is not a string. A number reached the string
+    # implementation through its text, so strip() echoed "5" and startswith() answered False
+    # where jinja2 raises for both. These land in the refused-by-both check.
+    "var_method_strip_int": """{{ n.strip() }}""",
+    "var_method_startswith_int": """{{ n.startswith('a') }}""",
+    "var_method_endswith_int": """{{ n.endswith('a') }}""",
+    "var_method_split_int": """{{ n.split(',') }}""",
+    "var_method_strip_float": """{{ r.strip() }}""",
+    # And the string case still works, so a fix that refused everything would fail here.
+    "var_method_strip_str": """{{ s.strip() }}""",
+    "var_method_startswith_str": """{{ s.startswith('t') }}""",
     # Both spellings of the indent argument. Jinja2 renders them identically, and the Go side
     # dropped the positional one for a while: it was parsed and then ignored.
     "expr_tojson_indent_kw": """{{ messages[0] | tojson(indent=2) }}""",

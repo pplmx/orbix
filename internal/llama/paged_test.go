@@ -175,8 +175,15 @@ func m0(cfg Config, c *PagedKVCache, n int) (int, error) {
 }
 
 func TestBlockPoolExhaustion(t *testing.T) {
-	// A pool too small for a second sequence must refuse the allocation instead
-	// of overwriting the first sequence's positions.
+	// A pool with no blocks left must refuse the allocation instead of overwriting the
+	// positions another sequence holds.
+	//
+	// A block holds every layer's slice for a range of positions, so one sequence fills the
+	// pool one *block* at a time: BlockSize 2 and Blocks 2 means a sequence owns the whole pool
+	// on its third position. This test used to advance two of them and then report, through
+	// t.Log, that the next sequence had been admitted -- because a block was in fact still
+	// free. Measured 2026-12-02: the same run passed a build whose acquire returned `nil, nil`
+	// at exhaustion, which is what a test looking for a refusal has to fail on.
 	cfg := testConfig()
 	pool, err := NewBlockPool(cfg, BlockPoolOptions{BlockSize: 2, Blocks: 2})
 	if err != nil {
@@ -187,17 +194,24 @@ func TestBlockPoolExhaustion(t *testing.T) {
 	v := make([]float32, dim)
 
 	first := pool.New()
-	for pos := range 2 {
+	// Three positions into a two-block pool of size 2: the third needs a second block, and the
+	// two together are everything the pool has.
+	for pos := range 3 {
 		if _, _, err := first.appendKV(0, k, v, pos); err != nil {
 			t.Fatalf("first sequence pos %d: %v", pos, err)
 		}
 	}
+
 	second := pool.New()
-	// The pool is shared across layers, so each layer allocation consumes
-	// blocks; with 2 blocks and 2 layers the second sequence gets none.
 	_, _, err = second.appendKV(0, k, v, 0)
 	if err == nil {
-		t.Log("pool had capacity; second sequence admitted")
+		t.Fatal("a second sequence was admitted into a pool with no blocks left; the first " +
+			"sequence's positions are now exposed to being overwritten")
+	}
+	// The caller tells an exhausted pool from a malformed request by this sentinel, so the test
+	// has to name it rather than accept any error.
+	if !errors.Is(err, ErrPoolExhausted) {
+		t.Errorf("the refusal is %v, want ErrPoolExhausted", err)
 	}
 }
 

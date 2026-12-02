@@ -245,6 +245,13 @@ func (x *PrefixIndex) evictTail() bool {
 	x.order = append(x.order[:pick], x.order[pick+1:]...)
 	entry, ok := x.entries[key]
 	if !ok {
+		// Unreachable, kept as a guard rather than deleted: order and entries only ever grow and
+		// shrink together, so x.order[pick] always has an entry. Remember appends the key in the
+		// same call that writes the entry, this function removes it from both, and the loop above
+		// skips any key whose entry is absent. What this arm protects against is dereferencing
+		// nothing after indexing a key, which is a panic rather than a wrong answer, so the cheap
+		// check stays -- but no test can construct the state without writing to the struct
+		// directly, which is why there is no test for it.
 		return false
 	}
 	delete(x.entries, key)

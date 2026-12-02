@@ -50,6 +50,27 @@ done
 Or record the pid when starting (`nohup ... & echo $! > /tmp/orbix.pid`) and
 `kill "$(cat /tmp/orbix.pid)"`.
 
+`pgrep -f` has the same fault as `pkill -f` when it is used to find the pid, and the mistake is
+easier to make because it does not kill the shell that runs it: with `nohup /tmp/o serve ... &`
+from inside a `bash -c`, `pgrep -f "addr 127.0.0.1:PORT"` can return the wrapper as well as the
+server, and whatever the pipeline keeps is what gets signalled. Measured 2026-12-03 while
+testing the shutdown grace: the pid taken this way was the wrapper, `kill -TERM` went to a
+process that was already about to exit, the server kept running, and a stream that should have
+been cut at the grace arrived complete with `[DONE]` -- a result that looks like the server
+ignoring the flag. `ss -ltnp` names the process holding the socket, and only that pid answers
+the question "which process is the server":
+
+```bash
+ss -ltnp 2>/dev/null | grep ":18310" | grep -oE 'pid=[0-9]+' | cut -d= -f2
+```
+
+The value of getting this right is that it makes the shutdown contract checkable at all. With
+the listening pid, `--shutdown-grace 1s` and a long stream cut 125 chunks in with no `[DONE]`,
+the last chunk carrying `finish_reason: "length"`, and the server logging `a response was still
+in flight when the 1s grace expired; it was cut`; at `--shutdown-grace 60s` the same short
+request finished with all 22 chunks and its `[DONE]` intact. Both are what docs/usage.md
+describes, and neither is observable if the signal goes to the wrong process.
+
 ## Starting a server in a script
 
 Start with `nohup ... &`, then poll `/healthz` rather than sleeping for a fixed time. Give the

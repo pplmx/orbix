@@ -32,22 +32,37 @@ import (
 // nothing because a plain close left generation running to its full budget.
 //
 // It used to be gated on MODEL, with the fixture described as too fast for a reset to land
-// mid-stream. That was wrong. Measured on the fixture, the reset lands after two SSE chunks with 38
-// of a 40-token budget still to generate, and the run stops 1 or 2 tokens later; removing the
-// cancellation wiring -- Cancel: nil instead of r.Context().Done() -- makes eight runs out of eight
-// fail, at 31 to 35 tokens past the reset. The gate only kept the property from being checked at
-// all on a machine without a checkpoint.
+// mid-stream. That was wrong, and so was the shape it was replaced with. On the default fixture --
+// two 32-wide layers over a 64-position window -- the whole 40-token budget finishes before the
+// client has read two SSE chunks whenever the reading goroutine is scheduled late, so the counters
+// snapshotted after those two chunks showed a finished request and no cancellation to measure:
 //
-// The budget has to fit the fixture's window (64 positions, 20-token prompt) or the run is cut
-// short by the context rather than by the reset, which passes for the wrong reason. At 200 the
-// budget leaves the window only 44 positions, so the injected run stops at 35 to 41 tokens, and the
-// bound below is 200/4 = 50 -- a figure the engine cannot reach while the window holds, which makes
-// that test pass whatever the cancellation does. 40 keeps the bound (10) far below what the window
-// allows.
+//	2 chunks read, then 0 of a 40-token budget generated after the reset
+//
+// That ran 10 of 10 times under GOMAXPROCS=1 and 0 of 10 at GOMAXPROCS>=2, which is a defect in the
+// test rather than in the engine: it measured the reply's race against the reader, and the reset
+// only ever landed after the sequence had already ended at its length limit. The socket buffer
+// holds the entire reply, so nothing about the client's timing reaches the engine at all.
+//
+// The fixture below is scaled up for that reason alone -- four 256-wide layers over 512 positions,
+// with NoEOS so generation cannot stop on its own. A budget of 400 then leaves the sequence running
+// when the reset arrives, which is what the test needs to observe. Measured at GOMAXPROCS=1: the
+// snapshot taken after two chunks shows active=1 and no finish recorded, and the run ends with
+// FinishCancel 15 to 17 tokens later. With the cancellation removed -- Cancel: nil instead of
+// r.Context().Done() -- all three runs end FinishAbandoned after generating 67 more tokens once the
+// two-second abandonGrace expires, and the assertion below fails on the missing cancel.
+//
+// The cost is wall-clock: about 0.2s normally, 2.2s when the cancellation is broken and the grace
+// has to expire. That is the price of a reset that lands while there is still something to stop.
 func TestTCPResetStopsGeneration(t *testing.T) {
 	path := os.Getenv("MODEL")
 	if path == "" {
-		path = gguftest.Path(t)
+		path = gguftest.Model{
+			NoEOS:      true,
+			Layers:     4,
+			Hidden:     256,
+			ContextLen: 512,
+		}.Write(t, t.TempDir())
 	}
 	gf, err := gguf.Open(path)
 	if err != nil {
@@ -79,7 +94,7 @@ func TestTCPResetStopsGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	const budget = 40
+	const budget = 400
 	body := fmt.Sprintf(`{"model":%q,"prompt":"The quick brown fox","max_tokens":%d,"stream":true}`,
 		cfg.Name, budget)
 	req := fmt.Sprintf("POST /v1/completions HTTP/1.1\r\nHost: %s\r\n"+
@@ -104,6 +119,18 @@ func TestTCPResetStopsGeneration(t *testing.T) {
 	}
 
 	beforeStats := eng.Stats()
+	// The reset has to land while there is still something to stop, or the assertions below
+	// describe a request that had already finished. That is not hypothetical: on the default
+	// fixture the entire budget completed before these two chunks were read, and the test spent
+	// its time reporting a cancellation that could never have happened. Asserting the state here
+	// makes the fixture's size a checkable precondition instead of a comment, so shrinking it
+	// again fails loudly at the place that depends on it.
+	if beforeStats.Active == 0 {
+		t.Fatalf("the sequence finished before the reset could land: %d of a %d-token budget "+
+			"generated after two chunks, so this run says nothing about cancellation; the "+
+			"fixture must be large enough that generation outlives the client's first reads",
+			beforeStats.TokensGenerated, budget)
+	}
 	// RST rather than FIN: SetLinger(0) makes Close send a reset, which is what makes the server
 	// notice. A plain close is indistinguishable from a client that is still reading.
 	if tc, ok := conn.(*net.TCPConn); ok {
@@ -132,11 +159,13 @@ func TestTCPResetStopsGeneration(t *testing.T) {
 	// finish several batched rounds and count their tokens as delivered before the cancellation
 	// reaches it. How many fit depends on the kernel's socket buffer and how fast the loopback
 	// is: a bound of budget/4 passed on linux (2 tokens) and failed on darwin (26) for that
-	// reason alone, and raising the bound to the whole budget does not work either -- with the
-	// cancellation removed the run stops at the window, 31 to 36 of 40, short of it.
+	// reason alone, and raising the bound to the whole budget does not work either.
 	//
 	// The counter separates the two cases without depending on timing: cancelled ends
-	// FinishCancel, not cancelled ends FinishLength. Measured both ways, each after two chunks.
+	// FinishCancel, and a run that never cancelled ends at the length limit, on a stop token, or
+	// abandoned once the event buffer fills and the two-second grace expires. Comparing reasons
+	// rather than counts is what makes this independent of how fast the machine is.
+	//
 	// The counters are cumulative, so the comparison is against the snapshot taken before the
 	// request: reading the absolute value lets a previous run in the same process answer for this
 	// one, which is how this passed `just test` and failed `just isolate` (-count=2).
@@ -149,12 +178,21 @@ func TestTCPResetStopsGeneration(t *testing.T) {
 
 // endedBy names the finish reason this run recorded, for the message above. It reads the delta
 // against the snapshot taken before the request, since the counters are cumulative.
+//
+// Every reason a reset run can reach is named, because the message is what tells the next reader
+// whether the cancellation never arrived (length, stop) or arrived too late to be read. The
+// abandoned case is the shape a broken Cancel wiring actually takes here: the reply fills the
+// 64-slot event buffer, nothing drains it, and the two-second grace retires the sequence instead.
 func endedBy(after, before engine.Stats) string {
 	switch {
+	case after.FinishedByReason[engine.FinishCancel] > before.FinishedByReason[engine.FinishCancel]:
+		return "ended by cancellation"
 	case after.FinishedByReason[engine.FinishLength] > before.FinishedByReason[engine.FinishLength]:
 		return "ended at the length limit"
 	case after.FinishedByReason[engine.FinishStop] > before.FinishedByReason[engine.FinishStop]:
 		return "ended at a stop token"
+	case after.FinishedByReason[engine.FinishAbandoned] > before.FinishedByReason[engine.FinishAbandoned]:
+		return "was abandoned, so the cancellation never reached it"
 	default:
 		return "no finish reason recorded"
 	}

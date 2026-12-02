@@ -606,14 +606,14 @@ chat endpoint are worth knowing before pointing a client at it:
   it reads to ask whether a tool call carries an id.
 
   Not every published template is in that set, and the gaps are deliberate rather than
-  pending. Qwen3.5-0.8B's template is a multimodal one: 17 of its lines branch on image and
-  video parts, and it wraps them in a `{% macro render_content %}` that also uses `~`
-  concatenation and a default argument. This server refuses image content by design
-  (`unsupported_parameter` on `image_url`), so implementing that machinery would extend the
-  expression language for a feature the engine does not have. A file with that template falls
-  back to the neutral transcript, and the banner says so. The rule for adding to the subset is
-  the one that produced it: a construct is added when a checkpoint that this engine can
-  actually serve needs it.
+  pending. Qwen3.5-0.8B's template is a multimodal one: its `{% macro render_content %}` wraps
+  an image branch and a video branch that together run 22 of the file's 154 lines, and the
+  macro takes a default argument (`is_system_content=false`) and concatenates with `~`. This
+  server refuses image content by design (`unsupported_parameter` on `image_url`), so
+  implementing that machinery would extend the expression language for a feature the engine
+  does not have. A file with that template falls back to the neutral transcript, and the banner
+  names `macro` and its offset. The rule for adding to the subset is the one that produced it:
+  a construct is added when a checkpoint that this engine can actually serve needs it.
   Before those it fell back to the neutral transcript, and a two-turn probe answered "What is
   my name?" correctly and then went on inventing further turns. After them `serve` reports
   `chat:       model template`, and a request declaring `tools` comes back with

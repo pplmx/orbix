@@ -172,6 +172,11 @@ func TestTemplateAssetsAreExact(t *testing.T) {
 		// defined` to ask whether a tool call carries an id, which the package refused until
 		// that negation existed.
 		"deepseek-r1.jinja": {3127, "53671bac29bcb3e1f95f51b8c77d85a6011b66dc38bd23dce64eef04384a976b"},
+		// From /models/Qwen3.5-0.8B/tokenizer_config.json. Unlike the five above this one is
+		// expected to be *refused*, and it is here so the boundary the docs describe is a file
+		// rather than a paragraph: TestQwen35TemplateIsRefusedAtItsMacro reads it and asserts
+		// where the refusal lands, and docs/usage.md quotes line counts from this copy.
+		"qwen35-0.8b.jinja": {7755, "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80"},
 	}
 	for name, w := range want {
 		raw, err := os.ReadFile(filepath.Join("testdata", name))

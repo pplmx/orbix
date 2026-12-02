@@ -217,9 +217,11 @@ func (r *Runner) Parallel(count int, fn func(i, slot int)) {
 	var wg sync.WaitGroup
 	for n, lo := 0, 0; lo < count; lo, n = lo+chunk, n+1 {
 		hi := min(lo+chunk, count)
-		// slot is passed as a parameter rather than captured: a closure over a variable
-		// the loop mutates makes every goroutine read whatever value it holds when it
-		// runs, which is how two workers end up sharing one slot.
+		// n is read from its own iteration's copy. Each pass of this loop declares n, lo and
+		// hi afresh, and the language keeps one instance per iteration, so the goroutine
+		// started here sees this pass's slot and not whatever the loop holds later. Relying
+		// on that is safe from go 1.22 on; before it, a closure over a loop variable was the
+		// classic way to hand every worker the same slot.
 		wg.Go(func() {
 			for i := lo; i < hi; i++ {
 				fn(i, n)

@@ -100,6 +100,23 @@ func packageImports(t *testing.T, dir string) map[string]bool {
 	return out
 }
 
+// violates reports whether an edge from importer to dep breaks the rule: dependencies may only
+// point down, so an edge to the same layer counts as a violation alongside a reverse one.
+//
+// It is a function so the rule can be tested against edges the tree does not contain. The same
+// layer is the case that needs that: no such edge exists today, so the loop below can never reach
+// it, and a mutation of `>=` to `>` left the whole suite green until this was split out.
+func violates(importer, dep string) (why string, bad bool) {
+	rank, depRank := layer[importer], layer[dep]
+	if depRank < rank {
+		return "", false
+	}
+	if reason, ok := allowed[[2]string{importer, dep}]; ok {
+		return reason, false
+	}
+	return "", true
+}
+
 // TestInternalPackagesOnlyImportDownward is the rule AGENTS.md states in prose.
 //
 // It has been violated once already: internal/server imported internal/llama in four files to name
@@ -125,20 +142,47 @@ func TestInternalPackagesOnlyImportDownward(t *testing.T) {
 					"or the rule does not cover it", name, dep)
 				continue
 			}
-			if depRank >= rank {
-				if why, ok := allowed[[2]string{name, dep}]; ok {
+			why, bad := violates(name, dep)
+			if !bad {
+				if why != "" {
 					t.Logf("%s -> %s allowed: %s", name, dep, why)
-					continue
 				}
-				t.Errorf("%s (layer %d) imports %s (layer %d): dependencies may only point down. "+
-					"If this edge is deliberate, add it to the allowed map with the reason.",
-					name, rank, dep, depRank)
+				continue
 			}
+			t.Errorf("%s (layer %d) imports %s (layer %d): dependencies may only point down. "+
+				"If this edge is deliberate, add it to the allowed map with the reason.",
+				name, rank, dep, depRank)
 		}
 	}
 	if packages < 10 {
 		t.Fatalf("only %d packages were checked, so this is probably looking at the wrong tree",
 			packages)
+	}
+}
+
+// TestViolatesRejectsTheSameLayer pins the rule against the edges the tree does not contain.
+//
+// Two of these cases are real edges -- gguf -> f16 is downward and server -> engine is too -- so
+// the table would notice if the comparison were reversed. The same-layer rows are the reason it
+// exists: `depRank >= rank` is what AGENTS.md promises, and nothing in the tree distinguishes it
+// from `>`. Measured 2026-12-02 by mutating the operator: the whole suite stayed green.
+func TestViolatesRejectsTheSameLayer(t *testing.T) {
+	tests := []struct {
+		name     string
+		importer string
+		dep      string
+		want     bool
+	}{
+		{"downward", "server", "engine", false},
+		{"downward across the table", "gguf", "otel", false},
+		{"same layer", "kernel", "kernel", true},
+		{"reverse", "gguf", "llama", true},
+	}
+	for _, tc := range tests {
+		_, bad := violates(tc.importer, tc.dep)
+		if bad != tc.want {
+			t.Errorf("%s: violates(%q, %q) = %v, want %v", tc.name, tc.importer, tc.dep, bad, tc.want)
+		}
 	}
 }
 

@@ -577,7 +577,12 @@ cat /tmp/out.log
 
 **守卫依赖三种外部命令：`go`、`just`、`git`。它们在命令不在时的行为，2026-11-29 逐个验过。**
 
-`internal/arch` 里**没有任何 `t.Skip`**，所以问题不是"静默跳过"，而是"依赖缺失时是红还是假绿"。三个都对：
+这一段原来说 `internal/arch` 里**没有任何 `t.Skip`**。写下这句的那一轮它确实成立，但 2026-11-30 的五个提交
+（`cf24f4c`、`6c6243d`、`77f4ea7`、`fb318bd`、`cda7be4`）与 `50f29bd` 先后加了 7 处：四条是「这个 checkout
+没有 tag，无从比较」（`changelogsections_test.go`、`clistatus_test.go`、`czversion_test.go`、`taggedset_test.go`），
+一条是「`-short` 下不重跑 golangci-lint」（`recipes_test.go`），两条是「PATH 上没有那个工具」
+（`pythonscripts_test.go` 的 `python3`、`recipes_test.go` 的 golangci-lint v2）。所以问题不只是"依赖缺失时
+是红还是假绿"，也包括这 7 处在什么条件下会跳过——下面三条讲的是**不跳过的**那三种依赖，它们的结论仍然成立：
 
 - `TestEveryRecipeHasASummary`（当时是另一条同主题的守卫）用 `exec.Command("just", "--list")`，`just` 不在时是 `t.Fatalf`，消息开头
   为 `just is not available`，末尾给出安装办法并说明「本仓每道门槛都是 just 配方」。把 `just` 从 PATH 里
@@ -1137,7 +1142,7 @@ server.go:3189  checkPenalty       v==nil      -> 用默认值
 
 **2. 布尔返回的 mutate 扫描。** 非测试文件里带 `return true`/`return false` 的只有 9 个文件，前几轮已经扫过 8 个。剩下的 `kernel/pool.go`（2 位点）、`gguftest`（2）、`engine/chat.go`（1）、`chat/render.go`（1）、`chat/eval.go`（2）也各自跑过，全部被捕获或已记录为不可达。
 
-**3. 守卫文件里的条件跳过。** AGENTS.md 记过 `TestDocsExplainTheirVersionMarkers` 因为「仓库没有 tag 就 skip」而长期失效。查 `internal/arch/` 与 `internal/quant/gatesdoc_test.go`：**没有一处真实的 `t.Skip` 调用**，`grep` 命中的全是注释里提到 `t.Skip` 这个词。
+**3. 守卫文件里的条件跳过。** AGENTS.md 记过 `TestDocsExplainTheirVersionMarkers` 因为「仓库没有 tag 就 skip」而长期失效。查 `internal/quant/gatesdoc_test.go`：**没有一处真实的 `t.Skip` 调用**，`grep` 命中的全是注释里提到 `t.Skip` 这个词。`internal/arch/` 当时同样为零，此后加了 7 处（2026-11-30 的五个提交与 `50f29bd`，逐条列在本文前面「守卫依赖三种外部命令」那一节），所以这句现在只对 `gatesdoc_test.go` 成立。**这一条本身值得记：一次判定被写成「A 和 B 都没有」时，B 的一份新拷贝就会把它变成假的；分开写，就只会烂掉一半。**
 
 另外核了一处：`errorTypeFor` 的注释说「No request path does this today: every writeRequestError call site passes 400」。实测 `writeRequestError` 的调用确实全部传 `http.StatusBadRequest`，且 `server_test.go:10106` 有测试直接断言三个 `type` 字符串，所以这个函数被改坏会被发现。
 

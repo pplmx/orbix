@@ -742,6 +742,15 @@ func collectReads(nodes []node, into map[string]bool) {
 // It accepts what JSON's grammar accepts for a number -- an optional minus, digits, an optional
 // fraction and exponent -- and nothing else. That excludes NaN and the infinities, which Go's
 // strconv can parse in some spellings and which JSON cannot represent at all.
+//
+// Three of its rejections are unreachable from this package's own numbers: the empty string, a
+// trailing '.' and a bare 'e'. Every numberValue call site passes the result of strconv.Itoa,
+// strconv.FormatInt, json.Number.String or renderNumber, and none of those can produce any of the
+// three -- measured, FormatFloat gives "1.5", "7", "1e+20", "NaN" and "+Inf", never "1." or "1e".
+// They stay because the function is a grammar rather than a summary of its callers: trimming them
+// would make the contract depend on an audit of every caller, and the audit is the part that goes
+// stale. just mutate reports exactly these three as surviving, which is what a grammar looks like
+// to a caller-driven test.
 func jsonNumberLiteral(text string) bool {
 	if text == "" {
 		return false

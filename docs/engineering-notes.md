@@ -9144,3 +9144,38 @@ docs/troubleshooting.md          0
 
 **文档守卫的覆盖分布是不均匀的，但低覆盖的那几份恰好没有可机械判定的内容。** 数量少不等于
 缺口大——上一轮 bash 块的缺口是因为那类内容天然可判（语法），这一轮看的两份不是。
+
+## 第七轮核对：一致性守卫与不变量守卫，2026-12-03
+
+这轮原本要找「还能写什么守卫」，先做的事是**清点已有什么**——上一轮凭记忆新写了一条与
+`TestDocsCiteRealTestNames` 重复的守卫，那种错误要先堵住。
+
+### 四对看着像重复、实测不是
+
+| 我的新守卫                                | 已有的                                               | 关系                                                                             |
+| ----------------------------------------- | ---------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `TestDockerfileAgreesWithTheServerItRuns` | `TestDockerfileKeepsTheFourPropertiesUsageDocStates` | 不同四项（我守 EXPOSE/HEALTHCHECK/USER，它守 .dockerignore/-buildvcs/CA bundle） |
+| 同上                                      | `TestReadmeContainerFactsMatchTheImageTheyDescribe`  | **部分重叠，但方向不同**，见下                                                   |
+| `TestDocFileLineCitationsResolve`         | `TestDocumentedLineReferencesStillPointAtTheirFile`  | 不同写法（我守 `file.go:NNN`，它守 `` `file.go` 第 N 行 ``）                     |
+| `TestDocShellBlocksParse`                 | 无                                                   | 独有                                                                             |
+
+### 重叠的那一对，实测出了这条判据
+
+两个守卫都会在 `ARG UID` 变错时变红，看着是冗余。区别要注入才看得出来：
+
+- 把 `Dockerfile` 的 `ARG UID=65534` 改成 `ARG UID=0`，并把 README 里的 `uid 65534` 一起改成
+  `uid 0`——**两处一致地错**。
+- `TestReadmeContainerFactsMatchTheImageTheyDescribe` **全绿**：它比的是两个数是否相同。
+- `TestDockerfileAgreesWithTheServerItRuns` 报 `USER resolves to uid 0, which is root`。
+
+所以守卫分两种，写之前要定下来是哪一种：
+
+- **一致性守卫**守「两处写着同一个数」。它挡不住「一致地错」，而那正是改了设计、两边一起改的时候。
+- **不变量守卫**守「这个数不能是那个值」。它不看别处怎么写。
+
+两条都值得有，但不能拿一致性守卫顶替不变量守卫。这条判据已写进 AGENTS.md。
+
+### 这轮的产出
+
+除上面那条判据外没有新代码。查过一遍 54 个守卫的职责后，没找到既没人守、又能机械判定的东西——
+这本身就是个结论：**守卫的存量已经比较密了，再加要把标准提高。**

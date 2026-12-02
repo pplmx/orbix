@@ -221,7 +221,7 @@ func BenchmarkRunnerCrossover(b *testing.B) {
 	// naming does invite that; the sizes above the constant are where the two differ.
 	shapes := []struct{ n, k int }{
 		{64, 128},    // 8k multiply-adds: below minParallelWork, the parallel form should lose
-		{169, 160},   // 27k: the break-even point named in the comment
+		{169, 160},   // 27k, the other size the comment cites: also below the constant
 		{288, 288},   // one attention projection of a small model
 		{768, 288},   // one FFN projection of stories15M
 		{32000, 288}, // the vocabulary projection

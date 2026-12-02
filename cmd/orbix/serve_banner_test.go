@@ -17,6 +17,11 @@ func TestChatFormatNote(t *testing.T) {
 	bad := gguftest.Model{ChatTemplate: `{{ messages[99].content }}`}.Write(t, t.TempDir())
 	// No template at all.
 	none := gguftest.Model{}.Write(t, t.TempDir())
+	// A template that does not parse. This is the third way into the neutral transcript and it
+	// was the one the table did not have, even though it is how every published template outside
+	// the subset arrives -- Qwen3.5-0.8B's `{% macro render_content %}` is the live example.
+	unparsable := gguftest.Model{ChatTemplate: `{% macro m() %}x{% endmacro %}{{ m() }}`}.
+		Write(t, t.TempDir())
 
 	open := func(path string) *gguf.File {
 		t.Helper()
@@ -31,6 +36,14 @@ func TestChatFormatNote(t *testing.T) {
 		{"model template", good, "chat:       model template"},
 		{"no template", none, "chat:       neutral transcript (the model declares no tokenizer.chat_template)"},
 		{"render failure", bad, "chat:       neutral transcript (render: chat: index 99 outside a sequence of 1)"},
+		// Both halves matter. The parser's own message names the construct and its offset, which
+		// is what a reader needs to know whether the model can be served at all; the appended
+		// sentence says what it costs. A banner carrying only the first reads as a bug report
+		// about the parser rather than as "this model is running on a format it was not trained
+		// for".
+		{"parse failure", unparsable, "chat:       neutral transcript (chat: unsupported template " +
+			"statement \"macro\" at offset 0 (this template uses a construct outside the supported " +
+			"Jinja subset, so prompts use a neutral transcript instead of the model's own format))"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r, err := engine.NewChatRenderer(open(c.path))

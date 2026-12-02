@@ -22,8 +22,8 @@
 | `internal/otel`     | 834       | 35             | 14       | 1820      | 2.18      |
 | `internal/kernel`   | 734       | 28             | 20       | 2228      | 3.04      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 10114     | 722.43    |
-| **合计**            | **31237** | **813**        | **465**  | **84872** | **2.72**  |
+| `internal/arch`     | 14        | 0              | 0        | 10213     | 729.50    |
+| **合计**            | **31237** | **813**        | **465**  | **84971** | **2.72**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -386,7 +386,7 @@ fuzz 的 seed 语料只有两个**文件**，都在 `internal/gguf/testdata/fuzz
 
    真正修掉这一点的是给新构造逐个补上语料条目，并各做一次注入。四种改动当时**全都不让门槛变红**：`<` 改成 `<=`、切片的负起点当成 0、`split` 按首字符切、`namespace` 写回当前帧。原因是旧语料里没有相等边界、负索引、多字符分隔符，也没有 loop 之外的字段赋值。补上这些用例后再注入，四种都被抓住。语料条目是对照的判别力所在，不是例数。
 
-覆盖率与 checkpoint 门禁：71 处 `t.Skip` 分布在 30 个测试文件里（2026-11-29 复算；比上一版的 67/26 多一处，来自 `czversion_test.go`——它在没有 tag 的 checkout 里跳过，理由与 `clistatus_test.go` 相同：发布号相对 tag 才成立）。此前的读数依次是 75/27、76/28、77/29、76/29、
+覆盖率与 checkpoint 门禁：72 处 `t.Skip` 分布在 31 个测试文件里（2026-12-02 复算；比上一版的 71/30 多一处，来自 `modelsstatus_test.go`——它读 tag 列表，没有 tag 的 checkout 里无从比较；比上一版的 67/26 多一处，来自 `czversion_test.go`——它在没有 tag 的 checkout 里跳过，理由与 `clistatus_test.go` 相同：发布号相对 tag 才成立）。此前的读数依次是 75/27、76/28、77/29、76/29、
 75/28、74/28、73/28、64/24，写下时是 65 和 24。，由 **14** 个环境变量控制——`MODEL`、`QWEN2_MODEL`、`QWEN3_MODEL`、`GEMMA_MODEL`、`GEMMA2_MODEL`、`GEMMA3_MODEL`、`MISTRAL_MODEL`、`MIXTRAL_MODEL`、`MODEL_KQUANT`、`MODEL_Q4_1`、`MODEL_Q5_0`、`MODEL_Q5_1`、`MODEL_IQ4_NL`、`CODER_MODEL`。复算当时本机没有任何 `.gguf`，所以那一轮**所有与真实权重相关的结论都没有被复测**；CI 的 skipped-tests 报告行存在的意义就是这个。
 
 **2026-11-29 补测了这一点。** 本机凑到六个真实 checkpoint（stories15M-q4_0、`hf_to_gguf.py` 转出的

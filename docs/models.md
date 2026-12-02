@@ -53,14 +53,29 @@ again with 513 tokens, where its window first binds. `gemma2` is checked by
 TestGemma2MatchesReferenceLogprobs, whose expected values also come from llama.cpp. The MoE
 path has its own real file.
 
-One limit on what the converted files can prove: `scripts/hf_to_gguf.py` writes
-`tokenizer.ggml.model`, `.tokens` and `.token_type` but not `.merges`, so a file it produces
-carries no merge list. That is deliberate -- the script's header calls it a cross-validation
-tool whose point is numerical agreement -- but it means the converted files' tokenizers are
-not the ones their reference values were produced with. Most reference files sidestep this by
-carrying explicit `ids`; `gemma3-513` instead carries a repeated prompt and re-tokenizes it,
-and that file comes from a published checkpoint rather than from this script. The `qwen2`
-entry above is one of the converted ones.
+`scripts/hf_to_gguf.py` used to write `tokenizer.ggml.model`, `.tokens` and `.token_type` and
+stop there, and the consequences were worse than "the converted files' tokenizers are not the
+ones their reference values were produced with". Three were missing, and each was silent:
+
+- **`.merges`**: without the ranks a reader cannot merge at all, so `return` came out as two
+  pieces where the checkpoint spells it in one. `llama.cpp` refuses such a file outright --
+  `cannot find tokenizer merges in model file` -- so the converter had been writing files only
+  this repository could load.
+- **`.pre`**: a reader with no pre-tokenization family applies none, so `"  leading and
+  trailing  "` split differently from the model's own tokenizer.
+- **the vocabulary width**: the script sized the vocabulary from the highest tokenizer id
+  (151665 for Qwen2.5-0.5B) rather than from `config.json`'s `vocab_size` (151936), which is
+  the embedding's row count. `llama.cpp` refused that too: `check_tensor_dims: tensor
+  'token_embd.weight' has wrong shape; expected 896, 151665, got 896, 151936`.
+
+Measured against `tokenizers`, Hugging Face's own library, 3 of 10 corpus entries tokenized
+differently before the fix and 10 of 10 agree after it. `internal/tokenize/hfdiff_test.go`
+runs that comparison, gated on `QWEN2_MODEL`; `scripts/hf_diff.py` regenerates its corpus.
+
+The reference values themselves were never affected -- they carry explicit `ids`, which is why
+the arithmetic gate passed while the tokenizer did not. `gemma3-513` is the one file that
+re-tokenizes a repeated prompt instead, and it comes from a published checkpoint rather than
+from this script.
 
 The count was right and the sentence was not: it listed `gemma2` among the six files, but no
 reference file in that directory names gemma2 -- gemma3 has two. Rewriting it this way also

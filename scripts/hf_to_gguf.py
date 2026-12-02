@@ -6,6 +6,12 @@ independent of the Go code -- a converter that shared its assumptions could not 
 a wrong assumption -- and it writes F32 throughout, because the point is numerical
 agreement rather than file size.
 
+The file it writes is meant to be a valid GGUF, not merely one this repository can open.
+That claim is checked by loading the output with llama.cpp, and it was false for three
+tokenizer keys until 2026-12-02 -- see the comments at the metadata block for what each
+one costs. Its tokenizer is also compared against Hugging Face's `tokenizers` library by
+internal/tokenize/hfdiff_test.go.
+
 Run it with uv, which provides numpy without touching the system Python:
 
     uv run --with numpy python3 scripts/hf_to_gguf.py <src-dir> out.gguf
@@ -131,6 +137,30 @@ tokens = tj["model"]["vocab"]
 # vocabulary is base + added.
 added = {a["content"]: a["id"] for a in tj.get("added_tokens", [])}
 total = max(list(tokens.values()) + list(added.values())) + 1
+# The tokenizer's own highest id is not the embedding's row count, and the difference is a
+# hole rather than spare room. Qwen2.5-0.5B-Instruct's tokenizer.json stops at 151664 while
+# config.json declares vocab_size 151936; the weights carry all 151936 rows and the wide
+# ones are what the model can address. Writing the smaller number produced a file that
+# orbix loaded and llama.cpp refused:
+#
+#   check_tensor_dims: tensor 'token_embd.weight' has wrong shape;
+#   expected 896, 151665, got 896, 151936
+#
+# So the row count comes from the weights, and the tokenizer's ids have to fit inside it.
+rows = CFG.get("vocab_size")
+if not isinstance(rows, int) or rows <= 0:
+    sys.exit(f"hf_to_gguf: {CFG_PATH} has no usable vocab_size; the embedding's row count is "
+             f"what the tokenizer ids have to fit inside")
+if total > rows:
+    sys.exit(f"hf_to_gguf: {SRC}/tokenizer.json defines ids up to {total - 1}, but "
+             f"{CFG_PATH} declares vocab_size {rows}; one of the two belongs to another model")
+total = rows
+# The difference is real and harmless, but a reader comparing the two numbers should not have
+# to discover it: the gaps are filled below, which is what makes the vocabulary as wide as the
+# embedding.
+defined = len(set(tokens.values()) | set(added.values()))
+if total > defined:
+    print(f"vocab: {total} rows, {defined} defined, the rest filled with <unusedN>")
 vocab = [None]*total
 for tok, idx in tokens.items():
     vocab[idx] = tok
@@ -140,6 +170,66 @@ for i, v in enumerate(vocab):
     if v is None:
         vocab[i] = f"<unused{i}>"
 print("vocab", len(vocab))
+
+# The merge list is what makes this a BPE file rather than a vocabulary of independent
+# pieces, and leaving it out is not a cosmetic loss. Without it a reader has the ranks
+# missing, so a word the checkpoint spells in one token is spelled in several, and the
+# prompt the model actually sees is not the one its reference values were produced with.
+# Measured before this was written: converting Qwen2.5-0.5B-Instruct gave
+# "def f(x):\n    return x + 1\n" as [750, 282, 2075, 982, 257, 689, ...] where Hugging
+# Face's own tokenizers library gives [..., 262, 470, ...].
+#
+# tokenizer.json stores each merge as "left right", which is GGUF's own spelling, so the
+# list transfers unchanged. A SentencePiece source has none -- its vocab already carries
+# the merged pieces -- so a missing list is only reported for a model that should have one.
+MERGES = tj["model"].get("merges") or []
+if tj["model"].get("type") == "BPE" and not MERGES:
+    sys.exit(f"hf_to_gguf: {SRC}/tokenizer.json declares a BPE model with no merge list; "
+             f"a reader would tokenize this file as a bag of pieces")
+print("merges", len(MERGES))
+
+
+def pre_tokenizer_name():
+    """Return GGUF's tokenizer.ggml.pre for this checkpoint, or explain why it cannot.
+
+    A family name here is a pointer into the reader's own table of pre-tokenization
+    expressions, and getting it wrong splits text differently from the model's training
+    data. The two families this converter can vouch for are the ones whose expression it
+    can check against the checkpoint's own tokenizer.json:
+
+      - qwen2's regex is the one in tokenizer.json's pre_tokenizer, compared literally
+        below; if the checkpoint's differs, the file would be mislabelled.
+      - llama3's differs from qwen2's in the digit rule (\\p{N}{1,3} against \\p{N}), so
+        accepting either without looking would tokenize "12345" wrongly for one of them.
+
+    Anything else exits rather than guessing: a wrong name tokenizes plausible text, which
+    is the failure mode that survives every test that does not compare against the model's
+    own tokenizer.
+    """
+    pre = tj.get("pre_tokenizer") or {}
+    parts = pre.get("pretokenizers") if pre.get("type") == "Sequence" else [pre]
+    regexes = []
+    for part in parts or []:
+        pat = part.get("pattern") or {}
+        if isinstance(pat, dict) and isinstance(pat.get("Regex"), str):
+            regexes.append(pat["Regex"])
+    for spelling, name in QWEN2_PRE_REGEXES:
+        if spelling in regexes:
+            return name
+    sys.exit(
+        f"hf_to_gguf: {SRC}/tokenizer.json uses a pre-tokenizer this converter does not "
+        f"know ({regexes!r}); GGUF records it as a family name and a wrong name splits text "
+        f"differently from the model's training data. Add its spelling to QWEN2_PRE_REGEXES "
+        f"with the family it corresponds to")
+
+
+# The pre-tokenization expression Qwen2 and Qwen2.5 checkpoints declare, and the family
+# name GGUF records for it. Written from the checkpoint's tokenizer.json rather than from
+# llama.cpp's table, so a drift between the two shows up here.
+QWEN2_PRE_REGEXES = [
+    (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|"
+     r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+", "qwen2"),
+]
 
 def gstr(s):
     b = s.encode("utf-8")
@@ -234,8 +324,18 @@ _meta_list = ([
     # Omitting it makes a reader fall back to SentencePiece's convention and silently
     # drop every space in the prompt, so this key is not optional.
     kv_str("tokenizer.ggml.model", "gpt2"),
+    # The pre-tokenization family. This was missing, and its absence is silent in exactly
+    # the same way: a reader with no family applies no pre-tokenization, so text still
+    # tokenizes -- into the wrong pieces. Measured on the Qwen2.5 conversion, "  leading
+    # and trailing  " came out [256, 20654, 323, 27748, 256] against Hugging Face's
+    # [220, 6388, 323, 27748, 256].
+    kv_str("tokenizer.ggml.pre", pre_tokenizer_name()),
     kv_strs("tokenizer.ggml.tokens", vocab),
     kv_i32s("tokenizer.ggml.token_type", types),
+    # The ranks. A reader without these cannot merge at all, which is why llama.cpp
+    # refuses such a file outright -- so omitting this key made every converted file
+    # unloadable outside this repository.
+    kv_strs("tokenizer.ggml.merges", MERGES),
     kv_u32("tokenizer.ggml.bos_token_id", CFG["bos_token_id"]),
     kv_u32("tokenizer.ggml.eos_token_id", eos),
 ])

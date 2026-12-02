@@ -231,6 +231,42 @@ func TestZeroWidthVocabularyIsRefused(t *testing.T) {
 	}
 }
 
+// TestMissingEmbeddingIsRefusedAtLoad covers the one validation branch a mutation sweep found
+// with no test behind it: every other return in LoadConfig's paths redders when made to panic,
+// and the missing-embedding one did not.
+//
+// It matters because the two directions of an embedding/tokenizer mismatch are not equally
+// safe. Rows beyond the token count are ordinary padding and unreachable; rows short of it mean
+// the tokenizer can return an id with no row, and the failure is a slice index panic deep in the
+// forward pass. This branch is the one that refuses a file with no embedding at all.
+func TestMissingEmbeddingIsRefusedAtLoad(t *testing.T) {
+	c := tinyConfig{hidden: 8, layers: 1, heads: 2, kvHeads: 2, ffn: 16, ctx: 32, vocab: 11}
+	all := c.tensors()
+	keep := make([]gguf.TensorInfo, 0, len(all))
+	for _, ti := range all {
+		if ti.Name == "token_embd.weight" {
+			continue
+		}
+		keep = append(keep, ti)
+	}
+	if len(keep) == len(all) {
+		t.Fatalf("the fixture has no token_embd.weight to remove; this test would assert nothing")
+	}
+
+	f, err := gguf.Read(bytes.NewReader(buildFile(c.kvs(), keep, nil)))
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	_, err = LoadConfig(f)
+	if err == nil {
+		t.Fatal("LoadConfig accepted a file with no token_embd.weight; the vocabulary width and " +
+			"every embedding row come from that tensor")
+	}
+	if !strings.Contains(err.Error(), "token_embd.weight") {
+		t.Errorf("error %q does not name the missing tensor", err)
+	}
+}
+
 func TestExpertUsedCountMustNotExceedExpertCount(t *testing.T) {
 	cases := []struct {
 		name    string

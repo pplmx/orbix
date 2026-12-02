@@ -472,7 +472,7 @@ skips:
     fi
 
 # The plain form, `go test -cover ./pkg`, instruments only `pkg`, so a function called from another
-# package's tests reads 0%. Measured with -coverpkg=./...: two of the six remaining are `main` in cmd/orbix and scripts/genfixture. The other four are scripts/count.go's own helpers, and that package has no test file.
+# package's tests reads 0%. Measured with -coverpkg=./...: Two of the seven remaining are `main` in cmd/orbix and scripts/genfixture. The other five are scripts/count.go's own helpers, and that package has no test file.
 # That is why the recipe prints the list instead of asserting it is empty.
 #
 # Slow (instrumentation covers every package), which is why it is not in `check`.

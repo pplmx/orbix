@@ -26,6 +26,21 @@ type fn struct {
 	file  string
 }
 
+// fail reports an unreadable or unparsable file and stops.
+//
+// Every one of these used to `continue`, which made the report quietly smaller than the tree:
+// measured 2026-12-02 by dropping a file with a syntax error into internal/kernel, where the
+// table counted its lines and not its functions -- 734 became 737 with the function count
+// unchanged -- and the tool exited 0 with nothing on stderr. The document's figures come from
+// this output, so a silent shortfall here is a figure that looks measured and is not.
+//
+// Exiting rather than warning because every documented number would be wrong, not just one: a
+// file that cannot be parsed is a file whose functions are missing from every total.
+func fail(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "count: "+format+"\n", args...)
+	os.Exit(1)
+}
+
 func main() {
 	var rows []row
 	var fns []fn
@@ -41,20 +56,22 @@ func main() {
 			var lines, nfuncs, top, testLines int
 			for _, f := range files {
 				if strings.HasSuffix(filepath.Base(f), "_test.go") {
-					if data, err := os.ReadFile(f); err == nil {
-						testLines += strings.Count(string(data), "\n")
+					data, err := os.ReadFile(f)
+					if err != nil {
+						fail("read %s: %v", f, err)
 					}
+					testLines += strings.Count(string(data), "\n")
 					continue
 				}
 				data, err := os.ReadFile(f)
 				if err != nil {
-					continue
+					fail("read %s: %v", f, err)
 				}
 				lines += strings.Count(string(data), "\n")
 				fs := token.NewFileSet()
 				af, err := parser.ParseFile(fs, f, data, 0)
 				if err != nil {
-					continue
+					fail("parse %s: %v", f, err)
 				}
 				for _, d := range af.Decls {
 					fd, ok := d.(*ast.FuncDecl)
@@ -89,6 +106,11 @@ func main() {
 			printLong(fns)
 			return
 		}
+		// An unrecognised flag used to fall through to the default ranking and exit 0, so a
+		// typo like `-tabel` printed the wrong report with no sign anything had gone wrong --
+		// and the caller, being a script or a habit, read it as "the table is unchanged".
+		fail("unknown flag %q; the flags are -table and -long, and no flag prints the ranking",
+			os.Args[1])
 	}
 
 	fmt.Println("rank by ALL funcs (methods included):")

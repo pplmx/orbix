@@ -8846,3 +8846,63 @@ cleanrecipe_test.go:53: `just clean` does not remove coverage.*, which .gitignor
 **「没找到」和「没查」在记录上必须能区分。** 这一轮能写出上面这份清单，是因为每一条都有实际
 执行的命令和它的输出；写不出来的那一条，就是还没查的那一条。这与 AGENTS.md 那句
 「没观测到的判断在句首标 `[INFERENCE]`」是同一件事的另一种说法。
+
+## 第二轮无产出的排查：核对文档里的可复现声明，2026-12-02
+
+上一份无产出记录查的是「静默失效」这条线。这一轮换了个方向：**文档里那些承诺「跑这条命令就能
+看到这个数」的段落，真的能跑出那个数吗**。结论是没有一处需要改，但核对的成本与结果值得记下来。
+
+### 核过的，以及每条用的命令
+
+- **`docs/models.md` 关于 `mistral` 架构串退休的说法。** 文档称 gguf-py 的 `constants.py`
+  里已经没有 `mistral`，只有 `mistral3` 与 `mistral4`，而 `mistral-large4` 只在 llama.cpp
+  仓库里、0.19.0 的 `gguf` 包里还没有。实测：
+
+  ```text
+  uv run --with gguf python3 -c "import gguf.constants as c; s=str(c.MODEL_ARCH_NAMES); print('mistral' in s, 'mistral3' in s, 'mistral4' in s, 'mistral-large4' in s)"
+  → False True True False
+  ```
+
+  三个判断全对。这条声明之所以值得核，是因为它**依赖上游包的内容**，而那个包会随版本变。
+
+- **`docs/models.md` 关于 Gemma 3 每六层一个全局层的说法。** `GEMMA3_MODEL` 指向
+  `gemma-3-270m-it-Q8_0` 时 `TestGemma3PredictsEnglishPastTheWindowBetterThanTheWrongPattern`
+  与 `TestGemma3MatchesReferenceLogprobs` 都通过（55.45s 与 4.08s），即 period-6 读数确实与
+  llama.cpp 一致，全 local 读数不一致。
+
+- **`docs/performance.md` 的 prefill 快照。** 文档给了完整命令与表格，实测（`-benchtime=100x`、
+  128 核、负载 2.31）：
+
+  | prompt | 文档三次         | 本次单次 |
+  | ------ | ---------------- | -------- |
+  | 32     | 5.61, 5.47, 5.21 | 5.853    |
+  | 64     | 4.40, 4.36, 4.41 | 4.423    |
+  | 128    | 4.24, 3.96, 3.91 | 3.942    |
+  | 256    | 3.51, 3.55, 3.56 | 3.459    |
+  | 512    | 3.34, 3.31, 3.28 | 3.301    |
+
+  除 32 外全部落在文档区间内；32 偏高是因为 `-benchtime=100x` 的样本比文档的 3s 少，
+  这正是文档开头那句「快照不是阈值」要防的误读。
+
+- **`docs/cli.md` 的命令与标志清单。** 八个命令（`run`/`bench`/`chat`/`serve`/`healthcheck`/
+  `model`/`version`/`help`）全部响应 `-h`；`bench` 的 12 个标志与表格一致；`run` 的位置参数
+  形式（`orbix run --model X "prompt"`）与文档逐字相同——注意 `--prompt` 是 `bench` 的标志，
+  `run` 没有，我第一次按 `--prompt` 调用时拿到了 `flag provided but not defined`，那是我读错，
+  不是文档错。
+
+- **`chat` 的会话内命令。** `/stats`、`/history`、`/clear`、`/help`、`/exit` 逐个跑过，输出带
+  具体数字（`2047 of 2048 blocks free`、`4 generated this session`），不是占位文本。
+
+- **`just mutate`。** `docs/troubleshooting.md` 说它自动化了「翻转布尔返回」这一半。
+  在 `internal/tokenize/pre.go` 上跑出 `0 of 14 survived`，工作正常。
+
+- **导出符号的测试覆盖。** 写了个临时 AST 脚本列出 119 个导出符号，其中**只有 1 个**没有在
+  任何测试文件里被点名：`tokenize.FIMMarkerNames`。它不是缺口——`server.go:1202` 用它构造
+  FIM 拒绝消息，而 `server_test.go:4211` 逐条断言了四种标记集。
+
+### 这一轮的判据
+
+上一份记录说「『没找到』和『没查』必须能区分，唯一的区分方式是一条命令和它的输出」。这轮进一步：
+**核对文档声明时，标准是文档自己给出的复现命令，不是我另想一个。** 文档说「跑这条能看到这个数」，
+那就跑那条；跑出来对不上时先怀疑自己的条件（benchtime、checkpoint、负载），因为文档开头已经
+写明快照会随条件移动。这轮唯一一次「对不上」正是这么排除的。

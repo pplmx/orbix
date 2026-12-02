@@ -1368,6 +1368,10 @@ func preFamilyOf(p preType) (preRule, bool) {
 //
 // The alternatives are tried in the order the expression lists them, because that order is
 // the rule: a contraction wins over a letter run, which is why "'s" is its own chunk.
+//
+// The empty check is not reachable from preSplit, which only calls this with s[i:] where
+// i < len(text); it stays because the alternative to a one-line precondition is slicing past
+// the end of an empty string, and because a caller outside this file would have to know that.
 func chunkLen(s string, fam preRule) int {
 	if s == "" {
 		return 0

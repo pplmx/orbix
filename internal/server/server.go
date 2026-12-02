@@ -916,7 +916,7 @@ func checkLogprobs(count *int, max int, name string) (string, bool) {
 // guessed at: a caller that needs more can send the request several times.
 const maxChoices = 8
 
-// checkChoices validates n, which used to be refused outright and is now generated.
+// checkChoices validates n.
 //
 // A negative count and a count past maxChoices are both malformed values rather than
 // unimplemented features, so both are reported with invalid_value and the number that arrived.

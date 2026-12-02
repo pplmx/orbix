@@ -41,13 +41,11 @@
 // and a 1.9 GB all-F32 checkpoint. That is 1009 tensors across eight formats, all
 // byte-identical.
 //
-// That comparison used to be a check a person ran by hand, with the result written down
-// here because nothing else could reproduce it. It is now `just MODEL=<file> xcheck`:
-// scripts/gguf_xcheck.py compares type, dimensions and the SHA-256 of every tensor
-// against the Python parser. Measured again with it, the six files above sum to exactly
-// 1009 and every tensor agrees, so the figure is reproducible rather than remembered.
-// The reason it is still not a unit test is unchanged -- it needs a third-party reader
-// and multi-gigabyte checkpoints, and a unit test may depend on neither.
+// The figure is reproducible rather than remembered: `just MODEL=<file> xcheck` runs
+// scripts/gguf_xcheck.py, which compares type, dimensions and the SHA-256 of every tensor
+// against the Python parser. The six files above sum to exactly 1009 and every tensor agrees.
+// It is not a unit test because it needs a third-party reader and multi-gigabyte checkpoints,
+// and a unit test may depend on neither.
 //
 // The per-format tests in this package are a different kind of evidence, and worth
 // distinguishing. TestKQuantRoundTrip pins exact values from a known block. The

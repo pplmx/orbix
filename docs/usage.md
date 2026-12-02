@@ -32,6 +32,11 @@ The server implements `/v1/chat/completions`, `/v1/completions` (streaming and n
 unimplemented path under `/v1` answers 404 in the API's JSON envelope rather than Go's
 plain-text one, because the SDKs decode the body before raising.
 
+Those two router answers carry a `code` like every validation error, so a client needs one
+decoder: `unknown_endpoint` with the 404, and `method_not_allowed` with a 405 and an `Allow`
+header when the path is a route but the method is not the one it takes. `OPTIONS` lands on the
+405, which is what makes a CORS preflight fail with the truth rather than with "no such route".
+
 `/healthz` answers `{"status": "ok", "model": "<name>"}` and `/metrics` serves the Prometheus
 exposition. Both are answered from the HTTP layer without touching the engine, which is what
 makes them useful as probes and is worth being precise about:

@@ -2124,6 +2124,14 @@ func TestYoutuChunks(t *testing.T) {
 		{"\u3105\u3106\u3107", []string{"\u3105\u3106\u3107"}},
 		{"\u4e2d\u6587\u6d4b\u8bd5", []string{"\u4e2d\u6587\u6d4b\u8bd5"}},
 		{"\u4e2d\u6587 test", []string{"\u4e2d\u6587", " test"}},
+		// A script class ends where the next one begins, in either order. Only the second row
+		// exposes the class values: a run takes its class from the character that starts it, so
+		// punctuation followed by Hangul merges into one run when the two report the same
+		// number, while Hangul followed by punctuation still splits because the punctuation
+		// pass runs afterwards anyway. Measured with youtuScript's Hangul arm changed from 1 to
+		// 2: "\uff01\uc548" came back as one chunk and the rest of this test stayed green.
+		{"\uc548\uff01", []string{"\uc548", "\uff01"}},
+		{"\uff01\uc548", []string{"\uff01", "\uc548"}},
 		// A punctuation run arrives whole and the main rule then cuts it.
 		{"\uff01\uff1f", []string{"\uff01", "\uff1f"}},
 		// The main rule is tiny_aya's: single digits, case boundaries, a clitic suffix.

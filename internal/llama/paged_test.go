@@ -2,6 +2,7 @@ package llama
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -463,8 +464,16 @@ func TestNewBlockPoolRejectsUntenableSizes(t *testing.T) {
 	}
 	if err := overflow(); err == nil {
 		t.Fatal("an unaddressable pool was accepted")
-	} else if !strings.Contains(err.Error(), "too large to address") {
-		t.Errorf("error %q does not say the size is too large", err)
+	} else {
+		// The whole sentence: blocks, positions and values-per-position are three different
+		// numbers here, so printing one in another's slot changes the text. Measured
+		// 2026-12-02, substituting `block` for kvDim left this test green while it asserted
+		// only the phrase "too large to address".
+		want := fmt.Sprintf("a pool of %d blocks of %d positions at %d values per position",
+			1<<40, 1<<20, cfg.kvDim())
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want it to contain %q", err.Error(), want)
+		}
 	}
 
 	// Over budget: this config needs 8 bytes of KV per block and 16 of bookkeeping, so 2^26

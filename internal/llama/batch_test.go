@@ -775,8 +775,14 @@ func TestDecodeStepRejectsBadInput(t *testing.T) {
 	// reads caches[i] past the end of the token slice.
 	if _, err := m.DecodeStep([]Cache{cache, cache}, []int32{1}); err == nil {
 		t.Error("DecodeStep accepted more caches than tokens")
-	} else if !strings.Contains(err.Error(), "tokens but") {
-		t.Errorf("more caches than tokens: error %q does not name both counts", err)
+	} else {
+		// Both counts, in their own slots: 1 and 2 are different, so the whole sentence
+		// distinguishes them. Measured 2026-12-02, printing len(caches) where n belongs left
+		// this test green while it only looked for the phrase "tokens but".
+		want := "1 tokens but 2 caches"
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("more caches than tokens: error = %q, want it to contain %q", err.Error(), want)
+		}
 	}
 	// The other direction matters for the comparison: a count check written as len(caches) < n
 	// rejects only the more-caches case, and this is the one that reads caches[i] past the end.

@@ -1720,9 +1720,19 @@ func TestBenchRefusesAPromptPastTheContext(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		args []string
+		// The prompt length this case produces, measured rather than derived.
+		length int
 	}{
-		{"single", []string{"bench", "--model", path, "--prompt", long}},
-		{"suite", []string{"bench", "--model", path, "--suite", "--prompt", long}},
+		// The 128 cases exercise the >= boundary: a prompt equal to the window is refused.
+		// Their two numbers are equal, so on their own they cannot tell a swap in the message.
+		{"single", []string{"bench", "--model", path, "--prompt", long}, 128},
+		{"suite", []string{"bench", "--model", path, "--suite", "--prompt", long}, 128},
+		// Both paths again, past the window by four, so the numbers differ and swapping them
+		// changes the text. Both are needed: the two rejection sites are separate statements
+		// (bench.go's suite branch and its single-measurement path), and a case covering only
+		// one leaves the other free to print its arguments in either order.
+		{"single, past the window", []string{"bench", "--model", path, "--prompt", long + " x y"}, 132},
+		{"suite, past the window", []string{"bench", "--model", path, "--suite", "--prompt", long + " x y"}, 132},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			err := run(c.args)
@@ -1730,12 +1740,12 @@ func TestBenchRefusesAPromptPastTheContext(t *testing.T) {
 				t.Fatal("bench accepted a prompt past the context")
 			}
 			// Both numbers belong in the message: the prompt's length alone does not say the
-			// window is smaller.
-			if !strings.Contains(err.Error(), "context is 128") {
-				t.Errorf("error %q does not name the context", err)
-			}
-			if !strings.Contains(err.Error(), "prompt is") {
-				t.Errorf("error %q does not name the prompt's length", err)
+			// window is smaller. Both are asserted as one sentence because the prompt here is
+			// exactly 128 tokens and so is the context -- equal numbers cannot say which slot
+			// each is in, and swapping them read the same (measured 2026-12-02).
+			want := fmt.Sprintf("prompt is %d tokens, context is 128", c.length)
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error = %q, want it to contain %q", err.Error(), want)
 			}
 		})
 	}

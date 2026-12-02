@@ -1,6 +1,7 @@
 package llama
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -139,7 +140,14 @@ func TestNewKVCacheRejectsAnUnaddressableOrUnavailableSize(t *testing.T) {
 		}
 		// The message names both factors rather than the byte count, which would be the value
 		// that overflowed. Asserting them keeps a future edit from "improving" it into a
-		// negative number.
+		// negative number -- and the two are asserted as one sentence, because 2^31 and
+		// MaxInt32 are different numbers and only the order says which slot each is in.
+		// Measured 2026-12-02: printing nCtx where kvDim belongs left this test green while the
+		// substrings above still matched.
+		want := fmt.Sprintf("a %d-position cache at %d values per position", 1<<31, math.MaxInt32)
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want it to contain %q", err.Error(), want)
+		}
 		if strings.Contains(err.Error(), "GiB") {
 			t.Errorf("error %q prints a byte count, which is the value that overflows", err)
 		}

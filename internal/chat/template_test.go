@@ -3689,11 +3689,17 @@ func TestToJSONIndentIsBounded(t *testing.T) {
 	}
 
 	// The values that must be refused rather than attempted.
-	for _, c := range []struct{ name, arg string }{
-		{"just past the limit", "(1025)"},
-		{"large", "(100000)"},
-		{"the value that used to panic", "(9223372036854775807)"},
-		{"keyword form past the limit", "(indent=1025)"},
+	for _, c := range []struct {
+		name, arg string
+		// The refused indent, spelled out per case. Asserting only "1024" checked the limit
+		// and never the value, so printing the limit in the value's slot read the same --
+		// measured 2026-12-02, substituting maxJSONIndent for n left this green.
+		indent string
+	}{
+		{"just past the limit", "(1025)", "1025"},
+		{"large", "(100000)", "100000"},
+		{"the value that used to panic", "(9223372036854775807)", "9223372036854775807"},
+		{"keyword form past the limit", "(indent=1025)", "1025"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			_, err := render(t, c.arg)
@@ -3701,9 +3707,11 @@ func TestToJSONIndentIsBounded(t *testing.T) {
 				t.Fatalf("tojson%s was accepted", c.arg)
 			}
 			// The message has to name the value and the limit, or the template author cannot
-			// tell which of their numbers was wrong.
-			if !strings.Contains(err.Error(), "1024") {
-				t.Errorf("error %q does not state the limit", err)
+			// tell which of their numbers was wrong. Both, as one sentence, so each number is
+			// tied to its slot.
+			want := fmt.Sprintf("tojson indent %s is larger than the 1024 this renderer allows", c.indent)
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error = %q, want it to contain %q", err.Error(), want)
 			}
 		})
 	}

@@ -4594,20 +4594,22 @@ func TestBestOfIsValidated(t *testing.T) {
 
 	t.Run("best_of at or below n", func(t *testing.T) {
 		resp := post(t, srv.Handler(), "/v1/completions",
-			`{"prompt": "hi", "max_tokens": 2, "best_of": 2, "n": 2}`)
+			`{"prompt": "hi", "max_tokens": 2, "best_of": 2, "n": 3}`)
 		defer func() { _ = resp.Body.Close() }()
 		if resp.StatusCode != 400 {
-			t.Fatalf("status = %d, want 400: best_of=2 with n=2 selects nothing", resp.StatusCode)
+			t.Fatalf("status = %d, want 400: best_of=2 with n=3 selects nothing", resp.StatusCode)
 		}
 		body := decodeBody[errorBody](t, resp)
 		if body.Error.Code != "invalid_value" || body.Error.Param != "best_of" {
 			t.Errorf("code/param = %q/%q, want invalid_value/best_of", body.Error.Code, body.Error.Param)
 		}
-		// Both numbers, so the caller sees which one to change.
-		for _, want := range []string{"greater than n", "2"} {
-			if !strings.Contains(body.Error.Message, want) {
-				t.Errorf("message %q does not mention %q", body.Error.Message, want)
-			}
+		// The whole sentence, because best_of and n have to be different numbers for the
+		// message to say which is which. The case used to be best_of 2 with n 2 -- equal, so
+		// the pair of substrings ("greater than n", "2") had no way to tell a swap, and
+		// printing best_of in both slots left it green (measured 2026-12-02).
+		want := "got best_of 2 and n 3"
+		if !strings.Contains(body.Error.Message, want) {
+			t.Errorf("message = %q, want it to contain %q", body.Error.Message, want)
 		}
 	})
 

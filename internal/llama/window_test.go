@@ -1,6 +1,7 @@
 package llama
 
 import (
+	"fmt"
 	"math"
 	"os"
 	"strconv"
@@ -692,18 +693,21 @@ func TestForwardRefusesOutOfRangeArguments(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewKVCache: %v", err)
 		}
-		_, err = m.Forward(cache, cfg.VocabSize, 0)
+		_, err = m.Forward(cache, cfg.VocabSize+5, 0)
 		if err == nil {
-			t.Fatal("Forward accepted a token equal to the vocabulary size")
+			t.Fatal("Forward accepted a token past the vocabulary")
 		}
 		if !strings.Contains(err.Error(), "outside the vocabulary") {
 			t.Errorf("error %q does not say what is wrong", err)
 		}
-		// Both the token and the size, so the reader knows how far past it the value is.
-		for _, want := range []string{strconv.Itoa(cfg.VocabSize), strconv.Itoa(cfg.VocabSize)} {
-			if !strings.Contains(err.Error(), want) {
-				t.Errorf("error %q does not state %s", err, want)
-			}
+		// Off by five rather than by one, so the token and the size are different numbers.
+		// With the token equal to VocabSize the old assertion listed VocabSize twice, and
+		// printing the size where the token belongs read the same -- measured 2026-12-02, the
+		// swap left it green. The whole sentence is asserted because that is what the caller
+		// reads, and a substring pair cannot say which slot each number is in.
+		want := fmt.Sprintf("token %d outside the vocabulary (%d)", cfg.VocabSize+5, cfg.VocabSize)
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want it to contain %q", err.Error(), want)
 		}
 	})
 

@@ -10,7 +10,7 @@
 
 | 包                  | 代码行    | 函数（含方法） | 顶层函数 | 测试行    | 测试/代码 |
 | ------------------- | --------- | -------------- | -------- | --------- | --------- |
-| `internal/server`   | 5667      | 121            | 60       | 15592     | 2.75      |
+| `internal/server`   | 5665      | 121            | 60       | 15592     | 2.75      |
 | `internal/tokenize` | 4904      | 139            | 110      | 7419      | 1.51      |
 | `internal/llama`    | 5119      | 139            | 42       | 14853     | 2.90      |
 | `cmd/orbix`         | 4093      | 91             | 86       | 9592      | 2.34      |
@@ -23,7 +23,7 @@
 | `internal/kernel`   | 737       | 28             | 20       | 2228      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 9880      | 705.71    |
-| **合计**            | **31399** | **813**        | **465**  | **84626** | **2.70**  |
+| **合计**            | **31397** | **813**        | **465**  | **84626** | **2.70**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -604,7 +604,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 318、`cli.cmdServe` 273、`tokenize.preFamilyOf` 277、`cli.cmdBench` 246、`server.streamOneChoice`
 333、`server.generate` 208、`cli.runTo` 182、`tokenize.loadPreTokenization` 157、`server.blockingResponse`
 141、`cli.chatSession` 135、`llama.attentionBatch` 127、`tokenize.splitKimiK2` 123、`engine.Submit`
-127、`server.handleChat` 122、`gguftest.kvs` 123、`server.resolvePrompt` 108、`server.handleMetrics` 119、`gguf.Read` 107、
+127、`server.handleChat` 122、`gguftest.kvs` 123、`server.resolvePrompt` 106、`server.handleMetrics` 119、`gguf.Read` 107、
 `chat.lex` 103、`chat.parseCompare` 105、
 `chat.evalStringMethod` 124、`chat.evalFilter` 161、`chat.collectReads` 102。
 

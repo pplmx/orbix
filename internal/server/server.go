@@ -3367,9 +3367,7 @@ func (s *Server) resolvePrompt(w http.ResponseWriter, p *generateParams) (
 	// a budget of zero and is passed through. The engine finishes a sequence whose budget is
 	// already spent before sampling anything, so the caller gets an empty completion with
 	// finish_reason "length" -- the request it made, rather than the server's default length.
-	//
-	// This used to be one int, so zero meant both and an explicit zero silently became the
-	// default: measured, max_tokens: 0 came back with a full-length paragraph.
+	// maxTokensGiven is what makes that distinction representable.
 	maxTokens = s.cfg.MaxTokens
 	switch {
 	case p.maxCompletionTokens != nil:

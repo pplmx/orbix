@@ -279,8 +279,11 @@ func checkMatVec(dst, a, v []float32, n, k int) error {
 	if n < 0 || k < 0 {
 		return fmt.Errorf("kernel: negative shape in MatVec(%d, %d)", n, k)
 	}
-	// Same overflow case as checkMatMul: n*k wrapping to a small value would let every length
-	// check pass against a buffer of any size.
+	// Same overflow case as checkMatMul, and here it is belt-and-braces rather than the only
+	// guard: `len(v) < k` above it already refuses any k a caller could not allocate, so n*k
+	// cannot wrap in a call that gets past that line. Kept because the two checks are one
+	// property -- a dimension whose product does not fit an int -- and a reader comparing this
+	// function with checkMatMul should not have to work out which one relies on ordering.
 	if n != 0 && k > math.MaxInt/n {
 		return fmt.Errorf("kernel: %dx%d exceeds what an int can count, so its buffers "+
 			"cannot have been allocated", n, k)

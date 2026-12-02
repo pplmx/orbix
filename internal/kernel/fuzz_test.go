@@ -23,11 +23,14 @@ func FuzzMatVecShapes(f *testing.F) {
 	f.Add(int64(math.MaxInt64/2+1), int64(2), int64(4), int64(2), int64(4))
 
 	f.Fuzz(func(t *testing.T, nIn, kIn, aLen, vLen, dstLen int64) {
-		// Clamp to what a slice can actually be, so the test allocates nothing absurd. The
-		// overflow cases above survive the clamp because n and k stay large while the slice
-		// lengths become small, which is exactly the combination the checks must refuse.
+		// Only the buffer lengths are clamped: allocating gigabytes would measure the machine,
+		// not the checks. n and k are dimensions and keep their full range, because clamping
+		// them is what stops this target from ever reaching an overflowing product -- with both
+		// capped at 64, n*k is at most 4096 and no seed or mutation can overflow it. The verdict
+		// below is unchanged either way: a large n or k must be refused, since no buffer of that
+		// size could exist.
 		const maxLen = 64
-		n, k := clampInt(nIn, maxLen), clampInt(kIn, maxLen)
+		n, k := narrowInt(nIn), narrowInt(kIn)
 		a := make([]float32, clampInt(aLen, maxLen))
 		v := make([]float32, clampInt(vLen, maxLen))
 		dst := make([]float32, clampInt(dstLen, maxLen))
@@ -54,10 +57,23 @@ func FuzzMatVecShapes(f *testing.F) {
 	})
 }
 
+// narrowInt converts a fuzzer-supplied int64 to an int without changing its magnitude, keeping
+// the values that make products overflow. Values that do not fit an int are reported as MaxInt,
+// which is still far past any buffer the checks can be satisfied by.
+func narrowInt(v int64) int {
+	if v > int64(math.MaxInt) {
+		return math.MaxInt
+	}
+	if v < 0 {
+		return 0
+	}
+	return int(v)
+}
+
 // clampInt narrows a fuzzer-supplied int64 into a length this test can allocate.
 //
 // A negative value becomes zero, which is a shape the checks must still handle; a large one is
-// capped, because the interesting overflow cases come from n and k, not from allocating gigabytes.
+// capped, because a buffer of that size would make the test measure the machine.
 func clampInt(v int64, max int64) int {
 	if v < 0 {
 		return 0

@@ -9087,3 +9087,49 @@ AGENTS.md 的测试一节有一条判据：断言错误消息里的两个数时�
 
 （4 workers 的跨度是 14.0%，也偏高。低 worker 侧不只分母一个点不稳，整段都稳不下来，这更加说明
 比值在这张表上不该报到两位小数。）
+
+## 第六轮核对：守卫的覆盖面，2026-12-03
+
+上一轮发现文档里的 bash 块没人检查。这一轮先量了每份文档被多少守卫引用，再逐份看最少的那些。
+
+### 分布
+
+```text
+docs/models.md                  18 guards
+docs/usage.md                   14
+docs/cli.md                     13
+docs/architecture-review.md     12
+docs/configuration.md            9
+README.md                        9
+docs/engineering-notes.md        8
+docs/performance.md              5
+CONTRIBUTING.md                  3
+docs/architecture.md             2
+docs/troubleshooting.md          0
+```
+
+**先记一个方法错误**：这一轮开始我用 `grep -rhoE '"(docs/[a-z-]+\.md)"'` 统计，得出 `usage.md`
+零守卫，据此准备「补上最大的缺口」。实际它有 14 处——我的模式只匹配带引号的整串路径，而守卫多用
+`filepath.Join("..", "..", "docs", "usage.md")`。**「搜不到」和「不存在」是两件事**，这是本会话
+第四次栽在这上面，每次的搜索模式都不一样。
+
+### 逐份看过，没有可补的机械缺口
+
+- **`docs/architecture.md`（2 处）**：`TestArchitectureDocAgreesWithTheLayerTable` 不只比顺序，
+  还带防蔓延下限（读到少于 9 个包就报错）和单向缺口检查（`layer` 表里的包要么在表里、要么在
+  「off that path」那段里）。表里 8 行的 `doc.go` 链接全部存在；`otel`、`gguftest`、`arch`
+  三个被那段明确点名，与检查一致。文档说 `internal/arch`「holds no code」也属实——它只有
+  14 行 `doc.go`，其余全是测试。
+- **`docs/troubleshooting.md`（0 处）**：内容分两类，都轮不到守卫。下载那节讲的是 `dl`
+  （仓库外的工具），清理那节讲的是 `pkill -f` 会匹配到自己（这轮又实测了一次：真的会杀掉
+  执行它的 shell），而「CI 红了本地全绿」与「bound 其实是机器的测量」两节是判断，不是事实。
+  它们各自给出了可执行的复现命令，且都进了 bash 块语法守卫的覆盖范围。
+- **两条 general shape 的落地情况**：文档说「数字随机器变时断言状态而非数量」，
+  `TestTCPResetStopsGeneration` 确实断言 `FinishCancel` 而非 token 数，并且加了前置断言
+  （`beforeStats.Active == 0` 就 `t.Fatal`，说明这次运行什么也没测到）。全仓 `budget/4`
+  那类阈值断言已经不存在；唯一的时长断言在 `otel_test.go:746`，检查的是「负值」这个状态。
+
+### 这一轮的结论
+
+**文档守卫的覆盖分布是不均匀的，但低覆盖的那几份恰好没有可机械判定的内容。** 数量少不等于
+缺口大——上一轮 bash 块的缺口是因为那类内容天然可判（语法），这一轮看的两份不是。

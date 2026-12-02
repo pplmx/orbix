@@ -119,6 +119,12 @@ A test's discriminating power comes from changing the code and rerunning, not fr
 `just mutate` automates the first half of this for boolean returns; `just check-guard` does it for
 the document guards. Both are described in [`just --list`](../justfile).
 
+`just mutate` takes the file and the package, and the package has to be the full import path
+rather than its last element. Passing `llama` makes the recipe build `./llama`, which does not
+exist, so every site reports `build failed after the flip` and the summary still ends
+`0 of 6 survived` -- a clean sweep that swept nothing. The form that works is
+`SCOPE=pkg just mutate internal/llama/prefix.go internal/llama`.
+
 ## When CI is red and everything is green locally
 
 Check whether the two environments differ in something a test reads, rather than in the code.

@@ -91,6 +91,37 @@ figure without a command, treat it as the shape to expect rather than a target.
   that starts at 32 -- but it is the kind of comparison that has to be made between two measured
   runs, not between one run and a recollection.
 
+  **Past 512 tokens the quadratic term starts to win**, which is why the sweep above stops where
+  it does and says nothing about a long prompt. Measured through the server on Qwen2.5-0.5B
+  (32768-position window), one request at a time, `max_tokens: 1`, by posting a prompt of N words
+  repeated and reading `usage.prompt_tokens` back:
+
+  | prompt tokens | total        | ms/token |
+  | ------------- | ------------ | -------- |
+  | 1002          | 16.7 s       | 16.6     |
+  | 2002          | 20.6 s       | 10.3     |
+  | 4002          | 47.4 s       | 11.8     |
+  | 8002          | 104.4 s      | 13.0     |
+
+  ms/token falls to 10.3 and then climbs, so there is a minimum and the attention term is what
+  puts it there. Least squares over these four points and the total milliseconds fits
+  `11.0 ms/token + 2.57e-4 ms/token^2` with residuals of +5.4, -2.4, -0.6 and +0.2 s; the
+  quadratic coefficient is 2.57e-4 rather than the -0.034 the 1..32 range gave, because at these
+  lengths the term is large enough to see. At 8002 tokens it accounts for about 16 s of the
+  104 s, which is the difference between the 13.0 measured and the 11.0 linear part.
+
+  Two things follow for anyone sizing a long prompt. The floor is about 11 ms/token on this
+  model regardless of length, so the total is roughly linear until the quadratic part takes over,
+  and the take-over is gradual: 8000 tokens already costs 104 s to prefill. Nothing here is a
+  bound the code enforces -- the window allows 32768 -- so a caller who sends the largest
+  prompt the window accepts waits minutes, not seconds. That is the shape to expect from
+  reference kernels on one CPU implementation, and the reason the constant and the quadratic
+  term are quoted separately is so the two can be reasoned about apart.
+
+  These four points came from one run each, on a host at load average 2.3; they are a shape, not
+  a threshold. Re-run them with the same method -- a repeated word, `max_tokens: 1`, reading
+  `usage.prompt_tokens` rather than assuming one token per word -- before quoting a figure.
+
 - **Treat the numbers here as indicative, not as a benchmark.** They came from a shared machine
   whose load drifted more than the effects measured. `orbix bench` prints its own conditions.
 

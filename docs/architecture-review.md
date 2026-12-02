@@ -232,7 +232,7 @@ reader checking this claim without stripping comments concludes the document is 
 
 CLI 层 3900 行里有大量不属于"解析参数并打印"的内容（行数是快照，写成时记的是 3429）：
 
-- **窗口与预算的算术**：`chat.go:405` 的 `room := cfg.ContextLen - len(ids)` 一处，`bench.go` 又自己算了一遍并打印 `note:`，`run.go` 则用 `cache.Len() == cache.Cap()` 反推它是不是被窗口截断的。三处各写一遍，判据还不一样。
+- **窗口与预算的算术**：`chat.go:390` 的 `room := cfg.ContextLen - len(ids)` 一处，`bench.go` 又自己算了一遍并打印 `note:`，`run.go` 则用 `cache.Len() == cache.Cap()` 反推它是不是被窗口截断的。三处各写一遍，判据还不一样。
 - **错误消息的领域解释**：`chat.go` 的 `explainChatError` 把 `ErrPoolExhausted`、`errContextFull` 翻译成带建议的段落，并在同一会话里"解释一次，之后只打印数字"。
 
 这些是有价值的 UX，但它们的输入（`ContextLen`、`PoolBlocks`、`PoolBlockSize`、`errContextFull`）全部来自 engine/llama，所以**每加一个缓存布局或一条限制，就要回到三个命令里各改一次**。`engine.Stats` 已经把池字段聚合好了，而 `chat`/`run` 仍在通过 `eng.Model().Config()`、`pool.Blocks()`、`cache.Cap()` 自己拼装同一个判断。
@@ -248,7 +248,7 @@ The three line numbers this section used to cite -- `server.go:1402`, `chat.go:5
   `drive.go:40` —— `Drive` 是给调用方用的辅助函数，它起 goroutine 消费事件通道，不在
   调度核心（`Submit`/`Pump`/`Stats`）里。论断仍然成立，作证的方式失效了，所以改成直接
   说哪三个方法不启动 goroutine，不再依赖一条会随重构变化的 grep。
-- **每个 reader 一个 2 秒放弃窗口**（`engine.go:938` 的 `abandonGrace`）是全局常量，不可配置，也不在 `engine.Options` 里。文档里把它写成契约（"drain as you go"），但部署方无法按自己的慢客户端调它。
+- **每个 reader 一个 2 秒放弃窗口**（`engine.go:960` 的 `abandonGrace`）是全局常量，不可配置，也不在 `engine.Options` 里。文档里把它写成契约（"drain as you go"），但部署方无法按自己的慢客户端调它。
 
 ## 七、公共 API 面：宽、且有一部分只为测试存在
 
@@ -303,7 +303,7 @@ as the next block's parent"，而实际实现是包内未导出的 `chainRoot`�
 | ------------ | -------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
 | 同包内调用   | `kernel.MatMul`、`kernel.Dot`、`llama.LoadWeights` | 脚本只数跨包的 `x.Name`，漏掉包内直接调用                                                        |
 | 接口实现     | `MarshalJSON`、`UnmarshalJSON`、`Unwrap`           | 通过接口调用，永远不会出现字面的 `SelectorExpr`                                                  |
-| 测试对拍基准 | `MatMul`/`MatVec`/`Dot`                            | `ops.go:112` 原话是 "This is the serial reference"；生产走 `Runner` 的并行版，串行版就是拿来比的 |
+| 测试对拍基准 | `MatMul`/`MatVec`/`Dot`                            | `ops.go:117` 原话是 "This is the serial reference"；生产走 `Runner` 的并行版，串行版就是拿来比的 |
 | 测试观察口   | `RefCount`、`BlocksHeld`、`Positions`              | 见上表                                                                                           |
 
 `MatMul` 的例子最典型：跨包的 `SelectorExpr` 一个都没有——它的引用全在包内（定义、`checkMatMul`、几处注释）和
@@ -1025,13 +1025,14 @@ API 面也复核了：`engine` 的导出签名里只出现 `Sampler`（`Greedy()
 
 **「`best_of` 失败时每个 channel 起一个 goroutine，是无界的。」** 不是。
 `streamChoices` 里那个 `for i, ch := range chans` 循环确实每 channel 起一个 goroutine，但
-`maxChoices = 8`（`server.go:872`）且 `maxBestOf = maxChoices`（`bestof.go:14`），两个字段都在
+`maxChoices = 8`（`server.go:917`）且 `maxBestOf = maxChoices`（`bestof.go:14`），两个字段都在
 `invalid` 表里校验，所以循环最多 8 次。另外两处 `go func()`：`streamChoices` 的 `wg.Wait` 一个，
 `serve.go` 的 `httpSrv.Serve` 一个。三处都有界。
 
-（这条原本引 `server.go:1581`，2026-11-29 复算时那一行是一条注释，循环已移到 `server.go:2020`。
-上文的其它 `file:line` 是写分析时的位置，4.4 节已经说明偏移；这一条是本节唯一声称"当前"的引用，
-所以改成了按函数名定位——常量 `maxChoices` 和 `maxBestOf` 才是这条论证的依据，行号不是。）
+（这条最初引 `server.go:1581`，2026-11-29 复算时那一行已经是一条注释；改成 `server.go:2020` 之后
+同一个循环又在 2026-12-02 的复算里跑到了 `server.go:2063`，函数头在 2048。**两次都漂了，所以这次不再
+写行号**：论证的依据是常量 `maxChoices` 和 `maxBestOf`，它们由名字定位，循环由 `streamChoices` 定位。
+上文的其它 `file:line` 是写分析时的位置，4.4 节已经说明偏移。）
 
 **「`preFamilyOf` 的 271 行里应该有可合并的重复。」** 没有。34 个 `case` 全部返回 `preRule`
 字面量（非字面量返回 0 个），按空白归一化后是 **33 条不同的规则**，只有 `preQwen2` 与
@@ -1043,7 +1044,7 @@ API 面也复核了：`engine` 的导出签名里只出现 `Sampler`（`Greedy()
 `bench_suite.go` 里是 `tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)`，`\t` 展开成至少两空格的列对齐，
 文档样例就是它输出的样子。（写这段时它在第 215 行，2026-11-29 在第 261 行；按调用找，别按行号。）
 
-**「`/stats` 的 `kv pool:` 行没有测试。」** 有。`chat_test.go:1288` 断言了它的四个组成部分：
+**「`/stats` 的 `kv pool:` 行没有测试。」** 有。`chat_test.go:1313` 断言了它的四个组成部分：
 `kv pool:`、`of 4 blocks free`、`16 positions each`、`64 total`。
 
 四件事里最有价值的是第一条：**"每个 X 起一个 goroutine"看起来像无界，但上界由请求校验决定，

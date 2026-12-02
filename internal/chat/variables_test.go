@@ -255,6 +255,50 @@ func TestVariableRefusalIsStableAcrossRequests(t *testing.T) {
 // A struct reaching a template means the caller expected the renderer to know about it, and
 // printing it with %v is not that. The error names the type, because "cannot be a template
 // variable" alone leaves a reader guessing what would be accepted.
+// TestNestedUnrenderableTypeReportsItsPosition covers what wrapVariableErr is for, and what a
+// mutation sweep found nothing asserting: with the arm that adds a position replaced by a panic,
+// the whole chat suite stayed green.
+//
+// The distinction matters because a variable's shape is the caller's, not the template's. A bad
+// type three levels into a list is reported by the arm below with no idea where it came from
+// unless this one adds the path, and "a <something> cannot be a template variable" alone leaves
+// the caller searching a request body for which element they got wrong.
+func TestNestedUnrenderableTypeReportsItsPosition(t *testing.T) {
+	tmpl, err := Parse(`{{ x }}`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	type notRenderable struct{ A int }
+	cases := []struct {
+		name string
+		vars map[string]any
+		want string
+		why  string
+	}{
+		{"inside a list", map[string]any{"x": []any{"ok", notRenderable{1}}}, `element 1`,
+			"the index of the bad element, not just the variable name"},
+		{"inside an object", map[string]any{"x": map[string]any{"k": notRenderable{1}}}, `field "k"`,
+			"the key of the bad field"},
+		{"two levels down", map[string]any{"x": []any{[]any{notRenderable{1}}}}, `element 0: element 0`,
+			"each level adds its own position, outermost first"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := tmpl.Render(nil, Inputs{Variables: c.vars})
+			if err == nil {
+				t.Fatal("a nested struct was accepted as a template variable")
+			}
+			if !strings.Contains(err.Error(), c.want) {
+				t.Errorf("error %q does not name %s: %s", err, c.want, c.why)
+			}
+			// The type still has to be named: the position says where, this says what.
+			if !strings.Contains(err.Error(), "notRenderable") {
+				t.Errorf("error %q does not name the offending type", err)
+			}
+		})
+	}
+}
+
 func TestVariableValueRejectsUnrenderableTypes(t *testing.T) {
 	tmpl, err := Parse(`{{ x }}`)
 	if err != nil {

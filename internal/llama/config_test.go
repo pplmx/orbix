@@ -261,11 +261,15 @@ func TestExpertUsedCountMustNotExceedExpertCount(t *testing.T) {
 					t.Fatalf("LoadConfig accepted expert_used_count %d against expert_count %d, "+
 						"Experts=%d ExpertUsed=%d (%s)", c.used, c.experts, got.Experts, got.ExpertUsed, c.why)
 				}
-				// Both numbers have to appear, or the message does not say what to fix.
-				for _, want := range []string{"expert_used_count", "expert_count"} {
-					if !strings.Contains(err.Error(), want) {
-						t.Errorf("error %q does not mention %q", err, want)
-					}
+				// Both numbers have to appear *beside the key they belong to*, or the message
+				// does not say what to fix. Naming only the two keys was not enough: swapping the
+				// arguments left both names in place and the assertion green.
+				used, experts := strconv.Itoa(c.used), strconv.Itoa(c.experts)
+				if !strings.Contains(err.Error(), "expert_used_count "+used) {
+					t.Errorf("error %q does not report %s as the used count", err, used)
+				}
+				if !strings.Contains(err.Error(), "expert_count "+experts) {
+					t.Errorf("error %q does not report %s as the expert count", err, experts)
 				}
 				return
 			}
@@ -1388,6 +1392,15 @@ func TestBlockCountBoundaryIsTheTensorCount(t *testing.T) {
 	if !strings.Contains(err.Error(), "block_count") {
 		t.Errorf("error %q does not name block_count", err)
 	}
+	// Which number is which, not just that both are present. Swapping the two arguments left the
+	// assertion above green, because "block_count" survives the swap and both digits stay in the
+	// sentence -- a reader would then be told the file has more tensors than layers.
+	if !strings.Contains(err.Error(), "block_count "+strconv.Itoa(count+1)) {
+		t.Errorf("error %q does not report %d as the block count", err, count+1)
+	}
+	if !strings.Contains(err.Error(), strconv.Itoa(count)+" tensors") {
+		t.Errorf("error %q does not report %d as the tensor count", err, count)
+	}
 	if strings.Contains(err.Error(), "missing tensor") {
 		t.Errorf("the guard did not run first: %v", err)
 	}
@@ -1585,11 +1598,15 @@ func TestLoadConfigRejectsBadEmbeddingShape(t *testing.T) {
 		if err == nil {
 			t.Fatal("LoadConfig accepted a token_embd.weight with the wrong row length")
 		}
-		// The row found and the embedding_length it must equal.
-		for _, want := range []string{strconv.Itoa(c.hidden + 1), strconv.Itoa(c.hidden)} {
-			if !strings.Contains(err.Error(), want) {
-				t.Errorf("error = %v, want it to state %q", err, want)
-			}
+		// The row found and the embedding_length it must equal, each where the message says it
+		// goes. Checking only that both numbers appear cannot tell the two apart: swapping the
+		// arguments left the assertion green, because "1" and "2" are both still present.
+		found, want := strconv.Itoa(c.hidden+1), strconv.Itoa(c.hidden)
+		if !strings.Contains(err.Error(), "row length "+found) {
+			t.Errorf("error = %v, want it to report %s as the row length that was found", err, found)
+		}
+		if !strings.Contains(err.Error(), "want embedding_length "+want) {
+			t.Errorf("error = %v, want it to report %s as the length expected", err, want)
 		}
 	})
 }

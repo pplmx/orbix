@@ -864,6 +864,17 @@ decision: CORS governs who may read a response, not who may cause one, and check
 Content-Type would break the `curl -d` form above. What closes it is binding to loopback or
 authenticating in front -- `--addr :8080` listens on every interface by default.
 
+Re-checked 2026-12-03 on a fresh server, because a security note that stops matching the code
+is worse than none: the request above answers `200` and generates text, the response carries no
+`Access-Control-*` header of any kind, and `-addr` still defaults to `:8080`. Two related
+properties came out of the same run. Methods are split per route rather than answered
+uniformly: `POST` to `/metrics`, `/healthz` or `/v1/models` is a `405`, `GET` to
+`/v1/completions` is a `405` whose body names the method it does take, and a path that does not
+exist is a `404` -- that three-way split is what the CORS note above rests on, since a `404` for
+`OPTIONS` would tell a browser the route is missing instead of not-allowed. And a `POST {}` to
+`/v1/completions` answers `400 prompt is required` naming the parameter, rather than a body
+error, which is the same "say which field" rule the rest of this section follows.
+
 Request bodies are bounded to `ContextLen` x 48 bytes with a 1 MiB floor -- 6 MiB at 128k
 context. That is not a tuning knob so much as the context constraint seen from the request side:
 a larger body cannot describe a prompt the model could attend over. Anything over is answered

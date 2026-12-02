@@ -99,7 +99,21 @@ Confirmed on one server, `--blocks 256 --block-size 16` (4096 positions), 2026-1
 
 The middle row is the one worth reading twice: those six requests were **accepted** and failed
 while running, because the engine discovers an exhausted pool when a sequence asks for a block,
-not when the request arrives. `orbix_requests_finished_by_reason_total{reason="error"}` moved by
+not when the request arrives.
+
+All three rows reproduce 2026-12-03 on the same `--blocks 256 --block-size 16`. Six requests at
+`max_tokens: 1200` together: six `503`, `refused_pool_total` and `reason="error"` both +6. The
+same request alone afterwards: `200`, 1200 tokens, `finish_reason: "length"`, neither counter
+moved -- which is the retry story measured rather than described. `max_tokens: 5000` alone:
+`400` naming 313 blocks needed against 256 held and 5005 positions against 4096, counters
+unchanged.
+
+One thing this re-run added: the middle row's count is **how many requests were in flight**, not
+a property of `max_tokens: 1200`. Sending twelve at once made eight of them hit the pool and
+four finish normally, because the first few to ask for blocks take what is left. So "six" in the
+row is a description of that run, and a reader reproducing it should send six.
+
+ `orbix_requests_finished_by_reason_total{reason="error"}` moved by
 the same six, which is how the two counters relate. They are also a race rather than arithmetic:
 the same request alone answered `200`, so retrying after the others finish does succeed. The
 `400` row is the opposite on both counts -- one request alone, and no counter moves.

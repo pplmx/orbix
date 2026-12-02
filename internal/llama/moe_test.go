@@ -405,13 +405,9 @@ func TestMoEReachesTheExpertsOnARealModel(t *testing.T) {
 // same feedForwardMoERows, so the two differ only in which batch they read -- and that is exactly
 // the kind of difference that survives a finite-logit check while being wrong.
 //
-// (This comment used to name two shims, moeRowsFromBatch and moeRowsFromDecode. They were merged
-// into the ffnRows interface and no longer exist in the source; the test below is unchanged,
-// because what it compares -- decode logits against a full prefill of the same tokens -- was never
-// about the shims.)
-//
-// This compares the logits a decode step produces against a full prefill of the same tokens. A
-// shim that copied the wrong field would route the wrong row to the experts, and routing is
+// This compares the logits a decode step produces against a full prefill of the same tokens. What
+// it pins is the row each adapter hands to the experts: an adapter that copied the wrong field
+// would route the wrong row, and routing is
 // data-dependent, so the difference shows up in the numbers rather than as an error.
 //
 // Nothing covered the decode path before: the four MoE tests all go through Prefill, so the
@@ -659,8 +655,8 @@ func TestParamsMatchesTheTensorElements(t *testing.T) {
 // false against a NaN. Measured on {NaN, 3, 2} with k=2, the selection is [0 1] and both
 // weights are NaN.
 //
-// The seed is what decides, not the position -- an earlier version of this comment said a NaN
-// "anywhere else" was skipped, and {5, NaN, 3} disproves it. Each of the k passes restarts best
+// The seed is what decides, not the position: a NaN is not skipped merely for being somewhere
+// other than first -- {5, NaN, 3} keeps it. Each of the k passes restarts best
 // at -1 and takes the first unchosen index unconditionally while best is still negative, so a
 // NaN seeds every pass that reaches it before a competitor does: pass two of {5, NaN, 3} finds
 // nothing above 5, lands on index 1 with best still -1, keeps the NaN, and then 3 > NaN is

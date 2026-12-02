@@ -87,12 +87,9 @@ func TestUint64ValuesSurviveAReadAtTheirOwnType(t *testing.T) {
 	})
 
 	t.Run("narrow unsigned destinations", func(t *testing.T) {
-		// All three narrow destinations, each with a value on both sides of its own limit.
-		// Only uint16 was here, and it carried the note about an earlier version confusing
-		// the uint8 edge with this one -- so the uint8 case had been added once and then
-		// dropped rather than fixed. uint8 and uint32 had no case at all: flipping either
-		// guard from `>` to `>=` left the package green, which would have refused exactly
-		// 255 or exactly 4294967295.
+		// All three narrow destinations, each with a value on both sides of its own limit. Every
+		// one of them is required: with uint8 or uint32 missing, flipping that guard from `>` to
+		// `>=` leaves the package green while refusing exactly 255 or exactly 4294967295.
 		t.Run("uint8", func(t *testing.T) {
 			for _, c := range []struct {
 				v    uint64

@@ -536,11 +536,10 @@ func TestMatchReportsEachBlockOnce(t *testing.T) {
 		}
 	}
 
-	// Two blocks, both matched. The earlier version of this test asserted that the match
-	// stopped at the repeated block, because the index keyed entries on the token run alone
-	// and the second "1 2" overwrote the first: handing both over would have meant one block
-	// id used for two positions. The key now includes the chain, so the second block is a
-	// different entry pointing at a different block, and matching both is correct.
+	// Two blocks, both matched. The key includes the chain, not the token run alone, which is
+	// what makes this correct: with the run alone the second "1 2" overwrites the first, and
+	// handing both over would mean one block id used for two positions. Here the second block
+	// is a different entry pointing at a different block.
 	n, blocks := idx.Match(tokens)
 	if n != 4 {
 		t.Errorf("Match = %d positions, want 4: both blocks are remembered under their own"+

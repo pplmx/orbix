@@ -92,15 +92,14 @@ func attentionParams(cfg Config) attnParams {
 // of "brown". testdata/reference/gemma3-513.json records the correct logits, and restoring the
 // off-by-one fails that comparison at logit 8864 with a relative error of 6.8e-02.
 //
-// An earlier version of this comment justified the +1 by quoting llama.cpp's mask rule,
-// `pos_query - pos_key >= n_swa`, and then asserting that rule leaves 513 positions visible.
-// It does not: `>=` with n_swa = 512 masks the key at distance exactly 512 and so leaves 512.
-// The rule and the +1 cannot both be right, and this package does not contain a llama.cpp to
-// settle which one llama.cpp means -- n_swa is read from the file with no adjustment in
-// src/models/gemma3.cpp. What is settled is what this package has to do to match the reference
-// data it is tested against, and that is the +1. Measured on gemma-3-270m-it-Q8_0 with a 513-token prompt: the count reading answered
-// "fox" where llama.cpp and a numpy reference written against the mask rule both answer "brown",
-// and the reference switched to "brown" as soon as the boundary became "> w" instead of ">= w".
+// Reading the +1 off llama.cpp's mask rule directly gets it wrong, and the two cannot both be
+// right: `pos_query - pos_key >= n_swa` with n_swa = 512 masks the key at distance exactly 512,
+// leaving 512 positions rather than 513. Nothing in this package settles which reading llama.cpp
+// means -- n_swa is read from the file with no adjustment in src/models/gemma3.cpp. What is
+// settled is what matches the reference data: on gemma-3-270m-it-Q8_0 with a 513-token prompt,
+// the 512 reading answers "fox" where llama.cpp and a numpy reference written against the mask
+// rule both answer "brown", and the reference switched to "brown" as soon as the boundary became
+// "> w" instead of ">= w".
 //
 // A pattern of alternating local and global layers is what Gemma 2 does: every second block
 // reads a bounded window and the ones between it read the whole context, which halves the work

@@ -178,7 +178,7 @@ v2 的默认值是**精确匹配**：
 
 ### 类型化错误换了一个类型
 
-这个仓库有 5 处 `errors.As(err, &te)` 配 `*json.UnmarshalTypeError`，用来把「字段类型不对」翻成 OpenAI 的 `invalid_type` 错误码（`internal/server/server.go:511`、`:525`、`:625`、`:636`、`:2806`）。
+这个仓库有 5 处 `errors.As(err, &te)` 配 `*json.UnmarshalTypeError`，用来把「字段类型不对」翻成 OpenAI 的 `invalid_type` 错误码（`internal/server/server.go:511`、`:525`、`:625`、`:636`、`:2804`）。
 
 v2 用的是 `*json.SemanticError`，实测：
 

@@ -787,8 +787,8 @@ func (r v1Route) allowsMethod(path string) (string, bool) {
 //     JSON parse error.
 func (s *Server) handleUnimplemented(w http.ResponseWriter, r *http.Request) {
 	// The same table the mux was registered from, so a path is a route here exactly when it is
-	// one there. The old version kept a hand-written copy of the exact paths and matched the
-	// dynamic models sub-path by prefix, which meant two lists to keep in step.
+	// one there. A second hand-written list would have to be kept in step with this one, and
+	// matching the dynamic models sub-path by prefix is a rule the mux does not use.
 	allowed, known := "", false
 	for _, rt := range s.v1Routes() {
 		if got, ok := rt.allowsMethod(r.URL.Path); ok {
@@ -2449,8 +2449,8 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 	//
 	// The calls ride here rather than on an item of their own because writeItem classifies an
 	// item as an error, a terminal, or a delta -- a fourth shape would fall through to
-	// chunkPayload and be dropped, which is exactly what an earlier version did: the stream
-	// reported finish_reason "tool_calls" with no tool_calls anywhere in it.
+	// chunkPayload and be dropped, leaving a stream that reports finish_reason "tool_calls" with
+	// no tool_calls anywhere in it.
 	if !emit(streamItem{index: index, reason: reason, calls: calls}) {
 		return generated, cancelled, false
 	}
@@ -2516,8 +2516,7 @@ func finalChoice(chat bool, index int, reason string, calls []toolCall) map[stri
 // Distinct seeds do not by themselves make the choices differ: at temperature 0 every sampler
 // here is greedy, and a greedy sampler never reads its seed, so n>1 returns n copies of one
 // completion. Measured, n:4 at the default temperature returned the same six tokens four times,
-// identically across three requests. This comment used to claim the choices differ whenever
-// they are seeded, which is true only once sampling is on.
+// identically across three requests. Seeding makes the choices differ only once sampling is on.
 //
 // Every seed is resolved here rather than in sampler(), including the clock read for a request
 // that supplied none. That is what makes the choices differ in that case too: reading the clock
@@ -2581,9 +2580,8 @@ func (s *Server) sampler(temp *float64, topK int, topP *float64, seed int64, see
 	// top_p: 1 returned identical text for the same seed. What is refused is a value with no
 	// reading at all, since clamping -0.1 to 0 would let a typo through as "off".
 	//
-	// This comment said "(0, 1]" and called 0 one of the ambiguous values, which stopped
-	// being true when the lower bound was widened: the check below is "< 0 || > 1", and a
-	// comment naming a different range than the code is how a reader learns the wrong rule.
+	// The accepted range is closed at both ends, [0, 1], and the check below is the rule: a
+	// comment naming a different range is how a reader learns to reject a value the server takes.
 	p := s.cfg.TopP
 	if topP != nil {
 		p = *topP

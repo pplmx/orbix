@@ -79,8 +79,8 @@ func TestOpenModelParsesTheFileOnce(t *testing.T) {
 //     two. Its change is that the hardcoded 16 and the chat-local cfgForBlocks are gone.
 //
 // So the number to hold is "no command parses the metadata more than once for its own use",
-// which is 2 with the weight loader counted. The earlier version of this test asserted 1 for all
-// three, which was wrong about engine.New -- caught by running it rather than by reading it.
+// which is 2 with the weight loader counted. One is not reachable: engine.New parses the file
+// itself, so asserting 1 fails on a run even though it reads as the stricter bound.
 func TestCommandsParseTheMetadataOnce(t *testing.T) {
 	path := gguftest.Model{NoEOS: true, ContextLen: 128}.Write(t, t.TempDir())
 

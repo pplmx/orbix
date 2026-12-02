@@ -147,8 +147,8 @@
 // here the guard is false and the content is printed as it stands. For a tool message carrying
 // JSON -- the case the branch exists for -- printing it unquoted is the more useful answer, so
 // this reading is preferable to Jinja2's even though it was arrived at by a rule about
-// sequences rather than by intent. An earlier version of this paragraph said no published
-// template used any of the three, which the llama 3.2 file in testdata disproves.
+// sequences rather than by intent. Published templates do rely on all three tests, so this
+// divergence is reachable: llama 3.2's file in testdata takes the other branch.
 //
 // One gap in that guarantee is worth stating. A field read from a mapping that is not
 // there evaluates to empty rather than to an error, because templates disagree about how
@@ -167,12 +167,12 @@
 // tree once, with no user-visible state and no loop construct beyond for. There is no while,
 // so no template can fail to terminate on its own.
 //
-// Cost is another matter, and this paragraph used to claim the two together -- "proportional
-// to the template size", with a malformed template unable to hang the server. Nesting is
-// multiplicative, so that is not true. Measured over a list of 8 messages: 5 nested for
-// bodies took 53ms, 6 took 389ms, 7 took 2.6s from a 246-byte template, and 10 still had not
-// returned after 10 seconds. A template is model-file content, so the depth is a property of
-// the file an operator chose to serve rather than of a request.
+// Cost is a separate question from termination, and the two do not share a bound. Being
+// proportional to the template size would make a malformed template harmless, but nesting is
+// multiplicative rather than additive. Measured over a list of 8 messages: 5 nested for bodies
+// took 53ms, 6 took 389ms, 7 took 2.6s from a 246-byte template, and 10 still had not returned
+// after 10 seconds. A template is model-file content, so the depth is a property of the file an
+// operator chose to serve rather than of a request.
 //
 // What a request can influence is the list length, and only through a template that already
 // nests: the published templates here sit at depth 1, where cost stays linear in the message

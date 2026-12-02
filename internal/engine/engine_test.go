@@ -2742,9 +2742,9 @@ func TestPrefixReuseWithinOneRound(t *testing.T) {
 // one atomic snapshot -- harmless in practice for a reason to state rather than assume, since
 // Blocks is fixed at construction from --blocks and only Free varies. And the sampling has to
 // happen while requests are in flight: a reader that samples between requests sees the pool
-// after every block was returned, so an earlier version of this test read a constant value and
-// its range assertion was vacuous. Measured with three readers running against four concurrent
-// sequences on an 8-block pool: 195,944 reads covered the whole range [0, 8] with none outside.
+// after every block was returned, so a range assertion over such a sample is vacuous. Measured
+// with three readers running against four concurrent sequences on an 8-block pool: 195,944 reads
+// covered the whole range [0, 8] with none outside.
 //
 // A gauge that can exceed its own bounds breaks a dashboard silently rather than loudly: a
 // negative free count plots as empty headroom, and a fraction above one plots as a pool that is
@@ -3660,10 +3660,9 @@ func clockSeconds(t *testing.T, word string) time.Duration {
 // having: the value appears in two documents as "two seconds".
 //
 // Nothing else pins it. TestUnreadEventsDoNotStallPump is the test that exercises the grace, and
-// it waits up to twenty seconds for the pump to finish rather than timing the wait, so it would
-// pass unchanged if the grace became three seconds or ten. An earlier version of this comment
-// named a TestStalledConsumerIsGivenUpOn that asserts relative timing; no such test exists, and
-// searching the package for what it described turned up none.
+// it waits up to twenty seconds for the pump to finish rather than timing the wait, so it passes
+// unchanged if the grace becomes three seconds or ten. No test compares the wait against anything
+// relative, which is why the constant needs its own guard.
 func TestAbandonGraceIsTwoSeconds(t *testing.T) {
 	if abandonGrace != 2*time.Second {
 		t.Errorf("abandonGrace is %v, but doc.go and docs/usage.md both say two seconds",

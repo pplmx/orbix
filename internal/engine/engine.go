@@ -147,10 +147,9 @@ type Request struct {
 	// guessed at.
 	//
 	// One span, not one per round: those two attributes are the whole attribution, and they
-	// come from a timestamp taken when prefill returns. This comment said "a span for each
-	// round that advances it" while nothing in the package created a round span -- measured
-	// with a live collector, a request that decoded three tokens produced exactly one span,
-	// named for the operation.
+	// come from a timestamp taken when prefill returns. A per-round span would multiply the
+	// trace volume without adding attribution -- a request that decodes three tokens reports
+	// one span, named for the operation.
 	//
 	// It is per-request rather than per-engine because a caller may trace some traffic
 	// and not other traffic, and because an engine shared by an untraced caller must not
@@ -954,10 +953,10 @@ func (s *sequence) emit(ev Event) bool {
 // Large enough that a reading caller always wins the race, small enough that a pump with
 // several stalled sequences does not look hung.
 //
-// The comment here used to say the bound was "for callers of the engine API directly",
-// because the HTTP server always supplies a cancel channel. That reasoning is what hid the
-// bug: a server request whose peer stops reading keeps its context alive, so the cancel never
-// fires and the send had nothing to wait on. The server is the caller that needed the bound.
+// The bound is not only for callers of the engine API directly. Assuming the HTTP server's
+// cancel channel makes it unnecessary is what hid the bug: a server request whose peer stops
+// reading keeps its context alive, so the cancel never fires and the send has nothing to wait
+// on. The server is the caller that needs the bound most.
 const abandonGrace = 2 * time.Second
 
 // cancelled reports whether the sequence's cancel channel is closed.

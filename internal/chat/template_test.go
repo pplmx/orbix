@@ -4857,11 +4857,10 @@ func TestLengthOfAMappingCountsKeys(t *testing.T) {
 // TestSelectAttrTestsAreNotTheOnesTheIsOperatorTakes pins the set selectattr evaluates, and the
 // fact that it is not the set `is` takes.
 //
-// The code comment used to claim the two were the same and to point at an evalTest function that
-// does not exist. They overlap on defined and none and nothing else: `is` handles the seven type
-// and presence tests, selectattr handles presence and equality. A reader who trusted the comment
-// would expect `selectattr("role", "string")` to work, and measured it reports "unsupported test"
-// while `role is string` renders.
+// They overlap on defined and none and nothing else: `is` handles the seven type and presence
+// tests, selectattr handles presence and equality. Reading the two sets as one leads a caller to
+// expect `selectattr("role", "string")` to work, and it reports "unsupported test" while
+// `role is string` renders.
 //
 // Each case is one branch of applyNamedTest, including the argument-count refusals, which are the
 // reason the function is a switch rather than a table: a test that takes no argument has to say so

@@ -571,10 +571,9 @@ func TestInspectJSONSurvivesNonFiniteFloats(t *testing.T) {
 // TestTruncateForDisplayKeepsUTF8Valid covers the helper the two tables share.
 //
 // A tensor name or a metadata string is arbitrary UTF-8, so a byte-counted cut can land in the
-// middle of a multi-byte character. The earlier version of this logic was written for metadata
-// values alone and left tensor names untruncated entirely, which meant a 300-character name
-// pushed every other column of the tensors table off screen -- measured on a hand-built file,
-// the type and size columns were no longer visible at a normal terminal width.
+// middle of a multi-byte character. Both call sites need it, not just metadata values: a
+// 300-character tensor name that goes uncut pushes every other column of the tensors table off
+// screen, and at a normal terminal width the type and size columns stop being visible at all.
 //
 // The property is utf8.ValidString on the result, not a particular length: any boundary that
 // keeps the output valid is acceptable, and asserting the exact cut would make a cosmetic

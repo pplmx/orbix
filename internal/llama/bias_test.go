@@ -102,8 +102,8 @@ func TestAttentionBiasAbsentForLlama(t *testing.T) {
 // Both cache pairs are prefilled while the biases are in place, and the biases are cleared
 // only after the second prefill. That ordering is the whole test: prefill has its own bias
 // call, so a pair prefilled without the vectors would differ in its keys and values and the
-// logits would differ whatever DecodeStep did -- which is what an earlier version of this
-// test asserted, and it passed with DecodeStep's bias call removed.
+// logits would differ whatever DecodeStep did. A test that cleared the biases before the second
+// prefill compares prefill against prefill and passes with DecodeStep's bias call removed.
 func TestDecodeStepReadsAttentionBias(t *testing.T) {
 	path := gguftest.Model{
 		Arch:       "qwen2",

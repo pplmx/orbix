@@ -135,15 +135,13 @@ const (
 	// one goroutine. The constant is 1<<15, and it errs toward serial on purpose:
 	// a kernel one step below it would pay the call overhead without the fan-out.
 	//
-	// BenchmarkRunnerCrossover measures 8k and 27k, the two sizes this comment used
-	// to cite. Measured on an EPYC 7742 at 2s x2: 8k is 6586 vs 6613 ns/op and 27k is
-	// 21948 vs 22049, so the parallel variant is 1.004x and 1.005x slower -- both
-	// inside the noise. That is not the 1.2x this comment used to claim, and the
-	// benchmark says why in its own comment: both sizes are below the constant, so
-	// parts() returns 1 and the "parallel" variant runs the serial path plus one
-	// check. The numbers therefore measure the cost of that check, not a
-	// parallel-versus-serial comparison; the sizes above the constant are where the
-	// two forms differ.
+	// BenchmarkRunnerCrossover measures 8k and 27k, the two sizes worth citing. Measured
+	// on an EPYC 7742 at 2s x2: 8k is 6586 vs 6613 ns/op and 27k is 21948 vs 22049, so the
+	// parallel variant is 1.004x and 1.005x slower -- both inside the noise, and no speed-up
+	// should be claimed from them. The benchmark says why in its own comment: both sizes are
+	// below the constant, so parts() returns 1 and the "parallel" variant runs the serial path
+	// plus one check. Those numbers measure the cost of that check, not a parallel-versus-serial
+	// comparison; the sizes above the constant are where the two forms differ.
 	minParallelWork = 1 << 15
 	// workPerWorker is the work each additional worker must receive. Without it a modest
 	// projection fans out to every available CPU and loses to two workers: measured at 41k

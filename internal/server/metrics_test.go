@@ -1291,10 +1291,9 @@ func TestMetricsDocStatesTheCountsAScrapeProduces(t *testing.T) {
 	doc := string(raw)
 
 	// The phrase is what locates the claim in a document this long, and the number is read back
-	// out of it, so the two are separate fields. An earlier version wrote the figure into the
-	// phrase ("52 lines") and then compared the two -- so a wrong figure failed as "the phrase
-	// is gone" and the number comparison never ran. Two different failures with one message is
-	// how a guard stops discriminating without anyone noticing.
+	// out of it, so the two are separate fields. Writing the figure into the phrase ("52 lines")
+	// makes a wrong figure fail as "the phrase is gone" and the number comparison never runs:
+	// two different failures sharing one message is how a guard stops discriminating.
 	for _, c := range []struct {
 		phrase string
 		re     *regexp.Regexp

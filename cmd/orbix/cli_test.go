@@ -1526,12 +1526,12 @@ func TestUsageAndDispatchAgree(t *testing.T) {
 	}
 }
 
-// TestVersionAcceptsBothFlagSpellings covers the alias the earlier version test missed.
+// TestVersionAcceptsBothFlagSpellings covers both spellings of one flag, not just one.
 //
-// The defect this command had was that `version --json` printed the human report and exited
-// zero -- a build script piping it into a JSON parser got a parse error where the flag said
-// success. The test written for it called `version -json`, the single-dash spelling, so adding
-// the other spelling to the case was never checked: narrowing it back to `-json` alone passes.
+// `version --json` printing the human report and exiting zero is the failure this guards: a build
+// script piping that into a JSON parser gets a parse error where the flag said success. A test
+// that only calls `-json` leaves the other spelling unchecked, so narrowing the case back to the
+// single-dash form passes.
 //
 // Both spellings are used elsewhere in this CLI (every command's -h and --help are one case),
 // which is what makes the single-dash-only version a defect rather than a choice.

@@ -243,8 +243,8 @@ func Softmax(scores []float32) {
 		// edit could change -- and dividing by zero here would turn one bad value into a
 		// uniform distribution that looks like a real answer.
 		//
-		// An earlier version of this comment said it was "only reachable with NaN input",
-		// which is backwards: NaN skips the guard rather than reaching it.
+		// NaN does not reach this guard: it makes the sum NaN rather than zero, which is why
+		// the invariant is stated over float64 accumulation and not over "bad input".
 		return
 	}
 	// One reciprocal and a multiply per element, which is what ggml does too (`sum = 1.0/sum`
@@ -262,10 +262,9 @@ func Softmax(scores []float32) {
 // This is the activation in Llama's gated feed-forward block. Computed as x / (1 + exp(-x)),
 // with inputs below -88 answered as zero without evaluating exp at all.
 //
-// The clamp is a speed choice, not a correctness one, and the comment here used to say
-// otherwise -- that without it exp would overflow to +Inf and produce a NaN. Measured, it
-// does not: the exponent is taken in float64 and only the result is narrowed, so even
-// x = -3.4e38 gives -0 rather than NaN. What the clamp buys is the cost of that exp on a
+// The clamp is a speed choice, not a correctness one. Skipping it does not overflow to +Inf or
+// produce a NaN: the exponent is taken in float64 and only the result is narrowed, so even
+// x = -3.4e38 gives -0. What the clamp buys is the cost of that exp on a
 // value far outside the sigmoid's useful range: over a million values of -200, the clamped
 // form took 0.85ms against 35.7ms unclamped, 42x. It also costs a branch on ordinary inputs
 // -- 30ms against 18ms over a million values in [-3, 3] -- which is why the threshold sits

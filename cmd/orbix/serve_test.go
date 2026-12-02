@@ -237,9 +237,9 @@ func TestServeRefusesABlockBiggerThanTheContext(t *testing.T) {
 // TestServeStopsBeforeOpeningAnythingWithoutAModel covers serve's first refusal: no --model and no
 // ORBIX_MODEL.
 //
-// resolveModel is tested on its own, but nothing checked that serve calls it before doing anything
-// expensive. The ordering is the point -- an earlier version resolved the model after opening it,
-// so a missing flag cost a full checkpoint load and the error named the wrong layer.
+// resolveModel is tested on its own, but nothing checks that serve calls it before doing anything
+// expensive. The ordering is the point: resolving after opening means a missing flag costs a full
+// checkpoint load and the error names the wrong layer.
 func TestServeStopsBeforeOpeningAnythingWithoutAModel(t *testing.T) {
 	t.Setenv("ORBIX_MODEL", "")
 

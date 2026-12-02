@@ -1850,6 +1850,6 @@ func TestShortestCanStarveALongSequence(t *testing.T) {
 		t.Fatalf("served %d rounds, want 50", served)
 	}
 	// The loop's own assertion covers it: reaching here means every round picked a short one.
-	// (An earlier version asserted `long.out == nil`, which is true before the sequence has ever
-	// been advanced and says nothing about whether it was admitted.)
+	// Asserting the long sequence produced nothing would not: that holds before it is ever
+	// advanced, so it says nothing about whether it was admitted.
 }

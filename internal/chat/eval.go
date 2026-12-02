@@ -1185,9 +1185,9 @@ func selectAttrField(item value, field string) (value, bool) {
 // none. `is` takes the seven type and presence tests a template inspects a value with (defined,
 // none, mapping, iterable, string, true, false); selectattr filters a sequence by one field, where
 // the interesting questions are "is this field present" and "does it equal that", so it takes
-// defined, none, boolean and equalto/eq/sameas instead. This comment used to say the sets were the
-// same and to name an evalTest function that does not exist; measured, `selectattr("role",
-// "string")` reported "unsupported test" while `role is string` rendered.
+// defined, none, boolean and equalto/eq/sameas instead. Conflating the two sets is the mistake to
+// avoid, and it is observable: `selectattr("role", "string")` reports "unsupported test" while
+// `role is string` renders.
 //
 // Comparing is done here rather than by re-entering the parser because selectattr's arguments are
 // values, not source text.

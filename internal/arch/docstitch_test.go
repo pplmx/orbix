@@ -37,9 +37,9 @@ var docStart = regexp.MustCompile(
 // name. A second is a restatement or a splice; both read as an error to whoever opens the
 // package documentation.
 //
-// Only the declaration's own name counts. An earlier version compared whatever identifier-shaped
-// word opened each paragraph and flagged MatVec's "This is the serial reference" paragraph as a
-// repeat, because both opened on "This". A pronoun is not a name.
+// Only the declaration's own name counts, not whatever identifier-shaped word opens a paragraph:
+// comparing opening words flags MatVec's "This is the serial reference" paragraph as a repeat
+// because both open on "This". A pronoun is not a name.
 //
 // Not covered: a comment detached from its declaration by a blank line. go doc then renders only
 // the final group and silently drops the earlier one, which is the same authoring mistake in a

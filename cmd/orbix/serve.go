@@ -379,9 +379,8 @@ func cmdServe(args []string) error {
 // It is a default rather than a constant because five seconds is not long enough for a real
 // generation. Measured on this engine: Llama 3.2 1B produces 64 tokens in 5.04 s and 128 in
 // 10.4 s; TinyLlama 1.1B needs 5.17 s for 64; Qwen2.5-0.5B needs 3.41 s. So an ordinary reply
-// from a modest model already sits at or past the grace, and a rolling restart will cut it.
-// The comment here used to say the value was "long enough that ordinary replies finish", which
-// those numbers contradict.
+// from a modest model already sits at or past the grace, and a rolling restart will cut it. So
+// this value is a starting point, not a guarantee that replies finish.
 //
 // `--shutdown-grace` lets a deployment choose: a few seconds for a service whose clients retry,
 // minutes for one that would rather finish than restart fast.
@@ -567,8 +566,7 @@ func weightsResidentBytes(w *llama.Weights) int64 {
 
 // humanBytes renders a byte count the way an operator reads it: whole kibibytes below a
 // mebibyte, one decimal place above that. The one-decimal rule applies at every scale above a
-// mebibyte including gibibytes -- an earlier version of this comment said "whole megabytes above a
-// gigabyte", which the code has never done.
+// mebibyte, gibibytes included -- there is no point at which the fraction is dropped again.
 func humanBytes(n int64) string {
 	// The divisors are powers of 1024 and the labels say so: MiB, not MB. bench.go already
 	// labels the same arithmetic with MiB, and calling a binary megabyte a megabyte makes two

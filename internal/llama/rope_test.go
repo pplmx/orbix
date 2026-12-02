@@ -284,9 +284,9 @@ func TestRopeMatchesReferenceLogprobs(t *testing.T) {
 	// fluent text, which is why a comparison against real numbers exists rather than a
 	// shape-only test.
 	//
-	// An earlier version of this comment said "within a few hundredths of a nat", which
-	// understated the true agreement by an order of magnitude for two of the three
-	// tokens. The tolerance is what protects the test; the comment now matches it.
+	// The tolerance is what protects the test, and it has to cover the largest deviation
+	// measured above rather than describe the agreement in prose: a claim of "a few hundredths
+	// of a nat" would understate two of the three tokens by an order of magnitude.
 	//
 	// Expected values come from llama-server's /completion endpoint
 	// (n_probs=5, temperature 0, -fa off) on stories15M-q4_0 with the prompt
@@ -456,7 +456,7 @@ func TestKVCacheRejectsUnaddressableSize(t *testing.T) {
 		t.Errorf("error %q does not say the size is too large", err)
 	}
 	// The message must not contain a negative number: the byte count is the value that overflowed,
-	// and formatting it produced -42949672944 in an earlier version of this guard.
+	// and formatting it directly renders -42949672944.
 	for _, field := range strings.Fields(err.Error()) {
 		if strings.HasPrefix(field, "-") {
 			t.Errorf("error %q contains a negative number", err)

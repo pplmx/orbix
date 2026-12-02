@@ -346,8 +346,8 @@ func TestStreamDecoderMatchesDecodeOnSplitBytes(t *testing.T) {
 // character split across tokens has to be held back rather than emitted as bytes. So the
 // branch is correct and unreachable, and coverage reports the function below at 0%.
 //
-// Three callers, not two: this comment used to say "both of its callers" while PieceBytes
-// was already calling renderPiece, and nothing checked the number.
+// Three callers, not two. Counting them is worth doing rather than assuming: PieceBytes is easy
+// to miss because its name does not suggest it renders anything.
 //
 // The test states both halves: production code never reaches bpeUnescape, and renderPiece
 // still answers correctly if it ever did. Without the second claim the branch looks like

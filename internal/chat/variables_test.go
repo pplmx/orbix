@@ -93,8 +93,8 @@ func TestVariablesRenderLikeJinja2(t *testing.T) {
 		// "None" there, which is `[None]` for this template. Empty is the answer this package
 		// wants -- a checkpoint template that prints an optional field should not put the word
 		// None in the prompt, and the real templates branch on `is none` rather than printing
-		// it (deepseek-r1.jinja and llama32-instruct.jinja both do). The comment here used to
-		// claim this matched jinja2, which it does not.
+		// it (deepseek-r1.jinja and llama32-instruct.jinja both do). This is a documented
+		// divergence from jinja2, not an attempt to match it.
 		//
 		// tojson is where the distinction has to survive, and it does: {{ z|tojson }} is null.
 		{"null prints nothing", `[{{ z }}]`, map[string]any{"z": nil}, "[]"},

@@ -2566,8 +2566,8 @@ func TestNumberClassIsWholeCategory(t *testing.T) {
 // deepseek-v3's punctuation alternative takes "\p{P}\p{S}", which excludes the zero-width
 // joiner, so "\u200c\u200c" matches nothing and is one chunk. Emitting gap characters one at a
 // time would put a boundary between two identical controls, which is a split the vocabulary
-// never saw -- and an earlier version went further and emitted one *byte* at a time, cutting
-// a multi-byte rune in half.
+// never saw. Emitting by *byte* rather than by character is worse still: it cuts a multi-byte
+// rune in half.
 func TestSplitByRuleKeepsGapTextTogether(t *testing.T) {
 	d3 := &Tokenizer{pre: preDeepseek3}
 	cases := []struct {

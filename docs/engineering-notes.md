@@ -471,7 +471,7 @@ grep -rn "\.Key(\|\.BlocksHeld(\|\.RefCount(\|\.Positions(\|\.Logits(" --include
 
 查法很短：
 
-```bash
+```text
 git clone . /tmp/ci && cd /tmp/ci && <the recipe>
 ```
 

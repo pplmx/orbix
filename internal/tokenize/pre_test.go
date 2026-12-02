@@ -2132,6 +2132,12 @@ func TestYoutuChunks(t *testing.T) {
 		// 2: "\uff01\uc548" came back as one chunk and the rest of this test stayed green.
 		{"\uc548\uff01", []string{"\uc548", "\uff01"}},
 		{"\uff01\uc548", []string{"\uff01", "\uc548"}},
+		// The same claim for the other adjacent pair these class values protect: punctuation
+		// against bopomofo. Measured with the punctuation arm changed from 2 to 3 -- the number
+		// bopomofo reports -- which merges "\uff01\u3105" into one chunk while leaving every
+		// other row in this test green.
+		{"\u3105\uff01", []string{"\u3105", "\uff01"}},
+		{"\uff01\u3105", []string{"\uff01", "\u3105"}},
 		// A punctuation run arrives whole and the main rule then cuts it.
 		{"\uff01\uff1f", []string{"\uff01", "\uff1f"}},
 		// The main rule is tiny_aya's: single digits, case boundaries, a clitic suffix.

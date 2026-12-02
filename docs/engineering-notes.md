@@ -8959,3 +8959,38 @@ or --block-size
 **两次「看起来是缺陷」都是我的测量条件没对齐**（上一轮记过一次，这轮又踩）。一次是把总耗时
 和文档的 ms/token 混着比；一次是把 Qwen2.5 上测的并发吞吐和文档里 Llama 3.2 的数字混着比。
 判据：**写结论前先念一遍两边各自的模型、长度、并发度、单位**，四样有一样不同就不能相减。
+
+## 第四轮核对：调用者覆盖与性能声明，2026-12-02
+
+上一轮发现 `checkFinite` 有两个调用点而只有一个被测试，所以这轮从「多调用者、少覆盖」这条线
+继续。没有找到同类缺口，但过程中有两次判「没测试」判错，值得记下来。
+
+### 查过并确认没问题的
+
+- **`run` 的窗口裁剪提示。** `--ctx 32 --max-tokens 200` 实测拆成两份通知：生成前的
+  `--max-tokens 200 exceeded the 26 positions left, so at most 26 tokens will be generated`
+  （stderr），和 `--stats` 之后的 `the 32-token window is full, so the 200-token budget was cut
+  to 26`。`--stats` 报 `prompt: 6 / gen: 26`，6 + 26 正好等于 32，没有多给一个。
+  `TestRunWarnsBeforeCuttingABudgetToTheWindow` 断言了三个数字（500 / 26 / "at most"），
+  并且有一条反例断言提示里不能出现 `"was cut to"`——生成尚未开始，说「被切断」是假的。
+- **`DecodeStep` 失败臂的「不可达」声明**（`engine.go:839` 那段注释）。它说这个分支的每个参数
+  都来自引擎自己的状态，客户端送不出能触发它的请求。查过 `engine.go:790`：窗口检查在 token
+  离开引擎**之前**执行并结束序列，所以 cache 不会满；采样器的 token 来自该 cache 自己的 logits，
+  不会越界。声明成立。
+- **`poolAwareErr` 的两个调用点**：两条分支都有测试（`TestPoolExhaustionReachesTheCallerAsTheSentinelsShape`
+  与 `TestNonPoolErrorsPassThroughUnwrapped`），上一轮的同类问题在这里不存在。
+- **文档提到的 benchmark 全部存在。** `docs/*.md` 里提到 5 个（`BenchmarkDecode`、
+  `BenchmarkPrefillBatched`、`BenchmarkPrefillByLength`、`BenchmarkPrefillSequential`、
+  `BenchmarkRunnerCrossover`），代码里有 16 个，前者是后者的子集。反方向有 11 个只在代码里，
+  这不是问题——文档不必列全。
+
+### 两次判错，都源于断言写法和我的搜索模式不一致
+
+1. `grep -rn "exceeded the .* positions left" --include=*_test.go` 返回空，我据此判断这条提示
+   没有测试。实际测试断言的是 `"500"`、`"26"`、`"at most"` 三个片段——**这恰好是 AGENTS.md
+   要求的写法**（断言消息里的数据而不是模板文字），而我的搜索模式找的是模板文字。
+2. 同样地，`--ctx` 那条提示我按整句搜，测试按数字搜。
+
+判据：**判「没有测试」不能只 grep 消息文本**。要么搜被测函数名，要么先把实现删掉看测试是否变红
+——这轮两次都用后者确认了，两次都证明我前一个结论是错的。删掉再跑比搜文本可靠，因为它不依赖
+我猜中测试作者的措辞。

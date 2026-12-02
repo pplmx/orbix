@@ -8926,6 +8926,11 @@ cleanrecipe_test.go:53: `just clean` does not remove coverage.*, which .gitignor
 可处理的错误码而不是空回复，长的真的让请求跑完。启动横幅把生效值打出来
 （`shutdown: 5s grace for in-flight responses, then they are cut`），不必等到信号才知道。
 
+重跑一次（2026-12-03，负载 11.75，同样的 5 秒 grace 与 4000 词场景）得 **7.99 秒**，第 13 轮是
+8.2 秒，两次差 2.6%。与 `docs/performance.md` 里那些随负载减半的吞吐数字不同，**这一个应该稳定**：
+它的主体是两个常量（5 秒 grace + 2 秒 settle），不是一段计算。所以重跑在这里的作用不是「更新数字」，
+而是确认「这个数字属于哪一类」——它落在结构允许的 7 秒附近，而性能数字不在任何结构允许的区间里。
+
 ### KV 池不够大时的表现
 
 用 `--blocks 8 --block-size 16`（共 128 位置）起一个窗口 32768 的模型，横幅先警告：

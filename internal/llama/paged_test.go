@@ -551,20 +551,25 @@ func TestContiguousSpansRejectsOutOfRange(t *testing.T) {
 		t.Fatalf("NewKVCache: %v", err)
 	}
 
+	// wantMsg rather than a bool: six of these eight rows expect an error, and a bool cannot
+	// say which of the three checks produced it. Every rejection below names the argument that
+	// was wrong, so a row that started failing on the wrong guard would read as a pass --
+	// measured 2026-12-02, a table of `wantErr bool` let the layer bound be softened while the
+	// only thing that went red was a panic in a later check.
 	cases := []struct {
 		name         string
 		layer, kv, n int
-		wantErr      bool
+		wantMsg      string
 	}{
-		{"negative layer", -1, 0, 1, true},
-		{"layer past the end", cfg.Layers, 0, 1, true},
-		{"negative kv head", 0, -1, 1, true},
-		{"kv head past the end", 0, cfg.KVHeads, 1, true},
-		{"negative positions", 0, 0, -1, true},
-		{"more positions than the cache holds", 0, 0, 17, true},
+		{"negative layer", -1, 0, 1, "layer -1 outside the cache (2)"},
+		{"layer past the end", cfg.Layers, 0, 1, "layer 2 outside the cache (2)"},
+		{"negative kv head", 0, -1, 1, "kv head -1 outside the cache (2)"},
+		{"kv head past the end", 0, cfg.KVHeads, 1, "kv head 2 outside the cache (2)"},
+		{"negative positions", 0, 0, -1, "-1 positions requested, cache holds 16"},
+		{"more positions than the cache holds", 0, 0, 17, "17 positions requested, cache holds 16"},
 		// Zero rows is a valid request: there is nothing to read.
-		{"zero positions", 0, 0, 0, false},
-		{"the largest valid request", 0, 0, 16, false},
+		{"zero positions", 0, 0, 0, ""},
+		{"the largest valid request", 0, 0, 16, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -574,10 +579,20 @@ func TestContiguousSpansRejectsOutOfRange(t *testing.T) {
 				}
 			}()
 			keys, values, err := c.spans(tc.layer, tc.kv, tc.n)
-			if gotErr := err != nil; gotErr != tc.wantErr {
-				t.Fatalf("spans(%d, %d, %d) error = %v, want error: %v", tc.layer, tc.kv, tc.n, err, tc.wantErr)
-			}
-			if err != nil {
+			if tc.wantMsg == "" {
+				if err != nil {
+					t.Fatalf("spans(%d, %d, %d) = %v, want no error", tc.layer, tc.kv, tc.n, err)
+				}
+			} else {
+				if err == nil {
+					t.Fatalf("spans(%d, %d, %d) was accepted, want %q",
+						tc.layer, tc.kv, tc.n, tc.wantMsg)
+				}
+				if !strings.Contains(err.Error(), tc.wantMsg) {
+					t.Fatalf("spans(%d, %d, %d) = %q, want it to contain %q: a row that fails on "+
+						"the wrong guard would otherwise read as a pass",
+						tc.layer, tc.kv, tc.n, err.Error(), tc.wantMsg)
+				}
 				return
 			}
 			// A successful call describes n rows, however many spans carry them.

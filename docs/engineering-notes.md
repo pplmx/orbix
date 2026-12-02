@@ -8994,3 +8994,46 @@ or --block-size
 判据：**判「没有测试」不能只 grep 消息文本**。要么搜被测函数名，要么先把实现删掉看测试是否变红
 ——这轮两次都用后者确认了，两次都证明我前一个结论是错的。删掉再跑比搜文本可靠，因为它不依赖
 我猜中测试作者的措辞。
+
+## 「两个数必须可区分」背后的十个案例，2026-12-02
+
+AGENTS.md 的测试一节有一条判据：断言错误消息里的两个数时必须能被区分，判法是「把这个数挪到
+另一个槽，测试会红吗」。判据留在那里，案例（十条，全部经变异证实）记在这里。
+
+**十条里没有一条是「忘了写数字」。** 每一条都检查了数字，问题全在用例让两个数字取值相同，于是
+哪个槽印哪个数都读得一样。这一条比「记得断言数字」难得多，因为写的时候看不出来。
+
+| 测试                                                     | 缺陷                                                                  | 注入后为何仍绿                    |
+| -------------------------------------------------------- | --------------------------------------------------------------------- | --------------------------------- |
+| `TestForwardRefusesOutOfRangeArguments`                  | 循环写成 `[]string{Itoa(VocabSize), Itoa(VocabSize)}`，同一个数查两遍 | 把 size 槽印成 token，文本不变    |
+| `TestBestOfIsValidated`                                  | 用例是 `best_of: 2, n: 2`，两数相等                                   | 两个槽都印 best_of                |
+| `TestNewKVCacheRejectsAnUnaddressableOrUnavailableSize`  | 只查 `"too large to address"`，两个因子从不验证                       | kvDim 槽印成 nCtx                 |
+| `TestNewBlockPoolRejectsUntenableSizes`                  | 只查短语，三个数字（块/位置/宽度）无一断言                            | 第三个槽印成 block                |
+| `TestDecodeStepRejectsBadInput`                          | 只查 `"tokens but"`                                                   | len(caches) 槽印成 n              |
+| `TestToJSONIndentIsBounded`                              | 只查 `"1024"`，那是被印两次的上限，被拒的值从不检查                   | n 槽印成 maxJSONIndent            |
+| `TestBenchRefusesAPromptPastTheContext`                  | prompt 恰好 128 token，context 也是 128                               | len(promptIDs) +1                 |
+| `TestRunRefusesContextAndPromptThatDoNotFit`             | 同上，只查模板文字                                                    | 同上                              |
+| `TestPoolExhaustionIsRecognisableWithoutTheCachePackage` | 池配成 4 块 × 4 位置，两个数相等                                      | p.block 槽印成 p.total            |
+| `TestContiguousSpansRejectsOutOfRange`                   | 表驱动 `wantErr bool`，六个检查的消息一次都不看                       | 边界 `len(c.k)` 改成 `len(c.k)+1` |
+
+修法一律是**断言整句**（`want := fmt.Sprintf("token %d outside the vocabulary (%d)", ...)`），
+或者换一个让两数不同的输入。整句断言同时锁住了数字和它的槽位，这是它比「查两个子串」强的地方。
+
+最后一条（`wantErr bool`）当时只被审计出来，修复留到 2026-12-03 才做：表里换成 `wantMsg` 字段，
+八个用例各自写出期望的那一句。判它确实有缺口的注入是**只交换消息里的两个参数**
+（`kv head %d outside the cache (%d)` 的两个实参对调）——控制流不变、仍然报错、仍然退出非零，
+`wantErr bool` 全绿，`wantMsg` 报
+`spans(0, -1, 1) = "llama: kv head 2 outside the cache (-1)", want it to contain "kv head -1 outside the cache (2)"`。
+
+用 `if layer >= len(c.k)` 那种改法去注入反而会红——但红在**后面某个检查的 panic**，不是断言。
+这就是 `wantErr bool` 的迷惑之处：它能被 panic 和「另一种错误也算错」两种无关原因救下，
+所以「注入后变红」不足以证明它有判别力，还得看红在哪一行。
+
+### 判据补充：grep 消息文本不能证明有测试
+
+同一天判错两次。看 `run.go` 的一条提示，`grep -rn "exceeded the .* positions left" --include=*_test.go`
+返回空，据此写下「没有测试」。实际测试存在，断言的是 `{"500", "26", "at most"}`——**恰好是本仓
+要求的写法**（断言消息里的数据，不断言模板文字）。两条互补的规则在这里撞上了：一条让测试别抄整句，
+另一条让我用整句去搜。
+
+可靠判法是**删掉实现再跑**：不依赖是否猜中测试作者的措辞。这轮两次都用它纠正了前一个结论。

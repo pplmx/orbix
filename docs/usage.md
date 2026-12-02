@@ -711,6 +711,13 @@ one there is", which is what a single-model server should do with a request that
 This example used to send `"model": "local"`, which was a name no server had -- copying it produced
 a 404 that said so, from a command written to be copied.
 
+The comparison is `==` on the string, so a name differing in case or with a trailing space is a
+different name and gets the same 404. Measured 2026-12-03 against a server serving
+`Qwen2.5-0.5B-Instruct`: that exact string answers 200, and `qwen2.5-0.5b-instruct`,
+`QWEN2.5-0.5B-INSTRUCT` and `Qwen2.5-0.5B-Instruct` each answer 404 naming the served model. Worth
+knowing because a client that normalises case before sending will not reach this server, and the
+404 names the right spelling rather than saying the case was wrong.
+
 ## Behind a reverse proxy
 
 The server sets `X-Accel-Buffering: no` on streaming responses, which is the one thing it can

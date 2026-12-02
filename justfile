@@ -554,9 +554,17 @@ mutate file pkg:
 
 # DOC is the file, PATTERN the text to replace, WITH the replacement, GUARD the test to run.
 #
-# A pattern that does not appear, or that matches nothing after the edit, exits 2: a no-op edit
-# leaves the guard green and reports teeth it does not have. GUARD's package is found by looking
-# for the function, since `go test -run` on a name nothing matches exits 0.
+# Two kinds of edit make any verdict meaningless, and both exit 2 rather than reporting one:
+#
+#   - PATTERN matches no bytes, or the replacement reproduces them. The guard stays green and this
+#     recipe would report a toothless guard for an edit that never happened.
+#   - PATTERN matches more than one place. `str.replace(..., 1)` edits the first, while the guard
+#     may read another -- so the same guard reports RED or GREEN depending on which copy the
+#     pattern lands in, and the copy the guard reads is untouched. Measured 2026-12-02: a sentence
+#     present three times in one document sent the edit to the wrong two.
+#
+# GUARD's package is found by looking for the function, since `go test -run` on a name nothing
+# matches exits 0.
 #
 # Arguments are positional rather than interpolated with `{{...}}`, which just substitutes before
 # bash sees the script: a claim written inside backticks was then run as a command substitution.
@@ -577,6 +585,15 @@ check-guard doc pattern with guard:
         echo "the substitution would be a no-op, so a green result would prove nothing" >&2
         exit 2
     fi
+    # More than one hit means the edit and the guard may be looking at different copies. Reported
+    # with the line numbers so the caller can name the one they mean in PATTERN.
+    if [ "$before" -gt 1 ]; then
+        printf '%s contains %s in %d places:\n' "$doc" "$pattern" "$before" >&2
+        grep -nF -- "$pattern" "$doc" >&2 || true
+        echo "Edit the copy the guard reads: narrow the pattern until it matches once, or the" >&2
+        echo "verdict below would describe a different copy from the one the guard checks." >&2
+        exit 2
+    fi
     # Anchored at the start of the line and followed by the signature, so a name quoted in a
     # comment does not send the search to a package that does not define it. Single-quoted so the
     # backslashes reach grep unchanged; TestCheckGuardRecipeFindsThePackageOfEveryTest reads this
@@ -593,6 +610,18 @@ check-guard doc pattern with guard:
     log=$(mktemp)
     cp "$doc" "$backup"
     trap 'cp "$backup" "$doc"; rm -f "$backup" "$log"' EXIT
+    # Baseline first. A guard that is already red on an unedited tree makes every later verdict
+    # vacuous -- the RED below would be reported as "notices", attributing an existing failure to
+    # this edit. Measured 2026-12-02 by adding an unconditional t.Error: the recipe printed
+    # "RED after breaking it -- notices" and exited 0.
+    baseline=0
+    # Unquoted on purpose: pkgs is a newline-separated list of package paths.
+    go test $pkgs -run "^${guard}$" -count=1 >/dev/null 2>&1 || baseline=$?
+    if [ "$baseline" -ne 0 ]; then
+        printf '%s already fails before any edit (go test exited %d)\n' "$guard" "$baseline" >&2
+        echo "so a RED here would describe the existing failure, not this edit; fix it first" >&2
+        exit 2
+    fi
     # -c rather than a nested heredoc: just parses the recipe body for its own syntax, and a
     # second << inside a shebang recipe is parsed as justfile text. Same reason `mutate` uses awk.
     python3 -c 'import sys; p=sys.argv[1]; t=open(p).read(); open(p,"w").write(t.replace(sys.argv[2], sys.argv[3], 1))' \

@@ -1422,6 +1422,62 @@ func TestRepeatScenarioKeepsTheMedian(t *testing.T) {
 			t.Errorf("spread %q does not mention %q", got.spread, want)
 		}
 	}
+	// Which column the median covers, because the clause reads as if it covered the row. Only
+	// elapsed is aggregated: the scenario below returns a different first-token latency per call,
+	// and the surviving value is the first run's rather than any of the others'.
+	//
+	// Worth pinning rather than leaving to the wording, because FIRST is the noisier column by a
+	// wide margin -- measured on qwen2 0.5B over three suite runs, ELAPSED held within 5% while
+	// FIRST ranged 127 to 173 ms. A clause promising a median over a row whose least stable
+	// column was never aggregated is the kind of claim a table invites a reader to trust.
+	if !strings.Contains(got.spread, "for ELAPSED") {
+		t.Errorf("spread %q does not say the median covers ELAPSED alone; the row's FIRST and "+
+			"TOKENS come from the first run", got.spread)
+	}
+	if !strings.Contains(got.spread, "FIRST and TOKENS from the first run") {
+		t.Errorf("spread %q does not say which columns are unaggregated", got.spread)
+	}
+}
+
+// TestRepeatScenarioAggregatesOnlyElapsed is the behavioural half of the clause above.
+//
+// The wording could be right while the code aggregated everything, or the reverse. This drives a
+// scenario whose firstToken and tokens differ on every call and asserts that the surviving result
+// carries run 1's values while elapsed is the sorted middle.
+func TestRepeatScenarioAggregatesOnlyElapsed(t *testing.T) {
+	calls := 0
+	sc := scenario{
+		run: func(suiteOptions) (result, error) {
+			calls++
+			// 3s, 1s, 2s: the median is the third call's elapsed, deliberately not the first's.
+			// Tokens and firstToken rise with the call number so any of them surviving from run 1
+			// is visible.
+			elapsed := []time.Duration{3 * time.Second, time.Second, 2 * time.Second}[calls-1]
+			return result{
+				elapsed:    elapsed,
+				tokens:     10 * calls,
+				firstToken: time.Duration(calls) * 100 * time.Millisecond,
+			}, nil
+		},
+	}
+	first, err := sc.run(suiteOptions{})
+	if err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+	got := repeatScenario(sc, suiteOptions{}, 3, first)
+
+	if want := 2 * time.Second; got.elapsed != want {
+		t.Errorf("elapsed = %v, want %v: the median is the middle of 3s/1s/2s", got.elapsed, want)
+	}
+	if got.tokens != 10 {
+		t.Errorf("tokens = %d, want 10 from the first run; this test exists to pin that the "+
+			"median does not cover it", got.tokens)
+	}
+	if got.firstToken != 100*time.Millisecond {
+		t.Errorf("firstToken = %v, want the first run's 100ms; if this starts failing because the "+
+			"code began aggregating the column, the spread clause has to change with it",
+			got.firstToken)
+	}
 }
 
 // TestRepeatScenarioKeepsTheFirstSampleWhenALaterRunFails checks the failure path. Averaging over

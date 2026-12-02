@@ -126,10 +126,15 @@ because reuse does not touch generation.
 The suite fixes the settings its rows compare -- concurrency, request count, admission policy,
 cache shape -- so those flags are refused when `--suite` is given. `--model`, `--max-tokens`,
 `--prompt` and `--workers` still apply: they describe the machine and the workload. So does
-`--repeat`, which decides how many samples each row's median comes from and is the one flag that
-changes the table's precision rather than its content -- with `--repeat 2` every row's `NOTE` grows
-a `median of 2 runs, spread N%` clause, which is how a reader can tell whether a difference
-between neighbouring rows is larger than the run-to-run noise.
+`--repeat`, which decides how many samples the `ELAPSED` column's median comes from and is the one
+flag that changes the table's precision rather than its content -- with `--repeat 2` every row's
+`NOTE` grows a `median of 2 runs for ELAPSED, spread N%` clause, which is how a reader can tell
+whether a difference between neighbouring rows is larger than the run-to-run noise.
+
+The median covers `ELAPSED` alone, and the clause says so because the rest of the row keeps the
+first run's values. That matters most for `FIRST`: measured on qwen2 0.5B over three suite runs,
+`ELAPSED` held within 5% while `FIRST` ranged 127 to 173 ms, so it is the column with the least
+stability and the one the median does not touch.
 
 One measurement, with everything needed to judge it -- stories15M q4_0, 41-token prompt, 8
 generated per request, 8 workers, 128-core EPYC 7742, Go 1.27.3. A live run prints its own

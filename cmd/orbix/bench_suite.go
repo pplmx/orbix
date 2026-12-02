@@ -251,7 +251,13 @@ func repeatScenario(sc scenario, o suiteOptions, n int, first result) result {
 	slices.Sort(elapsed)
 	out := first
 	out.elapsed = elapsed[len(elapsed)/2]
-	out.spread = fmt.Sprintf("median of %d runs, spread %.0f%% (%.2fs..%.2fs)",
+	// The clause names what the median covers, which is one column rather than the row. FIRST
+	// and TOKENS stay whatever the first run produced, and FIRST is by far the noisier of the
+	// two: measured on qwen2 0.5B at three repetitions, ELAPSED moved 5% while FIRST moved 127
+	// to 173 ms across successive runs, a spread the median does not touch. A clause reading
+	// "median of 3 runs" over the whole row therefore claims stability for the column that has
+	// least of it.
+	out.spread = fmt.Sprintf("median of %d runs for ELAPSED, spread %.0f%% (%.2fs..%.2fs); FIRST and TOKENS from the first run",
 		n, float64(elapsed[len(elapsed)-1]-elapsed[0])/float64(elapsed[0])*100,
 		elapsed[0].Seconds(), elapsed[len(elapsed)-1].Seconds())
 	return out

@@ -6156,6 +6156,17 @@ orbix_kv_pool_free 256             # 256/256，块全数归还
 
 每个数都能对上，没有泄漏。
 
+重跑两次（2026-12-03，同参数同 checkpoint，两次各发 30 个并发）：两次都是 **12 个 200、18 个 503**，
+`submitted`/`finished` 12、`tokens_generated` 48、`refused_queue_full` 18，逐项与上表相同。准入是算术
+而不是计时，所以它属于**应当稳定**的那一类——这与 `docs/performance.md` 里那些随负载减半的吞吐数字
+正好相反，两次重跑的意义也不同：那边是更新，这边是确认。
+
+这条重跑还确认了另一件事：**它已经有守卫，不需要为新写一条**。
+`TestQueueFullIsRefused` 断言 `accepted == MaxActive + MaxQueued` 且 `refused > 0`，
+`TestQueueFullHoldsUnderConcurrentSubmit` 覆盖并发版本（并发提交曾因 TOCTOU 被全部接受）。所以
+这段记录是「文档描述与代码行为一致」的复现，而不是新发现的缺口——两者在档案里的价值不同，写清楚
+免得下一个读的人以为这里没测过。
+
 **2. 中途断开被正确记账。** 裸 socket 发一个流式请求，收到 200 后立刻关连接：
 
 ```text

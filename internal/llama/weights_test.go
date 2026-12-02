@@ -375,3 +375,32 @@ func TestLoadWeightsFillsWhatTensorNamesAsksFor(t *testing.T) {
 
 // configHasExperts is a one-line helper so the test above reads as one condition.
 func configHasExperts(cfg Config) bool { return cfg.Experts > 0 }
+
+// TestLoadWeightsRefusesANonFiniteWeight covers the check that turns a corrupt file into an
+// error instead of a fluent model that answers with token 0.
+//
+// It is the check's *first* call site that this pins. checkFinite is called twice -- once on
+// the weight tensors and once on a file's rope_freqs -- and only the second had a test, so
+// disabling the condition entirely failed rope_test.go while a file whose weights are NaN loaded
+// without complaint. Measured 2026-12-02 by making the IsNaN/IsInf test unreachable: the fixture
+// below loaded, Forward produced NaN logits, and the suite stayed green.
+//
+// The option that makes the corrupt file is gguftest's NaNScaleTensor, which had tests only for
+// its own two refusals -- an unknown tensor name and a width Q4_0 cannot express -- and none for
+// a file it successfully writes. That is the shape this project keeps finding: a fixture able to
+// produce a condition, and nothing asserting what the code does when it arrives.
+func TestLoadWeightsRefusesANonFiniteWeight(t *testing.T) {
+	m := gguftest.Model{NoEOS: true, ContextLen: 64, NaNScaleTensor: "blk.0.attn_norm.weight"}
+	_, err := LoadWeights(m.Write(t, t.TempDir()))
+	if err == nil {
+		t.Fatal("a file whose blk.0.attn_norm.weight holds a NaN scale loaded without error; " +
+			"every logit would be NaN and the caller would be told the model is bad")
+	}
+	// The message has to name the tensor: the point of the check is that a reader can tell
+	// which of a hundred tensors is corrupt, and "the file is corrupt" alone does not.
+	for _, want := range []string{"blk.0.attn_norm.weight", "non-finite"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want it to contain %q", err.Error(), want)
+		}
+	}
+}

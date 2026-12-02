@@ -244,6 +244,39 @@ func TestKernelsRejectNegativeDimensions(t *testing.T) {
 	}
 }
 
+// TestKernelsRejectDimensionsThatOverflowTheirProduct covers the other way a dimension can be
+// unusable. A negative one makes the bounds empty; a large enough one makes the product wrap,
+// and the two meet at the same place -- a length check that passes against a buffer of any size,
+// followed by loops that index past the end.
+//
+// Measured before the guard: MatMul with m, n and k all 1<<32 returned nil against four-element
+// buffers, because m*n, m*k and k*n each wrapped to 0.
+func TestKernelsRejectDimensionsThatOverflowTheirProduct(t *testing.T) {
+	buf := make([]float32, 4)
+	const big = 1 << 32 // squaring it wraps an int on a 64-bit platform
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"MatVec n*k", MatVec(buf, buf, buf, big, big)},
+		{"MatMul m*n", MatMul(buf, buf, buf, big, big, 1)},
+		{"MatMul m*k", MatMul(buf, buf, buf, big, 1, big)},
+		{"MatMul all", MatMul(buf, buf, buf, big, big, big)},
+		{"MatMulTransposed n*k", MatMulTransposed(buf, buf, buf, 1, big, big)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.err == nil {
+				t.Fatal("dimensions whose product cannot fit an int were accepted; every length " +
+					"check passed against a four-element buffer")
+			}
+			if !strings.Contains(tc.err.Error(), "cannot have been allocated") {
+				t.Errorf("error %q does not say the buffers cannot be that large", tc.err)
+			}
+		})
+	}
+}
+
 func TestRMSNorm(t *testing.T) {
 	src := []float32{1, 2, 3, 4}
 	weight := []float32{1, 1, 1, 1}
@@ -1283,11 +1316,11 @@ func TestSoftcapValue(t *testing.T) {
 // negative number and pass. Found while writing FuzzMatVecShapes: with n = MaxInt and k = 2,
 // n*k is -2.
 //
-// What stops it is the order of the checks rather than a dedicated overflow guard: the dst check
-// is `len(dst) < n`, and n is a single dimension, so a shape large enough to overflow also demands
-// a dst that cannot exist. Measured, checkMatVec(nil, nil, make([]float32, 2), MaxInt, 2) fails on
-// dst rather than on a. That is a real property and a fragile one -- moving the dst comparison
-// below the a comparison would open the hole -- so it is asserted here rather than left implicit.
+// A length check against a single dimension is not a guard against this. `len(dst) < n` does
+// catch n = MaxInt, k = 2, because such a dst cannot exist -- but the wrap does not have to be
+// negative: n = k = 1<<32 makes n*k zero, and then every length check passes against a
+// four-element buffer. Only refusing the product itself covers both, which is what MatVec does
+// and what is asserted below.
 func TestMatVecRejectsOverflowingShape(t *testing.T) {
 	n, k := math.MaxInt, 2
 	if got := n * k; got >= 0 {
@@ -1308,8 +1341,10 @@ func TestMatVecRejectsOverflowingShape(t *testing.T) {
 	if !strings.Contains(err.Error(), strconv.Itoa(n)) {
 		t.Errorf("error = %q, want it to name the %d it refused", err, n)
 	}
-	if !strings.Contains(err.Error(), "dst") {
-		t.Errorf("error = %q, want it to name which buffer was short", err)
+	// It names the product rather than a buffer now: the shape is refused before any buffer is
+	// looked at, which is the point of having a guard instead of an ordering.
+	if !strings.Contains(err.Error(), "cannot have been allocated") {
+		t.Errorf("error = %q, want it to say the shape is too large for any buffer", err)
 	}
 }
 

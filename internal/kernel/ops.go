@@ -377,9 +377,23 @@ func Dot(a, b []float32) (float32, error) {
 }
 
 // checkMatMul validates the buffer sizes for an m x n x k product.
+//
+// The dimensions have to be checked for overflow before any product is formed. A sign check is
+// not enough: a negative dimension empties the bounds, and a large enough one does the same from
+// the other side. m, n and k are ints the caller supplies, and with all three at 1<<32 every one
+// of m*n, m*k and k*n wraps to 0, so each length check passes against any buffer and the loops
+// then index far past the end.
 func checkMatMul(dst, a, b []float32, m, n, k int) error {
 	if m < 0 || n < 0 || k < 0 {
 		return fmt.Errorf("kernel: negative dimension in %dx%dx%d", m, n, k)
+	}
+	// Checked as division rather than by computing the product and looking at it: once the
+	// multiplication has wrapped, the information is gone.
+	for _, d := range [][2]int{{m, n}, {m, k}, {k, n}} {
+		if d[0] != 0 && d[1] > math.MaxInt/d[0] {
+			return fmt.Errorf("kernel: %dx%d exceeds what an int can count, so its buffers "+
+				"cannot have been allocated", d[0], d[1])
+		}
 	}
 	if len(dst) < m*n {
 		return fmt.Errorf("kernel: dst has %d values, need %d", len(dst), m*n)

@@ -2,6 +2,7 @@ package kernel
 
 import (
 	"fmt"
+	"math"
 	"sync"
 )
 
@@ -278,6 +279,12 @@ func checkMatVec(dst, a, v []float32, n, k int) error {
 	if n < 0 || k < 0 {
 		return fmt.Errorf("kernel: negative shape in MatVec(%d, %d)", n, k)
 	}
+	// Same overflow case as checkMatMul: n*k wrapping to a small value would let every length
+	// check pass against a buffer of any size.
+	if n != 0 && k > math.MaxInt/n {
+		return fmt.Errorf("kernel: %dx%d exceeds what an int can count, so its buffers "+
+			"cannot have been allocated", n, k)
+	}
 	if len(v) < k {
 		return fmt.Errorf("kernel: v has %d values, need %d", len(v), k)
 	}
@@ -295,6 +302,9 @@ func checkMatMulTransposed(dst, a, b []float32, m, n, k int) error {
 	if err := checkMatMul(dst, a, nil, m, n, k); err != nil {
 		return err
 	}
+	// checkMatMul has already ruled out m*n, m*k and k*n overflowing, so n*k here is safe; the
+	// comparison stays for the case where b is shorter than the product, which is the ordinary
+	// one.
 	if len(b) < n*k {
 		return fmt.Errorf("kernel: b has %d values, need %d", len(b), n*k)
 	}

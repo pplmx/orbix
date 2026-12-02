@@ -703,15 +703,19 @@ two places rather than the whole model.
 ## The same comparison on real weights
 
 `TestMatchesNumPyReferenceOnRealWeights` runs the comparison on a checkpoint instead of a fixture.
-It is gated on `GEMMA3_MODEL` and `GEMMA3_REFERENCE`:
+Each case is gated on one variable and paired with a fixed file under `testdata/reference`:
 
 ```bash
-GEMMA3_MODEL=/tmp/gemma3-q8.gguf GEMMA3_REFERENCE=gemma3-270m.json \
-  go test -run TestMatchesNumPyReferenceOnRealWeights -v ./internal/llama/
+GEMMA3_MODEL=/tmp/gemma3-q8.gguf go test -run 'TestMatchesNumPyReferenceOnRealWeights/gemma3-270m' -v ./internal/llama/
 ```
 
-`GEMMA3_REFERENCE` is a file name under `testdata/reference`, not a path: the expected values are
-part of the repository and a path would let a run compare against something outside it.
+There is no second variable to choose the reference with. The file name is part of the case, not
+an argument: the expected values are part of the repository, and a path given by the caller would
+let a run compare against something outside it. This paragraph used to name a `GEMMA3_REFERENCE`
+that no code reads, so a reader following it set a variable nothing consults and then had to work
+out from a passing run that it had never been needed. The six variables are `GEMMA3_MODEL`,
+`MISTRAL_MODEL`, `GEMMA_MODEL`, `QWEN2_MODEL` and `QWEN3_MODEL`; each case reads its own, and the
+table below pairs each one with its file.
 
 Fixtures carry small pseudo-random weights, so two implementations that agree on them agree on the
 shape of the arithmetic and little else. A checkpoint brings the numerical range they cannot:
@@ -742,10 +746,40 @@ F32 conversion `scripts/hf_to_gguf.py` writes.
 
 Two precision values were checked by running the gate rather than inferred from the format: a
 Q8_0 gemma-3-270m passes, and a Q4_K_M Qwen3 passes -- so quantization alone does not decide it,
-the amount does, and Q4_K_M is the coarse end that still fits inside 1e-3 here. Q4_0 on Qwen2.5
-does not. The rule a reader should take is "use the file this reference was taken from", not "use
-an F32 one"; the F32 requirement is specific to the Qwen2 row, whose reference predates the
-convenience of a quantized build.
+the amount does, and Q4_K_M is the coarse end that still fits here. Q4_0 on Qwen2.5 does not. The
+rule a reader should take is "use the file this reference was taken from", not "use an F32 one";
+the F32 requirement is specific to the Qwen2 row, whose reference predates the convenience of a
+quantized build.
+
+**The Qwen3 row of that paragraph did not reproduce, and what it cost is worth keeping.** Measured
+2026-12-02 with `bartowski/Qwen_Qwen3-0.6B-GGUF`'s Q4_K_M, the gate failed by up to 0.92 nats, and
+`TestMatchesNumPyReferenceOnRealWeights/qwen3` reported the divergence as starting at layer 0. The
+fault was in the reference, not the engine. Three computations of the same file:
+
+| Computation                                                             | Q4_K_M top-1 |
+| ----------------------------------------------------------------------- | ------------ |
+| orbix                                                                   | 16.9339      |
+| an independent float64 numpy pass over the GGUF (`gguf-py` dequantizes) | 16.9340      |
+| llama.cpp `llama-debug --save-logits` on the same file                  | 17.4333      |
+| `testdata/reference/qwen3.json`, which the gate compared against        | 17.4745      |
+
+**llama.cpp disagrees with itself depending on the file's type, and that is what names the
+culprit.** Requantizing the same Q4_K_M file to F32 with `llama-quantize --allow-requantize` and
+rerunning gives 16.9335 -- the engine's number. Over the whole 151936-wide vocabulary the engine
+and dense-llama.cpp agree to 0.008 nats. So 17.4333 was llama.cpp's quantized matmul kernel, and
+`qwen3.json` recorded a reading taken through it.
+
+That is a property of quantized matmul rather than a bug in either side: at Q4_K_M a weight
+carries four bits, and `llama.cpp` multiplies the packed block directly while this engine
+dequantizes once at load. Both are valid readings of the file; they differ by about 1e-2 on
+individual weights, and the softmax turns that into tenths of a nat. **A reference for a quantized
+file therefore has to be produced by the same dequantize-then-multiply structure the test uses, not
+by a kernel that consumes packed blocks.** `qwen3.json` was regenerated this way and the gate now
+passes at 0.05 nats, which is 1e-5 measured against the dense pass plus room for a coarser
+quantization of the same weights.
+
+`GEMMA3_MODEL` is the exception that proves the rule: its reference was produced at Q8_0, where
+eight bits leave so little error that the packed-block and dequantize-first readings agree.
 
 The two Qwen files are the only ones with NeoX rope outside the Gemma family, and between them they
 separate the two features that travel together elsewhere: `qwen2` has the biases without the QK norm,

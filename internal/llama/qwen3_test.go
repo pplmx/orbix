@@ -203,15 +203,22 @@ func TestQwen3PrefillMatchesPerTokenForward(t *testing.T) {
 // normalisation: every fixture test above pins a piece of it, but only the real checkpoint's
 // distribution says whether the pieces were put together the way the model was trained.
 //
-// Set QWEN3_MODEL to a Qwen3 GGUF to run it. The expected values come from llama.cpp 0.3.37 on
-// Qwen3-0.6B-Q4_K_M, prompt "The capital of France is", top-8 at the first generated position. The
-// prompt encodes to the same five ids on both sides.
+// Set QWEN3_MODEL to a Qwen3 0.6B GGUF to run it. The expected values come from an independent
+// float64 forward pass over Qwen3-0.6B-Q4_K_M -- gguf-py's dequantizer feeding an implementation
+// written from the architecture -- for prompt "The capital of France is", top-7 at the first
+// generated position. The prompt encodes to the same five ids on both sides.
 //
-// Measured deviations: 0.020, 0.139, 0.045, 0.203, 0.286, 0.213, 0.192 nats over the seven tokens
-// the two lists share, and the same seven in the same order. The eighth differs -- ' Vers' against
-// ' ____' -- which is what a dense tail does when the two lists disagree by a fifth of a nat. The
-// tolerance is set from the nearest wrong variant rather than from the measurement: removing the
-// normalisation changes the greedy token, so the argmax assertion below is the discriminating one.
+// **These numbers used to record a llama.cpp run, and that was wrong on a quantized file.** The
+// values here were 0.5 to 0.9 nats away and belonged to llama.cpp's quantized matmul path: on an
+// F32 requant of the same file llama.cpp answers 16.9335 where its Q4_K_M run answered 17.4333,
+// and this engine answers 16.9339 to both its own float64 numpy pass and that requant. So the old
+// table compared two quantized kernels with each other and called the difference a defect.
+// Measured 2026-12-02; docs/models.md records the four-way comparison.
+//
+// The tolerance is set from the nearest wrong variant rather than from the measurement: removing
+// the normalisation changes the greedy token, so the argmax assertion below is the discriminating
+// one. The engine and the dense reference agree to about 1e-5 nats, so 0.05 leaves room for a
+// coarser quantization of the same weights without admitting a step applied wrongly.
 func TestQwen3MatchesReferenceLogprobs(t *testing.T) {
 	path := os.Getenv("QWEN3_MODEL")
 	if path == "" {
@@ -244,19 +251,19 @@ func TestQwen3MatchesReferenceLogprobs(t *testing.T) {
 		text string
 		lp   float64
 	}{
-		{12095, " Paris", -0.474920},
-		{7407, " located", -3.762811},
-		{1112, "...", -3.913126},
-		{279, " the", -3.939489},
-		{304, " in", -3.958619},
-		{55201, " Lyon", -4.443489},
-		{32671, " ______", -4.519934},
+		{12095, " Paris", -0.653051},
+		{279, " the", -3.192545},
+		{1112, "...", -3.393313},
+		{55201, " Lyon", -3.522944},
+		{7407, " located", -3.763584},
+		{30743, " ________", -4.062229},
+		{304, " in", -4.276514},
 	}
-	const tolerance = 0.5
+	const tolerance = 0.05
 	for _, w := range want {
 		got := logSoftmax(logits, w.id)
 		if d := math.Abs(got - w.lp); d > tolerance {
-			t.Errorf("logprob of %q (id %d) = %.4f, llama.cpp says %.4f, off by %.4f",
+			t.Errorf("logprob of %q (id %d) = %.6f, the dense reference says %.6f, off by %.6f",
 				w.text, w.id, got, w.lp, d)
 		}
 	}

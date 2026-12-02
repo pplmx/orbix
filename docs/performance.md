@@ -122,6 +122,28 @@ figure without a command, treat it as the shape to expect rather than a target.
   a threshold. Re-run them with the same method -- a repeated word, `max_tokens: 1`, reading
   `usage.prompt_tokens` rather than assuming one token per word -- before quoting a figure.
 
+  **Re-run once to check which part is the shape and which is the machine.** Same method, same
+  checkpoint, load average 9.45 instead of 2.3:
+
+  | prompt tokens | round one              | re-run        |     |
+  | ------------- | ---------------------- | ------------- | --- |
+  | 1002          | 16.7 s (16.6 ms/token) | 9.1 s (9.04)  |     |
+  | 2002          | 20.6 s (10.3)          | 16.9 s (8.46) |     |
+  | 4002          | 47.4 s (11.8)          | 33.5 s (8.37) |     |
+  | 8002          | 104.4 s (13.0)         | 71.2 s (8.90) |     |
+
+  The multipliers do not survive -- every figure moved, and the fitted constant went from 10.96
+  to 8.13 ms/token -- but the **shape does**: ms/token falls to a minimum and climbs back,
+  bottoming at 2002-4002 tokens both times, and the fitted quadratic coefficient is positive in
+  both runs (2.57e-4 against 9.41e-5). Both are consistent with the same reading, attention
+  overtaking the linear part somewhere above 2000 tokens; the coefficient itself is a property
+  of the machine and the moment, not of the model.
+
+  That is the line worth drawing. The direction -- the minimum exists, the take-over is gradual,
+  the window does not bound the cost -- is reproducible and is what a caller should reason from.
+  The seconds are not, and quoting them without the load average would make them look like
+  measurements of the code.
+
 - **Treat the numbers here as indicative, not as a benchmark.** They came from a shared machine
   whose load drifted more than the effects measured. `orbix bench` prints its own conditions.
 

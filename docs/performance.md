@@ -184,6 +184,24 @@ figure without a command, treat it as the shape to expect rather than a target.
   disagreeing on the direction is evidence that this part of the curve is host noise rather than
   a property of the split rule, which is worth knowing before anyone tunes anything against it.
 
+  The 2026-11-29 re-run reproduces. Same command and conditions again on 2026-12-03 at load
+  average 3.81: 28.1/28.4/28.8 tok/s at 16 against 29.6/30.1/31.6 at 32. 32 leads in all three
+  pairs, as it did then, and the levels sit 4-6% below that run's 30.0/28.5/28.1 against
+  32.1/32.0/33.5. So there are now two re-runs agreeing with each other and both reversed from
+  the original table -- which makes "host noise" the supported reading rather than a guess, and
+  still leaves the original ordering unexplained.
+
+  What did not reproduce is the absolute level of the low-worker rows. Measured again at 1, 4,
+  8 and 16 workers with the 10-token prompt the table used: 313, 83, 47.5 and 34.3 ms/token
+  against the table's 315.83, 70.16, 42.31 and 30.64. The `--workers 1` row agrees to 1%, and
+  the rest are 12-18% slower, so the speed-ups read 1.00x, 3.8x, 6.6x and 9.1x against 1.00x,
+  4.50x, 7.46x and 10.31x. A ratio built on a one-worker baseline inherits that baseline's
+  spread: five runs at `--workers 1` here gave 3.4/2.9/3.2/3.0/3.3 tok/s, a 17% spread, and
+  dividing by the smallest instead of the median inflated the 4-worker ratio to 4.07x against
+  3.78x at the median. Take the median of several runs before forming a ratio, and do not quote
+  one to two decimals -- which is the same conclusion the batched-versus-sequential paragraph
+  below reaches by a different route.
+
   Why 32 sits above 16 is not established. `parts()` splits a projection into
   `min(workers, work/workPerWorker)` pieces, so the number of pieces stops growing once the work
   per piece would fall below 16384 multiply-adds, and a plausible reading is that the middle rows

@@ -8906,3 +8906,56 @@ cleanrecipe_test.go:53: `just clean` does not remove coverage.*, which .gitignor
 **核对文档声明时，标准是文档自己给出的复现命令，不是我另想一个。** 文档说「跑这条能看到这个数」，
 那就跑那条；跑出来对不上时先怀疑自己的条件（benchtime、checkpoint、负载），因为文档开头已经
 写明快照会随条件移动。这轮唯一一次「对不上」正是这么排除的。
+
+## 第三轮核对：运行时行为，2026-12-02
+
+前两份无产出记录核的是「静默失效」和「文档声明的可复现性」。这一轮对着跑起来的服务器做，
+主题是**运维时真正会遇到的几个时刻**。全部按设计工作，没有一处要改。
+
+### 关停：grace 的两端都验了
+
+`--shutdown-grace` 默认 5 秒，而上一轮实测一个 8002 token 的 prefill 要 104 秒，所以「关停时
+正在跑的长请求会怎样」值得实际看一眼，而不是相信注释。
+
+| 场景                                                      | 结果                                                                                               |
+| --------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| 默认 5 秒 grace，4000 词 prefill 进行中发 SIGTERM         | 8.2 秒后客户端收到 **503**，body 是 `the request was abandoned before it finished`，服务器随后退出 |
+| `--shutdown-grace 200s`，2000 词 prefill 进行中发 SIGTERM | 24.2 秒后收到 **200 和完整响应**，服务器随后退出                                                   |
+
+8.2 秒 ≈ 5 秒 grace + 2 秒 settle 加开销，与 `shutdownSettle` 的注释一致。两端都对：短的给出
+可处理的错误码而不是空回复，长的真的让请求跑完。启动横幅把生效值打出来
+（`shutdown: 5s grace for in-flight responses, then they are cut`），不必等到信号才知道。
+
+### KV 池不够大时的表现
+
+用 `--blocks 8 --block-size 16`（共 128 位置）起一个窗口 32768 的模型，横幅先警告：
+
+```text
+warning: the pool holds 128 positions but one request needs up to 32768, so requests longer
+than 128 are refused with 400 (they can never fit, so retrying does not help); raise --blocks
+or --block-size
+```
+
+实测与该警告逐字一致，而且边界精确：127 token 通过（128 位置够），128 token 需要 9 块、池只有
+8 块，被拒。拒绝消息给出四个数并指三条出路——需要 13 块 / 206 位置 / 池 8 块 / 128 位置，
+然后是「缩短 prompt、降低 max_tokens 或 n、或用更大的 --blocks」。
+
+池够大时（`--blocks 4096`）警告换成另一句：预留 1.5 GiB，Linux 按需提交页所以常驻内存会低。
+1.5 GiB 用独立算术复算过——`4096 × 16 × 128 × 4 × 2 × 24 = 1.50 GiB`。
+
+### 其余核对项
+
+- **两处文档数字**：`docs/usage.md` 说 Qwen2.5-0.5B 的 64 token 回复要 3.41 s，实测 3.52 s
+  （差 3.2%，快照正常波动）；`docs/engineering-notes.md:95` 说 xcheck-quant 对照 14750 个值，
+  跑出来正是 `14 formats, 14 agree, 0 differ, 14750 values`。后者本身就是「数字必须来自命令输出」
+  那条教训的案例，现在数字得到了验证。
+- **八路并发 128 token 流**：23.5 秒全部完成，每路 130 个 chunk。`docs/usage.md` 记录的是
+  Llama 3.2 1B 上 30 秒被切断、每路 3.4 tok/s——**模型不同，条件不可比**，不是矛盾。
+- **量化解码器的数值边界**：最大 f16 scale × 最负 int8 得 -8.38e6，不溢出；次正规 scale、
+  零 scale 都不产生 NaN/Inf。
+
+### 这一轮的方法教训
+
+**两次「看起来是缺陷」都是我的测量条件没对齐**（上一轮记过一次，这轮又踩）。一次是把总耗时
+和文档的 ms/token 混着比；一次是把 Qwen2.5 上测的并发吞吐和文档里 Llama 3.2 的数字混着比。
+判据：**写结论前先念一遍两边各自的模型、长度、并发度、单位**，四样有一样不同就不能相减。

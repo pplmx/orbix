@@ -278,6 +278,17 @@ func TestPrefixReuseSkipsPrefillWork(t *testing.T) {
 	if reused == nil {
 		t.Fatal("PrefillWithPrefix returned no logits")
 	}
+	// The work actually skipped, which is what the name claims. Every assertion here used to
+	// be about side effects that survive a miss: measured 2026-12-02, making the prefix index
+	// never match (Match returning 0, nil) left this test green, because idx.Len() stays
+	// nonzero and the logits stay non-nil either way.
+	//
+	// TestPrefixReuseIsCredited covers the same counter for a different prompt length; this
+	// test's job is the pairing with the block count, so both are checked here.
+	if got, want := second.ReusedPositions(), len(prompt); got != want {
+		t.Errorf("the second prefill reused %d positions, want all %d of the prompt: nothing "+
+			"was skipped, so this is a full prefill that happens to hit the same blocks", got, want)
+	}
 	// Count the blocks that came from the index by checking that the first cache's
 	// blocks were retained rather than freed.
 	if got := idx.Len(); got == 0 {

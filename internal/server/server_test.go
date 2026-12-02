@@ -9856,9 +9856,16 @@ func TestServerDefaultsAreUsedWhenTheRequestOmitsThem(t *testing.T) {
 	}
 	// And the defaults must not be the same as greedy, or the comparison above would hold for
 	// a server that ignored them and treated every request as greedy.
+	//
+	// This is a failure rather than a note. It was a t.Log, which meant the one case the
+	// comparison cannot decide was reported and then passed: measured 2026-12-02, forcing every
+	// request down the greedy path (a `t >= 0` in place of `t == 0`) left this test green while
+	// it printed "the equality above is then vacuous". If the fixture ever does sample to the
+	// same text, the input needs a different seed; the answer is not to weaken the claim.
 	if useDefaults.Choices[0].Text == greedy.Choices[0].Text {
-		t.Log("the fixture's sampling happened to match greedy for this seed; the equality " +
-			"above is then vacuous for this input")
+		t.Errorf("the defaults produced the same text as greedy (%q), so the equality above "+
+			"cannot tell whether they were applied at all; this input has stopped being able "+
+			"to check it", useDefaults.Choices[0].Text)
 	}
 }
 

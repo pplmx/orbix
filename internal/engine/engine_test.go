@@ -1704,6 +1704,15 @@ func TestQueueFullMessageNamesTheCapacityOnce(t *testing.T) {
 	}
 	// The detail still has to describe the capacity the caller ran into, or a message
 	// without a doubled prefix has been bought by saying nothing.
+	//
+	// Both figures, not just the nouns around them: measured 2026-12-02, replacing the two
+	// verbs with the literal text "(some queued for some active slots)" left this test green,
+	// because "queued" and "slots" survived. The numbers are what a caller budgets from.
+	for _, want := range []string{strconv.Itoa(maxQueued), strconv.Itoa(maxActive)} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("message does not name %s, one of the capacities it is reporting: %q", want, msg)
+		}
+	}
 	if !strings.Contains(msg, "queued") || !strings.Contains(msg, "slots") {
 		t.Errorf("message does not describe the queue: %q", msg)
 	}
@@ -3123,7 +3132,38 @@ func TestStatsPoolFieldsComeFromThePoolLock(t *testing.T) {
 			}
 		})
 	}
+	// A sample where the pool was actually in use, which the range check above cannot see:
+	// measured 2026-12-02, replacing the field with a constant 0 left this test green, because
+	// zero is inside [0, PoolBlocks] and FractionFull then reads 0. A gauge that never moves
+	// reports a healthy-looking number for the same reason a broken one does.
+	//
+	// Sampled inside the pump loop rather than before it: the pool is untouched until a round
+	// runs, so a reading taken first is always the full pool and would make this assertion fail
+	// on correct code -- measured, 64 samples of 64 free blocks.
+	sawInUse := false
 	for e.Pump() > 0 {
+		if st := e.Stats(); st.PoolFree < st.PoolBlocks {
+			sawInUse = true
+		}
+	}
+	if !sawInUse {
+		t.Errorf("PoolFree never fell below PoolBlocks across the rounds this test pumped, so " +
+			"the range check above passed without ever observing the pool in use")
+	}
+	// And the gauge comes back, which is what separates it from a constant inside the range.
+	// Both assertions are needed: "fell below" alone is satisfied by a field pinned to 0, and
+	// "inside [0, PoolBlocks]" is satisfied by any constant in that interval.
+	settled := false
+	for range 64 {
+		if st := e.Stats(); st.PoolFree == st.PoolBlocks {
+			settled = true
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !settled {
+		t.Errorf("PoolFree never returned to PoolBlocks (%d) after the rounds finished; a gauge "+
+			"that only ever falls is not reading the pool", e.Stats().PoolBlocks)
 	}
 	close(stop)
 	wg.Wait()
@@ -3782,6 +3822,42 @@ func TestNegativeLimitsFallBackLikeZero(t *testing.T) {
 	}
 	if got, want := e.Stats().MaxActive, zero.Stats().MaxActive; got != want {
 		t.Errorf("-1 gives MaxActive %d and 0 gives %d; the two have to agree", got, want)
+	}
+
+	// MaxQueued, which the assertions above do not reach. Both limits fall back through `<= 0`
+	// checks in engine.New and this test named only the first: measured 2026-12-02, narrowing
+	// maxQueued's guard to `== 0` left this test and the rest of the package green, while
+	// MaxQueued -1 accepted nothing and 0 accepted the default.
+	//
+	// Stats does not carry the queue limit, so it is observed the way a caller meets it: submit
+	// until the engine refuses, and count. The two configurations must take the same number.
+	acceptedBy := func(t *testing.T, e *Engine) int {
+		t.Helper()
+		n := 0
+		for range 8*8 + 8 {
+			if _, err := e.Submit(Request{Prompt: []int32{1}, MaxTokens: 1}); err != nil {
+				if !errors.Is(err, ErrQueueFull) {
+					t.Fatalf("Submit refused with %v, want ErrQueueFull", err)
+				}
+				break
+			}
+			n++
+		}
+		return n
+	}
+	// A fresh engine each time: the one above has already had Stats read but nothing submitted,
+	// and reusing it would make the count depend on that.
+	negative, err := New(path, Options{MaxQueued: -1})
+	if err != nil {
+		t.Fatalf("New with MaxQueued -1: %v", err)
+	}
+	zeroQueued, err := New(path, Options{})
+	if err != nil {
+		t.Fatalf("New with MaxQueued 0: %v", err)
+	}
+	if got, want := acceptedBy(t, negative), acceptedBy(t, zeroQueued); got != want {
+		t.Errorf("MaxQueued -1 accepted %d submissions and 0 accepted %d; the two have to "+
+			"agree, and before this assertion nothing compared them", got, want)
 	}
 }
 

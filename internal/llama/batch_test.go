@@ -587,10 +587,18 @@ func TestNewWithOptionsZeroWorkersUsesGOMAXPROCS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewWithOptions: %v", err)
 	}
-	// Both defaults must agree, which means the CLI path and an explicit zero
-	// are the same configuration.
-	if got, want := m2.run.Workers(), workers(0); got != want {
-		t.Errorf("default workers = %d, want %d", got, want)
+	// The default is GOMAXPROCS(0), computed here rather than asked for through workers(0).
+	// Comparing the two was an identity: both sides called the function under test, so it held
+	// for any value at all. Measured 2026-12-02 -- replacing the body with `return 4` left this
+	// test and the rest of the package green on a machine whose GOMAXPROCS is not 4.
+	if got, want := m2.run.Workers(), runtime.GOMAXPROCS(0); got != want {
+		t.Errorf("default workers = %d, want GOMAXPROCS(0) = %d", got, want)
+	}
+	// The CLI path agrees with it, which is the property the old assertion was reaching for:
+	// an explicit 0 and an omitted --workers are the same configuration. Kept as a second
+	// claim rather than the only one, since it cannot fail on its own.
+	if got, want := workers(0), runtime.GOMAXPROCS(0); got != want {
+		t.Errorf("workers(0) = %d, want GOMAXPROCS(0) = %d", got, want)
 	}
 }
 
@@ -1646,6 +1654,12 @@ func TestScoreBuffersRentsOnePerUsedSlot(t *testing.T) {
 		// The case that used to allocate thousands: more workers than positions.
 		{"more workers than rows", 64, 2, 2},
 		{"workers and rows both large", 64, 64, 64},
+		// The other direction, without which every want above equals rows and the min in the
+		// name is untested: measured 2026-12-02, replacing the slots expression with plain n
+		// left this test and the rest of the package green, because no case had fewer workers
+		// than rows.
+		{"fewer workers than rows", 2, 8, 2},
+		{"one worker", 1, 5, 1},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

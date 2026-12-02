@@ -2257,6 +2257,12 @@ func TestChameleonChunks(t *testing.T) {
 		{"a\nb", []string{"a", "\n", "b"}},
 		{"a\rb", []string{"a", "\r", "b"}},
 		{"a\r\nb", []string{"a", "\r", "\n", "b"}},
+		// Consecutive tabs stay separate chunks: the expression's [\t\n] alternative matches
+		// one character, so a pair is two chunks and the space pass has no run rule for them.
+		// Measured with the \t arm of chameleonSpaceLen changed from 1 to 2: without these two
+		// rows the whole chameleon test stayed green while "\t\t" collapsed into one chunk.
+		{"\t\t", []string{"\t", "\t"}},
+		{"a\t\tb", []string{"a", "\t", "\t", "b"}},
 		// Two and four spaces are their own alternatives, tried at each position.
 		{"a b", []string{"a", " b"}},
 		{"a  b", []string{"a", "  ", "b"}},

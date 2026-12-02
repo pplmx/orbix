@@ -484,11 +484,15 @@ def asset_cases(repo_root):
             continue
         with open(os.path.join(root, name), encoding="utf-8") as f:
             tmpl = f.read()
+        # An asset this package is meant to refuse gets its own kind, so the four cases below
+        # report a refusal as the answer rather than a rendering failure. The list is by file
+        # name rather than by construct: the file is what docs/usage.md's decision names.
+        kind = "asset-refused" if name in ASSET_REFUSED else "asset"
         for msgname, msgs in MESSAGES.items():
             cases.append({
                 "name": f"asset/{name}/{msgname}", "template": tmpl, "messages": msgs,
                 "add_generation_prompt": True, "bos_token": "", "eos_token": "",
-                "kind": "asset",
+                "kind": kind,
             })
         # The Go side takes a tool's parameters as text and prints them verbatim -- documented
         # in render.go, and deliberate: re-encoding would reorder the model's own keys and
@@ -498,7 +502,7 @@ def asset_cases(repo_root):
         cases.append({
             "name": f"asset/{name}/tools", "template": tmpl, "messages": MESSAGES["multi"],
             "tools": TOOLS, "add_generation_prompt": True,
-            "bos_token": "", "eos_token": "", "kind": "asset",
+            "bos_token": "", "eos_token": "", "kind": kind,
         })
     return cases
 
@@ -520,6 +524,30 @@ ASSET_DIVERGENT = {
     "asset/llama32-instruct.jinja/tools": (
         "a tool's parameters are text and keep their original spacing, so tojson(indent=4) "
         "cannot indent them; see chat.Tool.Parameters"
+    ),
+}
+
+
+# ASSET_REFUSED names the assets this package is meant to refuse, with the reason.
+#
+# Every other asset case has to render, because "can this package evaluate what the model
+# ships" is the question the assets exist to answer. These few cannot, by a decision recorded
+# in docs/usage.md, so an asset case treating them like the others reports a rendering failure
+# where the right answer is a refusal.
+#
+# Adding qwen35-0.8b.jinja to internal/chat/testdata without this table is how the need was
+# found: the four asset cases for it reported `unsupported template statement "macro"` as a
+# disagreement and `just jinja-diff` exited 1. The template belongs in the repository -- it is
+# the file docs/usage.md's decision is about, and TestQwen35TemplateIsRefusedAtItsMacro reads
+# it -- so the harness has to know the refusal is the expected answer rather than the defect.
+#
+# A named entry is still checked both ways, the same way ASSET_DIVERGENT is: an error is the
+# pass, and rendering anything at all means the subset grew to cover the template and
+# docs/usage.md's paragraph is now wrong.
+ASSET_REFUSED = {
+    "qwen35-0.8b.jinja": (
+        "multimodal: a {% macro %} with a default argument, `~` concatenation, and image and "
+        "video branches for a content type this server refuses; see docs/usage.md"
     ),
 }
 
@@ -1057,6 +1085,15 @@ def main():
                 refused_ok.append(c["name"])
             else:
                 diverged.append(c["name"])
+            continue
+        if c["kind"] == "asset-refused":
+            # The refusal is the expected answer, so an error is the pass. Rendering means the
+            # subset grew to cover the template, and docs/usage.md's paragraph about it is now
+            # wrong -- a change worth being told about rather than one to accept silently.
+            if r["error"]:
+                refused_ok.append(c["name"])
+            else:
+                refused_bad.append((c["name"], c["text"]))
             continue
         if c["kind"] == "asset" and c["name"] in ASSET_DIVERGENT:
             # Compared for non-equality as well: a change that made the two agree would mean

@@ -5,7 +5,8 @@ import (
 	"testing"
 )
 
-// FuzzMatVecShapes checks that no shape combination reaches a write outside the buffers.
+// FuzzMatVecShapes checks that no shape combination reaches a write outside the buffers, for
+// all three shape-checked kernels: MatVec, MatMul and MatMulTransposed.
 //
 // Every kernel takes caller-sized slices plus the dimensions describing them, so a check that
 // misses one relation turns a bug in the caller into a panic or a silent write past the end. The
@@ -45,16 +46,42 @@ func FuzzMatVecShapes(f *testing.F) {
 			v[i] = 1
 		}
 		err := MatVec(dst, a, v, n, k)
-		if err != nil {
-			return
-		}
-		// Accepted, so the dimensions described buffers that fit. Writing n outputs of a
-		// k-long product into a is the shape the call claims to have checked.
-		if len(dst) < n || len(a) < n*k || len(v) < k {
+		if err == nil && (len(dst) < n || len(a) < n*k || len(v) < k) {
 			t.Fatalf("MatVec accepted n=%d k=%d with a=%d v=%d dst=%d",
 				n, k, len(a), len(v), len(dst))
 		}
+
+		// The two kernels that take a matrix. Their dimensions are named separately because the
+		// relations differ from MatVec's, and because a guard covering MatVec says nothing about
+		// checkMatMul: that one forms three products where MatVec forms one, and a shape can
+		// satisfy the first and wrap in the second.
+		//
+		// The relations are checked with exceeds() rather than by comparing against a product,
+		// for the same reason the guards avoid multiplying: a wrapped product makes
+		// `len(a) < m*k` false, so the assertion would pass against a buffer of any size --
+		// which is the failure this target exists to catch.
+		m, nn, kk := n, k, n
+		err = MatMul(dst, a, v, m, nn, kk)
+		if err == nil && (exceeds(len(dst), m, nn) || exceeds(len(a), m, kk) || exceeds(len(v), kk, nn)) {
+			t.Fatalf("MatMul accepted m=%d n=%d k=%d with a=%d b=%d dst=%d",
+				m, nn, kk, len(a), len(v), len(dst))
+		}
+		err = MatMulTransposed(dst, a, v, m, nn, kk)
+		if err == nil && (exceeds(len(dst), m, nn) || exceeds(len(a), m, kk) || exceeds(len(v), nn, kk)) {
+			t.Fatalf("MatMulTransposed accepted m=%d n=%d k=%d with a=%d b=%d dst=%d",
+				m, nn, kk, len(a), len(v), len(dst))
+		}
 	})
+}
+
+// exceeds reports whether have is short of the want[0]*want[1] elements a buffer needs, without
+// forming that product. Two large factors multiply past what an int holds, and their product
+// would then compare as satisfied against any length; dividing keeps the answer true.
+func exceeds(have, a, b int) bool {
+	if a == 0 || b == 0 {
+		return false
+	}
+	return have < a || have/b < a
 }
 
 // narrowInt converts a fuzzer-supplied int64 to an int without changing its magnitude, keeping

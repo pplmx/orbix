@@ -1634,7 +1634,7 @@ var inspectLineRef = regexp.MustCompile(`inspect\.go:(\d+)|:(\d+)`)
 //
 // server_test.go explains which of its two assertions has discriminating power, and the argument
 // for the first one rests on a fact about the production code: "eventEnvelope is built once, at
-// the top of streamResponse (server.go:1936), before any event is read". If the envelope is ever
+// the top of streamResponse (server.go:1934), before any event is read". If the envelope is ever
 // built per event, that argument collapses and the test's first assertion starts meaning
 // something -- or, worse, stops meaning what the comment says.
 //

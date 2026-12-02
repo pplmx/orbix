@@ -51,17 +51,15 @@ type Config struct {
 	// MaxTokens is the generation budget for a request that does not name one. Zero
 	// means 256.
 	//
-	// A request cannot ask for zero tokens: max_tokens is an int rather than a pointer, so
-	// an explicit 0 is indistinguishable from the field being absent and both take this
-	// default. Measured against stories15M (128 positions): with the prompt "Once upon a
-	// time" -- five tokens -- both a body carrying {"max_tokens": 0} and one omitting the
-	// field generated 123 tokens, the whole remaining window. The count follows the prompt,
-	// so "hi" yields 126 from the same server; what the measurement establishes is that the
-	// two spellings agree, not that 123 is a constant.
+	// A request *can* ask for zero tokens, and asking for zero is not the same as naming
+	// nothing: both budget fields are pointers on the wire, so absence takes this default
+	// while an explicit 0 reaches the engine, which finishes the sequence before sampling
+	// anything and answers with an empty completion and finish_reason "length".
 	//
-	// The engine itself treats 0 as "no tokens" and finishes immediately, which is why the
-	// CLI's --max-tokens 0 does produce nothing -- the two layers disagree, and the server
-	// is the one that cannot express the request.
+	// Note which field this is: `MaxTokens int` here is the *default* for a request that
+	// names no budget, while the request's own `max_tokens` is a `*int` on the wire. The two
+	// are easy to confuse, and a sentence that reasons from one type about the other is what
+	// TestNoCommentClaimsATypeThePackageDoesNotUse refuses.
 	MaxTokens int
 
 	// ContextLen caps prompt+output tokens for one request. It comes from the

@@ -7745,7 +7745,7 @@ func TestResponseIDStaysUniqueWithAFrozenClock(t *testing.T) {
 // What this test can catch, measured 2026-11-29 by injection rather than assumed:
 //
 //   - Comparing the chunks with each other catches nothing. eventEnvelope is built once, at the
-//     top of streamResponse (server.go:1936), before any event is read, so every chunk reuses
+//     top of streamResponse (server.go:1934), before any event is read, so every chunk reuses
 //     that one envelope and no code path can produce a second value. The len() check below
 //     cannot fail on any input, and deleting the straddling sleep leaves the test green.
 //   - Comparing them against the created this call was handed does catch something. Injecting

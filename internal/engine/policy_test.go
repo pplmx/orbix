@@ -45,6 +45,42 @@ func ids(seqs []*sequence) []int {
 	return out
 }
 
+// TestCompareForPolicyIsAntisymmetric covers the comparator directly, which admit's tests do
+// not: they check which sequences are chosen, so an ordering that still happens to pick the
+// right set passes them. A mutation sweep over this file's numeric returns found all three of
+// compareForPolicy's returns surviving -- flipping the id tie-break to 1 left every policy test
+// green while making cmp(a,b) and cmp(b,a) both 1, which is not an order at all.
+//
+// The property is antisymmetry: cmp(a,b) == -cmp(b,a), and 0 only against itself. A comparator
+// without it leaves sort's result unspecified, so the failure would not be a wrong answer but a
+// wrong answer sometimes.
+func TestCompareForPolicyIsAntisymmetric(t *testing.T) {
+	policies := []Priority{PriorityFIFO, PriorityShortest, PriorityFair}
+	pairs := [][2]*sequence{
+		// Same priority and everything else, differing only in id: the tie-break is the only
+		// thing that can separate them.
+		{fakeSeq(1, 5, 0, -1), fakeSeq(2, 5, 0, -1)},
+		// Different remaining work, which PriorityShortest reads.
+		{fakeSeq(1, 10, 8, -1), fakeSeq(2, 10, 1, -1)},
+		// Different lastServed, which PriorityFair reads.
+		{fakeSeq(1, 5, 0, 1), fakeSeq(2, 5, 0, 7)},
+	}
+	for _, p := range policies {
+		for _, pair := range pairs {
+			a, b := pair[0], pair[1]
+			ab := compareForPolicy(a, b, p)
+			ba := compareForPolicy(b, a, p)
+			if want := -ba; ab != want {
+				t.Errorf("policy %v: cmp(a,b)=%d and cmp(b,a)=%d, want the second to be the "+
+					"negation of the first", p, ab, ba)
+			}
+			if self := compareForPolicy(a, a, p); self != 0 {
+				t.Errorf("policy %v: cmp(a,a)=%d, want 0", p, self)
+			}
+		}
+	}
+}
+
 func TestAdmitFIFOIsSubmissionOrder(t *testing.T) {
 	seqs := []*sequence{fakeSeq(0, 5, 0, -1), fakeSeq(1, 5, 0, -1), fakeSeq(2, 5, 0, -1)}
 	got := admit(seqs, 2, PriorityFIFO)

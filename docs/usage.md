@@ -917,6 +917,19 @@ Verified on this machine against an unroutable address: with the proxy set and n
 probe said `answered 403, want 200`; adding that address to `NO_PROXY` turned the same command
 into `context deadline exceeded`, which is the real network saying the host is unreachable.
 
+Both halves re-checked 2026-12-03 against this machine's squid, with the status code differing
+because the proxy differs rather than because the behaviour did: without an exemption the probe
+said `answered 503, want 200`, and with `NO_PROXY=unroutable.invalid` the same command said
+`dial tcp: lookup unroutable.invalid on 127.0.0.53:53: no such host`. The loopback exemption
+was checked the same way -- `http_proxy` pointed at a dead port and a probe of `127.0.0.1`
+still reported `connect: connection refused`, which is the direct answer, not the proxy's.
+
+Two more properties of the probe that the container section depends on, measured while here. A
+server returning `200` with the wrong body is refused: a stub answering `{"hello": "world"}`
+produced `reported status "", want "ok"`, so the decode is what makes a container healthy and a
+bare 200 is not enough. And a `404` is refused with `answered 404, want 200` before any body is
+read.
+
 Two details in that file are easy to get wrong, and both were found by building from the exact
 context `.dockerignore` produces rather than from the working tree:
 

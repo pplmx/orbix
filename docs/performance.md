@@ -41,6 +41,13 @@ figure without a command, treat it as the shape to expect rather than a target.
   | 256           | 3.51, 3.52, 3.54, 3.56, 3.57  | 0.06   |
   | 512           | 3.24, 3.24, 3.26, 3.29, 3.30  | 0.06   |
 
+  These hold under load, which is worth knowing because the long-prompt sweep below does not.
+  Re-run 2026-12-03 at load average 18.98, `-count=1`: 5.68, 4.37, 3.98, 3.83, 3.31 ms/token at
+  32/64/128/256/512. Every one lands inside the five-run spread above, at thirty times the load.
+  The difference from the sweep below is what dominates each figure: here a fixed per-call cost
+  (the last-token projection, measured at 10.6 ms in situ) spreads over the tokens, so the host
+  has little to say; there the growing term is the work itself.
+
   32 is the only row that moves, and its spread is ten to thirty times the others'. That is not
   noise around a steady value. Measured directly rather than inferred -- the same loop over
   prompts of 1, 2, 4, 8, 16 and 32 tokens gives 31.1, 33.8, 47.0, 67.1, 100.7 and 160.8 ms.

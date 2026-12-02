@@ -8817,3 +8817,32 @@ cleanrecipe_test.go:53: `just clean` does not remove coverage.*, which .gitignor
 这类缺陷特别难看出来，因为豁免集合通常还有别的路径能挡住同一件事（这里是区段标题）。两条路都通向
 正确结果时，测试是绿的，谁也不会去问其中一条是不是死的。**要问的不是「结果对吗」，是「这条规则
 本身有没有被走到」**——把另一条路堵掉再验一次，就知道它是不是真在承重。
+
+## 一遍没有产出的一轮，以及它排除了什么,2026-12-02
+
+这一轮沿前四轮的线索（「某个环节在什么都不发生的状态下失效」）把剩下的地方查了一遍，
+**没有找到需要改的缺陷**。记录是因为下一个读这份档案的人不必再试同样几条。
+
+### 查过并确认没问题的
+
+- **五个 Python 脚本的静默跳过。** `fixture_xcheck.py` 有一处 `except Exception: continue`（读
+  metadata 字段），实测按当前 fixture 18 个键**没有一个会抛**；而且该脚本已经有「空比较退出 2」
+  的保护。`quant_xcheck.py` 的 `continue` 在 `differ += 1` 之后，不吞。其余三个脚本零 `continue`。
+- **`nolint` 指令。** 全仓 0 处。
+- **`.pre-commit-config.yaml` 的排除项。** 三条都指向 jinja 资产或 `.md`；注释里写明 `.md` 的
+  whitespace 由 rumdl 接管，实测把尾部空格写进 `docs/troubleshooting.md`，rumdl 报 MD009。
+- **`usage.completion_tokens` 与 `logprobs.tokens` 在 stop 截断下不等。** 实测 12 对 6，一次误判为
+  缺陷。读代码与测试后确认这是**有意**的：`completion_tokens` 数的是模型生成的全部 token
+  （`server.go` 里 `generated` 的注释写明「discarded candidates included」），OpenAI 的定义也是
+  这样；`logprobs.tokens` 只描述到达调用方的那部分。两条性质各有测试
+  （`TestUsageIsIdenticalOnBothPaths`、`logprobs` 并行数组那一段）。
+- **`--prefix-cache` 的并发正确性。** 三个并发相同 prompt 各返回逐字相同的文本；复用计数在块
+  对齐的 prompt 上是 32，在 5-token prompt 上是 0（后者填不满一个 16 位置的块，正确）。
+- **`n` 的上限边界。** `n=8` 通过、`n=9` 返回 400 且消息带两个数。
+- **服务器在畸形输入下的消息。** 坏魔数、空文件、截断文件、415、400、`max_tokens: 0` 都正确。
+
+### 判据
+
+**「没找到」和「没查」在记录上必须能区分。** 这一轮能写出上面这份清单，是因为每一条都有实际
+执行的命令和它的输出；写不出来的那一条，就是还没查的那一条。这与 AGENTS.md 那句
+「没观测到的判断在句首标 `[INFERENCE]`」是同一件事的另一种说法。

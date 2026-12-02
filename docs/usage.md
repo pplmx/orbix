@@ -768,6 +768,14 @@ and what the client receives depends on the endpoint:
   requests against four slots at a 3-second grace all died as `curl` exit 52, "empty reply from
   server". They now all answer 503, and the same four at a 60-second grace still answer 200.
 
+  Reproduced 2026-12-03 on Qwen2.5-0.5B with `--max-active 4`, four concurrent requests at
+  `max_tokens: 60` (one of which takes 3.2 s alone, so four cannot fit in the grace): at
+  `--shutdown-grace 3s` all four answered `503` with
+  `the request was abandoned before it finished` and the server logged `a response was still in
+  flight when the 3s grace expired; it was cut`; at `--shutdown-grace 60s` the same four
+  answered `200` with all 60 tokens each. Both halves matter -- the 503 is only meaningful if
+  the same request succeeds when the drain has time.
+
 The server logs `shutdown: a response was still in flight when the 5s grace expired; it was cut`
 to stdout either way, so the cut is visible on the server side even when the client learns
 nothing.

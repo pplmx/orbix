@@ -243,6 +243,8 @@ func TestExpertUsedCountMustNotExceedExpertCount(t *testing.T) {
 		{"all experts", 4, 4, false, "routing to every expert is legal"},
 		{"more used than exist", 4, 8, true, "the router cannot address experts the file does not hold"},
 		{"one past the count", 4, 5, true, "the boundary is exclusive"},
+		{"experts routing to none", 4, 0, true, "selectExperts returns nothing for k <= 0, so every " +
+			"MoE layer contributes nothing while the residual stream still reaches a plausible output"},
 		{"dense model, stray used key", 0, 3, false, "a dense FFN ignores expert_used_count entirely"},
 	}
 	for _, c := range cases {

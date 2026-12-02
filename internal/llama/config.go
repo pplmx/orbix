@@ -569,6 +569,19 @@ func (p configParser) experts(cfg *Config) error {
 		}
 	}
 
+	// The other end of the same range: a file that declares experts but routes to none of
+	// them. Without this, cfg.ExpertUsed stays at its zero value, selectExperts returns
+	// nothing for k <= 0, and every MoE layer contributes nothing while the residual
+	// stream still carries the token embedding to a plausible-looking output -- measured on
+	// the four-expert fixture, ExpertUsed 0 against 2 gave 363 logits of which none matched,
+	// all finite. Wrong text from a file that half-described itself is the failure mode this
+	// check exists to prevent, and the numbers can be named here.
+	if cfg.Experts > 0 && cfg.ExpertUsed <= 0 {
+		return fmt.Errorf("llama: %s.expert_used_count %d against expert_count %d; a mixture-of-"+
+			"experts file has to route to at least one expert, and zero leaves every expert "+
+			"layer contributing nothing", arch, cfg.ExpertUsed, cfg.Experts)
+	}
+
 	return nil
 }
 

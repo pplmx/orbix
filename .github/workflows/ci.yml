@@ -229,9 +229,10 @@ jobs:
   # it generates is random weights, which is fine: the script measures whether a disconnect is
   # handled, not what the model said.
   #
-  # Six seconds here, including the race build. The script fails on four things -- a DATA RACE, a
-  # 5xx, a non-zero active gauge, or nothing having been cancelled -- and the last one is what
-  # keeps it from reporting ok after testing nothing.
+  # Most of this job's wall clock is the race build, not the script: the script itself waits
+  # under a second in total and polls for the rest. The script fails on four things -- a DATA
+  # RACE, a 5xx, a non-zero active gauge, or nothing having been cancelled -- and the last one is
+  # what keeps it from reporting ok after testing nothing.
   stress:
     name: stress
     runs-on: ubuntu-latest

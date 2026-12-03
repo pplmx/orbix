@@ -9307,3 +9307,50 @@ fmt.Println("received", got)   // 进程仍然活着
 第二个判据：**注释里的理由如果服务于「不做某事」，它的证据标准要更高**。一条说明「为什么要这样写」
 的注释错了，读者会困惑；一条说明「为什么不能测」的注释错了，那段代码就永远没有测试，而且每次有人
 想补都会被它劝退。这次的代价是 `cmdServe` 长期停在 40%。
+
+## 第十轮核对：低覆盖函数的四处，全部不是缺口，2026-12-03
+
+上一轮用两次注入在 `selectAttrField` 上找到一个真缺口，于是把同一手法套到其余低覆盖函数上。
+**这一轮四处全部排除**，没有可改的。记录是因为下一个人不必再试同样四条，以及其中一条纠正了我自己的
+一个错误猜测。
+
+### 逐条结论
+
+- **`otel.StartTrace`（覆盖率 55.6%，全仓最低）。** 未覆盖的是 `NewTraceID`/`NewSpanID` 失败时
+  `noteDropped()` 的两条臂。注入「删掉错误处理」后整包仍绿——但这**不是缺口**，因为
+  `Exporter.Record` 会先拒绝无效 id（`!s.TraceID.IsValid()` 就 return），零值 span 根本发不出去。
+  `exporter.go` 的 `Dropped` 注释已经写明这一点、写明为什么没有测试、并给出替代验证
+  （`TestDroppedSumsBothCounters` 直接抬计数，两个测试名都核实存在）。
+
+  我一度以为注释里「crypto/rand.Read does not return an error, it aborts the process」是过度断言，
+  因为标准库文档说默认 Reader「never return an error **on all but legacy Linux systems**」。读源码
+  （`go doc -src crypto/rand.Read`）后确认注释是对的：默认 Reader 走 `drbg.Read(b)` 根本不产生
+  error；万一有，`Read` 自己调 `fatal(...)` 再 `panic("unreachable")`，**永远不会把 error 交回调用方**。
+  这个错误猜测值得记下来：文档里一句限定语看起来像是在推翻结论，实际指的是另一条路径。
+
+- **`gguf.openReaderAt`（75%）。** 未覆盖的只剩 `Stat` 失败臂。`os.Open` 失败已有
+  `TestTensorDataOpenError`；`Stat` 面对的是一个已经打开的描述符，测试对路径做任何事都影响不到它。
+  与 `quant.OpenLoader` 那一处同型，上一轮已把结论写进注释。
+
+- **`gguftest.Write`（75%）。** 两条未覆盖分支是辅助函数内部的 `t.Fatalf`，用来报告 fixture 无法
+  写入。测试辅助函数的失败路径没有测试是正常的，写一条只会测到 `t.Fatalf` 自己。
+
+- **`jsonNumberLiteral`（63.3%）。** 注释声称三个拒绝分支不可达，并说 `just mutate` 报告它们存活。
+  复跑 `just mutate internal/chat/render.go internal/chat`：5 个候选位点、3 个存活，正是那三处
+  （768、790、804 行）。**声明属实**，与文档一致。
+
+### 这一轮的判据
+
+**注入后全绿有两种解释，必须分清是哪一种**：「没人测」和「测了也没用」。`StartTrace` 那处属于后者——
+错误处理删掉后行为不变，因为下游会把无效 span 丢掉。判据是**看下游对最坏结果做了什么**：下游若不
+处理，删掉错误臂就是真缺口；下游若已经拦住，那两条臂就是防御性的，注释该说明这一点而不是补测试。
+
+这与 AGENTS.md 里「剩下的低覆盖多半是防御性分支，不为它凑数」是同一条，但那次只说了「不要伪造内部
+状态」，这次补上的是**怎么判断它是防御性的**——看它护住的值在下一层会不会被拦。
+
+### 下一轮不该重复的
+
+这四个函数在覆盖率清单上仍然会显示 55–75%，因为它们的分支结构不会变。**不要因为数字低再查一遍。**
+清单里剩下的低覆盖项集中在 `llama` 的算子（`feedForward` 系列、`attention` 各版本），那些的未覆盖
+部分大多是错误臂与形状退化分支，注入容易变成等价变异——要查的话先确认注入后 `go build` 通过、
+且变异后行为真的不同。

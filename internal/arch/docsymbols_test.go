@@ -54,7 +54,11 @@ func TestDocSymbolsExist(t *testing.T) {
 			}
 		}
 	}
-	if seen < 20 { // measured: 25
+	// A floor rather than the real count: the point is to catch a pattern that has stopped
+	// matching at all, which is how this guard would fail silently. The number of citations
+	// grows with the documents, so today's figure does not belong here -- it would go stale
+	// without anything reporting it, which is the failure this whole file is about.
+	if seen < 20 {
 		t.Fatalf("only %d package-qualified references were found, so the pattern is not matching", seen)
 	}
 }
@@ -166,7 +170,9 @@ func TestUnbacktickedPackageSymbolsExist(t *testing.T) {
 			}
 		}
 	}
-	if seen < 5 { // measured: 10
+	// A floor, for the same reason the test above keeps one: a pattern that stopped matching
+	// would leave this guard green and silent, and the real count moves with the documents.
+	if seen < 5 {
 		t.Fatalf("only %d unbackticked package-qualified references were found, so the pattern is "+
 			"not matching", seen)
 	}

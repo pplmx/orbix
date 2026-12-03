@@ -80,8 +80,21 @@ jobs:
         # so the recipe's `|| true` and this copy could drift apart without either noticing.
         # The recipe also fails when the suite fails now, which this step could not do before.
         run: |
-          skips="$(just skips)"
-          echo "skipped tests: $skips"
+          # The recipe prints two lines -- the gate count, then the skip count -- and an
+          # unquoted `$(...)` expands all of them into whichever sentence it lands in. That put
+          # "Skipped tests: gates set: 0 of 14" in the summary heading, with the real number on a
+          # line below it. Take the count out first and keep the whole output for the log, so a
+          # change to the recipe's wording degrades to printing it rather than to an empty
+          # summary.
+          report="$(just skips)"
+          printf '%s\n' "$report"
+          skips="$(printf '%s\n' "$report" | sed -n 's/^skipped: //p')"
+          if [ -z "$skips" ]; then
+            # One line, because the fallback lands in a heading: the whole report on one line is
+            # readable, and a multi-line one would push the rest of it outside the section it
+            # belongs to -- the same problem this branch exists to handle.
+            skips="unknown (the recipe printed: $(printf '%s' "$report" | tr '\n' ';'))"
+          fi
           {
             echo "### Skipped tests: $skips"
             echo ""

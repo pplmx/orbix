@@ -33,11 +33,19 @@ func OpenLoader(path string) (*Loader, error) {
 	// Two handles on purpose: gguf.Open keeps its own for the metadata, and a separate one is
 	// what lets a read seek without disturbing it.
 	//
-	// These two arms are uncovered. gguf.Open has already opened the same path successfully, so
-	// os.Open fails here only if the file vanished in between, and Stat on an open descriptor
-	// fails only on a filesystem that stops reporting sizes -- neither is reachable from a test
-	// without racing a delete against OpenLoader. The malformed and missing-file cases are on
-	// the gguf.Open call above and both have tests.
+	// These two arms are uncovered, and the reason differs between them.
+	//
+	// os.Open can fail here for a path gguf.Open just read: the file may vanish in between, or
+	// permissions may change. The second is deterministic but only for an unprivileged caller --
+	// a directory without read permission makes the open fail with EACCES, and a uid-0 process
+	// ignores that, so the same test would pass or fail depending on who runs it. A test whose
+	// result depends on the uid is worse than no test here, which is why this arm has none.
+	//
+	// Stat on an open descriptor fails only on a filesystem that stops reporting sizes. That is
+	// not reachable from a test at all: the descriptor is already open, so nothing the test does
+	// to the path afterwards can affect it.
+	//
+	// The malformed and missing-file cases are on the gguf.Open call above and both have tests.
 	fh, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -190,12 +198,13 @@ func (l *Loader) TensorInto(name string, dst []float32) error {
 	return Decode(ti.Type, raw, dst)
 }
 
-// A note on the two ReadAt error arms below (in Tensor and TensorInto): they are unreachable
-// through dataStart, which already refuses any tensor whose bytes would run past the file size
-// it recorded at open. The one way to reach them is a file truncated between OpenLoader and the
-// read, which no test can arrange without racing its own fixture. They stay because dropping
-// them would mean trusting a size that another process can change; a test for them would have
-// to delete the file mid-call, and that would test the test.
+// A note on the two ReadAt error arms below (in Tensor and TensorInto): dataStart cannot reach
+// them, because it compares against the size recorded at open and refuses any tensor whose bytes
+// would run past it. The way in is a file that shrank after open: the recorded size still admits
+// the tensor and ReadAt is the layer that notices. That is not a race -- the file only has to be
+// truncated before the read, which TestLoaderReportsATruncatedFile does in one deterministic
+// call -- and it is exactly why the arms are kept: the two measurements of the same file can
+// disagree, and the read is where that becomes visible.
 //
 // dataStart returns the absolute file offset of a tensor's encoded bytes, or an error
 // describing why it is not inside the file.

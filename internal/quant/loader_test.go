@@ -169,6 +169,50 @@ func TestTensorBytesNamesTheOverflow(t *testing.T) {
 	}
 }
 
+// TestLoaderReportsATruncatedFile pins the two ReadAt error arms of Tensor and TensorInto.
+//
+// Those arms carry a comment saying they are reachable only by a file truncated between
+// OpenLoader and the read, and that no test can arrange it "without racing its own fixture".
+// The first half is right and the second is not: truncating the file after OpenLoader is a
+// single deterministic call, because the loader records the size at open and reads through a
+// handle that sees the new one. dataStart compares against the recorded size and lets the
+// tensor through; ReadAt is then the layer that notices.
+//
+// So the state is not a race but an inconsistency the two measurements already allowed for --
+// which is why the arms exist. Dropping them would make every later read of a shortened file
+// trust a size another process changed.
+//
+// The error has to name the tensor. That is the part a caller can act on: a model that lost its
+// tail reports which tensor it was in the middle of, rather than one failure at open time.
+func TestLoaderReportsATruncatedFile(t *testing.T) {
+	path := writeModel(t, []gguf.TensorInfo{
+		{Name: "w", Type: gguf.F32, Dims: []uint64{2}},
+	}, make([]byte, 8))
+
+	l, err := OpenLoader(path)
+	if err != nil {
+		t.Fatalf("OpenLoader: %v", err)
+	}
+	defer func() { _ = l.Close() }()
+
+	// Shrunk to nothing, so the read lands past the end whatever the tensor's offset is. The
+	// loader's recorded size still describes the file it opened.
+	if err := os.Truncate(path, 0); err != nil {
+		t.Fatalf("Truncate: %v", err)
+	}
+
+	if _, err := l.Tensor("w"); err == nil {
+		t.Error("Tensor succeeded against a truncated file, so the size it trusts was never checked")
+	} else if !strings.Contains(err.Error(), `"w"`) {
+		t.Errorf("Tensor error %q does not name the tensor", err)
+	}
+	if err := l.TensorInto("w", make([]float32, 2)); err == nil {
+		t.Error("TensorInto succeeded against a truncated file")
+	} else if !strings.Contains(err.Error(), `"w"`) {
+		t.Errorf("TensorInto error %q does not name the tensor", err)
+	}
+}
+
 func TestLoaderRejectsBadTensor(t *testing.T) {
 	// A file with one F32 tensor of two elements, so a valid name exists alongside the
 	// invalid ones.

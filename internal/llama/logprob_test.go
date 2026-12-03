@@ -204,3 +204,28 @@ func TestTokenLogprobsDegenerateInput(t *testing.T) {
 		t.Errorf("+Inf temperature gave %v, want the same as temperature 1", atInf)
 	}
 }
+
+// TestTopAlternativesKeepsTokenOrderOnTies covers the comparator directly: equal logits use token
+// id as a tie-break, giving the alternatives one canonical order instead of depending on binary-
+// search insertion details. A caller reads top_logprobs position by position, so that order is
+// part of the response even when the tied probabilities are equal.
+func TestTopAlternativesKeepsTokenOrderOnTies(t *testing.T) {
+	// Tokens 1 and 3 both score 3, so they tie for the top two places. Token 1 comes first.
+	logits := []float32{1, 3, 2, 3, 0}
+	got := topAlternatives(logits, 1, 0, 3)
+	if len(got) != 3 {
+		t.Fatalf("got %d alternatives, want 3", len(got))
+	}
+	want := []int32{1, 3, 2}
+	for i, w := range want {
+		if got[i].ID != w {
+			t.Fatalf("alternatives = %v, want ids %v: a tie has to keep token order", got, want)
+		}
+	}
+	// The tied pair must also carry the same logprob, or the assertion above would be testing
+	// something other than a tie.
+	if got[0].Logprob != got[1].Logprob {
+		t.Errorf("top two logprobs are %v and %v; this case is meant to be a tie",
+			got[0].Logprob, got[1].Logprob)
+	}
+}

@@ -4710,6 +4710,46 @@ func TestSelectAttrRefusesWhatItCannotRead(t *testing.T) {
 	}
 }
 
+// TestSelectAttrRefusesAnItemWithNoFields covers the other half of selectattr's refusal.
+//
+// The test above covers a field that the mapping does not have. This one covers an element that
+// is not a mapping at all -- a string or a number in the sequence -- which is a different arm of
+// selectAttrField and, measured, not covered by anything: changing that arm to report success
+// left the whole package green. The failure then is not a refusal but an empty field silently
+// passed to the named test, so `xs|selectattr("role")` over a list of strings would drop or keep
+// every item depending on the test rather than report that the sequence is the wrong shape.
+//
+// Jinja2 3.1.6 raises for all three inputs below ("'str object' has no attribute 'role'",
+// "'int object' has no attribute 'role'"), so a refusal is the matching answer rather than a
+// stricter one.
+func TestSelectAttrRefusesAnItemWithNoFields(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		xs   []any
+	}{
+		{"a list of strings", []any{"a", "b"}},
+		{"a list of numbers", []any{1, 2}},
+		// A mapping followed by a string: the refusal has to look at every element, not stop at
+		// the first one that has the field.
+		{"a mapping then a string", []any{map[string]any{"role": "user"}, "plain"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tpl, err := Parse(`{{ xs|selectattr("role")|list }}`)
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			_, err = tpl.Render([]Message{{Role: "user", Content: "hi"}},
+				Inputs{Variables: map[string]any{"xs": c.xs}})
+			if err == nil {
+				t.Fatal("render succeeded, want a refusal naming the field")
+			}
+			if !strings.Contains(err.Error(), "role") {
+				t.Errorf("error %q does not name the field", err)
+			}
+		})
+	}
+}
+
 // TestANullVariableIsNone covers the pair of answers a template gets about a JSON null.
 //
 // Both are observable and they disagree with each other if isNone is not set: `is defined` is True

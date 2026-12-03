@@ -11,8 +11,8 @@ import (
 
 // TestJustfileScriptPathsExist keeps a recipe from naming a script that moved.
 //
-// Eight recipes run a script by path -- `go run ./scripts/count.go`, `uv run scripts/gguf_xcheck.py`
-// and so on -- and nothing checked those paths. TestDocsCiteRealPaths covers the same kind of claim
+// Recipes run scripts by path -- `go run ./scripts/count.go`, `uv run scripts/gguf_xcheck.py` and
+// so on -- and nothing checked those paths. TestDocsCiteRealPaths covers the same kind of claim
 // in the prose, but the justfile is not prose: a renamed script turns a recipe into
 // "no such file or directory" at the moment someone needs that gate, which is the worst time to
 // discover it. The recipe is also where the failure is least visible, because nothing runs the

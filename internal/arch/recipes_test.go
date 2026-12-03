@@ -1569,66 +1569,87 @@ var (
 	lintErrcheckCount  = regexp.MustCompile(`(?m)^\* errcheck: (\d+)`)
 )
 
-// TestLintConfigLineReferencesPointAtFlushes checks the three line numbers .golangci.yml quotes.
+// TestLintConfigNamesTheFunctionsItExcludes checks the three function names .golangci.yml quotes.
 //
-// The errcheck exclusion for inspect.go explains itself with "each one returns ew.err right after
-// its Flush -- inspect.go:69, :218 and :241". Line numbers in a comment are the most fragile kind
-// of cross-file reference: any edit above them moves every one, and the sentence goes on pointing
-// at whatever is now there.
+// The errcheck exclusion for inspect.go explains itself by naming the functions whose tabwriter
+// output it suppresses: writeHuman, printQuantization and printTensors each return ew.err right
+// after a Flush. The sentence used to cite line numbers instead, and that is the most fragile
+// kind of cross-file reference -- any edit above them moves every one, and the sentence goes on
+// pointing at whatever is now there. Measured while adding a comment earlier in that file: all
+// three citations were wrong, and the fix was to renumber a YAML comment for a change unrelated
+// to it.
 //
-// What is asserted is the property the sentence describes, not the numbers themselves: each cited
-// line has to be the `ew.err` check that follows a `tw.Flush()`. If code moves and the numbers
-// drift, that fails; if code moves and someone updates the numbers, it passes -- which is the
-// behaviour a reader wants.
-func TestLintConfigLineReferencesPointAtFlushes(t *testing.T) {
+// What is asserted is the property the sentence describes. Each named function has to exist in
+// inspect.go, and its body has to contain a tw.Flush() followed by an ew.err check. A function
+// that was renamed or split fails and says which one; a file reorganised underneath the names
+// passes, which is the behaviour a reader wants.
+func TestLintConfigNamesTheFunctionsItExcludes(t *testing.T) {
 	root := repoRoot(t)
 
 	cfg, err := os.ReadFile(filepath.Join(root, ".golangci.yml"))
 	if err != nil {
 		t.Fatalf("reading .golangci.yml: %v", err)
 	}
-	refs := inspectLineRef.FindAllStringSubmatch(string(cfg), -1)
-	if len(refs) < 2 {
-		t.Fatalf(".golangci.yml no longer cites inspect.go line numbers (%d found); update this "+
-			"pattern or restore the sentence", len(refs))
+	// One match carrying three names: the sentence lists them together rather than one per line.
+	m := lintFlushFunctions.FindStringSubmatch(string(cfg))
+	if m == nil {
+		t.Fatalf(".golangci.yml no longer names the three functions whose Flush it excludes; " +
+			"update this pattern or restore the sentence")
+	}
+	claimed := m[1:]
+	if strings.Contains(string(cfg), "inspect.go:") {
+		t.Errorf(".golangci.yml cites inspect.go by line number again; those citations go stale " +
+			"on any edit above them, and the functions are what the sentence is about")
 	}
 
 	src, err := os.ReadFile(filepath.Join(root, "cmd", "orbix", "inspect.go"))
 	if err != nil {
 		t.Fatalf("reading inspect.go: %v", err)
 	}
-	lines := strings.Split(strings.TrimRight(string(src), "\n"), "\n")
+	text := string(src)
 
-	for _, r := range refs {
-		// Two capture groups, one per spelling: "inspect.go:69" fills the first and the
-		// continuation ":218" fills the second.
-		digits := r[1]
-		if digits == "" {
-			digits = r[2]
-		}
-		n, err := strconv.Atoi(digits)
-		if err != nil || n < 1 || n > len(lines) {
-			t.Errorf(".golangci.yml cites inspect.go:%s, which is not a line in a %d-line file",
-				digits, len(lines))
+	for _, name := range claimed {
+		// The body runs from the func line to the next top-level func, so a Flush and its
+		// ew.err check anywhere between them belong to this function.
+		body := funcTextByName(text, name)
+		if body == "" {
+			t.Errorf(".golangci.yml names %s as returning ew.err after a Flush, but inspect.go "+
+				"defines no such function", name)
 			continue
 		}
-		cited := strings.TrimSpace(lines[n-1])
-		if !strings.Contains(cited, "ew.err") {
-			t.Errorf(".golangci.yml cites inspect.go:%d as returning ew.err right after its Flush; "+
-				"that line reads %q", n, cited)
-			continue
-		}
-		// The Flush has to be immediately above: the comment's claim is about adjacency, and an
-		// ew.err check somewhere after some other call would satisfy a looser rule.
-		if n < 2 || !strings.Contains(lines[n-2], "tw.Flush()") {
-			t.Errorf(".golangci.yml cites inspect.go:%d as the ew.err check right after a Flush; "+
-				"the line above it reads %q", n, strings.TrimSpace(lines[max(n-2, 0)]))
+		if !flushThenErr.MatchString(body) {
+			t.Errorf("%s has no tw.Flush() followed by an ew.err check, which is what the "+
+				".golangci.yml exclusion claims it does", name)
 		}
 	}
 }
 
-// inspectLineRef captures the numbers in "inspect.go:69, :218 and :241".
-var inspectLineRef = regexp.MustCompile(`inspect\.go:(\d+)|:(\d+)`)
+// functionBody returns the text of the named top-level function, or "" when it is not defined.
+//
+// It stops at the next top-level "func ", which is enough for this file: the functions compared
+// here are not nested, and a brace counter would have to skip braces inside strings and comments.
+func funcTextByName(src, name string) string {
+	start := strings.Index(src, "func "+name+"(")
+	if start < 0 {
+		return ""
+	}
+	rest := src[start+len("func "+name+"("):]
+	if end := strings.Index(rest, "\nfunc "); end >= 0 {
+		return rest[:end]
+	}
+	return rest
+}
+
+// flushThenErr matches a tw.Flush() with an ew.err check in the lines after it, allowing a
+// return statement between them: the three sections end either "if err := ew.err" or
+// "return ew.err".
+var flushThenErr = regexp.MustCompile(`tw\.Flush\(\)[^}]*ew\.err`)
+
+// lintFlushFunctions captures the function names in "writeHuman, printQuantization and
+// printTensors".
+// The three names are wrapped across lines in the YAML comment, so the pattern allows any
+// whitespace between them rather than assuming one line.
+var lintFlushFunctions = regexp.MustCompile(`(?s)-- (\w+),\s+(\w+)\s+and\s+(\w+)\. So the check`)
 
 // TestServerTestCitesTheEnvelopeConstructionLine holds a line reference inside a test comment.
 //

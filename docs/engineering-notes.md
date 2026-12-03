@@ -4171,7 +4171,7 @@ lint 配置里那条 errcheck 排除项用行号解释自己：
 
 **行号是注释里最脆的一种跨文件引用**：上面任何一处编辑都会让它们全部偏移，而句子会继续指着现在那里的东西。
 
-`TestLintConfigLineReferencesPointAtFlushes` 检查的是**句子描述的性质**，不是数字本身：每个被引用的行必须是 `ew.err` 检查，且**紧邻上一行是 `tw.Flush()`**。
+这条守卫检查的是**句子描述的性质**，不是数字本身：每个被引用的行必须是 `ew.err` 检查，且**紧邻上一行是 `tw.Flush()`**。它后来换成了按函数名检查的 `TestLintConfigNamesTheFunctionsItExcludes`，理由见本节末尾。
 
 这样设计的好处很实际：代码移动、行号没人改 → 红；代码移动、有人改了行号 → 绿。**后者正是读者想要的**，而如果直接比对一个固定数组，改对行号也会红。
 
@@ -9428,3 +9428,33 @@ README 说「any OpenAI client library works against it」。这句话没有第�
 再找疏忽的收益在下降。下一轮若继续，比较值得的是做一件有独立价值的事，而不是再扫一遍——
 例如把 README 那句不可测的承诺改成可指认的形式，或者找一个能真正改变行为的缺口（新功能、
 未覆盖的错误路径、与参考实现的数值差异）。
+
+### 行号引用换成了函数名，2026-12-03
+
+上面那条守卫按行号检查引用，能抓「代码移动但没人改数字」。但它**修不了那个成本**：只要在
+`inspect.go` 靠前的位置增删一行，`.golangci.yml` 里那三个数字就得跟着改，而改一个 YAML 注释里的
+行号与那次编辑毫无关系。
+
+这一轮撞上了：给 `printTokenizerLine` 补一段说明（在三个被引用位置之前），`just check` 立刻红在两个
+行号上。补那段说明本身是小事，为它去改三处行号不是——所以改成**按函数名引用**：
+
+```text
+Flush -- writeHuman, printQuantization and printTensors.
+```
+
+守卫随之换成 `TestLintConfigNamesTheFunctionsItExcludes`，检查两件事：`.golangci.yml` 里不再出现
+`inspect.go:` 形式的行号；三个被点名的函数在 `inspect.go` 里存在，且函数体内有 `tw.Flush()` 后面跟着
+`ew.err` 检查。函数体的边界取「下一个顶层 `func `」，不用括号计数——那个文件里有带花括号的字符串和
+注释。
+
+两次注入：
+
+```text
+把 printTensors 改成 noSuchFunc   → RED，"defines no such function"
+把整句换回 inspect.go:69, :218 和 :241 → RED，"no longer names the three functions"
+```
+
+**判据：一条注释引用另一处代码时，按名字而不是按坐标。** 名字随重命名失效，那正是需要人看一眼的时刻；
+坐标随任何编辑失效，而那与改动无关。`TestServerTestCitesTheEnvelopeConstructionLine` 还按行号检查
+`server.go:1936`，它描述的是「envelope 在函数顶部构造一次」这个位置关系，换名字要另想办法（该位置没有
+独立函数名），所以留着；但同一个模式在两个文件里用了两种引用方式，这件事本身值得知道。

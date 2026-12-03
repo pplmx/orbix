@@ -15,9 +15,12 @@ linters:
       #
       # The error is not dropped: every function here takes an *errWriter, which
       # remembers the first write error, and each one returns ew.err right after its
-      # Flush -- inspect.go:69, :218 and :241. So the check happens once per section,
-      # at the point a real I/O error can surface, and the suppressed Fprintf results
-      # are carried to it rather than discarded.
+      # Flush -- writeHuman, printQuantization and printTensors. So the check happens
+      # once per section, at the point a real I/O error can surface, and the suppressed
+      # Fprintf results are carried to it rather than discarded.
+      #
+      # Named by function rather than by line number: a line citation goes stale on any
+      # edit above it, and the three sections move whenever the file above them grows.
       #
       # The three Flush calls themselves are still unhandled and still matched by this
       # file's `tw\.Flush` rule, which is the second entry below. Both entries are needed:

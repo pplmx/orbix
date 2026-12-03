@@ -84,22 +84,28 @@ func ignoredArtifactPatterns(t *testing.T, gitignore string) []string {
 	for _, line := range strings.Split(gitignore, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "#") {
-			// A header naming models or editor state opens an excluded section; the build and
-			// tool-output headers close it again. The wording is matched rather than the position,
-			// because .gitignore's sections are not regular -- a four-line explanation splits the
-			// build section in two.
+			// A header naming models or editor state opens an excluded section, and every other
+			// header closes it. Closing on the default rather than on a list of known closing
+			// words is what keeps a new section from inheriting an old state: "# rumdl's markdown
+			// lint cache" names none of the excluded topics, so it closes -- but under the earlier
+			// form it closed only if someone had remembered to add its wording, and .rumdl_cache
+			// disappeared from the artifact set instead.
 			//
-			// A renamed header does not fail this test, and it does not need to: the excluded list
-			// below names the same entries, so the classification survives losing a header.
-			// Measured by renaming "# Editor and OS noise" to "# Misc": the parsed artifact set
-			// comes out identical, because .DS_Store, .idea and *.swp are excluded by name either
-			// way. The headers are the readable path through the file; the list is what holds.
+			// The excluded list below names the same entries as the headers, so the classification
+			// survives a renamed header: measured by renaming "# Editor and OS noise" to "# Misc",
+			// the parsed artifact set comes out identical. The headers are the readable path
+			// through the file; the list is what protects the classification.
 			switch {
 			case strings.Contains(trimmed, "model"), strings.Contains(trimmed, "Editor"),
 				strings.Contains(trimmed, "VS Code"):
 				inExcluded = true
-			case strings.Contains(trimmed, "Build"), strings.Contains(trimmed, "Coverage"),
-				strings.Contains(trimmed, "Test binaries"), strings.Contains(trimmed, "scratch"):
+			default:
+				// Every header that is not one of the excluded ones closes the section. The
+				// earlier form listed the closing headers by name, which meant a header nobody
+				// had thought of -- "# rumdl's markdown lint cache" -- inherited the previous
+				// state and hid .rumdl_cache from the artifact set. Measured: removing
+				// .rumdl_cache from the clean recipe left this test green, while .gitignore
+				// still listed it.
 				inExcluded = false
 			}
 			continue

@@ -627,7 +627,14 @@ check-guard doc pattern with guard:
     backup=$(mktemp)
     log=$(mktemp)
     cp "$doc" "$backup"
+    # The signals are trapped onto `exit` for the same reason `mutate` does it: EXIT does not run
+    # when the script is killed, and what stays behind here is a document with the break written
+    # into it. That is worse than a modified source file, because a source file fails the next
+    # build, while a broken document is still valid Markdown and only shows up as a guard that
+    # has stopped agreeing with it.
     trap 'cp "$backup" "$doc"; rm -f "$backup" "$log"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     # Baseline first. A guard that is already red on an unedited tree makes every later verdict
     # vacuous -- the RED below would be reported as "notices", attributing an existing failure to
     # this edit. Measured 2026-12-02 by adding an unconditional t.Error: the recipe printed

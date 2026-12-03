@@ -233,3 +233,49 @@ func sortedKeys(m map[string][]string) []string {
 	sort.Strings(out)
 	return out
 }
+
+// TestRewritingRecipesRestoreOnASignal holds the two recipes that edit the tree to their restore
+// path, including when the run is interrupted.
+//
+// `mutate` flips a return in a source file and `check-guard` writes a break into a document; both
+// put the original back from a `trap ... EXIT`. EXIT does not run when bash is killed, so a
+// timeout or a Ctrl-C leaves the edit in place. Measured by letting each hit a timeout: mutate
+// left internal/llama/prefix.go and internal/engine/chat.go modified with a flipped return, and
+// check-guard left docs/models.md holding the injected word. Both then compile or lint as if
+// nothing happened -- the document case is the quieter one, since a broken document is still valid
+// Markdown.
+//
+// The assertion is textual because the failure is a property of the script's structure: the
+// recipe must install handlers for INT and TERM that leave through `exit`, so the EXIT trap that
+// restores the backup runs.
+func TestRewritingRecipesRestoreOnASignal(t *testing.T) {
+	root := repoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(root, "justfile"))
+	if err != nil {
+		t.Fatalf("reading justfile: %v", err)
+	}
+	text := string(raw)
+
+	for _, recipe := range []string{"mutate file pkg:", "check-guard doc pattern with guard:"} {
+		start := strings.Index(text, "\n"+recipe)
+		if start < 0 {
+			t.Fatalf("the justfile no longer defines %q; update this test or restore it", recipe)
+		}
+		rest := text[start+len(recipe):]
+		// The body ends at the next recipe, which is a non-indented line.
+		if end := strings.Index(rest, "\n#"); end >= 0 {
+			rest = rest[:end]
+		}
+		for _, want := range []string{"trap 'exit 130' INT", "trap 'exit 143' TERM"} {
+			if !strings.Contains(rest, want) {
+				t.Errorf("%s does not install %q; an interrupted run leaves its edit in the tree, "+
+					"because bash does not run the EXIT trap when it is killed", recipe, want)
+			}
+		}
+		// And the restore itself has to stay on EXIT, which is what the signal handlers route to.
+		if !strings.Contains(rest, "EXIT") {
+			t.Errorf("%s has no EXIT trap, so there is nothing for the signal handlers to reach",
+				recipe)
+		}
+	}
+}

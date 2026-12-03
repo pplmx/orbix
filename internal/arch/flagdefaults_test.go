@@ -246,9 +246,21 @@ func flagHelpBlock(t *testing.T, cmd, help, flag string) string {
 // unrelated commits and then be skipped out of habit.
 //
 // The sweep is driven by the documents rather than by a list here, because the list is what goes
-// stale. Every Markdown file with more than a handful of "measured" occurrences has to carry the
-// framing paragraph, so a new page full of measurements arrives without one only until this test
-// runs.
+// stale. Every Markdown file with five or more "measured" occurrences has to carry the framing
+// paragraph, so a new page full of measurements arrives without one only until this test runs.
+//
+// Five is where the two kinds of page separate, measured across the tree rather than chosen for
+// roundness. Above it are the pages built out of figures -- usage, models, configuration,
+// performance, the audit notes, cli -- and every one of them carries the paragraph. Below it are
+// pages that mention a measurement in passing: troubleshooting quotes three, two of them dated
+// notes about a single run; README points at another page for the numbers; architecture-review has
+// one dated citation and does carry the paragraph anyway. Requiring it there would be asking a
+// page that makes no snapshot claims to disclaim them.
+//
+// The consequence worth knowing: the skip is silent, so a page whose figures are cut below the
+// threshold leaves the sweep without saying so. That direction is the safe one -- the guard stops
+// checking a page that no longer has many figures -- but it means this number is part of the
+// rule, not a detail of it.
 //
 // Not checked: whether each individual paragraph carries a full recipe. Judging "enough context"
 // by pattern catches locative phrases like "measured below" and would need an exclusion list that

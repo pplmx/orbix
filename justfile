@@ -634,7 +634,11 @@ check-guard doc pattern with guard:
     status=0
     # Unquoted on purpose: pkgs is a newline-separated list of package paths.
     go test $pkgs -run "^${guard}$" -count=1 -v >"$log" 2>&1 || status=$?
-    ran=$(grep -cF "=== RUN   ${guard}" "$log" || true)
+    # -x so the count is the guard's own line, not also its subtests: `=== RUN   TestFoo`
+    # prefixes `=== RUN   TestFoo/sub`, and a guard with twelve subtests counted as twelve runs
+    # would satisfy the check below on its own. Measured on TestCommentsDoNotNarrateTheirOwnHistory:
+    # 12 lines match without -x, 1 with it, against wanted=1.
+    ran=$(grep -cxF "=== RUN   ${guard}" "$log" || true)
     if [ "$ran" -lt "$wanted" ]; then
         printf 'the guard ran %d time(s) across %d package(s) (go test exited %d)\n' \
             "$ran" "$wanted" "$status" >&2

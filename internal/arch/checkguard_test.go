@@ -43,11 +43,17 @@ func TestCheckGuardRecipeFindsThePackageOfEveryTest(t *testing.T) {
 	// `${guard}` rather than `{{guard}}`: the recipe takes its arguments positionally, because
 	// just substitutes `{{...}}` into the script text and a pattern with backticks in it was
 	// being executed as a command substitution before bash ever saw it.
-	if !strings.Contains(body, `grep -cF "=== RUN   ${guard}"`) {
+	// -x is part of "exact", not a detail: without it `=== RUN   TestFoo` also matches
+	// `=== RUN   TestFoo/sub`, so a guard with subtests counts as several runs and satisfies the
+	// recipe's ran<wanted check by itself. Measured on TestCommentsDoNotNarrateTheirOwnHistory:
+	// 12 lines match without -x, 1 with it, against wanted=1.
+	if !strings.Contains(body, `grep -cxF "=== RUN   ${guard}"`) {
 		t.Errorf("the check-guard recipe no longer looks for the exact `=== RUN   <guard>` line: " +
 			"a package that fails to build then reads as RED, which is a verdict on a test that " +
-			"never ran. The exact form matters -- `=== RUN` alone also matches `=== RUNX`.")
+			"never ran. The exact form matters -- `=== RUN` alone also matches `=== RUNX`, and " +
+			"without -x a run line also matches its own subtests.")
 	}
+
 	// A `{{...}}` in this recipe means an argument went back to being pasted into the script.
 	// That is the defect, not a style preference, so it fails here rather than at the next probe.
 	for _, m := range regexp.MustCompile(`\{\{[a-z]+\}\}`).FindAllString(body, -1) {

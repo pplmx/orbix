@@ -718,6 +718,42 @@ different name and gets the same 404. Measured 2026-12-03 against a server servi
 knowing because a client that normalises case before sending will not reach this server, and the
 404 names the right spelling rather than saying the case was wrong.
 
+## Embeddings
+
+`/v1/embeddings` answers a POST with one vector per input. The vector is the model's own
+last-layer residual, pooled over every prompt position and normalised twice -- RMSNorm through the
+model's output norm, then L2 -- so every vector has unit length and two of them compare by cosine
+similarity.
+
+```bash
+curl http://localhost:8080/v1/embeddings \
+  -H "Content-Type: application/json" \
+  -d '{"input": ["first document", "second document"]}'
+```
+
+`input` is a string, a list of strings, or a list of token-id arrays (the single-array form is
+accepted too). A list may not mix the two kinds: the schema allows either, and an entry-by-entry
+mix has no defined meaning, so it is refused by index rather than guessed at. Token ids are used
+as sent, not re-encoded, and `usage.prompt_tokens` counts them -- which is also how a caller can
+tell which path ran.
+
+Two members change the response rather than the vector's meaning:
+
+- `encoding_format` is `float` (the default) or `base64`. The base64 form is little-endian
+  float32 bytes, which is what the official SDKs decode; the same request in both encodings
+  describes the same numbers.
+- `dimensions` truncates each vector to that many leading components and renormalises. The bound
+  is the model's hidden size, and a width equal to it is a no-op rather than an error. This is a
+  Matryoshka-style cut: a checkpoint trained for it degrades gracefully, and one that was not
+  returns a coarser direction, which is the caller's request rather than this server's judgement.
+
+**The cost of an embedding is a full prefill.** Nothing is generated, so there is no decode
+phase, but every prompt position still runs through every layer. Inputs are embedded one at a
+time on the engine's single pump goroutine -- the model has one set of scratch buffers -- so a
+caller sending many inputs should expect them to queue rather than to run in parallel. The queue
+is bounded by `--max-active`, and a full queue answers 503 with `Retry-After` rather than making
+the caller wait indefinitely.
+
 ## Behind a reverse proxy
 
 The server sets `X-Accel-Buffering: no` on streaming responses, which is the one thing it can

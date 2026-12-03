@@ -34,9 +34,9 @@ above is a 3.7 GiB download that needs 26-29 GiB resident for the weights alone,
 cache, and the 19 MB stories model peaks at 136 MiB. [Configuration](docs/configuration.md#the-weights-are-held-as-float32-which-is-the-memory-figure-to-plan-with)
 has the measured figures and says why every quantized file grows by a different factor.
 
-The server implements `/v1/chat/completions`, `/v1/completions` (streaming and not), and
-`/v1/models` plus `/v1/models/{id}` for `models.retrieve`, with `/healthz` and `/metrics` beside
-them.
+The server implements `/v1/chat/completions`, `/v1/completions` (streaming and not),
+`/v1/embeddings`, and `/v1/models` plus `/v1/models/{id}` for `models.retrieve`, with `/healthz`
+and `/metrics` beside them.
 
 **What "OpenAI-compatible" means here is a field list, not a slogan.** A client works against this
 server when it sends the members below; a member belonging to the other endpoint is an unknown one

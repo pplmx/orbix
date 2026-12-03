@@ -1,0 +1,351 @@
+package server
+
+import (
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"strings"
+
+	"github.com/pplmx/orbix/internal/engine"
+)
+
+// embeddingsRequest is the subset of OpenAI's embeddings request this server honours.
+//
+// The schema's members fall into three groups, and each is treated the way the rest of this
+// package treats its own: honoured when the engine can deliver them, refused by name when it
+// cannot, and ignored when they belong to another endpoint.
+type embeddingsRequest struct {
+	// Model is validated like every other endpoint's: a name this server does not serve is a 404
+	// naming the model rather than an answer for a different one.
+	Model string `json:"model"`
+	// Input is the text, or a list of texts. OpenAI also allows token arrays and their nested
+	// form; those are accepted here too, because a client that already has tokens has no way to
+	// turn them back into text without doing this server's tokenization itself.
+	Input json.RawMessage `json:"input"`
+	// EncodingFormat picks the wire shape of the embedding: a JSON array of numbers, or base64
+	// of their little-endian float32 bytes. Both are implemented -- base64 is what an OpenAI
+	// client gets by default in the official SDKs, so refusing it would break the common case.
+	EncodingFormat string `json:"encoding_format"`
+	// Dimensions truncates (and renormalises) the vector. Matryoshka-trained checkpoints are
+	// meant to be cut this way; a checkpoint that was not trained for it answers with a worse
+	// vector, which is the caller's decision rather than this server's.
+	Dimensions *int `json:"dimensions"`
+	// User is OpenAI's caller-identifier member. It is ignored rather than refused: it names a
+	// caller for abuse tracking, which this server does not do, and refusing it would break
+	// clients that always send it while asking for nothing this engine lacks.
+	User *string `json:"user"`
+}
+
+// embeddingsResponse is OpenAI's response shape.
+type embeddingsResponse struct {
+	Object string           `json:"object"`
+	Data   []embeddingDatum `json:"data"`
+	Model  string           `json:"model"`
+	Usage  embeddingsUsage  `json:"usage"`
+}
+
+// embeddingDatum is one input's vector, with the index it answers.
+type embeddingDatum struct {
+	Object string `json:"object"`
+	// Embedding is an array in the default encoding and a base64 string otherwise. It is an
+	// any rather than a typed slice for that reason: the two encodings are the same field with
+	// different JSON types, which the schema allows and Go's static types do not.
+	Embedding any `json:"embedding"`
+	Index     int `json:"index"`
+}
+
+// embeddingsUsage reports what the request cost.
+//
+// OpenAI's embeddings usage has only prompt_tokens and total_tokens; there is no completion
+// side, because nothing is generated.
+type embeddingsUsage struct {
+	PromptTokens int `json:"prompt_tokens"`
+	TotalTokens  int `json:"total_tokens"`
+}
+
+// handleEmbeddings answers POST /v1/embeddings.
+//
+// The vectors come from the model's own forward pass, pooled and normalised in internal/llama,
+// so this handler is validation, encoding and error mapping -- the same split the generation
+// endpoints use.
+func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
+	var req embeddingsRequest
+	if err := decodeJSON(w, r, &req, s.maxBodyBytes()); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	if !s.checkModel(w, req.Model) {
+		return
+	}
+
+	texts, tokens, err := s.embeddingInputs(req.Input)
+	if err != nil {
+		writeRequestError(w, http.StatusBadRequest, err)
+		return
+	}
+	format, err := checkEncodingFormat(req.EncodingFormat)
+	if err != nil {
+		writeRequestError(w, http.StatusBadRequest, err)
+		return
+	}
+
+	// Tokenized before the pass, because the prompt_tokens figure has to describe exactly the
+	// ids the model sees: encoding each input twice would let a tokenizer change make the usage
+	// number disagree with what was actually run.
+	// Exactly one of the two is populated, which embeddingInputs guarantees: a request carrying
+	// token arrays has no texts to encode and vice versa.
+	count := len(texts)
+	if tokens != nil {
+		count = len(tokens)
+	}
+	sequences := make([][]int32, count)
+	promptTokens := 0
+	for i := range count {
+		if tokens != nil {
+			sequences[i] = tokens[i]
+		} else {
+			sequences[i] = s.tok.Encode(texts[i], true)
+		}
+		if len(sequences[i]) == 0 {
+			writeErrorParam(w, http.StatusBadRequest,
+				fmt.Sprintf("input %d encodes to no tokens", i), "input", "invalid_value")
+			return
+		}
+		promptTokens += len(sequences[i])
+	}
+
+	if err := checkDimensions(req.Dimensions, s.hiddenSize()); err != nil {
+		writeRequestError(w, http.StatusBadRequest, err)
+		return
+	}
+
+	vectors, err := s.eng.Embed(r.Context(), sequences)
+	if err != nil {
+		s.writeEmbedError(w, r, err)
+		return
+	}
+
+	// Applied after the pass rather than inside it: truncation is a property of the response,
+	// and a checkpoint that was not trained for it (most of them) still produces a usable
+	// vector for the dimensions the caller asked for.
+	dim := 0
+	if req.Dimensions != nil {
+		dim = *req.Dimensions
+	}
+	data := make([]embeddingDatum, len(vectors))
+	for i, v := range vectors {
+		if dim > 0 && dim < len(v) {
+			v = truncateAndNormalize(v, dim)
+		}
+		emb, err := encodeEmbedding(v, format)
+		if err != nil {
+			writeErrorParam(w, http.StatusInternalServerError, err.Error(), "encoding_format", "invalid_value")
+			return
+		}
+		data[i] = embeddingDatum{Object: "embedding", Embedding: emb, Index: i}
+	}
+
+	writeJSON(w, http.StatusOK, embeddingsResponse{
+		Object: "list",
+		Data:   data,
+		Model:  s.cfg.ModelName,
+		Usage:  embeddingsUsage{PromptTokens: promptTokens, TotalTokens: promptTokens},
+	})
+}
+
+// embeddingInputs reads the input member into the texts to embed.
+//
+// OpenAI's input is four shapes: a string, a list of strings, a list of token arrays, or a single
+// token array. All four are accepted, and the two token forms are re-encoded through the
+// tokenizer so that a decode-encode round trip is what the model sees. That round trip is not
+// free and it is not lossless for every vocabulary, which is why the second return value carries
+// the ids the caller actually sent rather than the re-encoded ones: a caller who sent tokens
+// meant those tokens.
+func (s *Server) embeddingInputs(raw json.RawMessage) (texts []string, tokens [][]int32, err error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil, newParamError("input", "missing_required_parameter",
+			"input is required: a string, a list of strings, or a list of token arrays")
+	}
+
+	var str string
+	if err := json.Unmarshal(raw, &str); err == nil {
+		if strings.TrimSpace(str) == "" {
+			return nil, nil, newParamError("input", "invalid_value",
+				"input is an empty string; an empty input has no vector")
+		}
+		return []string{str}, nil, nil
+	}
+
+	var list []json.RawMessage
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, nil, newParamError("input", "invalid_type",
+			"input must be a string, a list of strings, or a list of token arrays")
+	}
+	if len(list) == 0 {
+		return nil, nil, newParamError("input", "invalid_value",
+			"input is an empty list; at least one entry is required")
+	}
+
+	texts = make([]string, 0, len(list))
+	var ids [][]int32
+	allTokens := true
+	for i, entry := range list {
+		var one string
+		if err := json.Unmarshal(entry, &one); err == nil {
+			if allTokens && ids != nil {
+				// Mixed forms are refused rather than guessed at: the schema allows a list of
+				// strings or a list of token arrays, and an entry-by-entry mix has no defined
+				// meaning.
+				return nil, nil, newParamError("input", "invalid_type",
+					"input mixes strings and token arrays (entry %d is a string)", i)
+			}
+			allTokens = false
+			if strings.TrimSpace(one) == "" {
+				return nil, nil, newParamError("input", "invalid_value",
+					"input entry %d is an empty string; it has no vector", i)
+			}
+			texts = append(texts, one)
+			continue
+		}
+		var seq []int32
+		if err := json.Unmarshal(entry, &seq); err != nil {
+			return nil, nil, newParamError("input", "invalid_type",
+				"input entry %d is neither a string nor an array of token ids", i)
+		}
+		if !allTokens {
+			return nil, nil, newParamError("input", "invalid_type",
+				"input mixes strings and token arrays (entry %d is a token array)", i)
+		}
+		if len(seq) == 0 {
+			return nil, nil, newParamError("input", "invalid_value",
+				"input entry %d is an empty token array; it has no vector", i)
+		}
+		v := s.eng.Model().Config().VocabSize
+		for _, id := range seq {
+			if id < 0 || int(id) >= v {
+				return nil, nil, newParamError("input", "invalid_value",
+					"input entry %d holds token id %d, outside the vocabulary (%d)", i, id, v)
+			}
+		}
+		ids = append(ids, seq)
+	}
+	if allTokens {
+		return nil, ids, nil
+	}
+	return texts, nil, nil
+}
+
+// checkEncodingFormat validates OpenAI's encoding_format member.
+//
+// The empty string is the default and means float: OpenAI documents the member's default as
+// "float", and a client that omits it gets the array form.
+func checkEncodingFormat(format string) (string, error) {
+	switch format {
+	case "", "float":
+		return "float", nil
+	case "base64":
+		return "base64", nil
+	default:
+		return "", newParamError("encoding_format", "invalid_value",
+			"encoding_format %q is not one this server knows; the values are \"float\" and \"base64\"", format)
+	}
+}
+
+// checkDimensions validates the dimensions member.
+//
+// A width equal to the model's own hidden size is allowed and is a no-op: a client that computes it
+// from a model card should not be refused for asking precisely what it has. The bound is the hidden
+// size rather than a fixed maximum because that is the only width this server can produce -- a
+// larger request asks for components the model does not have.
+func checkDimensions(dims *int, hidden int) error {
+	if dims == nil {
+		return nil
+	}
+	if *dims <= 0 {
+		return newParamError("dimensions", "invalid_value",
+			"dimensions must be positive, got %d", *dims)
+	}
+	if *dims > hidden {
+		return newParamError("dimensions", "invalid_value",
+			"dimensions %d exceeds the model's %d", *dims, hidden)
+	}
+	return nil
+}
+
+// truncateAndNormalize cuts v to its first dim elements and restores unit length.
+//
+// The renormalisation is what makes the cut meaningful: the first dim components of a unit vector
+// are shorter than one, so comparing two truncated vectors without it would rank by how much of
+// their mass sat in the first dim dimensions rather than by direction. Matryoshka embeddings are
+// trained so that this cut is a good approximation; for a checkpoint that is not, it is the
+// caller's request and the answer says what it did.
+func truncateAndNormalize(v []float32, dim int) []float32 {
+	out := v[:dim]
+	var sumSquares float64
+	for _, x := range out {
+		sumSquares += float64(x) * float64(x)
+	}
+	scale := float32(1 / math.Max(math.Sqrt(sumSquares), 1e-12))
+	for i := range out {
+		out[i] *= scale
+	}
+	return out
+}
+
+// encodeEmbedding renders one vector in the requested wire form.
+//
+// The base64 form is little-endian float32 bytes, which is what OpenAI's SDKs decode and what the
+// schema documents; a big-endian spelling would decode to numbers of the wrong magnitude rather
+// than fail, so the byte order is stated here rather than left to whatever the platform does.
+func encodeEmbedding(v []float32, format string) (any, error) {
+	if format == "float" {
+		out := make([]float64, len(v))
+		for i, x := range v {
+			// Widened rather than re-rounded: a float64 carries every float32 exactly, and the
+			// JSON encoder then prints the shortest form that round-trips.
+			out[i] = float64(x)
+		}
+		return out, nil
+	}
+	buf := make([]byte, 4*len(v))
+	for i, x := range v {
+		binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(x))
+	}
+	return base64.StdEncoding.EncodeToString(buf), nil
+}
+
+// hiddenSize reports the model's embedding width, which is what dimensions is bounded by.
+//
+// Read from the engine's model rather than kept in Config: the value comes from the checkpoint,
+// and a config field would be a second copy that a test could not keep honest.
+func (s *Server) hiddenSize() int {
+	return s.eng.Model().Config().Hidden
+}
+
+// writeEmbedError maps an engine failure onto the API's error envelope.
+//
+// The three cases are the ones a caller acts on differently: a full queue is 503 with Retry-After
+// because the request was fine and will succeed later, a caller that hung up is not answered at
+// all, and everything else is this server's failure and says so with a 500. The wording follows
+// the generation path's: the engine's sentence carries the counts, and the appended half names the
+// flags that change them.
+func (s *Server) writeEmbedError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case r.Context().Err() != nil:
+		// The client is gone; writing a body would be writing to a closed connection.
+		return
+	case errors.Is(err, engine.ErrQueueFull):
+		s.refusedQueueFull.Add(1)
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusServiceUnavailable, err.Error()+
+			"; retrying after the Retry-After delay succeeds once the queue drains, but a "+
+			"backlog that fills repeatedly needs a higher --max-active")
+	default:
+		writeError(w, http.StatusInternalServerError,
+			fmt.Sprintf("the embedding pass failed: %v", err))
+	}
+}

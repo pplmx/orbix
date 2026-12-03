@@ -10,12 +10,12 @@
 
 | 包                  | 代码行    | 函数（含方法） | 顶层函数 | 测试行    | 测试/代码 |
 | ------------------- | --------- | -------------- | -------- | --------- | --------- |
-| `internal/server`   | 5517      | 121            | 60       | 15600     | 2.83      |
-| `internal/llama`    | 5142      | 139            | 42       | 15084     | 2.93      |
+| `internal/server`   | 5869      | 129            | 64       | 15960     | 2.72      |
+| `internal/llama`    | 5278      | 141            | 43       | 15600     | 2.96      |
 | `internal/tokenize` | 4907      | 139            | 110      | 7528      | 1.53      |
 | `internal/chat`     | 4370      | 105            | 59       | 7501      | 1.72      |
 | `cmd/orbix`         | 4099      | 91             | 86       | 9729      | 2.37      |
-| `internal/engine`   | 2144      | 48             | 21       | 6976      | 3.25      |
+| `internal/engine`   | 2306      | 52             | 22       | 6976      | 3.03      |
 | `internal/gguf`     | 1516      | 51             | 14       | 3304      | 2.18      |
 | `internal/quant`    | 1006      | 28             | 21       | 5228      | 5.20      |
 | `internal/gguftest` | 864       | 24             | 14       | 469       | 0.54      |
@@ -23,7 +23,7 @@
 | `internal/kernel`   | 763       | 28             | 20       | 2306      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 12109     | 864.93    |
-| **合计**            | **31330** | **813**        | **465**  | **88100** | **2.81**  |
+| **合计**            | **31980** | **827**        | **471**  | **88976** | **2.78**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -40,7 +40,7 @@
 三个观察：
 
 1. **仓库的重心在 token 与提示词，不在算子。** `tokenize` + `chat` 合计 9277 行，是 `kernel`（763 行）的 12.2 倍；`llama` 里真正属于"数学生成"的部分（attention、feedForward、rope、logprob）约 900 行。这与 README 的自述一致——这是学习工程，难点被有意放在"文件格式与模型格式"上。
-2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（5.20）、`kernel`（3.02）、`engine`（3.25）最高，因为它们和外部参考逐值比对；`tokenize`（1.53）与 `chat`（1.72）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
+2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（5.20）、`kernel`（3.02）、`engine`（3.03）最高，因为它们和外部参考逐值比对；`tokenize`（1.53）与 `chat`（1.72）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
 3. **`cmd/orbix` 的 86 个顶层函数里只有 8 个是命令入口**，其余是渲染、校验与错误解释。CLI 不是薄壳，它持有真实的业务规则（见第五节）。
 
 复算命令：
@@ -399,7 +399,7 @@ fuzz 的 seed 语料只有两个**文件**，都在 `internal/gguf/testdata/fuzz
 
    真正修掉这一点的是给新构造逐个补上语料条目，并各做一次注入。四种改动当时**全都不让门槛变红**：`<` 改成 `<=`、切片的负起点当成 0、`split` 按首字符切、`namespace` 写回当前帧。原因是旧语料里没有相等边界、负索引、多字符分隔符，也没有 loop 之外的字段赋值。补上这些用例后再注入，四种都被抓住。语料条目是对照的判别力所在，不是例数。
 
-覆盖率与 checkpoint 门禁：78 处 `t.Skip` 分布在 35 个测试文件里（2026-12-02 复算；比上一版的 72/31 多一处，来自 `internal/tokenize/hfdiff_test.go`——它要一个转换出来的 Qwen2 文件才对拍得上 Hugging Face 的分词器）。此前的读数依次是 75/27、76/28、77/29、76/29、
+覆盖率与 checkpoint 门禁：79 处 `t.Skip` 分布在 36 个测试文件里（2026-12-02 复算；比上一版的 72/31 多一处，来自 `internal/tokenize/hfdiff_test.go`——它要一个转换出来的 Qwen2 文件才对拍得上 Hugging Face 的分词器）。此前的读数依次是 75/27、76/28、77/29、76/29、
 75/28、74/28、73/28、64/24，写下时是 65 和 24。，由 **14** 个环境变量控制——`MODEL`、`QWEN2_MODEL`、`QWEN3_MODEL`、`GEMMA_MODEL`、`GEMMA2_MODEL`、`GEMMA3_MODEL`、`MISTRAL_MODEL`、`MIXTRAL_MODEL`、`MODEL_KQUANT`、`MODEL_Q4_1`、`MODEL_Q5_0`、`MODEL_Q5_1`、`MODEL_IQ4_NL`、`CODER_MODEL`。复算当时本机没有任何 `.gguf`，所以那一轮**所有与真实权重相关的结论都没有被复测**；CI 的 skipped-tests 报告行存在的意义就是这个。
 
 **2026-11-29 补测了这一点。** 本机凑到六个真实 checkpoint（stories15M-q4_0、`hf_to_gguf.py` 转出的
@@ -598,7 +598,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 第九节的三项是小时的清理，第三节到第七节是结构问题。这件事两者都不是，却是最影响阅读的：
 **23 个函数在 100 行以上**（2026-12-03 复算；本轮拆分前是 18，详见本节末尾的清单；
 用 AST 按 `FuncDecl` 的起止行数，不用括号计数——注释里的花括号会把
-统计骗成几千行；813 个函数）。本轮按当下代码逐个处理，每改一个都核对错误字符串
+统计骗成几千行；827 个函数）。本轮按当下代码逐个处理，每改一个都核对错误字符串
 与字段赋值是否逐字保留。
 
 | 函数                      | 之前 | 之后 | 拿出来的部分                                                                        |
@@ -613,7 +613,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 `cmdServe` 与 `cmdBench` 仍在 200 行以上：剩下的部分是"装配 + 运行"，是一条连续流程，再切只会
 把一步拆成两半而不减少读者要在脑中持有的东西。
 
-**现存 23 个 >=100 行函数**（`go run ./scripts/count.go -long` 实测，813 个函数）：`chat.evalExpr`
+**现存 23 个 >=100 行函数**（`go run ./scripts/count.go -long` 实测，827 个函数）：`chat.evalExpr`
 318、`cli.cmdServe` 274、`tokenize.preFamilyOf` 277、`cli.cmdBench` 246、`server.streamOneChoice`
 333、`server.generate` 208、`cli.runTo` 182、`tokenize.loadPreTokenization` 157、`server.blockingResponse`
 141、`cli.chatSession` 135、`llama.attentionBatch` 127、`tokenize.splitKimiK2` 123、`engine.Submit`

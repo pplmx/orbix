@@ -1,0 +1,356 @@
+package server
+
+import (
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// embedRequest posts body to /v1/embeddings and returns the recorder.
+func embedRequest(t *testing.T, srv *Server, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	srv.mux.ServeHTTP(w, req)
+	return w
+}
+
+// decodeEmbeddings parses a 200 response.
+func decodeEmbeddings(t *testing.T, w *httptest.ResponseRecorder) struct {
+	Object string `json:"object"`
+	Data   []struct {
+		Object    string          `json:"object"`
+		Embedding json.RawMessage `json:"embedding"`
+		Index     int             `json:"index"`
+	} `json:"data"`
+	Model string `json:"model"`
+	Usage struct {
+		PromptTokens int `json:"prompt_tokens"`
+		TotalTokens  int `json:"total_tokens"`
+	} `json:"usage"`
+} {
+	t.Helper()
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body: %s", w.Code, w.Body.String())
+	}
+	var out struct {
+		Object string `json:"object"`
+		Data   []struct {
+			Object    string          `json:"object"`
+			Embedding json.RawMessage `json:"embedding"`
+			Index     int             `json:"index"`
+		} `json:"data"`
+		Model string `json:"model"`
+		Usage struct {
+			PromptTokens int `json:"prompt_tokens"`
+			TotalTokens  int `json:"total_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decoding the response: %v; body: %s", err, w.Body.String())
+	}
+	return out
+}
+
+// TestEmbeddingsAnswersOneVectorPerInput checks the shape a client reads.
+//
+// The endpoint is the first one where a response field is a float array rather than text, so the
+// things worth pinning are the ones a client would break on: the object names, one datum per
+// input in input order with its index, a vector of the model's width, unit length, and a usage
+// block whose prompt_tokens is the sum of the encoded inputs.
+func TestEmbeddingsAnswersOneVectorPerInput(t *testing.T) {
+	srv, tok := newTestServer(t)
+	inputs := []string{"first input", "a second, longer input"}
+	body := `{"model": "` + srv.cfg.ModelName + `", "input": ["` +
+		strings.Join(inputs, `", "`) + `"]}`
+	w := embedRequest(t, srv, body)
+	got := decodeEmbeddings(t, w)
+
+	if got.Object != "list" {
+		t.Errorf("object = %q, want \"list\"", got.Object)
+	}
+	if got.Model != srv.cfg.ModelName {
+		t.Errorf("model = %q, want %q", got.Model, srv.cfg.ModelName)
+	}
+	if len(got.Data) != len(inputs) {
+		t.Fatalf("data has %d entries, want %d (one per input)", len(got.Data), len(inputs))
+	}
+
+	hidden := srv.hiddenSize()
+	wantTokens := 0
+	for i, in := range inputs {
+		wantTokens += len(tok.Encode(in, true))
+		if got.Data[i].Index != i {
+			t.Errorf("data[%d].index = %d, want %d", i, got.Data[i].Index, i)
+		}
+		if got.Data[i].Object != "embedding" {
+			t.Errorf("data[%d].object = %q, want \"embedding\"", i, got.Data[i].Object)
+		}
+		var vec []float64
+		if err := json.Unmarshal(got.Data[i].Embedding, &vec); err != nil {
+			t.Fatalf("data[%d].embedding is not an array of numbers: %v", i, err)
+		}
+		if len(vec) != hidden {
+			t.Fatalf("data[%d] has %d components, want the model's %d", i, len(vec), hidden)
+		}
+		if n := norm(vec); math.Abs(n-1) > 1e-6 {
+			t.Errorf("data[%d] has L2 norm %.9f, want 1 (a pooled embedding is normalised)", i, n)
+		}
+	}
+
+	if got.Usage.PromptTokens != wantTokens {
+		t.Errorf("usage.prompt_tokens = %d, want %d (the encoded inputs)",
+			got.Usage.PromptTokens, wantTokens)
+	}
+	if got.Usage.TotalTokens != got.Usage.PromptTokens {
+		t.Errorf("usage.total_tokens = %d, want the same as prompt_tokens (%d): nothing is generated",
+			got.Usage.TotalTokens, got.Usage.PromptTokens)
+	}
+}
+
+// TestEmbeddingsDistinctInputsGiveDistinctVectors is the assertion that the pass actually ran.
+//
+// A handler that returned a zero vector, or the same vector for every input, satisfies every shape
+// check above. Two different inputs must produce vectors that are not equal and not parallel,
+// which a shared or constant result cannot fake.
+func TestEmbeddingsDistinctInputsGiveDistinctVectors(t *testing.T) {
+	srv, _ := newTestServer(t)
+	body := `{"model": "` + srv.cfg.ModelName + `", "input": ["alpha", "beta gamma delta"]}`
+	w := embedRequest(t, srv, body)
+	got := decodeEmbeddings(t, w)
+
+	var a, b []float64
+	if err := json.Unmarshal(got.Data[0].Embedding, &a); err != nil {
+		t.Fatalf("data[0]: %v", err)
+	}
+	if err := json.Unmarshal(got.Data[1].Embedding, &b); err != nil {
+		t.Fatalf("data[1]: %v", err)
+	}
+	if len(a) != len(b) {
+		t.Fatalf("the two vectors have different widths: %d and %d", len(a), len(b))
+	}
+	// Cosine similarity rather than element equality: two unit vectors from one model can share
+	// a component by coincidence, and what a degenerate implementation produces is identical or
+	// antiparallel vectors, which a dot product near 1 or -1 catches.
+	dot := 0.0
+	for i := range a {
+		dot += a[i] * b[i]
+	}
+	if math.Abs(dot) > 0.999 {
+		t.Errorf("the two inputs' vectors have cosine similarity %.6f; different text should not "+
+			"produce the same direction, so the pass is not seeing the input", dot)
+	}
+}
+
+// TestEmbeddingsBase64Encoding checks the other wire form.
+//
+// base64 is what the official SDKs request by default, and the byte order is part of the contract:
+// the same float32s in big-endian order decode to completely different magnitudes rather than
+// failing, which is a defect no shape check would see.
+func TestEmbeddingsBase64Encoding(t *testing.T) {
+	srv, _ := newTestServer(t)
+	body := `{"model": "` + srv.cfg.ModelName + `", "input": "hello", "encoding_format": "base64"}`
+	w := embedRequest(t, srv, body)
+	got := decodeEmbeddings(t, w)
+
+	var enc string
+	if err := json.Unmarshal(got.Data[0].Embedding, &enc); err != nil {
+		t.Fatalf("embedding is not a string in base64 mode: %v", err)
+	}
+	raw, err := base64.StdEncoding.DecodeString(enc)
+	if err != nil {
+		t.Fatalf("decoding base64: %v", err)
+	}
+	if len(raw) != 4*srv.hiddenSize() {
+		t.Fatalf("%d bytes decoded, want 4 per component and %d components", len(raw), srv.hiddenSize())
+	}
+	vec := make([]float64, len(raw)/4)
+	for i := range vec {
+		vec[i] = float64(math.Float32frombits(binary.LittleEndian.Uint32(raw[i*4:])))
+	}
+	if n := norm(vec); math.Abs(n-1) > 1e-6 {
+		t.Fatalf("the decoded vector has L2 norm %.9f, want 1; the byte order or layout is wrong", n)
+	}
+
+	// The same request in float form must describe the same vector, byte for byte after widening.
+	// Without this the two encodings could drift apart and each still look self-consistent.
+	floatBody := `{"model": "` + srv.cfg.ModelName + `", "input": "hello"}`
+	floatGot := decodeEmbeddings(t, embedRequest(t, srv, floatBody))
+	var nums []float64
+	if err := json.Unmarshal(floatGot.Data[0].Embedding, &nums); err != nil {
+		t.Fatalf("float embedding: %v", err)
+	}
+	for i := range nums {
+		if math.Float32bits(float32(nums[i])) != math.Float32bits(float32(vec[i])) {
+			t.Fatalf("component %d differs between the two encodings: %.9g and %.9g", i, nums[i], vec[i])
+		}
+	}
+}
+
+// TestEmbeddingsDimensionsTruncatesAndRenormalises checks the dimensions member.
+//
+// Truncation without renormalisation is a plausible-looking implementation that ranks by how much
+// mass happened to sit in the first components, so the assertion is on the norm as well as the
+// width.
+func TestEmbeddingsDimensionsTruncatesAndRenormalises(t *testing.T) {
+	srv, _ := newTestServer(t)
+	if srv.hiddenSize() < 8 {
+		t.Skipf("the fixture's hidden size is %d; too narrow to truncate", srv.hiddenSize())
+	}
+	const dim = 4
+	body := `{"model": "` + srv.cfg.ModelName + `", "input": "hello", "dimensions": 4}`
+	got := decodeEmbeddings(t, embedRequest(t, srv, body))
+
+	var vec []float64
+	if err := json.Unmarshal(got.Data[0].Embedding, &vec); err != nil {
+		t.Fatalf("embedding: %v", err)
+	}
+	if len(vec) != dim {
+		t.Fatalf("got %d components, want the requested %d", len(vec), dim)
+	}
+	if n := norm(vec); math.Abs(n-1) > 1e-6 {
+		t.Errorf("the truncated vector has L2 norm %.9f, want 1; truncation was not renormalised", n)
+	}
+
+	// Its direction must be the untruncated vector's first components, renormalised. A handler
+	// that truncated a different slice, or re-ran the model, would fail here.
+	full := decodeEmbeddings(t, embedRequest(t, srv,
+		`{"model": "`+srv.cfg.ModelName+`", "input": "hello"}`))
+	var want []float64
+	if err := json.Unmarshal(full.Data[0].Embedding, &want); err != nil {
+		t.Fatalf("full embedding: %v", err)
+	}
+	prefix := append([]float64(nil), want[:dim]...)
+	n := norm(prefix)
+	for i := range prefix {
+		prefix[i] /= n
+	}
+	for i := range prefix {
+		if math.Abs(prefix[i]-vec[i]) > 1e-6 {
+			t.Fatalf("component %d is %.9f, but the full vector's first %d components renormalise "+
+				"to %.9f", i, vec[i], dim, prefix[i])
+		}
+	}
+}
+
+// TestEmbeddingsAcceptsTokenIDs checks the token-array forms.
+//
+// A caller who already has ids sends them rather than text, and the model has to see those ids.
+// The usage figure is what distinguishes "the ids were used" from "they were re-encoded": both
+// paths can produce a vector, and only the count says which ran.
+func TestEmbeddingsAcceptsTokenIDs(t *testing.T) {
+	srv, tok := newTestServer(t)
+	ids := tok.Encode("hello world", true)
+	got := decodeEmbeddings(t, embedRequest(t, srv,
+		`{"model": "`+srv.cfg.ModelName+`", "input": [[`+joinInts(ids)+`]]}`))
+
+	if len(got.Data) != 1 {
+		t.Fatalf("data has %d entries, want 1", len(got.Data))
+	}
+	if got.Usage.PromptTokens != len(ids) {
+		t.Errorf("usage.prompt_tokens = %d, want %d (the ids the caller sent)",
+			got.Usage.PromptTokens, len(ids))
+	}
+	var vec []float64
+	if err := json.Unmarshal(got.Data[0].Embedding, &vec); err != nil {
+		t.Fatalf("embedding: %v", err)
+	}
+	if n := norm(vec); math.Abs(n-1) > 1e-6 {
+		t.Errorf("the vector has L2 norm %.9f, want 1", n)
+	}
+}
+
+// TestEmbeddingsRefusals walks the request errors.
+//
+// Every case names the member at fault, because a client that has to guess which of several inputs
+// was empty reads the message rather than the status.
+func TestEmbeddingsRefusals(t *testing.T) {
+	srv, _ := newTestServer(t)
+	model := srv.cfg.ModelName
+	cases := []struct {
+		name  string
+		body  string
+		param string
+		code  string
+	}{
+		{"no input", `{"model": "` + model + `"}`, "input", "missing_required_parameter"},
+		{"null input", `{"model": "` + model + `", "input": null}`, "input", "missing_required_parameter"},
+		{"empty string", `{"model": "` + model + `", "input": ""}`, "input", "invalid_value"},
+		{"empty list", `{"model": "` + model + `", "input": []}`, "input", "invalid_value"},
+		{"empty entry", `{"model": "` + model + `", "input": ["ok", ""]}`, "input", "invalid_value"},
+		{"empty token array", `{"model": "` + model + `", "input": [[]]}`, "input", "invalid_value"},
+		{"mixed forms", `{"model": "` + model + `", "input": ["ok", [1, 2]]}`, "input", "invalid_type"},
+		{"token out of range", `{"model": "` + model + `", "input": [[999999999]]}`, "input", "invalid_value"},
+		{"bad entry type", `{"model": "` + model + `", "input": [3.5]}`, "input", "invalid_type"},
+		{"unknown encoding", `{"model": "` + model + `", "input": "x", "encoding_format": "hex"}`, "encoding_format", "invalid_value"},
+		{"zero dimensions", `{"model": "` + model + `", "input": "x", "dimensions": 0}`, "dimensions", "invalid_value"},
+		{"too many dimensions", `{"model": "` + model + `", "input": "x", "dimensions": 99999}`, "dimensions", "invalid_value"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			w := embedRequest(t, srv, c.body)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body: %s", w.Code, w.Body.String())
+			}
+			var e struct {
+				Error struct {
+					Message string `json:"message"`
+					Param   string `json:"param"`
+					Code    string `json:"code"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &e); err != nil {
+				t.Fatalf("decoding the error: %v; body: %s", err, w.Body.String())
+			}
+			if e.Error.Param != c.param {
+				t.Errorf("param = %q, want %q", e.Error.Param, c.param)
+			}
+			if e.Error.Code != c.code {
+				t.Errorf("code = %q, want %q", e.Error.Code, c.code)
+			}
+			if e.Error.Message == "" {
+				t.Error("the error carries no message")
+			}
+		})
+	}
+}
+
+// TestEmbeddingsRejectsTheWrongMethod checks the route's method, which is what keeps a preflight
+// from looking like a 404.
+func TestEmbeddingsRejectsTheWrongMethod(t *testing.T) {
+	srv, _ := newTestServer(t)
+	req := httptest.NewRequest(http.MethodGet, "/v1/embeddings", nil)
+	w := httptest.NewRecorder()
+	srv.mux.ServeHTTP(w, req)
+	if w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /v1/embeddings = %d, want 405", w.Code)
+	}
+	if allow := w.Header().Get("Allow"); allow != http.MethodPost {
+		t.Errorf("Allow = %q, want POST", allow)
+	}
+}
+
+// norm returns the Euclidean length of v.
+func norm(v []float64) float64 {
+	var sum float64
+	for _, x := range v {
+		sum += x * x
+	}
+	return math.Sqrt(sum)
+}
+
+// joinInts renders ids as a JSON list body.
+func joinInts(ids []int32) string {
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = strconv.Itoa(int(id))
+	}
+	return strings.Join(parts, ", ")
+}

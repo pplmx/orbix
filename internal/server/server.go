@@ -742,6 +742,7 @@ func (s *Server) v1Routes() []v1Route {
 		// rather than by listing gets an answer instead of a 404.
 		{"/v1/models", http.MethodGet, s.handleModels},
 		{"/v1/models/{model}", http.MethodGet, s.handleModel},
+		{"/v1/embeddings", http.MethodPost, s.handleEmbeddings},
 	}
 }
 

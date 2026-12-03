@@ -178,7 +178,7 @@ v2 的默认值是**精确匹配**：
 
 ### 类型化错误换了一个类型
 
-这个仓库有 5 处 `errors.As(err, &te)` 配 `*json.UnmarshalTypeError`，用来把「字段类型不对」翻成 OpenAI 的 `invalid_type` 错误码（`internal/server/server.go:509`、`:523`、`:623`、`:634`、`:2802`）。
+这个仓库有 5 处 `errors.As(err, &te)` 配 `*json.UnmarshalTypeError`，用来把「字段类型不对」翻成 OpenAI 的 `invalid_type` 错误码（`internal/server/server.go:509`、`:523`、`:623`、`:634`、`:2803`）。
 
 v2 用的是 `*json.SemanticError`，实测：
 
@@ -321,7 +321,7 @@ an abandoned sequence delivered a terminal event; received 897 tokens
 
 注入验证推翻了这个说法。两件事：
 
-**一、`len(created) != 1` 恒为真。** `eventEnvelope` 在 `streamResponse` 开头构造一次（`server.go:1934`），构造时**还没有读任何事件**，之后所有 chunk 复用同一个 envelope。所以不存在能产出第二个值的代码路径。实测：把这句 `time.Sleep` 整个删掉，测试照常通过；把 `created: created` 换成 `created: time.Now().Unix()`，测试**也照常通过**——因为那次读取只发生一次，与传进来的值同一瞬间。
+**一、`len(created) != 1` 恒为真。** `eventEnvelope` 在 `streamResponse` 开头构造一次（`server.go:1935`），构造时**还没有读任何事件**，之后所有 chunk 复用同一个 envelope。所以不存在能产出第二个值的代码路径。实测：把这句 `time.Sleep` 整个删掉，测试照常通过；把 `created: created` 换成 `created: time.Now().Unix()`，测试**也照常通过**——因为那次读取只发生一次，与传进来的值同一瞬间。
 
 **二、换一种断言就有判别力了。** 改成「每个 chunk 的 `created` 必须等于**传进来的参数**」之后，同样的注入立刻红：
 

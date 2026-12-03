@@ -881,7 +881,11 @@ func TestModelRetrieveAndUnknownEndpoints(t *testing.T) {
 	// An endpoint this server does not implement answers in the envelope, with a code that
 	// says so rather than a generic not-found.
 	t.Run("unimplemented endpoint", func(t *testing.T) {
-		resp := post(t, srv.Handler(), "/v1/embeddings", `{}`)
+		// /v1/tokenize, not /v1/embeddings: embeddings is implemented now, and the note in
+		// docs/engineering-notes.md records that this test used to pass only by coincidence --
+		// it named a path that happened to be unimplemented rather than one that has to stay
+		// so. A path no route registers and no other test mentions is the honest subject.
+		resp := post(t, srv.Handler(), "/v1/tokenize", `{}`)
 		defer func() { _ = resp.Body.Close() }()
 		if resp.StatusCode != http.StatusNotFound {
 			t.Fatalf("status = %d, want 404", resp.StatusCode)
@@ -893,7 +897,7 @@ func TestModelRetrieveAndUnknownEndpoints(t *testing.T) {
 		if body.Error.Code != "unknown_endpoint" {
 			t.Errorf("code = %q, want unknown_endpoint", body.Error.Code)
 		}
-		if !strings.Contains(body.Error.Message, "/v1/embeddings") {
+		if !strings.Contains(body.Error.Message, "/v1/tokenize") {
 			t.Errorf("message %q does not name the path", body.Error.Message)
 		}
 	})
@@ -7747,7 +7751,7 @@ func TestResponseIDStaysUniqueWithAFrozenClock(t *testing.T) {
 // What this test can catch, measured 2026-11-29 by injection rather than assumed:
 //
 //   - Comparing the chunks with each other catches nothing. eventEnvelope is built once, at the
-//     top of streamResponse (server.go:1934), before any event is read, so every chunk reuses
+//     top of streamResponse (server.go:1935), before any event is read, so every chunk reuses
 //     that one envelope and no code path can produce a second value. The len() check below
 //     cannot fail on any input, and deleting the straddling sleep leaves the test green.
 //   - Comparing them against the created this call was handed does catch something. Injecting

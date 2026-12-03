@@ -291,6 +291,11 @@ type Engine struct {
 	// prefixReused counts prompt positions served from a shared prefix instead of a
 	// forward pass. It stays zero for a contiguous cache, which cannot share.
 	prefixReused uint64
+
+	// embeds is the queue of embeddings jobs waiting for the pump. It is guarded by mu and
+	// drained by runEmbeds, because an embeddings pass needs the model's scratch buffers and
+	// the pump is the one goroutine allowed to touch those. See Embed.
+	embeds []embedRequest
 }
 
 // Options configures an Engine.
@@ -640,6 +645,11 @@ func (e *Engine) Pump() int {
 	// drops it from active -- without this it would stay counted forever and the caller's
 	// loop would never see Pump reach zero.
 	e.reapAbandoned()
+
+	// Phase 4: answer any embeddings jobs that arrived since the last round. They run here
+	// rather than in the caller's goroutine for the same reason the phases above do: the model
+	// owns one set of scratch buffers, and this is the only goroutine allowed inside it.
+	e.runEmbeds()
 
 	e.mu.Lock()
 	n := len(e.active)

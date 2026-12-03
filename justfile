@@ -524,10 +524,18 @@ mutate file pkg:
     fi
     backup=$(mktemp)
     cp "$src" "$backup"
+    # EXIT alone is not enough: bash runs it on a normal exit and on `exit`, but a SIGTERM or a
+    # Ctrl-C ends the script without it, leaving src holding whatever flip was in the file when
+    # the signal arrived. Measured by letting a run hit its timeout: two source files stayed
+    # modified, and the next `go build` compiled them. The signals are trapped onto `exit` so the
+    # same restore path runs.
     trap 'cp "$backup" "$src"; rm -f "$backup"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     total=$(printf '%s\n' "$sites" | wc -l)
     printf '%s: %d candidate site(s), tests from %s\n' "$src" "$total" "$test_args"
     survived=0
+    unbuildable=0
     for line in $sites; do
         cp "$backup" "$src"
         # awk rather than a nested heredoc: just parses the recipe body for its own syntax, and a
@@ -536,6 +544,7 @@ mutate file pkg:
             "$backup" > "$src"
         if ! go build "$build_args" 2>/dev/null; then
             printf '  line %s: build failed after the flip\n' "$line"
+            unbuildable=$((unbuildable + 1))
             continue
         fi
         if go test "$test_args" -count=1 >/dev/null 2>&1; then
@@ -550,6 +559,15 @@ mutate file pkg:
     # has to read the site to decide whether it is mutation-equivalent, a documented unreachable
     # arm, or a gap. Exiting non-zero would make the recipe unusable in a script that scans a
     # whole package, where most survivors are expected and only the reading tells them apart.
+    # The unbuildable count is reported rather than folded into the total: a site whose flip
+    # does not compile was never tested, and a summary of "0 of 6 survived" over six of those
+    # reads as a clean sweep. Measured with the wrong package name -- every site reported
+    # "build failed after the flip" and the summary still said "0 of 6 survived".
+    if [ "$unbuildable" -gt 0 ]; then
+        printf '%d of %d site(s) never tested: the flip did not compile, so this run says ' \
+            "$unbuildable" "$total"
+        printf 'nothing about them\n'
+    fi
     printf '%d of %d survived -- read each site before treating it as a gap\n' "$survived" "$total"
 
 # DOC is the file, PATTERN the text to replace, WITH the replacement, GUARD the test to run.

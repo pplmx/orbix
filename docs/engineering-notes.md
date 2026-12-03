@@ -9354,3 +9354,39 @@ fmt.Println("received", got)   // 进程仍然活着
 清单里剩下的低覆盖项集中在 `llama` 的算子（`feedForward` 系列、`attention` 各版本），那些的未覆盖
 部分大多是错误臂与形状退化分支，注入容易变成等价变异——要查的话先确认注入后 `go build` 通过、
 且变异后行为真的不同。
+
+## 第十一轮核对：七处「由构造保证」的断言，逐条回到代码，2026-12-03
+
+上一轮排除了四个低覆盖函数，并提醒 `llama` 算子那边注入容易变成等价变异。这一轮换了入口：不看覆盖率，
+改查注释里那些**声称某件事由构造保证**的句子——这类断言失效时不出声，和「测不了」是同一类代价。
+
+七处全部成立，没有需要改的。下面每条都给了它依赖的那一处代码。
+
+| 断言                                               | 位置                          | 它依赖什么                                                                                    |
+| -------------------------------------------------- | ----------------------------- | --------------------------------------------------------------------------------------------- |
+| `String()` 与 `reasonIndex()` 的字符串是同一份契约 | `engine/stats.go`             | 已有 `TestFinishReasonStringsRoundTrip` 双向穷举，还校验 `FinishReasonCount` 与名单一致       |
+| 请求 logprobs 时每个 token 事件都带 `HasLogprob`   | `server/server.go`            | 全仓只有一处构造 token 事件（`engine.go:809`），且 `if s.req.Logprobs` 无条件置 true          |
+| `score()` 无生产调用方                             | `server/server.go`            | `grep -rn "\.score()" --include=*.go internal/` 只命中 `_test.go`，与注释一致                 |
+| 两种 heap 顺序不会混用                             | `tokenize/tokenize.go`        | `byRank` 只在 `tokenize.go:1038` 赋值一次，由 `t.merges != nil` 决定，同一个 tokenizer 内固定 |
+| `Record` 会拒绝无效 span                           | `otel/exporter.go`            | 首行 `!s.TraceID.IsValid() \|\| !s.SpanID.IsValid() \|\| s.End.IsZero()` 就 return            |
+| `FinishReason` 的枚举与名单                        | `engine/stats.go`             | `FinishReasons()` 从 `FinishStop` 迭代到 `FinishReasonCount`，没有第二份手写列表              |
+| `arch` 包的规模数字                                | `docs/architecture-review.md` | `go run ./scripts/count.go -table` 与文档逐字相符（11223／801.64）                            |
+
+### 一处值得单独说：`score()` 的长度检查
+
+`score()` 里有一句 `len(c.samples) != len(c.out)` 就返回 `-Inf`。若上面的构造保证成立，这个检查
+永远为假——看起来像一条不该存在的防御分支。查了它有没有测试（`server_test.go:4546-4558` 的
+`mismatched`／`noSamples`／`short`／`long` 四例），**每一例都在构造这个不相等**，并断言返回值是 `-Inf`。
+所以它既不是死代码也不是没有测试：它是给 `score()` 的四个调用点（全部在测试里）准备的，
+而注释解释了为什么保留一个没有生产调用方的函数。
+
+判据：**看到「这个分支永远为假」时，先查它有没有被直接调用的测试**。函数的参数是它的全部输入，
+一个"不可能"的状态如果能被一个单元测试直接构造出来，它就不是不可达，只是生产路径不产生它。
+这与 AGENTS.md 那句「判不可达要看函数的参数，不要凭调用链推断」是同一条。
+
+### 这条路已经接近枯竭
+
+连续两轮（第十、第十一轮）在低覆盖函数与构造断言上都没有找到可改的东西，累计排除了十一处。
+剩下的方向不是"再找一个疏忽"，而是**换一个性质的入口**：这两轮查的都是"注释说的对不对"，
+答案是绝大多数对。下一轮若继续，值得换成"代码做的事是不是它声称的那件事"——例如从
+`docs/architecture-review.md` 里列出但未验证的行为承诺出发，而不是从覆盖率或注释措辞出发。

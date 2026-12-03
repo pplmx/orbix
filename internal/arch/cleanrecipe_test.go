@@ -85,9 +85,15 @@ func ignoredArtifactPatterns(t *testing.T, gitignore string) []string {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "#") {
 			// A header naming models or editor state opens an excluded section; the build and
-			// tool-output headers close it again. Both are matched by their own wording so a
-			// renamed section fails the count assertion below rather than silently classifying
-			// everything the same way.
+			// tool-output headers close it again. The wording is matched rather than the position,
+			// because .gitignore's sections are not regular -- a four-line explanation splits the
+			// build section in two.
+			//
+			// A renamed header does not fail this test, and it does not need to: the excluded list
+			// below names the same entries, so the classification survives losing a header.
+			// Measured by renaming "# Editor and OS noise" to "# Misc": the parsed artifact set
+			// comes out identical, because .DS_Store, .idea and *.swp are excluded by name either
+			// way. The headers are the readable path through the file; the list is what holds.
 			switch {
 			case strings.Contains(trimmed, "model"), strings.Contains(trimmed, "Editor"),
 				strings.Contains(trimmed, "VS Code"):

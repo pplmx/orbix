@@ -105,6 +105,21 @@ func TestVariablesRenderLikeJinja2(t *testing.T) {
 		{"Go int", `{{ n }}`, map[string]any{"n": 3}, "3"},
 		{"Go int64", `{{ n }}`, map[string]any{"n": int64(3)}, "3"},
 		{"Go int64 past 2^32", `{{ n }}`, map[string]any{"n": int64(1) << 40}, "1099511627776"},
+		// The integer branch of renderNumber means "float64 holds this integer exactly", and its
+		// bound used to be 1e15 rather than 2^53. Both operands below are reachable from a
+		// request -- encoding/json gives every JSON number here a float64 -- and both took the
+		// exponent path, rendering "1e+15" and "9.007199254740992e+15" where Jinja2 3.1.6 renders
+		// the plain digits asserted here. They sit at the two ends of the range the bound has to
+		// cover: lowering it below 2^53 breaks the second, and raising it above 2^53 keeps both
+		// right while letting values that are no longer exact take the integer path.
+		{"a float at the old 1e15 bound", `{{ n }}`, map[string]any{"n": float64(1e15)},
+			"1000000000000000"},
+		{"a float at the largest exact integer", `{{ n }}`, map[string]any{"n": float64(1 << 53)},
+			"9007199254740992"},
+		// One step past the bound takes the float path on purpose, so a bound relaxed past 2^53
+		// changes this answer and the guard is not one-sided.
+		{"a float past the largest exact integer", `{{ n }}`, map[string]any{"n": float64(1<<53) + 2},
+			"9.007199254740994e+15"},
 		// json.Number keeps its spelling, which is the reason the case exists: a decoder
 		// configured with UseNumber would otherwise lose "3" to "3.0".
 		{"json.Number", `{{ n }}`, map[string]any{"n": json.Number("3")}, "3"},

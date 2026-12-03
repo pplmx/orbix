@@ -593,13 +593,25 @@ func variableValueAt(v any, depth int) (value, error) {
 // n=True. The bool case never reaches here -- variableValue maps it to boolValue, which print()
 // renders as Jinja does.
 func renderNumber(f float64) string {
-	if f == math.Trunc(f) && math.Abs(f) < 1e15 {
+	if f == math.Trunc(f) && math.Abs(f) <= exactIntFloat64 {
 		// Whole and inside the range where float64 represents integers exactly, so it came from
 		// a JSON integer and Jinja2 would have held an int.
 		return strconv.FormatInt(int64(f), 10)
 	}
 	return strconv.FormatFloat(f, 'g', -1, 64)
 }
+
+// exactIntFloat64 is the largest magnitude at which every integer has its own float64.
+//
+// 2^53: above it the spacing between representable values reaches 2, so an integer that came from
+// a JSON literal may already have been rounded on the way in. Written as a shift rather than as
+// its decimal spelling so the value cannot drift from the reasoning that produced it.
+//
+// This bound is what the integer branch of renderNumber means to use, and it used to be 1e15 --
+// a smaller, arbitrary number sitting under a comment claiming this exact property. The gap was
+// reachable from a request: with the old bound, a kwarg of 1000000000000000 rendered "1e+15"
+// where Jinja2 renders "1000000000000000", and every integer up to 2^53 took the exponent path.
+const exactIntFloat64 = 1 << 53
 
 // Reads reports whether the template can look the name up anywhere -- in output, in a
 // condition, or inside a branch this conversation does not take.

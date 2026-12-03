@@ -242,6 +242,14 @@ SUBSET = {
     "expr_mod": """{{ 7 % 3 }}""",
     "expr_mod_zero_operand": """{{ 7 % 7 }}""",
     "expr_neg_literal": """{{ -3 }}""",
+    # A number that came from JSON and is whole. The Go side reaches one of these as a float64
+    # whatever the request wrote, and it decides between plain digits and an exponent by asking
+    # whether float64 holds that integer exactly -- so the case belongs here rather than only in
+    # a Go assertion, where the reference would be another spelling typed by hand. 1e15 sits at
+    # the old bound and 2^53 at the real one; Jinja2 renders both as digits, and the second is
+    # the value the bound exists to include.
+    "expr_whole_number_1e15": """{{ big }}""",
+    "expr_whole_number_2p53": """{{ big2p53 }}""",
     "expr_len": """{{ messages | length }}""",
     "expr_nl": """{{ 'a\\nb' }}""",
     "ws_control": """a  {{- 'b' -}}  c""",
@@ -571,6 +579,11 @@ VARIABLES = {
     "ten": 10,
     "t": "9",
     "ab5": "a5b",
+    # Whole numbers a request can carry as a JSON integer. Both are past the point where a
+    # float64's spacing reaches 1, and 2^53 is the last one that still prints as exact digits.
+    # They live here as Python ints, which is what json.loads makes of the bytes a client sends.
+    "big": 1000000000000000,
+    "big2p53": 9007199254740992,
 }
 
 

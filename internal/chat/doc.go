@@ -38,7 +38,7 @@
 //     and each iteration starts fresh, while an if body is not a frame and one there survives.
 //     The distinction is not decoration -- Qwen2.5's tool-call branch rebinds its loop variable
 //     with {% set tool_call = tool_call.function %}, and a rule that wrote to the outermost frame
-//     made every call render with an empty name
+//     made every call render with an empty name.
 //
 //   - namespace(...), the one piece of mutable state: {% set ns = namespace(x=1) %} binds a bag
 //     and {% set ns.x = ... %} writes through it, so a value assigned inside a for body outlives
@@ -62,13 +62,6 @@
 //     template in the corpus writes, a marker concatenated with a field.
 //
 //     A pair whose sum exceeds int64 is joined rather than refused, because + already has a
-//     A number in Inputs.Variables reaches tojson as a JSON number, not a quoted string, which
-//     is what json.dumps does: {{ n|tojson }} is 5 for a body that sent 5. It used to be "5" with
-//     the quotes, because isNumber was set only for an integer written in a template and a
-//     caller's value carried no such mark -- so a template round-tripping a value through tojson
-//     changed its JSON type. A non-finite float keeps its quotes, since JSON has no spelling for
-//     NaN or an infinity.
-//
 //     documented non-numeric reading and wrapping is the one answer that cannot be noticed.
 //     MaxInt64 plus 1 renders "92233720368547758071", and MinInt64 plus -1 renders
 //     "-9223372036854775808-1". Subtraction refuses the same overflow instead, having no second
@@ -97,7 +90,10 @@
 //     not stable and a prompt has to be reproducible; Python iterates in insertion order, which
 //     no template can tell apart from any other fixed order.
 //
-//   - raise_exception, which is the one global implemented
+//   - raise_exception, the one global implemented: its semantics are to abort with the message
+//     the template wrote. Gemma's template uses it to reject a system role and a conversation
+//     that does not alternate, and reporting "no function is implemented" instead would hide the
+//     sentence saying what is wrong with the conversation.
 //
 //   - "x is string", alongside the is tests above, because Gemma 3's template uses it to tell a
 //     plain content string from the multimodal list of parts. "x is iterable" answers True only
@@ -110,10 +106,10 @@
 //
 //   - "a if cond else b", Jinja's inline conditional, which Gemma 3 writes inside parentheses to
 //     emit its system prefix on the first turn only. The shorter "a if cond" yields an undefined
-//     value and is refused rather than guessed at: its job is to abort with the
-//     message the template wrote, and templates use it to assert what a conversation may be
+//     value in Jinja2 and is reported rather than guessed at, because no published template
+//     relies on an undefined result and a guessed one would render a prompt nobody wrote.
 //
-//   - whitespace control ({%- and -%}), which templates use to keep output tight
+//   - whitespace control ({%- and -%}), which templates use to keep output tight.
 //
 //   - the variables a caller passes in Inputs.Variables, which is how a checkpoint's own
 //     switches reach its template: Qwen3 branches on enable_thinking, and a name nobody binds
@@ -123,6 +119,13 @@
 //     decides from the value because encoding/json hands it a float64 for both. Template.Reads
 //     answers whether a name is read anywhere in the tree, so a caller can refuse a variable
 //     that would do nothing.
+//
+//     A number in Inputs.Variables reaches tojson as a JSON number, not a quoted string, which
+//     is what json.dumps does: {{ n|tojson }} is 5 for a body that sent 5. It used to be "5" with
+//     the quotes, because isNumber was set only for an integer written in a template and a
+//     caller's value carried no such mark -- so a template round-tripping a value through tojson
+//     changed its JSON type. A non-finite float keeps its quotes, since JSON has no spelling for
+//     NaN or an infinity.
 //
 // Anything outside that set makes Parse report an error naming the construct it does
 // not understand. That is the important property: a partial evaluator that quietly

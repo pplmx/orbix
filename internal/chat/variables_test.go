@@ -207,6 +207,47 @@ func TestOrderingWithNaNIsAlwaysFalse(t *testing.T) {
 	}
 }
 
+// TestBooleanEqualsANumberByValue locks the bool-against-number arm of equalValues.
+//
+// That arm exists because Python's bool is an int subclass: `True == 1` is True there, and
+// `{{ b in [1, 2, 3] }}` asks it about True whenever a template tests membership against a list
+// of indices. The arm converts both operands through orderOperand and compares the results,
+// rather than comparing their text -- and the text route is the mistake worth guarding, because
+// it is plausible and gives the right answer for every pair except the one this arm is for:
+// `true` and `1` are different strings and the same value.
+//
+// Measured: replacing the two orderOperand calls with `num.text == other.text` leaves the whole
+// package green without this test, so nothing else in the suite distinguishes the two readings.
+// The cases below separate them in both directions: three pairs that are equal as values and
+// unequal as text, plus one that is unequal either way, which is what catches an arm that
+// answers True unconditionally. The float spelling is included because "1.0" is a third string
+// that must still equal True.
+//
+// The wording is asserted rather than a bool because these render through the public template
+// path, and "True"/"False" is what a template emits; the same test would pass on a helper that
+// returned the Go bools, so it would stop checking the rendering if this file's helper changed.
+func TestBooleanEqualsANumberByValue(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		vars map[string]any
+		want string
+	}{
+		{"true equals 1", map[string]any{"b": true, "n": 1}, "True"},
+		{"true equals 1.0", map[string]any{"b": true, "n": float64(1)}, "True"},
+		{"false equals 0", map[string]any{"b": false, "n": 0}, "True"},
+		// Converted, True is 1 and 2 is 2, so these differ. Compared as text, "true" and "2"
+		// also differ -- this case does not separate the readings, it pins the answer they agree
+		// on, so a future arm that makes everything equal fails here.
+		{"true does not equal 2", map[string]any{"b": true, "n": 2}, "False"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := renderVars(t, "{{ b == n }}", c.vars); got != c.want {
+				t.Errorf("rendered %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
 // TestVariablesFromJSONBodies covers the path a request actually takes.
 //
 // A caller handing Go values directly could pass a float64 for an integer and never notice the

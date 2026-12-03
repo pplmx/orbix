@@ -14,7 +14,7 @@
 | `internal/llama`    | 5138      | 139            | 42       | 15045     | 2.93      |
 | `internal/tokenize` | 4907      | 139            | 110      | 7528      | 1.53      |
 | `internal/chat`     | 4370      | 105            | 59       | 7420      | 1.70      |
-| `cmd/orbix`         | 4097      | 91             | 86       | 9670      | 2.36      |
+| `cmd/orbix`         | 4098      | 91             | 86       | 9729      | 2.37      |
 | `internal/engine`   | 2144      | 48             | 21       | 6976      | 3.25      |
 | `internal/gguf`     | 1516      | 51             | 14       | 3304      | 2.18      |
 | `internal/quant`    | 997       | 28             | 21       | 4912      | 4.93      |
@@ -23,7 +23,7 @@
 | `internal/kernel`   | 763       | 28             | 20       | 2306      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/arch`     | 14        | 0              | 0        | 11223     | 801.64    |
-| **合计**            | **31312** | **813**        | **465**  | **86719** | **2.77**  |
+| **合计**            | **31313** | **813**        | **465**  | **86778** | **2.77**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -314,8 +314,14 @@ as the next block's parent"，而实际实现是包内未导出的 `chainRoot`�
 谁的断言失去依据"，而不是"有多少个 `x.Name`"。这条和 AGENTS.md 里"判定不可达之前先看函数的参数"
 是同一个道理：静态计数看到的是引用图，不是用途。
 
-覆盖率快照（`go test -cover ./...`，2026-11-28 复测）：kernel 99.5%、f16 100.0%、quant 98.4%、tokenize 96.9%、server 97.5%、engine 96.5%、chat 94.0%、gguf 96.0%、otel 95.3%、llama 91.0%、gguftest 88.2%、cmd/orbix 88.2%。`internal/arch` 没有可测代码——它只有测试。`llama` 与 `cmd` 的低点集中在 `cmdServe`
-（39.4%，模型加载后的编排难以在测试里跑完整）。
+覆盖率快照（`go test -cover ./...`，2026-11-28 复测）：kernel 99.5%、f16 100.0%、quant 98.4%、tokenize 96.9%、server 97.5%、engine 96.5%、chat 94.0%、gguf 96.0%、otel 95.3%、llama 91.0%、gguftest 88.2%、cmd/orbix 88.2%。`internal/arch` 没有可测代码——它只有测试。`llama` 与 `cmd` 的低点曾经集中在 `cmdServe`，
+当时记的理由是「模型加载后的编排难以在测试里跑完整」。**那个理由有一半是错的。** 加载之后的编排
+（`server.New`、监听、信号、排空）确实需要一个真的能起起来的服务，而 `gguftest` 的 fixture 就是；
+真正挡住测试的是信号那一段，而它当时被认为不可测是因为一条**未经验证的前提**——「`signal.Notify`
+是进程级的，测试发 SIGTERM 会杀掉测试二进制」。实测不成立：`Notify` 同时做了订阅和屏蔽默认动作，
+订阅过的进程能收到自己的 SIGTERM 并继续运行。补上端到端测试之后 `cmdServe` 从 40.2% 到 79.4%，
+`cmd/orbix` 从 88.8% 到 92.0%（复算：`go test -coverprofile=/tmp/c.out ./cmd/orbix/ &&
+go tool cover -func=/tmp/c.out | grep cmdServe`）。剩下的 20% 是那两条只有外部事件能进入的分支。
 
 `llama` 已无 0% 的函数，最低是 `feedForwardRows` 的 64.7%，其次 `forward.go` 里
 `Model.feedForward` 的 66.7%。**这句话曾经不成立，而它是被自己的测量方式掩盖的：**
@@ -593,7 +599,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 | `llama.LoadConfig`        | 315  | 45   | 六个阶段方法 + `configParser`（`get` 一个必填正整数读取器）                         |
 | `server.generate`         | 282  | 208  | `resolvePrompt`（预算校验、按端点编码、窗口检查）                                   |
 | `cli.cmdBench`            | 279  | 246  | `validateBenchFlags`（拆分时 59 行，2026-11-29 是 69 行；9 条错误串逐字一致）       |
-| `cli.cmdServe`            | 307  | 273  | `validateServeFlags`（97 行，9 条错误串逐字一致）                                   |
+| `cli.cmdServe`            | 307  | 274  | `validateServeFlags`（97 行，9 条错误串逐字一致）                                   |
 | `server.blockingResponse` | 201  | 141  | `choiceObject`（拆分时 68 行，2026-11-29 是 96 行；两种 schema / echo / stop 截断） |
 | `server.streamResponse`   | 168  | 96   | `eventWriter`（帧头、对象名、usage 标记、编码、flush）                              |
 
@@ -601,7 +607,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 把一步拆成两半而不减少读者要在脑中持有的东西。
 
 **现存 23 个 >=100 行函数**（`go run ./scripts/count.go -long` 实测，813 个函数）：`chat.evalExpr`
-318、`cli.cmdServe` 273、`tokenize.preFamilyOf` 277、`cli.cmdBench` 246、`server.streamOneChoice`
+318、`cli.cmdServe` 274、`tokenize.preFamilyOf` 277、`cli.cmdBench` 246、`server.streamOneChoice`
 333、`server.generate` 208、`cli.runTo` 182、`tokenize.loadPreTokenization` 157、`server.blockingResponse`
 141、`cli.chatSession` 135、`llama.attentionBatch` 127、`tokenize.splitKimiK2` 123、`engine.Submit`
 127、`server.handleChat` 122、`gguftest.kvs` 123、`server.resolvePrompt` 106、`server.handleMetrics` 119、`gguf.Read` 107、

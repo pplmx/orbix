@@ -10,10 +10,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -200,6 +202,63 @@ func TestPoolCapacityWarning(t *testing.T) {
 	// something a client can wait out.
 	if !strings.Contains(got, "retrying") {
 		t.Errorf("warning %q does not say that retrying cannot help", got)
+	}
+}
+
+// TestServeStopsOnASignalAndReturns covers the one branch of cmdServe that had no test: the
+// select that waits for a signal, and the clean return behind it.
+//
+// The comment above that select argued it could not be tested, on two grounds. Both are wrong,
+// and this test is the measurement. The first was that signal.Notify is process-wide, so a test
+// sending SIGTERM would end the test binary -- but Notify also *installs a handler*, and that is
+// what stops the default action; a process that has subscribed survives its own SIGTERM.
+// Measured in a standalone program and again here. The second was that making it testable needs
+// the signal channel taken as a parameter, "a change to the command for the sake of its test";
+// no signature change is needed, because the test can raise the signal the command already
+// listens for.
+//
+// What this reaches is the success path, which is what makes it worth a few seconds: the model
+// opens, the engine is built, the listener binds, the banner prints, Serve runs in its
+// goroutine, the signal arrives, and drainAndStop returns nil. Every other serve test in this
+// file makes cmdServe return before it ever listens, so none of that was exercised before.
+//
+// The address is 127.0.0.1:0 so the kernel picks a free port; a fixed one would collide with a
+// developer's own server.
+func TestServeStopsOnASignalAndReturns(t *testing.T) {
+	path := gguftest.Model{NoEOS: true, ContextLen: 128}.Write(t, t.TempDir())
+
+	// Subscribed before cmdServe runs. cmdServe installs its own handler inside the call, so
+	// this registration only has to keep the default action disabled for the window before
+	// that point; the SIGTERM below is delivered to both channels.
+	guard := make(chan os.Signal, 1)
+	signal.Notify(guard, syscall.SIGTERM)
+	defer signal.Stop(guard)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- cmdServe([]string{"--model", path, "--addr", "127.0.0.1:0",
+			"--blocks", "8", "--block-size", "16", "--shutdown-grace", "1s"})
+	}()
+
+	// The SIGTERM must arrive after cmdServe installs its handler, and there is no hook to wait
+	// on. A fixed wait is the honest option: the fixture is a few KiB and its load is the only
+	// work before the handler exists. Measured on this machine at 7ms to build the engine; two
+	// seconds is two orders of magnitude of headroom, and the cost is paid once.
+	time.Sleep(2 * time.Second)
+
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatalf("sending SIGTERM to the test process: %v", err)
+	}
+
+	select {
+	case err := <-done:
+		// nil is the contract: shutting down is the command doing its job, not a failure. An
+		// error here would reach main and exit non-zero on an ordinary Ctrl-C.
+		if err != nil {
+			t.Fatalf("cmdServe returned %v after SIGTERM; an ordinary shutdown is not a failure", err)
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("cmdServe did not return within a minute of SIGTERM")
 	}
 }
 

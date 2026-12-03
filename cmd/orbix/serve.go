@@ -332,23 +332,24 @@ func cmdServe(args []string) error {
 	// Now the drain comes first, which is what the grace period is for, and the pump is
 	// stopped only once no response is waiting on it.
 	//
-	// The select below is the one part of this command without a test, and it stays that way
-	// rather than being restructured for one.
-	//
 	// The two cases look like two ways in, but only the signal is reachable on its own. The error
 	// case needs Serve to return before the signal arrives, and the ways Serve returns early are
 	// shutting the server down -- which only the signal case does before this point -- or the
-	// listener breaking under it. The listener is made earlier in this function from *addr and never
-	// leaves this function, so nothing can close it from outside. Measured with a standalone
-	// httptest-shaped program: closing the listener under Serve returns "use of closed network
-	// connection", not ErrServerClosed, so that path would reach the return err below rather than
-	// the nil return -- which is why it is worth saying the listener is unreachable rather than
-	// only that Shutdown comes later. So the entry point is a process signal, and signal.Notify is
-	// process-wide: a test that sent SIGTERM would end the test binary. Making it testable means
-	// taking the signal channel as a parameter, which is a change to the command for the sake of
-	// its test. What the signal case does -- drain first, stop the pump after -- is covered
-	// through drainAndStop, which has its own tests and full statement coverage. Statement
-	// coverage is not discriminating power, though: settleHandlers sat inside drainAndStop
+	// listener breaking under it. The listener is made earlier in this function from *addr and
+	// never leaves this function, so nothing can close it from outside. Measured with a
+	// standalone httptest-shaped program: closing the listener under Serve returns "use of
+	// closed network connection", not ErrServerClosed, so that path would reach the return err
+	// below rather than the nil return.
+	//
+	// The signal case is covered end to end by TestServeStopsOnASignalAndReturns, which starts
+	// this command against a fixture, raises SIGTERM and asserts a nil return. It needs no
+	// parameter because signal.Notify both subscribes *and* disables the default action, so a
+	// process that has subscribed survives its own SIGTERM -- including the test binary, which
+	// subscribes first and lets this call subscribe second. What the signal case does -- drain
+	// first, stop the pump after -- is separately covered through drainAndStop, which has its
+	// own tests and full statement coverage.
+	//
+	// Statement coverage is not discriminating power: settleHandlers sat inside drainAndStop
 	// with every line executed and no test that noticed it being removed. Replacing its body
 	// with `_ = httpSrv` left the whole CLI suite green, so it now has
 	// TestSettleHandlersLetsACancelledHandlerAnswer of its own.

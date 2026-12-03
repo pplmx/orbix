@@ -9246,3 +9246,64 @@ docs/troubleshooting.md          0
 
 两次都被"读一下那里实际写着什么"纠正。所以下一轮若继续这条路，先读要核对的那一节，再决定用什么
 命令去数。
+
+## 第九轮：一条「不可测」的注释，前提是假的，2026-12-03
+
+上一轮结尾指向 `cmdServe` 的 40% 覆盖率。这一轮去看它的成因，发现**代码没问题，注释里的理由是错的**。
+
+### 现场
+
+`serve.go` 的信号 `select` 上方原本写着两段论证，说这一段无法测试：
+
+1. `signal.Notify` 是进程级的，测试发 SIGTERM 会结束测试二进制；
+2. 要让它可测就得把信号 channel 变成参数，「a change to the command for the sake of its test」。
+
+同文件里 `cmdServe` 之外的所有函数都是 100%，所以 40% 确实全部来自这个函数的主体——前半段
+（参数解析与拒绝）有测试，后半段（监听之后）没有。这个分布是真的，**错的只是为什么会这样**。
+
+### 用一个最小程序验第 1 条
+
+```go
+sig := make(chan os.Signal, 1)
+signal.Notify(sig, syscall.SIGTERM)
+go func() { time.Sleep(200 * time.Millisecond); syscall.Kill(os.Getpid(), syscall.SIGTERM) }()
+got := <-sig
+fmt.Println("received", got)   // 进程仍然活着
+```
+
+输出 `received terminated` 之后进程照常打印下一行。原因：`Notify` 不只是订阅，它**同时安装 handler，
+屏蔽该信号的默认动作**——默认动作（终止进程）才是会杀死测试二进制的东西。再在 `go test` 里跑一遍
+同样的形状，测试照常 PASS。
+
+第 2 条也不成立：测试不需要改签名，它自己发信号即可。`cmdServe` 内部的 `Notify` 与测试的先订阅
+并行生效，信号会送到两个 channel。
+
+### 于是补了端到端测试
+
+`TestServeStopsOnASignalAndReturns`：用 `gguftest` 的 fixture 起 `cmdServe`（`--addr 127.0.0.1:0`），
+等它加载完，向自己发 SIGTERM，断言返回 nil。它覆盖的是整条成功路径——打开模型、建引擎、绑定端口、
+打印横幅、`Serve` 在 goroutine 里跑、信号到达、`drainAndStop` 返回。
+
+判别力做了注入：把信号分支的返回改成 `errors.New("injected: shutdown reported as failure")`，
+测试立刻红在那条断言上，报的是注入的字符串。改回即绿。
+
+覆盖率：`cmdServe` 40.2% → 79.4%，`cmd/orbix` 88.8% → 92.0%。
+
+### 剩下那 20% 是诚实的
+
+`select` 的 `err` 分支仍然没有测试。它的论证我逐条核过，成立：`Serve` 提前返回只可能是 shutdown
+（只有信号分支会在那之前做）或 listener 坏了，而 listener 在函数内创建、不离开函数，外部关不掉。
+实测关掉 listener 得到的是 `use of closed network connection` 而不是 `ErrServerClosed`，所以那条路
+会走到 `return err`，与 `nil` 返回不同。这一段留下不测，注释也改成了说明**它为什么仍然不值得测**，
+而不是笼统地说「这一段测不了」。
+
+### 判据
+
+**「这个测不了」和「这个很难测」是两件事，而前者的理由必须能被一段最小程序证伪。** 这条注释存在了
+很久，措辞具体（点名了 `signal.Notify` 的语义、给了一个带引号的替代方案），读起来像一个已经查过的
+结论——但它引用的语义是错的。这与 AGENTS.md 里「否定上游的说法要读上游源码」同源：一条关于标准库
+行为的断言，应当拿标准库去验，而不是拿印象去验。
+
+第二个判据：**注释里的理由如果服务于「不做某事」，它的证据标准要更高**。一条说明「为什么要这样写」
+的注释错了，读者会困惑；一条说明「为什么不能测」的注释错了，那段代码就永远没有测试，而且每次有人
+想补都会被它劝退。这次的代价是 `cmdServe` 长期停在 40%。

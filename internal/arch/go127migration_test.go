@@ -101,3 +101,49 @@ var (
 var smallNumbers = map[string]int{
 	"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
 }
+
+// TestModernGoDocCitesTheEnvelopeConstructionLine holds the second line reference in that page.
+//
+// The section on eventEnvelope argues that `len(created) != 1` is vacuously true because the
+// envelope is built once, at the top of streamResponse, and every chunk reuses it. The citation
+// "server.go:1934" is what makes that checkable, and nothing compared it to the code: measured by
+// moving the number to the next line, which points at `if !ok {` and makes the sentence describe
+// a construction that is not there -- the whole suite stayed green.
+//
+// The generic checker (TestDocFileLineCitationsResolve) cannot catch this: 1935 is still a line in
+// server.go, so it passes the range test. That is the limit its own comment records, and this is
+// the case it names -- a claim in prose about what a line holds.
+func TestModernGoDocCitesTheEnvelopeConstructionLine(t *testing.T) {
+	root := repoRoot(t)
+	doc, err := os.ReadFile(filepath.Join(root, "docs", "modern-go.md"))
+	if err != nil {
+		t.Fatalf("reading docs/modern-go.md: %v", err)
+	}
+	m := modernGoEnvelopeRef.FindStringSubmatch(string(doc))
+	if m == nil {
+		t.Fatalf("docs/modern-go.md no longer cites the envelope construction by line number; " +
+			"restore that or update this pattern")
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil {
+		t.Fatalf("the cited line %q is not a number", m[1])
+	}
+
+	src, err := os.ReadFile(filepath.Join(root, "internal", "server", "server.go"))
+	if err != nil {
+		t.Fatalf("reading server.go: %v", err)
+	}
+	lines := strings.Split(strings.TrimRight(string(src), "\n"), "\n")
+	if n < 1 || n > len(lines) {
+		t.Fatalf("docs/modern-go.md cites server.go:%d, which is not a line in a %d-line file",
+			n, len(lines))
+	}
+	if got := lines[n-1]; !strings.Contains(got, "eventEnvelope{") {
+		t.Errorf("docs/modern-go.md says the envelope is constructed at server.go:%d, but that "+
+			"line reads %q -- the sentence argues from a construction that is not there",
+			n, strings.TrimSpace(got))
+	}
+}
+
+// modernGoEnvelopeRef captures the line number in "the envelope is constructed at (server.go:1934)".
+var modernGoEnvelopeRef = regexp.MustCompile(`在 ` + "`streamResponse`" + ` 开头构造一次（` + "`server\\.go:(\\d+)`" + `）`)

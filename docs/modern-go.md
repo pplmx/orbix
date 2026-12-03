@@ -147,7 +147,7 @@ ch := make(chan IntFormatter, 1); ch <- GenericFormatter // channel 发送
 | 提升字段作字面量 key | 零收益（AST 扫过，没有适用位置）                                          |
 | 泛型函数类型推断推广 | 零收益（没有具名函数类型）                                                |
 
-前几版 Go 引入、本仓库已在用的：`iter.Seq`（`File.All()` / `File.Tensors()`）、`slices.Sorted(maps.Keys(...))`、`strings.CutLast`（`gguf.go:625`）、`sync.WaitGroup.Go`（5 处，无一处 `wg.Add(1)`）、`for range N`（没有可替换的 `for i := 0; i < N; i++` 遗留）。这些是 `AGENTS.md` 的「现代化写法」一节要求的内容，本轮逐条 grep 核对过，没有遗漏。
+前几版 Go 引入、本仓库已在用的：`iter.Seq`（`File.All()` / `File.Tensors()`）、`slices.Sorted(maps.Keys(...))`、`strings.CutLast`（`internal/gguf/gguf.go` 的 `BaseName`）、`sync.WaitGroup.Go`（生产代码里已取代 `Add(1)` + `defer Done()` 的写法）、`for range N`（没有可替换的 `for i := 0; i < N; i++` 遗留）。这些是 `AGENTS.md` 的「现代化写法」一节要求的内容，复算方式是 `grep -rn "wg.Go(" --include=*.go internal/ cmd/ | grep -v _test.go`。
 
 ## 迁移到 `encoding/json/v2` 的代价，实测
 

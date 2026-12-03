@@ -1082,6 +1082,45 @@ func TestPrefixIndexAccessorReportsWhetherReuseIsOn(t *testing.T) {
 // TestEvictedPrefixNoLongerMatches covers the failure that eviction exists to prevent, from
 // the direction the existing tests do not look.
 //
+// TestEvictTailSurvivesAnOrderKeyWithNoEntry pins the guard arm of evictTail by building the
+// state it defends against.
+//
+// Writing the struct directly is available here because this test is in package llama, and it
+// is how the state is built. That matters for a claim worth keeping straight: the arm is
+// unreachable from this package's own code, not unconstructible. Remember appends the order key
+// in the same call that writes the entry, evictTail removes from both, and its selection loop
+// skips keys with no entry, so order and entries only ever move together -- which is why the
+// arm is a guard rather than a branch with behaviour to get right.
+//
+// What the test is worth having for is the answer when the invariant does break. Measured: the
+// key is dropped from order and nothing is released, so evictTail reports false and the caller
+// falls back to another eviction source. That is the safe answer -- the alternative, returning
+// true, would tell BlockPool.acquire it had freed a block it still holds, and the pool would
+// hand the same block out twice. The assertion is on both halves because only the pair
+// distinguishes "skipped it" from "released something else".
+func TestEvictTailSurvivesAnOrderKeyWithNoEntry(t *testing.T) {
+	pool, err := NewBlockPool(testConfig(), BlockPoolOptions{BlockSize: 2, Blocks: 4})
+	if err != nil {
+		t.Fatalf("NewBlockPool: %v", err)
+	}
+	before := pool.RefCount(0)
+	x := &PrefixIndex{
+		pool:    pool,
+		entries: map[uint64]prefixEntry{},
+		order:   []uint64{42},
+	}
+
+	if got := x.evictTail(); got {
+		t.Error("evictTail reported progress for an order key with no entry, so a caller " +
+			"would treat a block it never released as freed")
+	}
+	// No release happened, which is the property the false return is claiming.
+	if after := pool.RefCount(0); after != before {
+		t.Errorf("block 0 refcount moved from %d to %d; nothing should have been released",
+			before, after)
+	}
+}
+
 // TestPrefixIndexEvictsWhenPoolRunsShort checks that the pool survives the pressure, and
 // TestPrefixEvictionTakesTheTail checks that the remaining chain still matches. Neither asks
 // what happens to the prefix that lost its blocks: if evictTail deleted the order entry but

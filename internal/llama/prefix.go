@@ -245,13 +245,17 @@ func (x *PrefixIndex) evictTail() bool {
 	x.order = append(x.order[:pick], x.order[pick+1:]...)
 	entry, ok := x.entries[key]
 	if !ok {
-		// Unreachable, kept as a guard rather than deleted: order and entries only ever grow and
-		// shrink together, so x.order[pick] always has an entry. Remember appends the key in the
-		// same call that writes the entry, this function removes it from both, and the loop above
-		// skips any key whose entry is absent. What this arm protects against is dereferencing
-		// nothing after indexing a key, which is a panic rather than a wrong answer, so the cheap
-		// check stays -- but no test can construct the state without writing to the struct
-		// directly, which is why there is no test for it.
+		// Unreachable from this package: order and entries only ever grow and shrink together, so
+		// x.order[pick] always has an entry. Remember appends the key in the same call that writes
+		// the entry, this function removes it from both, and the loop above skips any key whose
+		// entry is absent. What this arm protects against is dereferencing nothing after indexing
+		// a key, which is a panic rather than a wrong answer, so the cheap check stays.
+		//
+		// Returning false is the safe answer rather than a formality: true would tell
+		// BlockPool.acquire it had freed a block still held, and the pool would hand that block to
+		// two sequences at once. TestEvictTailSurvivesAnOrderKeyWithNoEntry builds the state by
+		// writing the struct directly -- legal, and done, because this test is in package llama --
+		// and asserts both halves of that answer.
 		return false
 	}
 	delete(x.entries, key)

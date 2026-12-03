@@ -395,9 +395,10 @@ const shutdownSettle = 2 * time.Second
 // shutdownNote reports the effective drain grace as a banner line.
 //
 // The line exists so an operator can see that --shutdown-grace took effect without waiting for a
-// signal, and it is the only observable form of the wiring: the flag reaches drainAndStop
-// through one expression that no test can reach, and drainAndStop prints the grace only when it
-// expires. Pulling the text into a function gives that value something to assert on.
+// signal. The wiring behind it is checked in two places: this banner for the value the flag
+// produced, and TestServeStopsOnASignalAndReturns, which takes the command through the signal
+// branch and hands that same value to drainAndStop. What the banner adds is the case the signal
+// test cannot show -- a reader learning the grace from a running server rather than from a test.
 //
 // It names the consequence rather than only the number. "5s" alone does not tell a reader what
 // happens at five seconds; "then they are cut" does, and it is the fact a streaming client sees.

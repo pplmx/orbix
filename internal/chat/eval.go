@@ -1692,11 +1692,6 @@ func evalStringMethod(t callExpr, recv value, sc *scope) (value, error) {
 	return value{}, fmt.Errorf("chat: method %q is not implemented", t.name)
 }
 
-// compareValues orders two scalars, reporting whether they are comparable at all.
-//
-// Numbers compare numerically, everything else lexically. NaN and a failed parse give false
-// rather than an error: a template comparing those is asking a question with no answer, and
-// Jinja2 answers False for it.
 // orderOperand renders a value for an ordering comparison.
 //
 // A boolean orders as Python's bool does, which is as the integer 1 or 0 -- `True < 5` is True
@@ -1717,26 +1712,22 @@ func orderOperand(v value) (float64, bool) {
 	return n, true
 }
 
+// compareValues orders two scalars, reporting whether they are comparable at all.
+//
+// There is one numeric arm, not two. A second one used to follow it, testing only
+// `left.isNumber && right.isNumber` and comparing the same way; every pair it could accept is
+// already numeric under the arm above, which asks about numbers and booleans alike. Its caller
+// makes that plain: evaluation refuses any pair `sameOrderShape` does not admit, and that admits
+// only numeric-against-numeric or text-against-text, so the second arm could not be entered.
+//
+// Numbers compare numerically, everything else lexically. NaN and a failed parse give false
+// rather than an error: a template comparing those is asking a question with no answer, and
+// Jinja2 answers False for it.
 func compareValues(left, right value) (int, bool) {
 	if (left.isNumber || left.isBool) && (right.isNumber || right.isBool) {
 		l, lok := orderOperand(left)
 		r, rok := orderOperand(right)
 		if !lok || !rok {
-			return 0, false
-		}
-		switch {
-		case l < r:
-			return -1, true
-		case l > r:
-			return 1, true
-		default:
-			return 0, true
-		}
-	}
-	if left.isNumber && right.isNumber {
-		l, lerr := strconv.ParseFloat(left.text, 64)
-		r, rerr := strconv.ParseFloat(right.text, 64)
-		if lerr != nil || rerr != nil {
 			return 0, false
 		}
 		switch {

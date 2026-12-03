@@ -34,9 +34,33 @@ above is a 3.7 GiB download that needs 26-29 GiB resident for the weights alone,
 cache, and the 19 MB stories model peaks at 136 MiB. [Configuration](docs/configuration.md#the-weights-are-held-as-float32-which-is-the-memory-figure-to-plan-with)
 has the measured figures and says why every quantized file grows by a different factor.
 
-The server implements `/v1/chat/completions`, `/v1/completions` (streaming and not),
-`/v1/models` plus `/v1/models/{id}` for `models.retrieve`, `/healthz` and `/metrics`, and any
-OpenAI client library works against it.
+The server implements `/v1/chat/completions`, `/v1/completions` (streaming and not), and
+`/v1/models` plus `/v1/models/{id}` for `models.retrieve`, with `/healthz` and `/metrics` beside
+them.
+
+**What "OpenAI-compatible" means here is a field list, not a slogan.** A client works against this
+server when it sends the members below; a member belonging to the other endpoint is an unknown one
+and is ignored, and a member whose effect this engine cannot deliver is refused with a 400 that
+names it. [Usage](docs/usage.md) has the reasoning for each refusal.
+
+- **chat**: `model`, `messages` (each with `role`, `content`, and on the turns that carry them
+  `tool_calls`, `tool_call_id`, `name`), `stream`, `stream_options.include_usage`, `max_tokens`,
+  `max_completion_tokens`, `n`, `stop`, `temperature`, `top_p`, `top_k`, `seed`, `logprobs`,
+  `top_logprobs`, `logit_bias`, `presence_penalty`, `frequency_penalty`, `tools`, `tool_choice`,
+  `response_format: {"type": "text"}`, `chat_template_kwargs`.
+- **completions**: `model`, `prompt` and the same sampling members, plus `logprobs` (a count here,
+  where chat's is a boolean), `suffix`, `echo` and `best_of`.
+- **refused, each by name**: `response_format`'s `json_object` and `json_schema` (they promise
+  constrained decoding), `tool_choice: "required"` and a named `tool_choice`, `function.strict`, the
+  deprecated `functions`/`function_call` pair, and `echo` on chat.
+- **content parts**: `type: "text"` only. Anything else is refused with the caller's own `type`
+  quoted back rather than dropped, because an image part answered from its text alone is a reply to
+  a question nobody asked.
+
+This list is checked rather than remembered: `TestReadmeCompatibilityListNamesRealFields` reads it
+out of the README and requires every member to be a `json` tag on the request struct the endpoint
+decodes, so renaming or dropping a field makes the paragraph fail rather than quietly overstate what
+the server accepts.
 
 ## Container
 

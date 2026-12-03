@@ -17,13 +17,13 @@
 | `cmd/orbix`         | 4099      | 91             | 86       | 9729      | 2.37      |
 | `internal/engine`   | 2144      | 48             | 21       | 6976      | 3.25      |
 | `internal/gguf`     | 1516      | 51             | 14       | 3304      | 2.18      |
-| `internal/quant`    | 1006      | 28             | 21       | 4956      | 4.93      |
+| `internal/quant`    | 1006      | 28             | 21       | 5228      | 5.20      |
 | `internal/gguftest` | 864       | 24             | 14       | 469       | 0.54      |
 | `internal/otel`     | 834       | 35             | 14       | 1820      | 2.18      |
 | `internal/kernel`   | 763       | 28             | 20       | 2306      | 3.02      |
 | `internal/f16`      | 154       | 4              | 4        | 446       | 2.90      |
-| `internal/arch`     | 14        | 0              | 0        | 11372     | 812.29    |
-| **合计**            | **31330** | **813**        | **465**  | **87091** | **2.78**  |
+| `internal/arch`     | 14        | 0              | 0        | 12109     | 864.93    |
+| **合计**            | **31330** | **813**        | **465**  | **88100** | **2.81**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -40,7 +40,7 @@
 三个观察：
 
 1. **仓库的重心在 token 与提示词，不在算子。** `tokenize` + `chat` 合计 9277 行，是 `kernel`（763 行）的 12.2 倍；`llama` 里真正属于"数学生成"的部分（attention、feedForward、rope、logprob）约 900 行。这与 README 的自述一致——这是学习工程，难点被有意放在"文件格式与模型格式"上。
-2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（4.93）、`kernel`（3.02）、`engine`（3.25）最高，因为它们和外部参考逐值比对；`tokenize`（1.53）与 `chat`（1.72）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
+2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（5.20）、`kernel`（3.02）、`engine`（3.25）最高，因为它们和外部参考逐值比对；`tokenize`（1.53）与 `chat`（1.72）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
 3. **`cmd/orbix` 的 86 个顶层函数里只有 8 个是命令入口**，其余是渲染、校验与错误解释。CLI 不是薄壳，它持有真实的业务规则（见第五节）。
 
 复算命令：
@@ -100,11 +100,11 @@ grep -rn "llama\.[A-Z][A-Za-z]*" internal/server/*.go
 
 | 路径         | 入口                                                            | 规模         | 使用方                                                               |
 | ------------ | --------------------------------------------------------------- | ------------ | -------------------------------------------------------------------- |
-| 单 token     | `Forward` → `attention`/`feedForward`/`finish`                  | 77+30+11 行  | 只有 `Model.Generate`，而 `Generate` 只有 `cmd/orbix run` 一个调用方 |
-| 批量 prefill | `Prefill` → `attentionBatch`/`feedForwardBatch`/`finishBatch`   | 126+3+16 行  | engine 的 prefill 阶段                                               |
-| 批量 decode  | `DecodeStep` → `decodeBatch.attention`/`.feedForward`/`.finish` | 80+4+18 行   | engine 的 decode 阶段                                                |
+| 单 token     | `Forward` → `attention`/`feedForward`/`finish`                  | 79+30+11 行  | 只有 `Model.Generate`，而 `Generate` 只有 `cmd/orbix run` 一个调用方 |
+| 批量 prefill | `Prefill` → `attentionBatch`/`feedForwardBatch`/`finishBatch`   | 127+3+16 行  | engine 的 prefill 阶段                                               |
+| 批量 decode  | `DecodeStep` → `decodeBatch.attention`/`.feedForward`/`.finish` | 83+4+18 行   | engine 的 decode 阶段                                                |
 
-（这三组数字是 2026-11-26 复测的。`feedForwardBatch` 只有 3 行，原因见本节末尾的合并记录。）
+（这三组数字 2026-12-03 复算，由 `TestArchitectureReviewForwardSizesMatchTheCode` 按 `FuncDecl` 起止行数守住；上一版是 77/126/80，`attention` 在 `ropeFor` 改造后长了 2 行，两个批量 attention 各长 1 和 3 行，而当时没有测试读这张表。`feedForwardBatch` 只有 3 行，原因见本节末尾的合并记录。）
 
 `feedForward` 三个版本的核心体逐字相同：
 
@@ -144,7 +144,14 @@ MatMulTransposed(gate, xn, wGate) → MatMulTransposed(up, xn, wUp)
 **更正（当轮复查时发现，上一轮的建议是错的）。** 这里原本写着"单 token 路径只剩 `run` 一个用户，把 `run` 迁到 engine 就能删掉这条腿约 190 行，把扇出从 3 降到 2"。前半句关于**生产**调用点是事实，结论却错了：单 token 路径不是遗留物，而是整个包唯一的**独立参考实现**。
 
 - `internal/llama/reference_test.go` 与 `reference_real_test.go`（后者是 numpy 交叉验证，六个 checkpoint 门禁）都是**逐 token 调 `Forward`**，并把每层的 residual 抓出来定位分叉点。它们是这个包唯一与外部实现对齐的证据。
-- `TestBatchMatchesSequential`、`TestQwen2PrefillMatchesForward`、`TestQwen3PrefillMatchesPerTokenForward`、`TestDecodeStepMatchesForward`、`TestDecodeStepContinuesLikeForward`、`TestPagedPrefillMatchesContiguous`、`TestMoEDecodeMatchesPrefill` 全部以 `Forward` 为 `want`。`qwen3_test.go:144` 的注释把理由写得很清楚：numpy 参考只走单 token，所以它**看不见**批量路径漏掉一步；批量路径的正确性靠与 `Forward` 对齐来保证。
+- `TestBatchMatchesSequential`、`TestBatchMatchesSequentialExactly`、`TestQwen2PrefillMatchesForward`、
+  `TestQwen3PrefillMatchesPerTokenForward`、`TestDecodeStepMatchesForward` 与
+  `TestDecodeStepContinuesLikeForward` 以 `Forward` 为 `want`。其中 `TestPagedPrefillMatchesContiguous`
+  与 `TestMoEDecodeMatchesPrefill` **不调 `Forward`**：前者比较 Prefill 的两种布局，后者比较
+  Prefill 与 DecodeStep 两条批量路径，它们是同一处盲区里的另一种证据。这两条此前被写进了上面
+  那份「全部以 `Forward` 为 `want`」的名单，而它们一次都没调过它——名单因此多算了证据。
+  `TestBatchMatchesSequential` 与 `TestBatchMatchesSequentialExactly` 的另一处差别是容差：前者比到
+  1e-3，后者逐位比。
 - 实测：`Forward(cache, …)` 在测试里 **41 处**（2026-11-29 复算；写这一节时是 35），这些就是那些
   断言的参考侧。非测试代码里另有 2 处，但其中一处是 `forward.go` 的定义，真正的生产调用只有
   `generate.go` 里的 `m.Forward(cache, …)` 一行——这就是上表说的"只有 `Model.Generate`，
@@ -392,7 +399,7 @@ fuzz 的 seed 语料只有两个**文件**，都在 `internal/gguf/testdata/fuzz
 
    真正修掉这一点的是给新构造逐个补上语料条目，并各做一次注入。四种改动当时**全都不让门槛变红**：`<` 改成 `<=`、切片的负起点当成 0、`split` 按首字符切、`namespace` 写回当前帧。原因是旧语料里没有相等边界、负索引、多字符分隔符，也没有 loop 之外的字段赋值。补上这些用例后再注入，四种都被抓住。语料条目是对照的判别力所在，不是例数。
 
-覆盖率与 checkpoint 门禁：76 处 `t.Skip` 分布在 34 个测试文件里（2026-12-02 复算；比上一版的 72/31 多一处，来自 `internal/tokenize/hfdiff_test.go`——它要一个转换出来的 Qwen2 文件才对拍得上 Hugging Face 的分词器）。此前的读数依次是 75/27、76/28、77/29、76/29、
+覆盖率与 checkpoint 门禁：78 处 `t.Skip` 分布在 35 个测试文件里（2026-12-02 复算；比上一版的 72/31 多一处，来自 `internal/tokenize/hfdiff_test.go`——它要一个转换出来的 Qwen2 文件才对拍得上 Hugging Face 的分词器）。此前的读数依次是 75/27、76/28、77/29、76/29、
 75/28、74/28、73/28、64/24，写下时是 65 和 24。，由 **14** 个环境变量控制——`MODEL`、`QWEN2_MODEL`、`QWEN3_MODEL`、`GEMMA_MODEL`、`GEMMA2_MODEL`、`GEMMA3_MODEL`、`MISTRAL_MODEL`、`MIXTRAL_MODEL`、`MODEL_KQUANT`、`MODEL_Q4_1`、`MODEL_Q5_0`、`MODEL_Q5_1`、`MODEL_IQ4_NL`、`CODER_MODEL`。复算当时本机没有任何 `.gguf`，所以那一轮**所有与真实权重相关的结论都没有被复测**；CI 的 skipped-tests 报告行存在的意义就是这个。
 
 **2026-11-29 补测了这一点。** 本机凑到六个真实 checkpoint（stories15M-q4_0、`hf_to_gguf.py` 转出的
@@ -543,7 +550,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 
 **其余建议项**（半天级，有测试面扩张）：
 
-4. ~~**把 `run` 迁到 engine**~~ — **已作废**，理由见第三节的更正：单 token 路径是 numpy 参考与两条批量路径的对齐基准，删它等于抽掉三层验证。替代方向是"标量参考 + 批量实现"的合并，见下。
+4. ~~**把 `run` 迁到 engine**~~ — **已作废**，理由见第三节的更正：单 token 路径是 numpy 参考与两条批量路径的对齐基准，删它等于抽掉三层验证。替代方向是"标量参考 + 批量实现"的合并，见第三节末尾那段与本节第 4 条各自的说明：这条方向此后没有任何文档给出结论，`docs/performance.md`、`docs/models.md` 与 `docs/engineering-notes.md` 都只讨论入口条数（由 `TestArchitectureReviewForwardEntriesMatchTheCode` 守），不讨论是否合并。
 5. ~~**合一个 `cmd/orbix` 的装配函数**（`openModel`/`planCache`）~~ — 已做，见 4.4。
 6. ~~**在 `engine` 边界上翻译 `ErrPoolExhausted`**~~ — 已做，见下。
 
@@ -589,7 +596,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 ## 十、函数级失控：本轮按当下代码做的分解
 
 第九节的三项是小时的清理，第三节到第七节是结构问题。这件事两者都不是，却是最影响阅读的：
-**23 个函数在 100 行以上**（2026-11-30 复算；本轮拆分前是 18，详见本节末尾的清单；
+**23 个函数在 100 行以上**（2026-12-03 复算；本轮拆分前是 18，详见本节末尾的清单；
 用 AST 按 `FuncDecl` 的起止行数，不用括号计数——注释里的花括号会把
 统计骗成几千行；813 个函数）。本轮按当下代码逐个处理，每改一个都核对错误字符串
 与字段赋值是否逐字保留。

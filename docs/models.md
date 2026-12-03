@@ -36,14 +36,22 @@ which is a different claim from having shipped.
 | `Q2_K` `Q3_K` `Q4_K` `Q5_K` `Q6_K` | done   |
 
 GGUF parsing and tokenization are implemented in pure Go from the start; the quantization table
-expands incrementally. ggml names more formats than this package decodes: fifteen of the weight
-formats above have a block size in the size table and no decoder here -- `Q8_1` and `Q8_K`, which
-are conversion-tool intermediates rather than formats a released checkpoint uses, and thirteen
-of the newer low-bit and microscaling families (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`,
-`IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `TQ1_0`, `TQ2_0`, `Q1_0`, `MXFP4`, `NVFP4`). A file carrying any of
-them is refused with `cannot decode <type>` at load, the same way an unrecognised type is, and
-`TestModelsDocListsEveryDecodableFormat` keeps this sentence and the tables honest in both
-directions.
+expands incrementally. ggml names more weight formats than this package decodes: these fifteen have
+a block size in the size table and no codec, so a file carrying one is refused at load --
+
+`Q8_1`, `Q8_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`,
+`TQ1_0`, `TQ2_0`, `Q1_0`, `MXFP4`, `NVFP4`.
+
+**That list is computed, not remembered.** `TestModelsDocStatesTheUndecodedTypes` derives it from
+the two tables in the code -- the types `gguf` sizes and the ones `internal/quant` has a codec for
+-- and requires this paragraph's names to be exactly the quantized members of the difference. It
+fails in both directions: decoding one of these without deleting it here, or adding a sized type
+without adding it.
+
+`Q8_1` and `Q8_K` are conversion-tool intermediates rather than formats a released checkpoint
+uses; the rest are the newer low-bit and microscaling families. A file carrying any of them is
+refused with `cannot decode <type>` at load, the same way an unrecognised type is, and
+`TestModelsDocListsEveryDecodableFormat` keeps the table above this paragraph honest.
 
 Six architectures are checked against real checkpoints, in two places. `internal/llama/
 reference_real_test.go` holds six files covering five of them: `llama` (through the version 2
@@ -478,9 +486,13 @@ rows do. `TestModelsDocStatesTheSameGateCount` checks the `gates set: N of 14` q
 the module, and `TestSkipsRecipeScansEveryGateVariable` checks the recipe's variable list against
 the gates the tests actually read. None of the three reads a skip total.
 
-Measured 2026-11-29: changing the `none` row from 26 to 99 leaves the whole suite green, because
-99 is still above the six-gate rows -- the invariant holds and the figure is free. That is the
-intended split, not an oversight.
+Measured 2026-11-29: changing the `none` row from 26 to 99 left the whole suite green, because
+99 is still above the six-gate rows -- the consistency check holds and the figure was free. It is
+not free any more: `TestModelsDocStatesTheNoGateSkipCount` runs the suite with no gate set and
+compares this row with the count that came out, which is the only way to check a number that can
+otherwise only be produced by running the thing that reads it. That test is slow by nature and is
+marked with `testing.Short`, so `go test -short ./...` skips it rather than the row going stale
+unnoticed.
 
 `just skips` runs the same count and prints the gate count beside it (`gates set: N of 14` before
 `skipped: M`), because a skip total without the gate total cannot be read: 13 means one thing on a
@@ -491,13 +503,13 @@ Measured 2026-11:
 
 | Gates set                                                                                                      | Skipped |
 | -------------------------------------------------------------------------------------------------------------- | ------- |
-| none                                                                                                           | 26      |
+| none                                                                                                           | 27      |
 | six on hand 2026-11-25 (`MODEL`, `QWEN2_MODEL`, `QWEN3_MODEL`, `GEMMA2_MODEL`, `GEMMA3_MODEL`, `MODEL_KQUANT`) | 10      |
 | six on hand 2026-11-29 (`MODEL`, `QWEN2_MODEL`, `GEMMA2_MODEL`, `GEMMA3_MODEL`, `MODEL_KQUANT`, `MODEL_Q4_1`)  | 9       |
 | all fourteen                                                                                                   | 0       |
 
-The "none" figure was re-measured 2026-11-28 with `go test -v ./...` -- it moves every time a gated
-test is added or un-gated, and two were un-gated that day; the "all fourteen" figure was last measured
+The "none" figure moves every time a gated test is added or un-gated -- it is re-measured
+2026-12-03 with `go test -v ./...`, which is what `TestModelsDocStatesTheNoGateSkipCount` runs; the "all fourteen" figure was last measured
 2026-11 with the same command, on a machine holding every checkpoint, and the middle row the same
 way on 2026-11-25 with six of them downloaded from ModelScope and set. The ten it leaves are
 worth naming because they show what the remaining gates buy: three are the `ORBIX_*` dump switches

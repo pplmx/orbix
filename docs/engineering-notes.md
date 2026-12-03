@@ -327,7 +327,7 @@ SHA-256 兜底。新增模板资产时沿用这三处，不要为了让钩子通
 ## 文档守卫该留哪些：一次分类判断，2026-11-30
 
 起因是一条原则：**易变的数值不该写进文档**，写了就要有人复算。那么为文档数字设的守卫，是这条原则的
-正确补丁，还是它想避免的负担？`internal/arch` 有 92 个守卫测试、9366 行，而它守护的生产代码是 14 行。
+正确补丁，还是它想避免的负担？`internal/arch` 的测试行数比它守护的生产代码高出两个数量级（复算：`go run ./scripts/count.go -table` 的 `internal/arch` 行；测试条数用 `grep -h "func Test" internal/arch/*_test.go | wc -l`）。
 先分类，再判断。
 
 ### 三类守卫，只有一类与那条原则冲突
@@ -338,8 +338,8 @@ SHA-256 兜底。新增模板资产时沿用这三处，不要为了让钩子通
 | **结构一致** | `TestArchitectureReviewSizeTableTotalsAreSummed`、`TestPerformanceWorkerTableIsArithmeticallyConsistent`                           | 文档内部的算术自洽                 | 无关。它不读代码，只读文档自己 |
 | **计数对照** | `TestArchitectureReviewCIJobCountMatchesTheWorkflow`、`TestAgentsDocCLISizeFiguresMatchTheTree`                                    | 文档写的 N 与代码数出来的 N 相等   | **正是冲突点**                 |
 
-前两类应当保留，且与那条原则不冲突——它们不做「用数字描述代码」这件事。真正要判断的是第三类，大约
-占 53 个。
+前两类应当保留，且与那条原则不冲突——它们不做「用数字描述代码」这件事。真正要判断的是第三类，也就是
+与代码数量对照的那一类。
 
 ### 计数型守卫确实抓到过真实漂移
 
@@ -356,7 +356,7 @@ table does not list it」；把 `AGENTS.md` 的「十三个 job」改成「十�
 
 1. **守卫自己会腐。** 同一份文档里记了六次「守卫还在、还是绿、但已经不看原来那件事」，每次都是靠
    故意改坏文档才发现。一个守着数字的测试，其自身正确性没有守卫——它坏了只表现为永远绿。
-2. **维护成本 ≥ 被守护数字的价值。** `internal/arch` 占全仓 1160 个提交中的 128 个（11%）。这些提交
+2. **维护成本 ≥ 被守护数字的价值。** `internal/arch` 占了全仓提交的相当一部分（复算：`git rev-list --count HEAD -- internal/arch/` 与 `git rev-list --count HEAD`）。这些提交
    大多不是「发现代码有 bug」，而是「守卫红了，因为某行数变了」。本轮就为删 7 行代码改了 5 处文档数字。
 3. **它把「文档该不该写这个数」的问题变成了「怎么守住这个数」。** 一处数字一旦有了守卫，删掉它就
    显得像在削弱质量保证，于是没人删。这是**承诺升级**：本来只是「暂时写一下」，加上守卫之后变成

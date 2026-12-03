@@ -175,6 +175,23 @@ func TestVariablesRenderLikeJinja2(t *testing.T) {
 	}
 }
 
+// TestOrderingWithNaNIsAlwaysFalse covers NaN's unordered semantics through the public renderer.
+// ParseFloat accepts NaN, so the numeric comparator must reject it explicitly; treating it as
+// equal to the other operand would make both <= and >= true. Jinja2 3.1.6 renders False for all
+// eight operand/operator combinations below.
+func TestOrderingWithNaNIsAlwaysFalse(t *testing.T) {
+	vars := map[string]any{"nan": math.NaN()}
+	for _, op := range []string{"<", ">", "<=", ">="} {
+		for _, src := range []string{"{{ nan " + op + " 1 }}", "{{ 1 " + op + " nan }}"} {
+			t.Run(src, func(t *testing.T) {
+				if got := renderVars(t, src, vars); got != "False" {
+					t.Errorf("rendered %q, want False for an unordered NaN comparison", got)
+				}
+			})
+		}
+	}
+}
+
 // TestVariablesFromJSONBodies covers the path a request actually takes.
 //
 // A caller handing Go values directly could pass a float64 for an integer and never notice the

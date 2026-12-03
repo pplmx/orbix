@@ -1711,7 +1711,10 @@ func orderOperand(v value) (float64, bool) {
 		return 0, true
 	}
 	n, err := strconv.ParseFloat(v.text, 64)
-	return n, err == nil
+	if err != nil || math.IsNaN(n) {
+		return 0, false
+	}
+	return n, true
 }
 
 func compareValues(left, right value) (int, bool) {

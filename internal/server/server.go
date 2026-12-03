@@ -3130,12 +3130,13 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 //
 // The two vocabularies are not the same size. The engine distinguishes stop, length, cancel,
 // abandoned and error, because a caller reading /metrics needs to tell a client that walked away
-// from one that ran out of budget. The response schema has three values, and only two of them are
-// meaningful here:
+// from one that ran out of budget. The response schema has three values:
 //
 //   - "stop" is the model emitting its end token, or the request being cut by a stop string.
 //   - "length" is the token budget or the context window running out.
-//   - "tool_calls" does not apply: this server does not parse tool calls.
+//   - "tool_calls" is a turn that ended in parsed tool calls rather than text. It reaches this
+//     function from both response paths, which set the reason themselves once parseToolCalls
+//     finds any -- see the streaming loop and blockingResponse.
 //
 // cancel maps to "length" rather than "stop" because the generation did not complete on its own:
 // the sequence was cut short by something outside the model. The schema has no value for that, so
@@ -3148,9 +3149,11 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 // reasonably conclude it got the whole reply. That is why the streaming path withholds its [DONE]
 // sentinel on a cancel -- the sentinel, not this value, is how a cut stream is recognised.
 //
-// abandoned follows the same reasoning but keeps "stop", which is the mapping that was in place
-// before this function existed. Changing it is a behavioural change rather than a consolidation and
-// is not made here.
+// abandoned maps to "stop" rather than to "length". It is set when an event could not be delivered
+// because the caller stopped reading, which says nothing about whether the reply was complete on
+// the model's side -- so "length" would report a cause that did not happen. The response is not
+// read by anyone at that point; the value still has to be one the schema allows, and "stop" is the
+// one that claims least.
 //
 // error maps to "stop" because the schema has no failure value; the stream carries an error event
 // separately for the case that matters, and a non-streaming error is a 500 rather than a completion.

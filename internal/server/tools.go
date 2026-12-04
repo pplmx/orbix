@@ -135,8 +135,9 @@ func checkTools(raw json.RawMessage) ([]toolRequest, []engine.ToolSpec, error) {
 		if t.Function.Strict != nil && *t.Function.Strict {
 			return nil, nil, &paramError{
 				message: fmt.Sprintf("%s.function.strict promises the arguments match the "+
-					"schema exactly, which needs constrained decoding this engine does not "+
-					"implement; drop the flag, or validate the arguments in your own code",
+					"schema exactly; the JSON constraint makes the arguments parse but "+
+					"cannot match a named schema yet, so drop the flag or validate the "+
+					"arguments in your own code",
 					field),
 				param: field + ".function.strict", code: "unsupported_parameter",
 			}

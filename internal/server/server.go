@@ -353,8 +353,9 @@ type chatRequest struct {
 	// a plausible answer to a request the caller did not make.
 	PresencePenalty  *float64 `json:"presence_penalty"`
 	FrequencyPenalty *float64 `json:"frequency_penalty"`
-	// ResponseFormat is checked rather than ignored: json_object promises valid JSON, and this
-	// server cannot deliver that without constrained decoding. See checkResponseFormat.
+	// ResponseFormat is checked rather than ignored. json_object promises valid JSON, and the
+	// server now delivers it: the reply is constrained to a JSON document token by token. See
+	// checkJSONObjectResponse for the one type still refused, and why.
 	ResponseFormat json.RawMessage `json:"response_format"`
 
 	// MaxCompletionTokens is OpenAI's newer spelling of MaxTokens, and it is honoured rather
@@ -562,8 +563,9 @@ type completionRequest struct {
 	// setting can come from. See the class comment.
 	PresencePenalty  *float64 `json:"presence_penalty"`
 	FrequencyPenalty *float64 `json:"frequency_penalty"`
-	// ResponseFormat is checked rather than ignored: json_object promises valid JSON, and this
-	// server cannot deliver that without constrained decoding. See checkResponseFormat.
+	// ResponseFormat is checked rather than ignored. json_object promises valid JSON, and the
+	// server now delivers it: the reply is constrained to a JSON document token by token. See
+	// checkJSONObjectResponse for the one type still refused, and why.
 	ResponseFormat json.RawMessage `json:"response_format"`
 
 	// MaxCompletionTokens is honoured here even though OpenAI defines it only for chat: the
@@ -1075,7 +1077,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			message: err.Error(), param: "chat_template_kwargs", code: "unsupported_parameter"})
 		return
 	}
-	if err := checkResponseFormat(req.ResponseFormat); err != nil {
+	if err := checkJSONObjectResponse(req.ResponseFormat); err != nil {
 		writeRequestError(w, http.StatusBadRequest, err)
 		return
 	}
@@ -1115,6 +1117,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		topLogprobs:         derefInt(req.TopLogprobs),
 		includeUsage:        req.StreamOptions != nil && req.StreamOptions.IncludeUsage,
 		tools:               tools,
+		jsonMode:            wantsJSON(req.ResponseFormat),
 	})
 }
 
@@ -1216,7 +1219,7 @@ func (s *Server) handleCompletion(w http.ResponseWriter, r *http.Request) {
 		}
 		fim = &markers
 	}
-	if err := checkResponseFormat(req.ResponseFormat); err != nil {
+	if err := checkJSONObjectResponse(req.ResponseFormat); err != nil {
 		writeRequestError(w, http.StatusBadRequest, err)
 		return
 	}
@@ -1260,6 +1263,7 @@ func (s *Server) handleCompletion(w http.ResponseWriter, r *http.Request) {
 		topLogprobs:  derefInt(req.Logprobs),
 		bestOf:       req.BestOf,
 		includeUsage: req.StreamOptions != nil && req.StreamOptions.IncludeUsage,
+		jsonMode:     wantsJSON(req.ResponseFormat),
 	})
 }
 
@@ -1445,6 +1449,10 @@ type generateParams struct {
 	// from it, so a call id is unique across responses, which is what a client relies on when
 	// it sends the id back in tool_call_id.
 	responseID string
+	// jsonMode asks for the reply to be constrained to a JSON document. It is set from
+	// response_format {"type": "json_object"} after that field has been accepted, and it is
+	// what makes each choice's sampler carry a constraint.
+	jsonMode bool
 }
 
 // choiceCount is how many completions the request asks for, with the omitted field reading
@@ -1499,6 +1507,20 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request, p generatePara
 		// temperature 0 is exactly when a caller bans a token: it is the reproducible mode.
 		for i := range samplers {
 			samplers[i] = engine.NewBiased(p.logitBias, samplers[i])
+		}
+	}
+	if p.jsonMode {
+		// Outside the bias, so the constraint has the last word: a logit_bias that raised a
+		// token the grammar forbids is masked again by this layer, while the opposite order
+		// would let the bias push a forbidden token back up. The bias is a preference and the
+		// grammar is a promise, which is the precedence that keeps both statements true.
+		//
+		// One constraint per choice, because each choice is its own sequence with its own text:
+		// sharing one would have the second choice's grammar start where the first stopped.
+		for i := range samplers {
+			samplers[i] = engine.NewConstrained(
+				newJSONConstraint(s.tok, s.eng.Model().Config().VocabSize, maxTokens),
+				samplers[i], maxTokens)
 		}
 	}
 
@@ -3246,53 +3268,6 @@ func checkPenalty(v *float64, name string) (float32, error) {
 	return float32(*v), nil
 }
 
-// checkResponseFormat refuses the formats this server cannot honour.
-//
-// OpenAI's json_object is a promise, not a hint: "ensures the message the model generates is valid
-// JSON". Delivering that needs constrained decoding -- every sampling step restricted to tokens that
-// keep the output a prefix of a valid JSON document -- and this engine has no grammar layer, only a
-// sampler over raw logits. Measured on Gemma 3 270M without one, the reply to "Name two colors as
-// JSON" was a markdown fence:
-//
-//	```json
-//	{ "color1": "red", "color2": "blue", ...
-//
-// which is not JSON, and a client that called json.loads on it fails somewhere far from the request.
-// Ignoring the field is what produced that; refusing it names the field and the way out.
-//
-// The values that describe batching rather than output -- an absent field, {"type": "text"} -- are
-// served, because they ask for what the server would do anyway. Same rule the tool fields follow.
-func checkResponseFormat(raw json.RawMessage) error {
-	if len(raw) == 0 {
-		return nil
-	}
-	var f struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(raw, &f); err != nil {
-		return newParamError("response_format", "invalid_value",
-			"response_format must be an object with a \"type\", so %s is not one", raw)
-	}
-	switch f.Type {
-	case "text":
-		// What the server does already.
-		return nil
-	case "json_object":
-		return newParamError("response_format", "unsupported_parameter",
-			"response_format json_object promises valid JSON, which needs constrained decoding "+
-				"this engine does not implement; asking for JSON in the prompt works without the "+
-				"promise, or set response_format {\"type\": \"text\"} explicitly")
-	case "json_schema":
-		return newParamError("response_format", "unsupported_parameter",
-			"response_format json_schema needs constrained decoding this engine does not "+
-				"implement; asking for the shape in the prompt works without the promise")
-	default:
-		return newParamError("response_format", "invalid_value",
-			"response_format type %q is not one this server knows; the types are \"text\", "+
-				"\"json_object\" and \"json_schema\"", f.Type)
-	}
-}
-
 // scoreShown is the candidate's mean log probability over the tokens the response reports.
 //
 // The same correction score makes -- mean rather than sum -- applied to the run after a stop string
@@ -3453,6 +3428,13 @@ func (s *Server) choiceObject(c *choiceResult, out int, p generateParams) map[st
 	if cut, found := cutAtStop(text, p.stop); found {
 		text = cut
 		reason = "stop"
+	}
+	// A constrained reply is closed here, after the stop cut, because the closure belongs to the
+	// text the response shows. The suffix is not generated tokens -- the mask refuses to spend a
+	// token on what a closer can say for free -- so it is appended rather than sampled, and doing
+	// it after the cut keeps a stop string from landing inside the closing bytes.
+	if p.jsonMode {
+		text = closeJSON(text)
 	}
 	// A chat reply is parsed here rather than at the end, because the parse decides what the
 	// response shows and the logprobs describe that. It runs only when the request declared

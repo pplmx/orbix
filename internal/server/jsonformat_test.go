@@ -1,0 +1,220 @@
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/pplmx/orbix/internal/gguftest"
+)
+
+// TestJSONObjectRepliesAlwaysParse is the feature's contract, measured through HTTP.
+//
+// response_format: {"type": "json_object"} is OpenAI's promise that "the message the model
+// generates is valid JSON". Until this feature existed the field was refused, and the refusal was
+// honest; now it is served, so the promise has to hold for every request the server accepts --
+// including the awkward ones below, which are chosen rather than convenient:
+//
+//   - max_tokens 1, where the whole document has to fit in a single token or none at all;
+//   - max_tokens large, where the reply stops as soon as the document closes rather than spending
+//     the budget;
+//   - n: 3, where each choice is its own sequence and a shared constraint would have the second
+//     one's grammar start where the first stopped;
+//   - the chat endpoint as well as completions, because the two build their prompts differently
+//     and the constraint must not depend on which one produced the tokens.
+//
+// Every reply is handed to encoding/json, which is the only judge here that this repository did
+// not write. A test asserting "the object has a brace" would pass on `{`; this one does not.
+func TestJSONObjectRepliesAlwaysParse(t *testing.T) {
+	srv, _ := newTestServerModel(t, gguftest.Model{NoEOS: true, NoBytes: true})
+
+	cases := []struct {
+		name string
+		path string
+		body string
+	}{
+		{"completions, one token", "/v1/completions",
+			`{"prompt": "hi", "max_tokens": 1, "response_format": {"type": "json_object"}}`},
+		{"completions, short budget", "/v1/completions",
+			`{"prompt": "hi", "max_tokens": 8, "response_format": {"type": "json_object"}}`},
+		{"completions, long budget", "/v1/completions",
+			`{"prompt": "hi", "max_tokens": 200, "response_format": {"type": "json_object"}}`},
+		{"completions, greedy", "/v1/completions",
+			`{"prompt": "hi", "max_tokens": 32, "temperature": 0,
+			  "response_format": {"type": "json_object"}}`},
+		{"completions, sampled", "/v1/completions",
+			`{"prompt": "hi", "max_tokens": 32, "temperature": 1.3, "seed": 7,
+			  "response_format": {"type": "json_object"}}`},
+		{"completions, three choices", "/v1/completions",
+			`{"prompt": "hi", "max_tokens": 16, "n": 3,
+			  "response_format": {"type": "json_object"}}`},
+		{"chat, long budget", "/v1/chat/completions",
+			`{"messages": [{"role": "user", "content": "hi"}], "max_tokens": 64,
+			  "response_format": {"type": "json_object"}}`},
+		{"chat, one token", "/v1/chat/completions",
+			`{"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1,
+			  "response_format": {"type": "json_object"}}`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			resp := post(t, srv.Handler(), c.path, c.body)
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusOK {
+				body := decodeBody[errorBody](t, resp)
+				t.Fatalf("status = %d, want 200: %s", resp.StatusCode, body.Error.Message)
+			}
+			var texts []string
+			if c.path == "/v1/chat/completions" {
+				var got chatResponse
+				if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+					t.Fatalf("decoding the response: %v", err)
+				}
+				for _, ch := range got.Choices {
+					texts = append(texts, ch.Message.Content)
+				}
+			} else {
+				var got completionResponse
+				if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+					t.Fatalf("decoding the response: %v", err)
+				}
+				for _, ch := range got.Choices {
+					texts = append(texts, ch.Text)
+				}
+			}
+			if len(texts) == 0 {
+				t.Fatalf("the response carried no choices")
+			}
+			for i, text := range texts {
+				var v any
+				if err := json.Unmarshal([]byte(text), &v); err != nil {
+					t.Errorf("choice %d is %q, which is not a JSON document: %v", i, text, err)
+				}
+			}
+		})
+	}
+}
+
+// TestJSONObjectStopsWhenTheDocumentCloses checks that the constraint ends the reply rather than
+// letting it spend the budget after the JSON is complete.
+//
+// A reply that closes its object in six tokens and then emits 250 more characters of padding
+// parses perfectly and is not what the endpoint promised. The sequence therefore stops on the
+// constraint's Satisfied signal, and the observable consequence is a completion far shorter than
+// the budget -- `finish_reason: "stop"`, not "length", because a closed document is a finished
+// answer.
+func TestJSONObjectStopsWhenTheDocumentCloses(t *testing.T) {
+	srv, _ := newTestServerModel(t, gguftest.Model{NoEOS: true, NoBytes: true})
+	resp := post(t, srv.Handler(), "/v1/completions",
+		`{"prompt": "hi", "max_tokens": 400, "response_format": {"type": "json_object"}}`)
+	defer func() { _ = resp.Body.Close() }()
+
+	var got completionResponse
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("decoding the response: %v", err)
+	}
+	if len(got.Choices) != 1 {
+		t.Fatalf("choices = %d, want 1", len(got.Choices))
+	}
+	text := got.Choices[0].Text
+	var v any
+	if err := json.Unmarshal([]byte(text), &v); err != nil {
+		t.Fatalf("the reply %q is not a JSON document: %v", text, err)
+	}
+	// Two assertions, and the second is the one that matters.
+	//
+	// The token count is a weak check: a reply that closed its document and then padded the
+	// budget with whitespace still comes in under any bound loose enough to accommodate what the
+	// model writes -- measured, `true` followed by 56 spaces is 61 tokens of a 400-token budget,
+	// which passes a "fewer than 400" test while proving nothing.
+	//
+	// finish_reason is the faithful signal. A document that closed ends the sequence at "stop";
+	// one that spent the budget padding ends at "length". Only the first is the feature working,
+	// and the distinction is what the endpoint reports to the caller.
+	if reason := got.Choices[0].FinishReason; reason != "stop" {
+		t.Errorf("finish_reason = %q for a reply that closed its document; want \"stop\""+
+			" (reply %q, %d tokens)", reason, text, got.Usage.CompletionTokens)
+	}
+	// The padding case is also visible in the text itself, and a trailing run of whitespace
+	// longer than a newline is exactly what a sequence that kept generating after the document
+	// closed produces.
+	if trimmed := strings.TrimRight(text, " \t\r\n"); len(trimmed) < len(text)-2 {
+		t.Errorf("the reply has %d bytes of trailing whitespace, so generation continued after "+
+			"the document closed: %q", len(text)-len(trimmed), text)
+	}
+}
+
+// TestJSONObjectIsRefusedByNothingElse checks the interaction the precedence rule encodes.
+//
+// A logit_bias can raise any token, including ones the grammar forbids. The constraint is applied
+// outside the bias, so the promise wins -- and the reply is still a document. The reverse order
+// would let a caller's bias break the guarantee the same caller asked for.
+func TestJSONObjectSurvivesABiasThatWouldBreakIt(t *testing.T) {
+	srv, _ := newTestServerModel(t, gguftest.Model{NoEOS: true, NoBytes: true})
+	// A bias of 100 on every single-character token is the hostile case: it makes the model want
+	// to emit ordinary letters, which are legal only inside a string.
+	body := `{"prompt": "hi", "max_tokens": 12, "logit_bias": {"5": 100, "6": 100, "7": 100},
+	          "response_format": {"type": "json_object"}}`
+	resp := post(t, srv.Handler(), "/v1/completions", body)
+	defer func() { _ = resp.Body.Close() }()
+	var got completionResponse
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("decoding the response: %v", err)
+	}
+	if len(got.Choices) != 1 {
+		t.Fatalf("choices = %d, want 1", len(got.Choices))
+	}
+	var v any
+	if err := json.Unmarshal([]byte(got.Choices[0].Text), &v); err != nil {
+		t.Fatalf("a logit_bias broke the JSON promise: reply %q, %v", got.Choices[0].Text, err)
+	}
+}
+
+// TestJSONObjectStreamsParseableContent checks the streaming path, which assembles text
+// differently from the blocking one and must reach the same guarantee.
+//
+// collectStream is the same helper the reassembly test uses, so what is compared here is the text
+// a streaming client actually accumulates.
+func TestJSONObjectStreamsParseableContent(t *testing.T) {
+	srv, _ := newTestServerModel(t, gguftest.Model{NoEOS: true, NoBytes: true})
+	resp := post(t, srv.Handler(), "/v1/completions",
+		`{"prompt": "hi", "max_tokens": 16, "stream": true,
+		  "response_format": {"type": "json_object"}}`)
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	content := collectStream(t, resp.Body)
+	var v any
+	if err := json.Unmarshal([]byte(content), &v); err != nil {
+		t.Fatalf("the streamed reply %q is not a JSON document: %v", content, err)
+	}
+}
+
+// TestJSONObjectLeavesTextModeAlone is the control: the default path must be untouched.
+//
+// The constraint wraps a sampler, so a bug in the wrapping would change every reply. A request
+// without response_format has to behave exactly as it did before the feature, which is what this
+// pins by asking for prose with a generous budget and requiring the reply not to be forced into a
+// JSON document.
+func TestJSONObjectLeavesTextModeAlone(t *testing.T) {
+	srv, _ := newTestServerModel(t, gguftest.Model{NoEOS: true, NoBytes: true})
+	resp := post(t, srv.Handler(), "/v1/completions", `{"prompt": "hi", "max_tokens": 16}`)
+	defer func() { _ = resp.Body.Close() }()
+	var got completionResponse
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("decoding the response: %v", err)
+	}
+	if len(got.Choices) != 1 {
+		t.Fatalf("choices = %d, want 1", len(got.Choices))
+	}
+	text := got.Choices[0].Text
+	// Not an assertion that prose is produced -- the fixture's weights are constructed, so what
+	// it says is arbitrary. What must not happen is a reply the constraint shaped: a document
+	// that closes early would have stopped generation, so a full-budget reply proves the mask was
+	// not applied.
+	if got.Usage.CompletionTokens < 16 {
+		t.Fatalf("a plain request generated %d of its 16 tokens; the constraint is leaking into "+
+			"requests that did not ask for it (reply %q)", got.Usage.CompletionTokens, text)
+	}
+}

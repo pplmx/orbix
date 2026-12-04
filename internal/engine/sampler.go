@@ -134,3 +134,97 @@ func TokenLogprob(logits []float32, chosen int32, temp float32, top int) (float3
 func NewSamplerRand(seed int64) *rand.Rand {
 	return rand.New(rand.NewPCG(uint64(seed), uint64(seed>>1)))
 }
+
+// Constraint narrows which tokens a sampler may pick at each step.
+//
+// It exists for constrained decoding: response_format's json_object makes a promise about the
+// *text* of the reply, and the only place that promise can be kept is here -- between the model's
+// logits and the sampler's choice. The interface is declared in this package for the reason
+// Sampler is: the HTTP layer decides what shape a response takes, and it must be able to say so
+// without importing the model package.
+//
+// The contract is per-step and in order:
+//
+//   - Mask is called with the logits the sampler is about to read, the number of tokens the
+//     reply may still use counted from now, and the count of steps already taken. It masks the
+//     row in place and reports how many tokens remain legal; zero means no token can continue,
+//     and the sequence should be finished rather than sampled.
+//   - Accept is called with the token that was actually chosen, after the choice. It must not
+//     depend on being called only with masked tokens -- a stop string or a cancellation can end
+//     a reply mid-constraint.
+//   - Satisfied reports that the constrained region is complete, so the sequence should stop
+//     rather than keep generating. Without it a reply that finished a JSON object early would
+//     spend the rest of its budget emitting whitespace, which parses but is not an answer.
+//   - Close returns the bytes that finish the constrained region, appended to the reply when it
+//     ends. Nil means nothing is owed.
+//
+// None of the three may retain the logits slice, which the engine reuses between steps.
+//
+// An implementation is not safe for concurrent use, and does not need to be: one belongs to one
+// sequence, and the engine runs its sequences one at a time on the pump goroutine.
+type Constraint interface {
+	Mask(logits []float32, remaining, step int) int
+	Accept(token int32)
+	Satisfied() bool
+	Close() []byte
+}
+
+// NewConstrained returns a sampler that applies c before delegating to inner.
+//
+// The wrapper is deliberately thin: which tokens are legal belongs to the constraint, and how to
+// pick among them belongs to inner. Keeping the two apart is what lets one constraint serve a
+// greedy sampler and a temperature sampler without either knowing about the other -- and it is
+// why this is a constructor rather than a branch inside llama.Temperature, which would have put
+// JSON grammar knowledge in the kernel's caller.
+//
+// budget is how many tokens the reply may use. The constraint needs it because the promise it
+// keeps is about the end of the reply as much as the middle: a document left unclosed at
+// max_tokens does not parse, so the mask refuses any step that would leave no room to close it.
+func NewConstrained(c Constraint, inner Sampler, budget int) *ConstrainedSampler {
+	return &ConstrainedSampler{constraint: c, inner: inner, budget: budget, remaining: budget}
+}
+
+// ConstrainedSampler applies a Constraint to each row before sampling from it.
+//
+// It is exported because the caller that built the constraint is the caller that has to close the
+// response text: the closing bytes are not tokens, so they cannot travel through the event stream
+// the way generated tokens do. internal/server appends them itself, from the same object.
+type ConstrainedSampler struct {
+	constraint Constraint
+	inner      Sampler
+	budget     int
+	remaining  int
+	step       int
+	// lastLegal is what the last Mask call reported: zero means the row had nothing left.
+	lastLegal int
+}
+
+// Next masks the row, samples from what is left, and records the choice.
+//
+// A row with no legal token still goes to inner. Returning early would leave the sampler's
+// internal generator unadvanced, which makes a seeded reply differ from the same request without
+// a constraint; the token is discarded by the engine, and Exhausted is how it knows to.
+func (s *ConstrainedSampler) Next(logits []float32) int32 {
+	s.lastLegal = s.constraint.Mask(logits, s.remaining, s.step)
+	tok := s.inner.Next(logits)
+	s.constraint.Accept(tok)
+	s.step++
+	if s.remaining > 0 {
+		s.remaining--
+	}
+	return tok
+}
+
+// Exhausted reports that the last Mask call left no legal token, so the sequence should finish
+// with Close rather than with what Next returned.
+func (s *ConstrainedSampler) Exhausted() bool { return s.lastLegal == 0 }
+
+// Satisfied reports that the constrained region is complete and the sequence should stop.
+func (s *ConstrainedSampler) Satisfied() bool { return s.constraint.Satisfied() }
+
+// Finish returns the bytes that complete the reply, or nil when nothing is owed.
+func (s *ConstrainedSampler) Finish() []byte { return s.constraint.Close() }
+
+// Steps reports how many tokens the sampler has produced, for a caller that needs to describe
+// where a reply stopped.
+func (s *ConstrainedSampler) Steps() int { return s.step }

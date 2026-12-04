@@ -123,9 +123,14 @@ nothing in the forward pass needs it. A package placed above something it import
 reader into code they have not met yet. `internal/arch/layers_test.go` holds the same order as a
 table and fails if an import disagrees with it, so the two cannot drift apart.
 
-Two layers are off that path because nothing in the forward pass goes through them:
-[`internal/otel`](../internal/otel/doc.go) exports traces, and
-[`internal/gguftest`](../internal/gguftest/doc.go) builds the test fixtures.
+Three layers are off that path because nothing in the forward pass goes through them:
+[`internal/otel`](../internal/otel/doc.go) exports traces,
+[`internal/gguftest`](../internal/gguftest/doc.go) builds the test fixtures, and
+[`internal/jsongrammar`](../internal/jsongrammar/doc.go) decides which tokens a constrained reply
+may still emit. The last one sits beside `internal/tokenize` in the layer table rather than on
+the reading path because it depends on nothing below it and nothing in the forward pass calls it:
+a request that does not ask for JSON never touches it. It is the one package here whose subject
+is the *text* of a reply rather than its numbers.
 
 [`internal/arch`](../internal/arch/doc.go) holds no code either: it is the gate that keeps the
 order above from drifting, both by refusing a backward import and by checking that this table

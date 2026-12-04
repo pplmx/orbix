@@ -4974,9 +4974,33 @@ func TestResponseShapeFieldsAreRefused(t *testing.T) {
 		})
 	}
 
-	// And the format that cannot be honoured is named rather than dropped.
+	// json_object is served now: the reply is constrained to a JSON document, so the field asks
+	// for something the server delivers rather than describing a promise it cannot keep. The two
+	// that remain unhonoured are still named rather than dropped -- json_schema needs the schema's
+	// own constraints fed into the mask, and an unknown type is malformed.
+	t.Run("json_object is served", func(t *testing.T) {
+		resp := post(t, srv.Handler(), "/v1/completions",
+			`{"prompt": "hi", "max_tokens": 1, "response_format": {"type": "json_object"}}`)
+		defer func() { _ = resp.Body.Close() }()
+		// max_tokens: 1 with a constraint is the sharpest case: the mask must produce a whole
+		// document in one token or refuse to start, and either way the body has to parse.
+		if resp.StatusCode != http.StatusOK {
+			body := decodeBody[errorBody](t, resp)
+			t.Fatalf("status = %d, want 200: %s", resp.StatusCode, body.Error.Message)
+		}
+		var got completionResponse
+		if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+			t.Fatalf("decoding the response: %v", err)
+		}
+		if len(got.Choices) != 1 {
+			t.Fatalf("choices = %d, want 1", len(got.Choices))
+		}
+		var v any
+		if err := json.Unmarshal([]byte(got.Choices[0].Text), &v); err != nil {
+			t.Fatalf("the reply %q is not a JSON document: %v", got.Choices[0].Text, err)
+		}
+	})
 	for _, c := range []struct{ name, body string }{
-		{"json_object", `{"prompt": "hi", "max_tokens": 1, "response_format": {"type": "json_object"}}`},
 		{"json_schema", `{"prompt": "hi", "max_tokens": 1, "response_format": {"type": "json_schema"}}`},
 		{"unknown type", `{"prompt": "hi", "max_tokens": 1, "response_format": {"type": "xml"}}`},
 	} {
@@ -7751,7 +7775,7 @@ func TestResponseIDStaysUniqueWithAFrozenClock(t *testing.T) {
 // What this test can catch, measured 2026-11-29 by injection rather than assumed:
 //
 //   - Comparing the chunks with each other catches nothing. eventEnvelope is built once, at the
-//     top of streamResponse (server.go:1935), before any event is read, so every chunk reuses
+//     top of streamResponse (server.go:1957), before any event is read, so every chunk reuses
 //     that one envelope and no code path can produce a second value. The len() check below
 //     cannot fail on any input, and deleting the straddling sleep leaves the test green.
 //   - Comparing them against the created this call was handed does catch something. Injecting

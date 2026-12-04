@@ -125,10 +125,28 @@ is asking for different text, not expressing a tolerance, and all three measured
 output with and without them. Fields describing the *response* are refused with a 400 naming every
 one, since a client that sent `n: 3` indexes `choices[2]`.
 
-`response_format` is refused for a third reason: `json_object` promises valid JSON, which needs
-constrained decoding this engine does not implement, and honouring the request without it is not
-possible. Measured on Gemma 3 270M, a reply asked for as JSON came back as a markdown fence, so a
-client calling `json.loads` on it fails somewhere far from the request that caused it. `{"type":
+`response_format: {"type": "json_object"}` is served, and the promise it makes is kept by
+constraining the reply rather than by hoping: every sampling step is restricted to tokens that
+keep the output a prefix of a valid JSON document, and the sequence stops when that document
+closes. A caller can `json.loads` the message without a fence-stripping step. Measured on Gemma 3
+270M without the constraint, a reply asked for as JSON came back as a markdown fence, which is
+what a client then fails on far from the request that caused it.
+
+Two things about it are worth knowing before relying on it:
+
+- The guarantee is about **syntax, not content**. The reply parses; nothing makes it a *useful*
+  object, and a constrained decoder cannot improve the model. Measuring it is how this was
+  checked: the tests hand every reply to Go's `encoding/json` rather than to a table of
+  expectations written here.
+- `max_tokens` becomes a bound the reply can end before. The grammar will not let the budget run
+  out with an unclosed brace, and it stops as soon as the document completes -- so a
+  `max_tokens: 400` request that writes `true` returns 1 completion token with
+  `finish_reason: "stop"`, not `"length"`.
+
+`response_format: {"type": "json_schema"}` is still refused. Arbitrary JSON is what the constraint
+can promise; "matches this schema" needs the schema's own `properties`, `required` and `enum` fed
+into the same mask, and this build does not do that. Send the schema in the prompt and validate
+the reply in your own code, or ask for `json_object` and check the shape yourself. `{"type":
 "text"}` and an absent field are served, because they ask for what the server does anyway.
 
 Chat's `echo` is still refused this way: OpenAI's chat schema does not define it, so there it
@@ -154,10 +172,11 @@ implemented now, and the model's own template is what renders it:
 Three things are still refused, each with a reason rather than a blanket "not implemented":
 `tool_choice: "required"` and a named `tool_choice` (no template in the supported subset has a
 field that forces a call, so the constraint would reach no prompt), `function.strict` (it promises
-the arguments match the schema exactly, which needs constrained decoding this engine does not
-have), and the deprecated `functions`/`function_call` pair (a different schema; translating it
-would drop fields while looking like it worked). Empty forms are served, because they ask for what
-the server would do anyway -- `tools: []` and `tool_choice: "none"` answer normally.
+the arguments match that function's schema exactly; the JSON constraint can make the arguments
+parse, and matching a named schema is the same work `json_schema` needs), and the deprecated
+`functions`/`function_call` pair (a different schema; translating it would drop fields while
+looking like it worked). Empty forms are served, because they ask for what the server would do
+anyway -- `tools: []` and `tool_choice: "none"` answer normally.
 
 Everything else that used to be refused has been implemented instead -- `n`, `logprobs`,
 `top_logprobs`, `echo` on completions, `max_completion_tokens`, `best_of` and `suffix` -- each

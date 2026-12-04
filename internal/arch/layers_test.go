@@ -22,16 +22,17 @@ const module = "github.com/pplmx/orbix/"
 // depends on nothing -- it is a cross-cutting concern, not a layer, and putting it at the top would
 // make every edge into it look like a violation.
 var layer = map[string]int{
-	"otel":     0,
-	"gguf":     1,
-	"f16":      2,
-	"quant":    3,
-	"kernel":   4,
-	"tokenize": 5,
-	"chat":     6,
-	"llama":    7,
-	"engine":   8,
-	"server":   9,
+	"otel":        0,
+	"gguf":        1,
+	"f16":         2,
+	"quant":       3,
+	"kernel":      4,
+	"jsongrammar": 5, // beside tokenize: both turn between text and the units a model emits
+	"tokenize":    5,
+	"chat":        6,
+	"llama":       7,
+	"engine":      8,
+	"server":      9,
 }
 
 // allowed holds the exceptions, each with the reason it is not a layering mistake.

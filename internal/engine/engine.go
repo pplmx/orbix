@@ -779,11 +779,33 @@ func (e *Engine) sample(s *sequence, eos int32) (int32, bool) {
 		return 0, false
 	}
 
+	// A constrained sequence stops in two extra places, both before the token leaves: when the
+	// constraint reports the region complete, and when its mask left nothing legal. Both end the
+	// reply at the stronger reason -- "stop", because a complete JSON document is a completed
+	// answer rather than a truncated one -- and both leave the sampler's own token out, since a
+	// document that has closed cannot legally carry another byte.
+	//
+	// Checking Satisfied here rather than after the token is appended is what keeps the reply
+	// from growing a trailing token: the constraint becomes satisfied by the token it accepted
+	// last, so the next round is the first that knows it.
+	if cs, ok := s.sampler.(*ConstrainedSampler); ok && cs.Satisfied() {
+		e.finish(s, Event{Done: true, FinishReason: "stop"})
+		return 0, false
+	}
+
 	// The repetition penalties are applied here rather than inside the sampler because they need
 	// the tokens already generated, and Sampler.Next sees only a row of logits. It is the same
 	// reason logit_bias is a wrapper and these are not.
 	applyPenalties(s.logits, &s.req, s.out)
 	tok := s.sampler.Next(s.logits)
+	// The mask is the authority on what may be emitted, so a row it emptied ends the sequence
+	// instead of contributing the token the sampler happened to draw. This is the only path where
+	// a sampled token is discarded; without it a stuck mask would deliver a token it had just
+	// forbidden.
+	if cs, ok := s.sampler.(*ConstrainedSampler); ok && cs.Exhausted() {
+		e.finish(s, Event{Done: true, FinishReason: "length"})
+		return 0, false
+	}
 	if tok == eos || contains(s.req.Stop, tok) {
 		e.finish(s, Event{Done: true, FinishReason: "stop"})
 		return 0, false

@@ -55,17 +55,48 @@ func TestReadmeCompatibilityListNamesRealFields(t *testing.T) {
 	}
 	// A refused name is checked against the refusal code instead of against a struct field, because
 	// the refusals live at three depths: a field (echo), a member inside a field's JSON value
-	// (response_format's json_object, tool_choice's "required", function.strict), and a content
-	// part (image_url). All three reach the caller as a quoted name in server.go or tools.go, which
-	// is what this compares against.
-	refusals := quotedStrings(t, filepath.Join(root, "internal", "server"), "server.go", "tools.go")
+	// (response_format's json_schema, tool_choice's "required", function.strict), and a content
+	// part (image_url). All three reach the caller as a quoted name in one of this package's source
+	// files, which is what this compares against.
+	//
+	// The file list is every non-test .go file in internal/server rather than a hand-written pair.
+	// A fixed list silently stopped covering the refusals the day the response_format check moved
+	// into its own file: the sentence was still in the tree and still guarded by nothing, which is
+	// the failure mode this whole test exists to prevent.
+	refusals := quotedStrings(t, filepath.Join(root, "internal", "server"), serverSources(t, root)...)
 	for _, m := range lists.refused {
 		if !mentions(refusals, m) && !fields["chatRequest"][m] && !fields["completionRequest"][m] {
 			t.Errorf("README says %q is refused by name, but neither a request struct nor a string "+
-				"literal in server.go/tools.go mentions it; a client would have the member ignored "+
-				"rather than refused", m)
+				"literal in internal/server mentions it; a client would have the member ignored rather "+
+				"than refused", m)
 		}
 	}
+}
+
+// serverSources lists the non-test Go files in internal/server.
+//
+// The guard has to see every file a refusal can live in, and it must keep seeing new ones: the
+// point of checking string literals is that a refusal is a name the caller reads back, and adding
+// a file is how this codebase adds refusals.
+func serverSources(t *testing.T, root string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(root, "internal", "server"))
+	if err != nil {
+		t.Fatalf("listing internal/server: %v", err)
+	}
+	var out []string
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		out = append(out, name)
+	}
+	if len(out) < 3 {
+		t.Fatalf("found %d non-test source files in internal/server, too few to be the real package",
+			len(out))
+	}
+	return out
 }
 
 // compatibilityMembers holds the three lists the paragraph states.

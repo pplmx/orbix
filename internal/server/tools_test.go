@@ -406,11 +406,11 @@ func TestCheckToolsRefusesWhatItCannotHonour(t *testing.T) {
 			wantMsg:   "declared more than once",
 		},
 		{
-			name:      "strict, which needs constrained decoding",
+			name:      "strict, which needs the schema in the constraint",
 			raw:       `[{"type": "function", "function": {"name": "f", "strict": true}}]`,
 			wantParam: "tools[0].function.strict",
 			wantCode:  "unsupported_parameter",
-			wantMsg:   "constrained decoding",
+			wantMsg:   "cannot match a named schema",
 		},
 	}
 	for _, c := range cases {

@@ -1,13 +1,13 @@
 # Changelog
 
-Orbix is a pure-Go, CGo-free LLM inference engine. Three releases have been tagged: `v0.1.0`,
-`v0.2.0` and `v0.3.0`. The project was developed for a while before any version was cut, so
-`v0.1.0` is a starting point rather than the sum of what changed since `v0.0.x`, and this file
+Orbix is a pure-Go, CGo-free LLM inference engine. Four releases have been tagged: `v0.1.0`,
+`v0.2.0`, `v0.3.0` and `v0.4.0`. The project was developed for a while before any version was cut,
+so `v0.1.0` is a starting point rather than the sum of what changed since `v0.0.x`, and this file
 covers everything from that point on.
 
-That opening line was written when v0.1.0 was cut and described the repository at that moment.
-It stayed on the page through two more releases, contradicting the sections listed below.
-The guard in `internal/arch/tagdoc_test.go` now checks this paragraph against the tag list.
+This paragraph is checked against the tag list rather than maintained by hand: the guard in
+`internal/arch/tagdoc_test.go` reads the newest tag out of `git tag` and requires it here, so
+cutting a release without updating this line fails the suite.
 
 ## What works today
 

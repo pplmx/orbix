@@ -404,11 +404,11 @@ The intended comparison is not "Orbix vs vLLM on an A100". It is "what does it t
 
 The roadmap is a learning path as much as a feature list. Each version adds one conceptual layer.
 
-**The labels below are the plan's, not the release list.** Three of them are tagged -- `v0.1.0`,
-`v0.2.0`, `v0.3.0` -- and the rest name the layer that work belongs to. `v0.4`, `v0.5` and `v1.0`
-describe features that are in the tree -- the K-quants and the prefix index, `bench --suite`,
-`/metrics`, `--otlp-endpoint` -- but no release was cut for them, which is why `git tag` does not
-list them and why there is no changelog section to read. Most of them are also named in
+**The labels below are the plan's, not the release list.** Four of them are tagged -- `v0.1.0`,
+`v0.2.0`, `v0.3.0`, `v0.4.0` -- and the rest name the layer that work belongs to. `v0.5` and
+`v1.0` describe features that are in the tree -- `bench --suite`, `/metrics`,
+`--otlp-endpoint` -- but no release was cut for them, which is why `git tag` does not list them
+and why there is no changelog section to read. Most of them are also named in
 `CHANGELOG.md`'s "What works today"; `serve --log-format` is the exception, whose access logging
 appears there (`log/slog`, under `server`) without the flag that selects text, json or off. That is the roadmap being a reading order rather than a release
 schedule; the distinction matters because a reader who wants v0.5's notes will not find them.

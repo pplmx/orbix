@@ -1,9 +1,9 @@
 # Supported models and quantization
 
-Orbix targets the GGUF ecosystem. The Status column names the release each family ships in. Three
-have been tagged -- `v0.1.0`, `v0.2.0` and `v0.3.0` -- so a marker at or below `v0.3` names a
-release that exists, and `v0.4` is the next one planned. The marker says when a family arrived
-rather than whether it works: `done` means implemented and cross-checked against a real checkpoint,
+Orbix targets the GGUF ecosystem. The Status column names the release each family ships in. Four
+have been tagged -- `v0.1.0`, `v0.2.0`, `v0.3.0` and `v0.4.0` -- so a marker at or below `v0.4`
+names a release that exists, and `v0.5` is the next one planned. The marker says when a family
+arrived rather than whether it works: `done` means implemented and cross-checked against a real checkpoint,
 
 **Figures marked "measured" in this document are snapshots, not thresholds.** They came from one
 machine at one time with one checkpoint on disk, and move with the host's load and with which

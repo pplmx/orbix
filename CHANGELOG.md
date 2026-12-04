@@ -33,6 +33,147 @@ so in the README.
 Binaries for linux/amd64, linux/arm64, darwin/amd64, darwin/arm64 and windows/amd64 are built
 with `CGO_ENABLED=0` and ship with per-file SHA-256 sums.
 
+## v0.4.0 (2026-12-04)
+
+### Feat
+
+- **server**: constrain replies to JSON for response_format json_object
+- **server**: serve /v1/embeddings from the model's own residual stream
+- **just**: mutate can run the whole repository, not just the named package
+- **chat**: two more statement errors say where they are
+- **chat**: statement-level parse errors name their offset too
+- **chat**: a for-tag missing its in clause says where it is
+- **chat**: every expression error now says where it happened
+- **chat**: expression parse errors say where they happened
+- **bench**: --repeat turns a suite row into a median with its spread
+- **gguftest**: let a fixture state a rotation narrower than its head
+- **just**: add check-guard, which breaks a documented claim and runs its guard
+- **just**: add a mutate recipe that flips boolean returns
+- **just**: add a coverage recipe that instruments every package
+- **chat**: render Mistral's templates, which need three constructs at once
+- **chat**: implement selectattr, list and string so Mistral templates parse
+- **cli**: print the model settings that change the answer, not just the shapes
+- **llama**: rotate gemma3's local and global layers at their own frequencies
+
+### Fix
+
+- **justfile**: restore check-guard's document on a signal too
+- **justfile**: restore mutated sources on a signal, and count sites never tested
+- **justfile**: count a guard's own RUN line, not its subtests
+- **chat**: render whole numbers up to 2^53 as digits
+- **chat**: make NaN ordering comparisons false
+- **kernel**: refuse dimensions whose product wraps, instead of relying on check order
+- **llama**: refuse a mixture-of-experts file that routes to no experts
+- **scripts**: make count.go fail on what it cannot read, not shrink
+- **scripts**: teach jinja-diff which asset it is meant to refuse
+- **bench**: say which column the --repeat median covers, because it is one
+- **scripts**: write the three tokenizer keys the converter was leaving out
+- **just**: stop check-guard reporting the opposite of the truth in two cases
+- **llama**: take the Qwen3 reference from dense weights, not a quantized kernel
+- **server**: describe both deliveries of a pool refusal in its help text
+- **server**: name every cause in the trace_spans_dropped_total help text
+- **scripts**: require the dump to carry every case the script can run
+- **scripts**: refuse an empty comparison in the two cross-checkers the first pass missed
+- **scripts**: refuse a cross-check that compared nothing
+- **chat**: four defects the divergence table was hiding
+- **chat**: five defects the operation matrix found, and the divergences it should not report
+- **chat**: refuse a slice of a number or a null
+- **chat**: refuse a number as the left operand of an in-a-string test
+- **chat**: refuse an ordering comparison whose two sides differ in type
+- **chat**: a number equals only a number
+- **chat**: refuse a string method on a number
+- **chat**: emit JSON null from tojson, and trim the spelling a template prints
+- **chat**: refuse length of a number or a boolean
+- **chat**: emit a caller's number from tojson as a JSON number
+- **quant**: make Decode name what the build does support
+- **chat**: refuse a selectattr keyword argument for its form, not its count
+- **chat**: reproduce a two-name for header in full, not just its first name
+- **chat**: name the index the template wrote, not the converted one
+- **quant**: retract a denial the file contradicts thirty lines later
+- **tokenize**: name the cross-checked families, which the page had inverted
+- **chat**: bound the walks a cyclic value can make infinite
+- **chat**: bound repetition, not the size of the input
+- **chat**: charge the walks that cost as much as their operand
+- **chat**: charge each loop iteration to the render budget
+- **chat**: name the filters that answer none, which an ordinal had misplaced
+- **gguf**: return ErrNoTensor instead of leaving the sentinel unused
+- **docs**: performance.md's paged KV figure matched no configuration
+- **chat**: refuse trim on a container rather than rendering nothing
+- **chat**: refuse a string method on a sequence instead of answering
+- **changelog**: header said "first tagged release" while the body listed three
+- **server**: two doc comments that were written twice, and a guard for the shape
+- **server**: one route table for both registration and the 404/405 fallback
+- **engine**: three skips bet on a short generation the fixture rules out
+- **tokenize**: three more skips named a fixture defect as a case that does not apply
+- **tokenize**: three skips named a fixture defect as a case that does not apply
+- **cli**: a comment said the test should fail, and the code skipped instead
+- **docs**: model inspect --json was in no reference table, and two more blind spots
+- **docs**: healthcheck's flags were in no reference table
+- **cli**: a missing model says which command refused to start
+- **docs**: the memory table's Qwen row carried the wrong parameter count
+- **bench**: --suite hung on an empty prompt instead of reporting it
+- **bench**: --repeat is honoured by --suite, and three lists said otherwise
+- **arch**: the instruction budget is shared, so checking one file misses it
+- **stress**: the drain poll waits 600s, not a budget calibrated on an idle host
+- **just**: check-guard passes its arguments as arguments, not as script text
+- **arch**: the size table's total row is checked in all five cells
+- **just**: check-guard looks up the guard's package instead of being told
+- **chat**: a render error named the package twice
+- **server**: both error writers pick the type from the status
+- **scripts**: the genfixture command in its own comment does not run
+- **llama**: DecodeStep returned the buffer, whose length is the largest batch so far
+- **cli**: tell healthcheck what --addr should look like
+- **server**: say what tokens_generated_total counts, which is not delivery
+- **otel**: refuse a child span whose parent has no trace id
+- **just**: stop the fuzz recipe from scraping a target out of prose
+- **gguftest**: give the query matrix the width its key states
+- **server**: keep the most likely token when two alternatives render alike
+- **server**: say a number is out of range instead of naming its own type
+- **engine**: seed one generator for every entry point
+- **server**: keep one logprob entry per token when a character spans several
+- **server**: decide the release from the text, not from two byte counts
+- **server**: match stop strings against the text the caller sees
+- **server**: describe a released character once, not twice
+- **server**: withhold a stop gate's entries until its text is released
+- **server**: trim the leading spaces the tokenizer actually removed
+- **server**: release the stop gate's held tail on an ordinary ending
+- **server**: treat a marker pair that holds no call as the parser does
+- **server**: carry a held token's log probability out with its text
+- **server**: report log probabilities only for text the reply shows
+- **server**: make a streamed tool call answer what the blocking body answers
+- **server**: release the prose after a call however the reply was chunked
+- **chat**: collect every filter argument, not only the first
+- **cli**: stop the shared --workers text naming a flag half the commands lack
+- **quant**: refuse an undecodable type before reading the tensor
+- **tokenize**: fold case on the clitic alternative only where llama.cpp does
+- **stress**: size the harness for a real checkpoint, which it had never run against
+- make a gated run report numbers, and refuse a for-header with a bare 'if'
+- **llama**: read sliding_window_pattern as integers too, and refuse what it cannot read
+- **llama**: give gemma2 its window when a file omits the key
+
+### Refactor
+
+- **chat**: drop the ordering arm sameOrderShape cannot admit
+- move recipe facts out of AGENTS.md, and cut the comments around them
+- **llama**: drop attentionParams' layer argument
+- drop three struct fields nothing reads
+- **cli**: drop two serveFlags fields nothing reads
+- **llama**: drop five no-op assignments left by the LoadConfig split
+- **chat**: drop typeName, which duplicated shapeName with dead branches
+- **cli**: one KV-size formula, and test the warning threshold's boundary
+- **cli**: helpFor's model case was a duplicate, and its comment said otherwise
+- **cli**: one place registers the sampling flags run and chat share
+- **chat**: seed the REPL's sampler through the shared constructor
+
+### Perf
+
+- **kernel**: the 2.2x is real, but it is the worker count, not the axis
+- **kernel**: the 1.2x at 8k does not reproduce, and the benchmark says why
+- **kernel**: record both clean readings of the two-worker speed-up
+- **kernel**: the 1.18x reproduces on an idle machine, and 41k is now asserted
+- **llama**: record what scoreBuffers costs, and why it is not optimised
+- **quant**: stop Preload at the first error instead of decoding the rest
+
 ## v0.3.0 (2026-11-27)
 
 ### Feat

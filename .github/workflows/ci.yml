@@ -442,7 +442,7 @@ jobs:
           go-version: "1.27"
           cache: true
 
-      - uses: astral-sh/setup-uv@v10.4.1
+      - uses: astral-sh/setup-uv@v10.4.2
 
       - name: just fixture
         run: just fixture
@@ -477,7 +477,7 @@ jobs:
           go-version: "1.27"
           cache: true
 
-      - uses: astral-sh/setup-uv@v10.4.1
+      - uses: astral-sh/setup-uv@v10.4.2
 
       - name: just jinja-diff
         run: just jinja-diff
@@ -506,7 +506,7 @@ jobs:
           go-version: "1.27"
           cache: true
 
-      - uses: astral-sh/setup-uv@v10.4.1
+      - uses: astral-sh/setup-uv@v10.4.2
 
       - name: just build
         run: just build

@@ -81,13 +81,21 @@ func runSuiteWithNoGates(t *testing.T) int {
 		t.Fatalf("running the suite with no gates set: %v\n%s", err, lastLines(string(out), 40))
 	}
 	// This test's own child instance skips by design, and counting it would make the row compare
-	// against itself plus one. Every other skip is what the row is about.
+	// against itself plus one. Every other skip is what the row is about -- with one exclusion,
+	// below.
 	n := 0
 	for line := range strings.SplitSeq(string(out), "\n") {
 		if !strings.HasPrefix(line, skipPrefix) {
 			continue
 		}
-		if strings.Contains(line, "TestModelsDocStatesTheNoGateSkipCount") {
+		// The line is "--- SKIP: TestName (0.00s)", so the name is what precedes the timing.
+		// Cutting at the first space rather than trimming the suffix keeps this working for a
+		// subtest, whose name contains slashes but still ends at the same separator.
+		name, _, _ := strings.Cut(strings.TrimPrefix(line, skipPrefix), " ")
+		if strings.Contains(name, "TestModelsDocStatesTheNoGateSkipCount") {
+			continue
+		}
+		if toolDependentSkips[name] {
 			continue
 		}
 		n++
@@ -97,6 +105,28 @@ func runSuiteWithNoGates(t *testing.T) int {
 			"skipped at all, which would be a bigger change than this guard can interpret")
 	}
 	return n
+}
+
+// toolDependentSkips names the tests that skip when an external tool is missing rather than when a
+// checkpoint is.
+//
+// They have to be left out of the count for the row to mean anything. The row is a fact about the
+// tree -- how many tests a missing checkpoint silences -- and these four are facts about the
+// machine: TestScriptsParse wants a bare python3, TestDocShellBlocksParse wants bash,
+// TestLintConfigExclusionCountIsReproducible wants golangci-lint v2, and none of the three is part
+// of what a checkpoint buys.
+//
+// Measured 2026-12-04, which is what put them here: CI's -race and darwin jobs install no Python,
+// so TestScriptsParse skipped there and the suite counted 28 against a row of 27, while a
+// developer machine with python3 counted 27 and passed. The two differences are not a drifted
+// number; they are the row measuring something it was never supposed to include. Keeping the list
+// explicit rather than inferring it from the skip message follows the rule the rest of this file
+// already sets -- the gate variables are read from the tests, and a hand-written second copy of a
+// fact the tree states immediately is a copy that drifts.
+var toolDependentSkips = map[string]bool{
+	"TestScriptsParse":                           true,
+	"TestDocShellBlocksParse":                    true,
+	"TestLintConfigExclusionCountIsReproducible": true,
 }
 
 // noGateEnv removes the fourteen checkpoint gates from env.

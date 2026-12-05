@@ -9887,3 +9887,105 @@ delta chunk 发出去。时机是这段改动里第二个要判断的地方：
 先看注释占比。
 
 `just check` 全绿，`just docs` 无问题。
+
+## 第十七轮：把两处行号引用改成函数名，以及为什么这件事要连守卫一起换，2026-12-05
+
+上一轮结尾记了一个候选：`docs/modern-go.md` 里按行号引用代码的两处，被上一轮的改动撞坏了两次。
+这一轮把它做完。
+
+### 症状：一个与自己无关的编辑会让引用失效
+
+`docs/modern-go.md` 用行号指认了两处代码：
+
+```text
+internal/server/server.go:510、:524、:625、:636、:2844    ← 5 处 errors.As 站点
+server.go:1957                                            ← eventEnvelope 的构造位置
+```
+
+上一轮我在 `server.go` 里加代码，第一组从 2825 被推到 2857；又给新 helper 补了几行注释，推到 2844。
+**两次都改的是同一个数字，而两次的编辑都与那 5 处 errors.As 无关。**
+
+这正是 AGENTS.md 里那条「按名字引用，不要按坐标」的场景，也已经是本仓库第二次栽在同一件事上
+（`.golangci.yml` 里 `inspect.go` 的三个行号曾同样被迫跟着改动走，后来换成了函数名）。
+
+### 改法：文档写函数名，守卫按函数名核对
+
+文档那一句现在写成：
+
+```text
+它们分布在三个函数里：`chatContent.UnmarshalJSON`（2 处）、`stopField.UnmarshalJSON`（2 处）
+与 `decodeJSON`（1 处）。
+```
+
+守卫跟着换了判据，从「这些行号上确实有那个声明」变成三件事：
+
+1. 总数仍是 5（原来那两条句子里的数字照旧各自核对）。
+2. 文档点名的每个函数在 `server.go` 里**存在**。
+3. 每个函数体里的站点数**等于文档说它有的那个数**。
+
+第 3 条是这次改动的关键：它让守卫从「坐标对不对」变成「论证对不对」。往
+`chatContent.UnmarshalJSON` 里加第六处，会红在「说 2 处、实际 3 处」；把整个文件往下挪一百行，不会红。
+**这正是它该有的行为。**
+
+数站点用的是 AST（`ast.Inspect` 找 `ValueSpec` 且类型是 `*json.UnmarshalTypeError`），不是文本匹配：
+同一个表达式在方法里是 `Recv.Name`、在普通函数里是 `Name`，而 `decodeJSON` 的那处还嵌在复合字面量
+里面，按行扫会数错。
+
+第二处（`eventEnvelope` 构造位置）的原文本来就同时写了函数名和行号：
+
+```text
+`eventEnvelope` 在 `streamResponse` 开头构造一次（`server.go:1957`）
+```
+
+**名字已经把话说完了，行号是冗余的那一半。** 删掉行号，守卫改成从文档里读出函数名、确认它存在、
+并确认它的函数体里真的出现 `eventEnvelope{`。
+
+### 四次注入，每次都点名它该抓的那件事
+
+```text
+`chatContent.UnmarshalJSON`（2 处）改成（3 处）
+  → RED "says chatContent.UnmarshalJSON holds 3 errors.As site(s); it holds 2"
+`decodeJSON` 改成 `noSuchFunc`
+  → RED "server.go defines no such function; the sentence names a place that is not there"
+总数 5 改成 6（两处句子一起改）
+  → RED "says 6 errors.As sites need to change with v2; server.go has 5"
+`streamResponse` 改成 `handleChat`
+  → RED "that function's body builds no eventEnvelope"
+```
+
+**还有一次反向注入，它才是这次改动成立的理由**：在 `server.go` 的 `package` 行下方插入 50 行注释，
+然后跑守卫——**绿**。同样的编辑在改之前会让两条守卫都红。判据是：
+
+> 一次改动如果只让它能抓的东西变多，那是加固；如果它同时让**不该抓的东西不再被抓**，那才是修对了。
+
+### 一个差点写进去的坏设计
+
+第二处守卫的第一版把函数名同时写进了文档和测试：
+
+```go
+if got, want := sentence[1], "streamResponse"; got != want {
+    t.Fatalf("the claim names %s, and this test checks %s; update one of them", got, want)
+}
+```
+
+注入 `noSuchFunc` 时它报的是「claim names noSuchFunc, and this test checks streamResponse」——**一句
+指责测试自己常量的话**，而不是指出文档在说一个不存在的函数。失败消息指向错误的地方，等于把守卫变成
+了噪音。
+
+改成从文档里读名字、直接去核实：报的是「server.go defines no such function; the sentence names a
+place that is not there」。**判据：守卫的失败消息必须说清是文档错了还是代码错了，不能只说两边不一样。**
+
+### 没有动的那些行号
+
+`docs/architecture-review.md` 里还有十几处 `serve.go:241` 这类引用。它们**不**该改：
+
+```text
+The line numbers below are from the revision this analysis was written against. After 4.4 they
+no longer point at `gguf.Open` ... and are kept because they say where the problem was, not
+where the code is.
+```
+
+那是一份**历史审计记录**，行号在里面是「当时在哪儿」的证据，不是「现在在哪儿」的指针。把它改成函数名
+会抹掉这份证据。判据：**指针要换成名字，档案要留着坐标并写明它是坐标。**
+
+`just check` 全绿。

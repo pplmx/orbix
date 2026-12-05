@@ -1,6 +1,7 @@
 package tokenize
 
 import (
+	"strings"
 	"testing"
 	"unicode/utf8"
 
@@ -3813,5 +3814,33 @@ func TestRuneClassifiersOnEmptyInput(t *testing.T) {
 	}
 	if !isWordRuneAt("a") {
 		t.Error("isWordRuneAt does not recognise a letter")
+	}
+}
+
+// TestSplitAsianRunsNeverEmitsAnEmptyPiece pins the shape of the pieces this splitter returns.
+//
+// It matters because the guard `if i > start` decides whether the text before a run becomes a
+// piece, and flipping it to `>=` appends an empty string for every input that starts with an Asian
+// character. That flip survives the suite: the pieces go to splitByRule, which recurses on each one
+// and returns nothing for "", so the empty piece is dropped one level up and the pre-tokenized
+// output is identical. Measured 2026-12-06: splitByRule("中文") returns ["中文"] either way.
+//
+// The guard is therefore not covered by any behavioural test, and this one covers the function's
+// own contract instead: an empty piece is not a chunk, and a caller that concatenates the result to
+// recover the input would still be right, but a caller that counts chunks would not.
+func TestSplitAsianRunsNeverEmitsAnEmptyPiece(t *testing.T) {
+	for _, in := range []string{"中文", "中文a", "a中", "中a文", " 中", "中 文", "", "abc"} {
+		got := splitAsianRuns(in)
+		for i, piece := range got {
+			if piece == "" {
+				t.Errorf("splitAsianRuns(%q) = %q: piece %d is empty, and an empty piece is not a "+
+					"chunk", in, got, i)
+			}
+		}
+		// Whatever the pieces are, joining them has to reproduce the input: this splitter cuts,
+		// it never rewrites.
+		if joined := strings.Join(got, ""); joined != in {
+			t.Errorf("splitAsianRuns(%q) joined back to %q", in, joined)
+		}
 	}
 }

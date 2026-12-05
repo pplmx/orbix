@@ -10240,3 +10240,77 @@ param = "chat_template_kwargs", want "tools"
 「这个新用例如果实现错了，这条断言会红吗」，答不上来就先改断言。
 
 `just check` 全绿。
+
+## 第二十一轮：一轮没有产出的核对，以及它排除了什么，2026-12-05
+
+上一轮的缺陷是从「字段组合扫描」里出来的。这一轮把那套办法铺开到别的面，**没有找到需要改的东西**。
+按 AGENTS.md 的要求，没有产出的一轮要把排除了什么写清楚，否则下一轮会重复同一遍。
+
+### 扫过的面与结论
+
+| 面                       | 方法                                                   | 结论                                                |
+| ------------------------ | ------------------------------------------------------ | --------------------------------------------------- |
+| chat 端点 19 个字段组合  | 每个字段单独 + 与 `json_object` 组合                   | 18 正常；`tools` 的 param 归错已在上轮修掉          |
+| usage 的两条传输是否一致 | 6 种形状（plain/budget1/json/stop/n2）分别跑阻塞与流式 | 6 种全部逐字段相等                                  |
+| metrics 的计数恒等式     | 正常请求与 3 次取消各跑一遍，读 `/metrics`             | submitted=finished、按 reason 求和相等、cancel 计入 |
+| models 端点              | 5 条路径 + 3 个错误方法                                | 200/404/405 都符合约定；`created: 0` 有写下理由     |
+| 访问日志                 | 四类请求（400 字段错、404 模型、400 坏 JSON、200）     | 四类都记，字段齐全                                  |
+| 请求体上限               | 三个端点各送 2 MB body                                 | 三个都是 413 `body_too_large`，文案一致             |
+| CLI 的窗口预算算术       | `--max-tokens` 取 4093/4094/4095，配 fixture           | 4093 通过；4094/4095 都报「超出 4093」并说清两个数  |
+| SSE 写入失败的处理       | 读 `eventWriter.send` 与 `newEventWriter`              | 每处不可达/忽略的分支都有实测理由，无需改           |
+
+### 两个「看起来像缺陷、实际不是」的，值得记判断过程
+
+**`"created": 0` 在 `/v1/models` 里。** OpenAI 那边是 Unix 时间戳，零看起来像没填。但代码里写明了理由：
+
+> created is zero rather than a real timestamp because nothing here knows one: a GGUF file records
+> no creation date, and the file's mtime is when it was copied rather than when the model was
+> trained. Zero is the epoch, which is at least visibly "unknown" instead of plausible and wrong.
+
+这是**「零值即未知」的显式选择**，不是漏填。判据：一个可疑的常量先看它旁边有没有理由；有理由且理由
+成立，就不是缺陷。
+
+**`genfixture /tmp/fx/m.gguf` 没写到那个路径。** 我以为参数是位置参数，实际是 `-out`，文档注释第一段
+就写着 `go run ./scripts/genfixture -out /tmp/stress.gguf`。这条记下来是因为它属于**我误读工具**，
+而那和工具错了在现象上一样：文件出现在预期之外的地方。
+
+判据：**先读工具的用法，再断定它错了。** 这一轮我差点把它当成缺陷去"修"。
+
+### 这一轮真正的产出：一条关于测试的判据
+
+上一轮发现 `TestChatRefusesTheFieldsItValidates` 用 `strings.Contains(body, param)` 判断，而那个断言
+在 param 归错时照样绿。这一轮把同一类断言在仓里数了一遍：
+
+```bash
+grep -rn "strings.Contains(body\|Contains(readBody\|Contains(w.Body" --include=*_test.go internal cmd | wc -l
+# 64
+```
+
+64 处。逐个看下来**没有第二处是同一种失效**：其余断言的是调用方自己发进去的值（编码名、上下文长度、
+块数），那些值不会「恰好」出现在解释性散文里，所以子串搜索对它们是有效的判据。
+
+区别在这里：**断言一个「值」时子串是对的；断言一个「归属」（哪个字段、哪一方）时，必须比较那个字段
+本身。** `Contains(body, "tools")` 问的是「出现过吗」，而问题是「就是 tools 吗」——两者在消息正文
+提到该词时分离。
+
+这条已经写进上一轮的记录；这一轮补上的是**范围的界**：仓里 64 处子串断言，属于「归属」性质的是
+chat 与 completions 那两张 param 表，其余（编码名、上下文长度、块数、finish_reason 字面量）都是
+「值」，不该动。**把一条判据无差别地铺到整仓，会把有效的断言改成噪音。**
+
+复算这个界用两条命令：
+
+```bash
+grep -rn "strings.Contains(body\|Contains(readBody\|Contains(w.Body" --include=*_test.go internal cmd | wc -l
+# 64
+grep -rn "Error.Param" --include=*_test.go internal | grep -c "!="
+# 41 —— 比较 param 字段本身的断言，本来就是主流写法
+```
+
+第二行是这次真正值得记的数：**41 处已经在比较 `param` 字段**，说明这条规矩在仓里早已是惯例，
+漏掉的是那两张表。所以上一轮的修正不是「引入一条新规范」，是**把两处落伍的写法对齐到已有的 41 处**。
+
+### 为什么下一轮不必再扫这些面
+
+上表每一行都给出了方法和结论；这些面在**当前代码**上是干净的。下一轮若继续，值得换的不是另一个端点，
+而是另一个性质——例如并发下的行为、或与真实 checkpoint 的数值对齐（`/models` 下有四份，上一轮没用到）。
+`just check` 全绿。

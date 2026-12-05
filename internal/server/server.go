@@ -2195,10 +2195,17 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 		}
 		return completionLogprobs(described, offset)
 	}
+	// shown accumulates the text the client's copy covers, so that a constrained reply can be
+	// closed at the end from the same view the caller has. Only built when the request asked for
+	// JSON: it is one string per choice, and no other request needs it.
+	var shown strings.Builder
 	write := func(part string, described []logprobText, offset int) bool {
 		if tcg == nil {
 			if part == "" && described == nil {
 				return true
+			}
+			if p.jsonMode {
+				shown.WriteString(part)
 			}
 			return emit(streamItem{index: index, delta: part, logprobs: chunkFor(described, offset)})
 		}
@@ -2229,6 +2236,9 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 		if len(held) > 0 {
 			described, offset = appendHeld(held, described, offset)
 			held = nil
+		}
+		if p.jsonMode {
+			shown.WriteString(out)
 		}
 		return emit(streamItem{index: index, delta: out, logprobs: chunkFor(described, offset)})
 	}
@@ -2462,6 +2472,15 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 		if _, parsed := parseToolCalls(tcg.text); len(parsed) > 0 {
 			reason = "tool_calls"
 			calls = assignToolCallIDs(p.responseID, parsed)
+		}
+	}
+	// The closing bytes go last, after every held byte has been released and before the terminal
+	// chunk, so the document a streaming client accumulates is the one the blocking path returns.
+	if p.jsonMode {
+		if suffix := jsonSuffix(shown.String()); suffix != "" {
+			if !emit(streamItem{index: index, delta: suffix}) {
+				return generated, cancelled, false
+			}
 		}
 	}
 	// One final chunk carries the finish reason, the calls when there are any, and an empty

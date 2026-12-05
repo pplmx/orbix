@@ -10,7 +10,7 @@
 
 | 包                     | 代码行    | 函数（含方法） | 顶层函数 | 测试行    | 测试/代码 |
 | ---------------------- | --------- | -------------- | -------- | --------- | --------- |
-| `internal/server`      | 6033      | 136            | 67       | 16342     | 2.71      |
+| `internal/server`      | 6072      | 137            | 68       | 16421     | 2.70      |
 | `internal/llama`       | 5278      | 141            | 43       | 15600     | 2.96      |
 | `internal/tokenize`    | 4907      | 139            | 110      | 7528      | 1.53      |
 | `internal/chat`        | 4370      | 105            | 59       | 7501      | 1.72      |
@@ -24,7 +24,7 @@
 | `internal/f16`         | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/jsongrammar` | 866       | 30             | 4        | 773       | 0.89      |
 | `internal/arch`        | 14        | 0              | 0        | 12141     | 867.21    |
-| **合计**               | **33129** | **869**        | **479**  | **90342** | **2.73**  |
+| **合计**               | **33168** | **870**        | **480**  | **90421** | **2.73**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -599,7 +599,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 第九节的三项是小时的清理，第三节到第七节是结构问题。这件事两者都不是，却是最影响阅读的：
 **24 个函数在 100 行以上**（2026-12-03 复算；本轮拆分前是 18，详见本节末尾的清单；
 用 AST 按 `FuncDecl` 的起止行数，不用括号计数——注释里的花括号会把
-统计骗成几千行；869 个函数）。本轮按当下代码逐个处理，每改一个都核对错误字符串
+统计骗成几千行；870 个函数）。本轮按当下代码逐个处理，每改一个都核对错误字符串
 与字段赋值是否逐字保留。
 
 | 函数                      | 之前 | 之后 | 拿出来的部分                                                                        |
@@ -614,29 +614,34 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 `cmdServe` 与 `cmdBench` 仍在 200 行以上：剩下的部分是"装配 + 运行"，是一条连续流程，再切只会
 把一步拆成两半而不减少读者要在脑中持有的东西。
 
-**现存 24 个 >=100 行函数**（`go run ./scripts/count.go -long` 实测，869 个函数）：`chat.evalExpr`
+**现存 24 个 >=100 行函数**（`go run ./scripts/count.go -long` 实测，870 个函数）：`chat.evalExpr`
 318、`cli.cmdServe` 274、`tokenize.preFamilyOf` 277、`cli.cmdBench` 246、`server.streamOneChoice`
-333、`server.generate` 222、`cli.runTo` 182、`tokenize.loadPreTokenization` 157、`server.blockingResponse`
+352、`server.generate` 222、`cli.runTo` 182、`tokenize.loadPreTokenization` 157、`server.blockingResponse`
 141、`cli.chatSession` 135、`llama.attentionBatch` 127、`tokenize.splitKimiK2` 123、`engine.Submit`
 127、`server.handleChat` 123、`server.choiceObject` 103、`gguftest.kvs` 123、`server.resolvePrompt` 106、`server.handleMetrics` 119、`gguf.Read` 107、
 `chat.lex` 103、`chat.parseCompare` 105、
 `chat.evalStringMethod` 124、`chat.evalFilter` 161、`chat.collectReads` 102。
 
-**这份清单按总行数排，会误导一部分判断。** 2026-11-29 量了一次注释占比：`streamOneChoice` 的
-333 里 **169 行是注释、164 行是代码**，注释密度 51%——它排第一，但按代码行它和 `evalExpr`
+**这份清单按总行数排，会误导一部分判断。** 2026-12-05 复算了一次注释占比：`streamOneChoice` 的
+352 里 **174 行是注释、178 行是代码**，注释密度 49%——它排第一，但按代码行它和 `evalExpr`
 （251 行代码 / 316 总行）不在一个量级。前十名按代码行重排后顺序变了不少：
 
 ```text
 代码行 / 总行   函数
-  164 /  333   streamOneChoice      ← 注释占一半，拆分只会把论证搬到另一个文件
+  178 /  352   streamOneChoice      ← 注释占一半，拆分只会把论证搬到另一个文件
   251 /  316   evalExpr             ← 按代码行它是最大的那个
   141 /  277   preFamilyOf
   130 /  222   generate
   106 /  157   loadPreTokenization
 ```
 
-这条不是给 `streamOneChoice` 辩护。"333 行"确实是阅读负担，但负担的性质是**要读完 169 行论证
-才能安全改这 164 行代码**，不是"代码太长"。两者的处理方式不同：前者要么把论证压成文档里的指针，
+（这一组数 2026-11-29 是 164/333。同一天加上流式 reply 的 JSON 收尾时它涨到 365，
+把那段论证搬到 `jsonSuffix` 的文档注释里之后回落到 352：**代码行没变多少，注释行从 169 涨到
+174**——涨的正是本该写进共享 helper 的那段理由。这也说明这条清单的排名会跟着注释走，
+按它判断"该拆哪个函数"之前先看注释占比。）
+
+这条不是给 `streamOneChoice` 辩护。"352 行"确实是阅读负担，但负担的性质是**要读完 174 行论证
+才能安全改这 178 行代码**，不是"代码太长"。两者的处理方式不同：前者要么把论证压成文档里的指针，
 要么承认这段逻辑本来就该有人完整读一遍；后者才靠抽函数。上一轮试过用 `tokenLedger` 重构掉这套
 状态，差分探测给出旧代码 6 处不一致、新代码 10 处，那次正是把"读起来乱"当成了"结构该换"。
 

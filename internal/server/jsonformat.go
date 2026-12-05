@@ -131,12 +131,32 @@ func wantsJSON(raw json.RawMessage) bool {
 // A text the grammar cannot accept at all -- which should not happen, since the mask produced it
 // -- comes back unchanged, because guessing a repair would put content in a reply the model never
 // wrote.
-func closeJSON(text string) string {
+func closeJSON(text string) string { return text + jsonSuffix(text) }
+
+// jsonSuffix returns the bytes that close text, or "" when it already ends on a whole document or
+// cannot be parsed at all.
+//
+// It is the half of closeJSON the streaming path needs: a streamed reply has already sent its
+// chunks, so it cannot be handed a new whole text -- it needs the bytes that go after what it
+// sent, as one more chunk. Splitting it here rather than deriving the suffix twice keeps the two
+// paths on one rule; the blocking path is the identity "text plus what it owes".
+//
+// The streaming path has to call it at all because the mask refuses to spend a token on bytes a
+// closer can say for free, so a small budget leaves the document open by construction. Without
+// this the two transports disagreed about the same request: measured on /v1/completions with
+// max_tokens 1, the blocking body was "null" and parsed while the streamed text was "" and did
+// not, and budgets 2 and 3 failed the same way on both endpoints.
+//
+// It runs once, at the end, rather than per chunk: the suffix belongs to the finished document,
+// and closing mid-stream would put bytes in a chunk the grammar had not yet reached.
+func jsonSuffix(text string) string {
 	var st jsongrammar.State
 	for i := range len(text) {
 		if !st.Step(text[i]) {
-			return text
+			// Bytes that violate the grammar mean this text is not the reply the mask produced,
+			// so there is nothing honest to append.
+			return ""
 		}
 	}
-	return text + string(st.Finish())
+	return string(st.Finish())
 }

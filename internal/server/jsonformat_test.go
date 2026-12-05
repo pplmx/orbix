@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -216,5 +217,83 @@ func TestJSONObjectLeavesTextModeAlone(t *testing.T) {
 	if got.Usage.CompletionTokens < 16 {
 		t.Fatalf("a plain request generated %d of its 16 tokens; the constraint is leaking into "+
 			"requests that did not ask for it (reply %q)", got.Usage.CompletionTokens, text)
+	}
+}
+
+// TestJSONObjectStreamsParseableUnderEveryBudget is the constraint's promise at the boundary a
+// budget puts on it: whatever max_tokens is, the text a streaming client accumulates parses.
+//
+// TestJSONObjectStreamsParseableContent above uses a budget of 16, which is generous enough that
+// the generated token lands mid-document and the reply closes itself. That made it blind to the
+// case this test exists for: with max_tokens 1 the mask refuses every token, so nothing is
+// generated at all, and the streamed reply was the empty string -- which does not parse. Measured
+// on /v1/completions with max_tokens 1: the blocking path returned "null" and parsed, the
+// streaming path returned "" and did not. Same request, same budget, two answers.
+//
+// The budgets below include 1 deliberately. It is the smallest budget the API accepts and the one
+// a client uses to ask "what is the cheapest legal answer", and it is exactly where a mask that
+// refuses every token leaves an empty document.
+func TestJSONObjectStreamsParseableUnderEveryBudget(t *testing.T) {
+	srv, _ := newTestServerModel(t, gguftest.Model{NoEOS: true, NoBytes: true})
+	for _, budget := range []int{1, 2, 3, 4, 5, 8} {
+		for _, path := range []string{"/v1/completions", "/v1/chat/completions"} {
+			t.Run(fmt.Sprintf("%s/budget=%d", path, budget), func(t *testing.T) {
+				var body string
+				if path == "/v1/chat/completions" {
+					body = fmt.Sprintf(`{"messages": [{"role": "user", "content": "hi"}], `+
+						`"max_tokens": %d, "stream": true, `+
+						`"response_format": {"type": "json_object"}}`, budget)
+				} else {
+					body = fmt.Sprintf(`{"prompt": "hi", "max_tokens": %d, "stream": true, `+
+						`"response_format": {"type": "json_object"}}`, budget)
+				}
+				resp := post(t, srv.Handler(), path, body)
+				if resp.StatusCode != http.StatusOK {
+					_ = resp.Body.Close()
+					t.Fatalf("status = %d, want 200", resp.StatusCode)
+				}
+				content := collectStream(t, resp.Body)
+				var v any
+				if err := json.Unmarshal([]byte(content), &v); err != nil {
+					t.Errorf("the streamed reply %q with a %d-token budget is not a JSON "+
+						"document: %v", content, budget, err)
+				}
+			})
+		}
+	}
+}
+
+// TestJSONObjectStreamsTheSameTextAsItBlocks pins that the two transports agree.
+//
+// The promise is about the reply, not about the transport, so a client that streams and one that
+// does not must receive the same document for the same request. Before the streaming path closed
+// its reply they did not: with max_tokens 1 the blocking body was "null" and the streamed text
+// was "". Equality is a stronger claim than "both parse" -- a streaming path that appended
+// something merely valid, or that closed at a different point, would satisfy the parse test and
+// change what the caller sees.
+func TestJSONObjectStreamsTheSameTextAsItBlocks(t *testing.T) {
+	srv, _ := newTestServerModel(t, gguftest.Model{NoEOS: true, NoBytes: true})
+	for _, budget := range []int{1, 2, 3, 4, 5, 8, 16} {
+		t.Run(fmt.Sprintf("budget=%d", budget), func(t *testing.T) {
+			body := fmt.Sprintf(`{"prompt": "hi", %%s "max_tokens": %d, `+
+				`"response_format": {"type": "json_object"}}`, budget)
+			blockingResp := post(t, srv.Handler(), "/v1/completions", fmt.Sprintf(body, ""))
+			var blocking completionResponse
+			if err := json.NewDecoder(blockingResp.Body).Decode(&blocking); err != nil {
+				_ = blockingResp.Body.Close()
+				t.Fatalf("decoding the blocking body: %v", err)
+			}
+			_ = blockingResp.Body.Close()
+
+			streamResp := post(t, srv.Handler(), "/v1/completions", fmt.Sprintf(body, `"stream": true,`))
+			streamed := collectStream(t, streamResp.Body)
+
+			want := blocking.Choices[0].Text
+			if streamed != want {
+				t.Errorf("the streamed text is %q and the blocking text is %q for the same "+
+					"request; the json_object promise is about the reply, so the transport must "+
+					"not change it", streamed, want)
+			}
+		})
 	}
 }

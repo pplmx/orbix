@@ -1484,6 +1484,51 @@ func TestGetSignedness(t *testing.T) {
 	}
 }
 
+// TestGetUnsignedAcceptsTheBoundaryItExistsToAdmit pins the top and bottom of the unsigned
+// conversions, which the narrowing-overflow test leaves unread.
+//
+// TestGetSignedness asserts that -1 is rejected as an unsigned type, and
+// TestGetRejectsNarrowingOverflow asserts that a value one past a narrow type's maximum is
+// rejected. Both read only the reject side. mutating `n < 0` to `n <= 0` in intAs, or
+// `n > ^uint(0)` to `>=` in uintAs, therefore leaves the package green -- measured, 0.15s each
+// -- and every one of those flips makes the accessor answer "this key is absent" for a value
+// the file really holds, which is indistinguishable from a hyperparameter the model does not
+// set.
+//
+// Each case is a value on the boundary itself, not near it: a stored signed zero read as
+// uint64 and as uint, and MaxUint64 read as uint. The two destinations are separate arms of
+// intAs, so a test for one does not cover the other.
+func TestGetUnsignedAcceptsTheBoundaryItExistsToAdmit(t *testing.T) {
+	// A signed zero is the lowest value the unsigned arms may accept. It is also the one an
+	// off-by-one rejects as absent rather than as negative.
+	zero := buildFile([]kv{{"orbix.test.zero", i32Val(0)}}, nil, 32, nil)
+	fz, err := Read(bytes.NewReader(zero))
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if got, ok := fz.Get[uint64]("orbix.test.zero"); !ok || got != 0 {
+		t.Errorf("Get[uint64](stored int32 0) = %d, %v, want 0, true", got, ok)
+	}
+	if got, ok := fz.Get[uint]("orbix.test.zero"); !ok || got != 0 {
+		t.Errorf("Get[uint](stored int32 0) = %d, %v, want 0, true", got, ok)
+	}
+
+	// MaxUint64 is the highest value the uint arm may accept on a 64-bit build, and the reason
+	// uintAs exists at all: a uint64 at the top of its range cannot pass through int64.
+	widest := buildFile([]kv{{"orbix.test.max", u64Val(math.MaxUint64)}}, nil, 32, nil)
+	fw, err := Read(bytes.NewReader(widest))
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if got, ok := fw.Get[uint64]("orbix.test.max"); !ok || got != math.MaxUint64 {
+		t.Errorf("Get[uint64](stored MaxUint64) = %d, %v, want the full value", got, ok)
+	}
+	if got, ok := fw.Get[uint]("orbix.test.max"); !ok || got != uint(math.MaxUint64) {
+		t.Errorf("Get[uint](stored MaxUint64) = %d, %v, want the full value on a 64-bit build;"+
+			" refusing it rejects the widest value the destination can hold", got, ok)
+	}
+}
+
 // TestHugeDimensionsDoNotWrap covers tensor shapes whose element count overflows int64.
 //
 // Dims come straight from the file, so hostile or corrupt values must not be trusted to produce
@@ -1525,6 +1570,19 @@ func TestHugeDimensionsDoNotWrap(t *testing.T) {
 	}
 	if b, ok := small.Bytes(); !ok || b != 24 {
 		t.Errorf("Bytes() = %d, %v, want 24, true", b, ok)
+	}
+
+	// The largest product that still fits int64 must come back exact, not saturated. The
+	// saturation guard reads `n > math.MaxInt64/int64(d)`, so the flip to `>=` refuses the
+	// quotient itself -- and nothing above reaches that value: the overflowing shapes all sit
+	// well past it, and {6} sits far below. Measured before this case existed: with the flip in
+	// place the package stayed green, and dims {3, 3074457345618258602} -- a product of exactly
+	// MaxInt64-1 -- reported MaxInt64 instead of its real element count.
+	atCeiling := TensorInfo{Dims: []uint64{3, 3074457345618258602}, Type: F32}
+	const want = int64(math.MaxInt64 - 1)
+	if n := atCeiling.N(); n != want {
+		t.Errorf("N(3 x 3074457345618258602) = %d, want %d: the product fits int64 exactly,"+
+			" so it is neither saturated nor one short", n, want)
 	}
 }
 

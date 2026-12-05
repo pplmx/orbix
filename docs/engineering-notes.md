@@ -10674,3 +10674,82 @@ just SCOPE=all mutate internal/server/server.go ./internal/server
 
 `SCOPE=all` 是必要的：默认的 `pkg` 只跑单包测试，而 `server` 的判断有多处是由 `engine` 和
 `internal/arch` 的测试间接覆盖的，窄范围跑出来的存活数会偏高。
+
+## 第二十七轮：`mutate` 看不到比较运算符，手工补扫出两个真缺口，2026-12-05
+
+### 工具的边界
+
+上一轮把 `mutate` 铺遍了主要包。这一轮先读它是怎么找站点的：
+
+```bash
+sites=$(grep -nE '^\s*return (true|false)$' "$src" | cut -d: -f1 || true)
+```
+
+**只找 `return true/false`。** 比较运算符一个都不碰——而 `>=` 与 `>` 差一格正是本仓库踩过两次的
+缺陷形态（第二轮的 embedding 窗口、第四轮的行号）。工具的覆盖边界决定了它的结论边界，
+所以这一轮手工补扫。
+
+### 扫法与结果
+
+用一条正则找出「长度/位置与一个上限比较」的站点，挑出与 `ContextLen`、`MaxTokens`、`maxActive`、
+`limit` 相关的九个——那是改变一格就会静默出错的地方。逐个翻转后跑 `./internal/engine/
+./internal/server/`：
+
+| 站点                                      | 失败测试数 |
+| ----------------------------------------- | ---------- |
+| `engine.go` 窗口 `pos >= ContextLen`      | 3          |
+| `engine.go` 预算 `out >= MaxTokens`       | 3          |
+| `engine.go` 提示词 `len > ContextLen`     | 2          |
+| `engine.go` 第二处预算                    | 1          |
+| `embeddings.go` 输入 `len > ContextLen`   | 1          |
+| `server.go` 提示词 `>= ContextLen`        | 1          |
+| **`embed.go` 队列 `embeds >= maxActive`** | **0**      |
+| **`policy.go` 准入 `ready <= limit`**     | **0**      |
+
+七个被锁住，两个没有。
+
+### 缺口一：`policy.go` 的准入快路径
+
+`admit` 在「这一轮装得下所有请求」时直接返回输入，不排序。翻转成 `len(ready) < limit` 后，
+**恰好装满时**会走排序分支，返回顺序按优先级而不是按 id。
+
+我先怀疑这是等价变异（排序后的结果相同），于是写了个探针：
+
+```text
+原始：        ids 1,2（所有策略）
+翻转成 <：    fair → ids 2,1
+```
+
+**不是等价的**。而 `Pump` 在 `admit` 之前刚用 `sortByID` 排过序，注释写明那是为了
+「deterministic order keeps runs reproducible」。这个翻转让那一轮的解码顺序变成任何策略都没选过的
+顺序。
+
+为什么没人发现：**现有五个 `admit` 测试全部用 `limit < len(seqs)`**，没有一个走到快路径。
+补的测试显式用「两条请求、上限 2」，并让两条的优先级不同——**相等的话，排序恰好保持原序，
+断言就分不出快路径和慢路径**。
+
+### 缺口二：embedding 队列的上限
+
+`Embed` 在入队前检查 `len(e.embeds) >= e.maxActive`。翻转成 `>` 后队列能装 `maxActive+1` 个。
+整套测试绿——因为要把队列填满，需要一个**不跑 pump** 且连调两次 `Embed` 的场景，而现有测试没有。
+
+补的测试这么做，但第一版**挂住了**：上限错了就不拒绝，而是入队，然后等一个永远不来的 pump。
+超时后测试进程被杀，输出的是一堆 goroutine 转储，不是「上限错了」这句话。
+
+改成在 goroutine 里调用 + `select` 5 秒超时，失败消息直接说：
+
+```text
+second Embed neither returned nor was refused within 5s: it was admitted past a full queue
+(MaxActive 1, queued 2) and is now waiting for a pump that never runs
+```
+
+这与第十四轮那条同源：**超时不是断言**。一个在错误实现下挂起的测试，和一个通过的测试一样没用。
+
+### 两个判据
+
+1. **工具的覆盖范围就是它结论的范围。** `mutate` 找 `return true/false`，所以「全部 caught」
+   这句话只对布尔返回值成立。写结论时要把范围说出来，否则下一个人会以为比较运算符也验过。
+2. **给「快路径 / 慢路径」写测试时，输入必须让两条路给出不同结果。** 优先级相等的两条请求
+   在排序后恰好保持原序，那种输入下这个测试永远绿。
+
+`just check` 全绿。

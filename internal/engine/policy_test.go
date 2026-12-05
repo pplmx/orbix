@@ -1889,3 +1889,41 @@ func TestShortestCanStarveALongSequence(t *testing.T) {
 	// Asserting the long sequence produced nothing would not: that holds before it is ever
 	// advanced, so it says nothing about whether it was admitted.
 }
+
+// TestAdmitKeepsOrderWhenEverythingFits covers the fast path, which every existing admit test
+// steps over.
+//
+// The tests above all pass limit < len(seqs), so they exercise the policy branches. When the
+// round holds everything, admit returns the input unchanged and no policy is consulted -- that is
+// what makes an uncontended round allocation-free and, more importantly, what keeps the order
+// Pump established with sortByID.
+//
+// Measured 2026-12-05 by flipping the guard to `<`: with two sequences and a limit of two, fair
+// priority then returned them by priority instead of by id, and `go test ./internal/engine/
+// ./internal/server/` stayed green. The order is observable in which sequence is decoded first
+// within a round, so the flip is a real behaviour change, not an equivalent mutation.
+func TestAdmitKeepsOrderWhenEverythingFits(t *testing.T) {
+	// Priorities differ on purpose: with equal ones, a policy sort would happen to preserve the
+	// input order and the assertion could not tell the fast path from the slow one.
+	seqs := []*sequence{fakeSeq(0, 5, 0, -1), fakeSeq(1, 5, 0, -1)}
+	seqs[0].req.Priority, seqs[1].req.Priority = 0, 9
+
+	for _, pol := range []Priority{PriorityFIFO, PriorityShortest, PriorityFair} {
+		t.Run(pol.String(), func(t *testing.T) {
+			for _, n := range []int{0, 1, 2} {
+				got := admit(seqs[:n], n, pol)
+				if len(got) != n {
+					t.Fatalf("limit %d admitted %d sequences, want %d", n, len(got), n)
+				}
+				for i := range got {
+					if got[i].id != i {
+						t.Errorf("limit %d with %s returned ids %v; everything fits, so the input "+
+							"order has to survive untouched -- otherwise the round decodes "+
+							"sequences in an order no policy chose", n, pol, ids(got))
+						break
+					}
+				}
+			}
+		})
+	}
+}

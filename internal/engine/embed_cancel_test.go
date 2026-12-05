@@ -147,3 +147,56 @@ func TestWithdrawEmbedRemovesOnlyItsOwnJob(t *testing.T) {
 		t.Errorf("queue holds %d jobs after withdrawing an absent one, want 1", got)
 	}
 }
+
+// TestEmbedRefusesWhenItsQueueIsFull covers the bound that decides how many embedding jobs may
+// wait at once.
+//
+// The limit is MaxActive, the same one a generation request meets, and it is checked before the
+// job is appended. Nothing tested it: `just mutate` flipped `>=` to `>` in that guard and the
+// whole suite stayed green, because filling the queue needs a pump that is not running and a
+// sequence of calls that the existing tests never make.
+//
+// The queue is filled by calling Embed on a goroutine rather than by writing the field, so the
+// test exercises the same path a caller does.
+func TestEmbedRefusesWhenItsQueueIsFull(t *testing.T) {
+	path := gguftest.Model{NoEOS: true, ContextLen: 32}.Write(t, t.TempDir())
+	e, tok := loadModelAt(t, path, Options{MaxActive: 1})
+	ids := tok.Encode("hi", true)
+
+	// No pump runs during this test, so the first job stays queued and holds the only slot.
+	started := make(chan struct{})
+	go func() {
+		close(started)
+		_, _ = e.Embed(context.Background(), [][]int32{ids})
+	}()
+	<-started
+	waitFor(t, func() bool { return e.queuedEmbeds() == 1 })
+
+	// With the slot taken the next call is refused rather than queued, which is what keeps an
+	// unbounded number of callers from each holding a cache.
+	//
+	// Called on a goroutine with a deadline rather than inline: a bound that is wrong admits the
+	// call instead of refusing it, and an admitted call then waits for a pump this test never
+	// starts. Inline, that is a hang rather than a failure -- measured, the first version of this
+	// test sat until the harness killed it and reported nothing about the bound.
+	refused := make(chan error, 1)
+	go func() {
+		_, err := e.Embed(context.Background(), [][]int32{ids})
+		refused <- err
+	}()
+	select {
+	case err := <-refused:
+		if !errors.Is(err, ErrQueueFull) {
+			t.Fatalf("second Embed returned %v, want ErrQueueFull: the queue holds MaxActive jobs "+
+				"already (%d of %d), so accepting another would make the bound mean nothing",
+				err, e.queuedEmbeds(), e.MaxActive())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("second Embed neither returned nor was refused within 5s: it was admitted past "+
+			"a full queue (MaxActive %d, queued %d) and is now waiting for a pump that never runs",
+			e.MaxActive(), e.queuedEmbeds())
+	}
+	if got := e.queuedEmbeds(); got != 1 {
+		t.Errorf("queue holds %d jobs after a refusal, want 1: a refused call must not be enqueued", got)
+	}
+}

@@ -2267,3 +2267,60 @@ func TestLoadConfigRejectsZeroRopeDim(t *testing.T) {
 		t.Errorf("error = %v, want it to name rope.dimension_count", err)
 	}
 }
+
+// TestLoadConfigGemma2WindowComesFromTheArchitecture covers the `defaultWindow` branch.
+//
+// Gemma 2 is defined to have a sliding window; the key is optional in a file, and its absence is
+// a converter that predates the key rather than a checkpoint trained without a window. So when the
+// key is missing -- or when it is present and zero -- the architecture's own 4096 has to apply.
+//
+// Nothing tested that. Flipping the guard from `v > 0` to `v >= 0` accepts an explicit zero and
+// assigns it, which skips the `defaultWindow` branch and leaves a Gemma 2 file attending over its
+// whole context with no window at all. Measured: the whole suite stayed green, because every window
+// test uses llama or mistral, and neither has a defaultWindow.
+func TestLoadConfigGemma2WindowComesFromTheArchitecture(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		base func() []kv
+	}{
+		{"key absent", func() []kv { return nil }},
+		{"key present and zero", func() []kv {
+			return []kv{{"gemma2.attention.sliding_window", u32Val(0)}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := defaultTiny()
+			// Every key carries the architecture as its prefix, so switching to gemma2 means
+			// rewriting the prefix, not just the value -- replaceKey would leave llama.* keys
+			// in place and the load would fail on a missing gemma2.embedding_length.
+			kvs := c.kvs()
+			for i := range kvs {
+				if kvs[i].key == "general.architecture" {
+					kvs[i].val = strVal("gemma2")
+					continue
+				}
+				if after, ok := strings.CutPrefix(kvs[i].key, "llama."); ok {
+					kvs[i].key = "gemma2." + after
+				}
+			}
+			if extra := tc.base(); extra != nil {
+				kvs = append(kvs, extra...)
+			}
+			f, err := gguf.Read(bytes.NewReader(buildFile(kvs, c.tensors(), nil)))
+			if err != nil {
+				t.Fatalf("Read: %v", err)
+			}
+			cfg, err := LoadConfig(f)
+			if err != nil {
+				t.Fatalf("LoadConfig: %v", err)
+			}
+			if cfg.Arch != "gemma2" {
+				t.Fatalf("Arch = %q, want gemma2; the fixture rewrite did not take", cfg.Arch)
+			}
+			if cfg.WindowLen != 4096 {
+				t.Errorf("WindowLen = %d, want 4096: Gemma 2's window is part of the architecture, "+
+					"so a missing or zero key must not disable it", cfg.WindowLen)
+			}
+		})
+	}
+}

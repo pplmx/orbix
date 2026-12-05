@@ -10874,80 +10874,74 @@ line 233 op 2: caught       ← int(id) >= v 改成 >，我的测试抓到了
 
 `just check` 全绿。
 
-## 第三十轮：配方自己报了一次假的「全部抓住」，因为它没说是谁抓住的，2026-12-05
+## 第三十轮：修正上一轮的归因，并补上 Gemma 2 的窗口缺省，2026-12-06
 
-上一轮造了 `mutate-cmp`。这一轮拿它扫 `internal/llama/config.go`（24 个比较站点，超参数校验），
-第一遍报 **8 个存活**。
+### 先说修正
 
-### 其中两个是真的边界缺口
-
-两者都是区间的**闭端**，而现有测试只测了远离端点的值：
-
-| 站点                   | 边界            | 现有测试用的值  | 翻成 `>=` 后的后果               |
-| ---------------------- | --------------- | --------------- | -------------------------------- |
-| `attention.key_length` | `(0, hidden]`   | 64（hidden=8）  | 恰好等于 hidden 的合法文件被拒   |
-| `rope.dimension_count` | `(0, head_dim]` | 6（head_dim=4） | 恰好等于 head_dim 的合法文件被拒 |
-
-`key_length` 那条尤其值得记：**错误消息自己写着 `outside (0, %d]`**——方括号表示闭区间，
-而代码用 `>` 检查，两者一致；但把它改成 `>=` 之后，代码与它自己打印的那句话矛盾，而没有任何测试
-发现。判据：**错误消息里的区间记号（`[` 与 `]`）是对边界语义的断言，值得有一条测试站在端点上。**
-
-两条都补了接受性测试（放进 `TestLoadConfigRejects` 是错的——那张表只测拒绝），并各自注入确认会红。
-
-`key_length` 的测试还要把 `heads` 设成 1，否则夹具生成的注意力张量形状不对，文件会因**另一个**原因
-被拒——那样测试就变成了在测张量校验，而不是这条边界。
-
-### 然后配方报「0 of 24 survived」，而这是假的
-
-补完两个测试后重跑 `SCOPE=all`，报全部抓住。但手工验剩下六个时，它们**全都还活着**。差异查下来是：
+上一轮同一位置写的是「`SCOPE=all` 报 0 存活是假的，因为 `internal/arch` 的行数守卫抓住了每个变异」。
+**归因是错的。** 复核：
 
 ```text
-$ just SCOPE=all mutate-cmp internal/llama/config.go ./internal/llama
-  ...
-  0 of 24 survived
+干净树上把 sliding_window > 0 翻成 >= 0
+  go test ./internal/arch/   -> ok（24s，不红）
+  go test ./...  连跑三次     -> 每次 exit 0
 ```
 
-`SCOPE=all` 跑的是 `./...`，其中包括 `internal/arch`——而那些守卫里有一条比较**文档里的测试行数**。
-翻转一个比较不改变行数，但翻转后如果 `go vet`/构建产生的行数变化，或者该守卫本来就会因为别的
-原因变红，它就把整个 `go test ./...` 弄成非零，于是每个变异都被记成 caught。
+翻转不改变行数，行数守卫本来就不该红。当时它红，是因为**我正在同时改
+`docs/architecture-review.md` 的行数**：文档已经写成新测试加完后的值，而测试还没加进去。
+红是编辑造成的，不是翻转造成的。
 
-实测单个变异：`./...` 下 2 个 FAIL，全是 `TestArchitectureReviewSizeTableMatchesTheCode`；
-`./internal/llama` 下 0 个 FAIL。**两者对同一次翻转给出相反结论。**
+判据：**跑变异扫描期间不要同时编辑文档。** 树上的文档守卫把「文档说 N 行」与「实际 N 行」比较，
+改文档正好打破它，而它的失败经 `./...` 合并后会读成「这个变异被抓住了」。
 
-这条 justfile 里本来就有注释警告过（「a flip can be reported as caught by a size-table guard」），
-但它只是散文，配方本身不区分。这一轮给配方加了第三列：每次 caught 都打印**是哪个包**抓住的，
-并在总结里点名有多少个不是来自被测包：
+上一轮加的「打印是哪个包抓住的」仍然有用——正是它让这次错误可见，只是当时我把可见的现象解释错了。
+
+### 按正确方式找到的真缺口
+
+干净树上重扫 `internal/llama/config.go`，`sliding_window`（600 行）存活。查下去是真缺口：
+
+```go
+if v, ok := f.Get[int](arch + ".attention.sliding_window"); ok && v > 0 {
+    cfg.WindowLen = v
+} else if p.spec.defaultWindow > 0 {
+    cfg.WindowLen = p.spec.defaultWindow   // Gemma 2 的 4096
+}
+```
+
+翻成 `>= 0` 后，文件里显式写 `sliding_window = 0` 走第一支、把 `WindowLen` 赋成 0，于是
+**`defaultWindow` 那一支永远走不到**。对 Gemma 2，一个写了 0 的文件就从「4096 的滑动窗口」变成
+「无窗口」。
+
+没人发现是因为：现有窗口测试用的是 `llama` 和 `mistral`，**这两个架构的 `defaultWindow` 都是 0**——
+这条分支从来没被任何测试执行过。
+
+补的 `TestLoadConfigGemma2WindowComesFromTheArchitecture` 跑两种输入（键缺失、键显式为 0），
+都必须得到 4096。注入翻回 `>= 0` → RED，报
+`WindowLen = 0, want 4096: Gemma 2's window is part of the architecture`。
+
+写这条测试时踩了一个坑：直接 `replaceKey` 把架构改成 gemma2 会报 `missing gemma2.embedding_length`
+——**每个键都带架构前缀**，换架构要重写前缀而不只是改值。照 `TestLoadConfigMistral` 的写法用
+`strings.CutPrefix`。
+
+### 剩下的五个存活，逐条看过
 
 ```text
-  line 980 op 1: caught by github.com/pplmx/orbix/internal/arch
-24 caught by a package other than internal/llama; under SCOPE=all, internal/arch compares
-documents against line counts, so those verdicts may say nothing about behaviour
+expert_count > 0            改 >= 0 → 0 与「不写」等价，都是缺省值
+expert_used_count > 0       同上
+cfg.Experts > 0（566 op1）  同上，是那条上限检查的外层守卫
+sliding_window_pattern < 0  改 <= 0 → 0 已在上面被当作「未声明」处理
+c.WindowLen > 0（980）      同上，赋值后的读回判断
 ```
 
-**24 比 24 全部来自 `internal/arch`**——也就是说这个文件根本不该用 `SCOPE=all` 扫，用
-`SCOPE=pkg` 才问的是「llama 自己的测试有没有守住这些边界」。
+五条都是「0 表示未设置」这一族：翻成 `>=`/`<=` 只影响「显式写 0」，而 0 在语义上就是缺省值。
+**等价变异，不补测试。** 各自实测 `go test ./internal/llama/` 都是 0 个失败。
 
-判据补两条：
-
-1. **一个 verdict 要带上「谁给出的」。** 只报 caught/survived 的扫描，在 `./...` 这种宽范围下会把
-   无关守卫的失败算进结果。
-2. **散文里的警告不等于机械的防护。** 这条 justfile 注释存在了好几轮，而配方每次仍在产生这个误判；
-   改成让它**打印来源**之后，误判当场变成可见的。
+`expert_used_count > expert_count`（566 **op2**）不在存活名单里——它被三个测试抓住。按位置区分
+运算符因此是必要的：同一行的两个运算符结论相反。
 
 ### 最终
 
-补完这三个之后 `SCOPE=pkg` 再跑：24 个站点里 17 个被 llama 自己的测试守住，7 个存活，逐个看过：
-
-| 站点                                | 性质                                                           |
-| ----------------------------------- | -------------------------------------------------------------- |
-| `expert_count > 0`（551）           | 显式写 0 与不写等价，都表示「用缺省值」。等价变异。            |
-| `expert_used_count > 0`（554）      | 同上。                                                         |
-| `expert_used > experts`（566）      | 两个值都来自文件，改 `>=` 会让「相等」也被拒——但相等是合法的。 |
-| `sliding_window > 0`（600）         | 同 551。                                                       |
-| `sliding_window_pattern < 0`（753） | 改 `<=` 会让 0 被拒，而 0 已在上面被当作「未声明」处理过。     |
-| `WindowLen > 0`（980）              | 同上，是赋值后的读回判断。                                     |
-
-六个都是「0 表示未声明」这一族，翻转后只影响「显式写 0」这一种输入，而 0 在下游被当作缺省值处理——
-**等价变异，不补测试**。`expert_used > experts` 不在存活名单里：实测它被三个测试抓住。
+`SCOPE=pkg` 下 24 个站点：19 个被 `internal/llama` 自己的测试守住，5 个等价存活。
+这一轮新增两个测试（`rope.dimension_count = 0`、Gemma 2 窗口缺省），都已注入验证。
 
 `just check` 全绿。

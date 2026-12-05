@@ -10493,3 +10493,62 @@ $ grep -c '第 [0-9]* 行' CHANGELOG.md   # 0
 
 判据：**在档案里演示一个坏例子时，要么描述它而不是复现它，要么确认它落在不会被解析的位置。**
 这条档案自己的两次失败是最好的例子——比抽象地说「注意转义」具体得多。
+
+## 第二十四轮：连续第三轮，「一页没人检查」，这次是 README，2026-12-05
+
+第二十二轮是表外的包、第二十三轮是清单外的根页面。这一轮是 `docFiles` 里的排除理由——
+同一个母题第三次出现，所以先把它命名：**一条检查的输入决定了它的覆盖，而输入的边界很少被检**。
+
+### 缺陷：README 引用了一个可以被改名的测试，而没人检查
+
+`docFiles` 给 `TestDocsCiteRealTestNames` 提供要扫的文档，它的注释写着：
+
+> CONTRIBUTING.md is not included: it names recipes rather than tests
+
+只讨论了 CONTRIBUTING.md，README.md **从头到尾没被提起**——它既不在清单里，也不在「为什么不在」
+的理由里。而 README 第 65 行确实引用了一个测试名：
+
+```text
+This list is checked rather than remembered: `TestReadmeCompatibilityListNamesRealFields` reads it
+```
+
+实测：把这个测试改名，README 仍指着旧名字，按旧名去 `grep` 定义处返回空，
+`TestDocsCiteRealTestNames` **绿**。读者按 README 说的去看看那条检查，会得到一个不存在的名字。
+
+### 修法
+
+1. 把 README 加进 `docFiles`。验证：改名后守卫现在报
+   `README.md cites … which no _test.go file defines`。
+2. 加 `TestEveryDocPageCitesOnlyRealTests`：任何**不在**清单里的根页面，只要它引用了测试名就失败。
+
+第 2 条是把「为什么这一页不在清单里」从**断言**变成**被测的命题**。原来那句
+「CONTRIBUTING.md names recipes rather than tests」是关于文件内容的判断，而文件内容会变——
+变了之后，那一页既没人检查、理由本身也已经是假的，两件事都不会有人知道。
+现在往 CONTRIBUTING.md 里写一个测试名会立刻失败，那一刻正是把它挪进清单的时机。
+
+两次注入各自命中：
+
+```text
+把 README 引用的那个测试改名                        → RED（改前：绿）
+往 CONTRIBUTING.md 里写一个不存在的测试名          → RED "cites … but is not in docFiles"
+```
+
+### 三次同形缺陷，值得提炼成一条判据
+
+| 轮次 | 检查的输入       | 漏掉的东西                                    |
+| ---- | ---------------- | --------------------------------------------- |
+| 22   | `layer` 表的键   | 表外的包                                      |
+| 23   | 根页面硬编码清单 | `CHANGELOG.md`                                |
+| 24   | `docFiles`       | `README.md`（且它的排除理由根本没被写下来过） |
+
+三次的共同点：**检查本身的代码是对的，错的是它拿到的集合**。而集合的边界通常写在一句话里
+（`for _, x := range 某个表`），那句话没有任何东西守着。
+
+判据：**写一条遍历某个集合的检查时，同时写下「这个集合必须包含什么」，并让某个测试去核它。**
+「遍历表里的每一项」不隐含「表是全的」；「glob docs/*.md」不隐含「所有页面都在 docs/ 下」；
+「这个文件不用检查」是一句会过期的断言，不是事实。
+
+这一轮 README 那处尤其能说明问题：它的注释讨论了 CONTRIBUTING.md 的排除，**却没提 README
+一句**——读者会以为清单已经考虑过所有根页面，实际只是漏了一个没被想起来的。
+
+`just check` 全绿。

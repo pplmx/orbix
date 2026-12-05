@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -96,13 +97,22 @@ func docFiles(t *testing.T, root string) []string {
 	// rename would leave a reference to a test that no longer exists. A reader who pastes such a
 	// name into `go test -run` gets exit 0 having run nothing.
 	//
-	// CONTRIBUTING.md is not included: it names recipes rather than tests, and a test name in it
-	// would be prose about the suite rather than a command to run.
-	agents := filepath.Join(root, "AGENTS.md")
-	if _, err := os.Stat(agents); err != nil {
-		t.Fatalf("AGENTS.md is not readable: %v", err)
+	// README.md cites one too, and it was not in this list either: renaming that test left the
+	// README pointing at a name no file defines, with this guard green. Measured 2026-12-05 by
+	// renaming TestReadmeCompatibilityListNamesRealFields and checking that `grep -rn "func
+	// TestReadmeCompatibilityListNamesRealFields"` returns nothing while this test still passed.
+	//
+	// CONTRIBUTING.md is the one root page still excluded: it names recipes rather than tests, and
+	// a test name in it would be prose about the suite rather than a command to run. That is a
+	// claim about its content, so TestEveryDocPageCitesOnlyRealTests holds it to it -- if that
+	// file ever grows a test name, the exclusion stops being justified and this list must change.
+	for _, name := range []string{"AGENTS.md", "README.md"} {
+		path := filepath.Join(root, name)
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("%s is not readable: %v", name, err)
+		}
+		out = append(out, path)
 	}
-	out = append(out, agents)
 	if len(out) < 10 {
 		t.Fatalf("found %d documents, want at least 10", len(out))
 	}
@@ -154,4 +164,50 @@ func repoRoot(t *testing.T) string {
 	}
 	t.Fatal("no go.mod found above the test's directory")
 	return ""
+}
+
+// TestEveryDocPageCitesOnlyRealTests closes the "covered page" question from the other side.
+//
+// The list above decides which pages get checked. A page left off it is unchecked, and the only
+// thing that ever justified leaving one off was a claim about its content -- CONTRIBUTING.md names
+// recipes rather than tests. A claim about content goes stale the moment someone edits the file,
+// and then the page is unchecked *and* the reason for it is false.
+//
+// So the claim is tested instead of stated: any root Markdown page that cites a test name must be
+// in the list above. Adding a test name to CONTRIBUTING.md fails here, which is the moment to move
+// that page into docFiles rather than to notice months later that its references rot unread.
+func TestEveryDocPageCitesOnlyRealTests(t *testing.T) {
+	root := repoRoot(t)
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatalf("reading the repository root: %v", err)
+	}
+	covered := map[string]bool{}
+	for _, p := range docFiles(t, root) {
+		covered[filepath.Base(p)] = true
+	}
+
+	checked := 0
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") || covered[e.Name()] {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(root, e.Name()))
+		if err != nil {
+			t.Fatalf("reading %s: %v", e.Name(), err)
+		}
+		names := citedTestNames(string(raw))
+		if len(names) == 0 {
+			continue
+		}
+		checked++
+		t.Errorf("%s cites %v but is not in docFiles, so nothing checks those names. Move it into "+
+			"that list, or the exclusion is a claim about its content that just stopped being true",
+			e.Name(), names)
+	}
+	// The loop only proves something while at least one page is genuinely excluded; if every page
+	// ends up covered, this test has nothing left to watch and should be removed with the list.
+	if checked == 0 {
+		t.Logf("no unchecked page cites a test name; every root page is covered")
+	}
 }

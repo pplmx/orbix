@@ -10067,3 +10067,90 @@ result always parses」，这条组合直接违反了它，而文档里一个字
 改写成「那条守卫」，并注明它已被哪个测试取代——**历史记录可以有，但里面的名字不能指向空气。**
 
 `just check` 全绿。
+
+## 第十九轮：一次系统性的字段组合扫描，以及它翻出的两个缺陷，2026-12-05
+
+上一轮从一个字段组合（`echo` + `json_object`）里找到缺陷。这一轮把那个办法**穷举**：把 completions
+上每一个改变响应体的字段，逐个与 `json_object` 组合跑一遍。
+
+### 扫描本身很短，结果直接给出两个缺陷
+
+13 个组合里 12 个正常，`echo` 是上一轮已经修掉的。剩下一个是**新**的：
+
+```text
+logprobs=0  json=on  status=200 len=364
+logprobs=1  json=on  status=200 len=386
+logprobs=2  json=on  status=200 len=0     ← 空响应体
+logprobs=3  json=on  status=200 len=0
+logprobs=4  json=on  status=200 len=0
+logprobs=5  json=on  status=200 len=0
+logprobs=2  json=off status=200 len=714   ← 不带约束时正常
+```
+
+**200 加空 body**。这比一个 500 更难查，因为客户端无法把它和「连接被截断」区分开。
+
+### 两个缺陷，链条比看上去长
+
+定位过程记下来，因为它说明「先看到症状再猜原因」会走多远：
+
+1. 用 `t.Fatalf` 拿不到信息，改成 `io.ReadAll` 看原始 body —— 确认真的是 0 字节。
+2. 怀疑 panic 被 recover 吞了：把 `srv.log` 换成 `slog` 输出到 stderr —— **没有 panic**，
+   访问日志老老实实写着 `status=200 bytes=0`。
+3. 给 `writeJSON` 插一行 `fmt.Fprintf(os.Stderr, ...)` —— 它**确实被调用了**，status 是 200。
+4. 于是问题在编码环节。把 `_ = ...Encode()` 改成失败就 panic —— 拿到真正的原因：
+
+```text
+json: error calling MarshalJSON for type *server.orderedLogprobs:
+  server: encode logprob for "": json: unsupported value: -Inf
+```
+
+根因有两层：
+
+- **`topAlternatives` 把被 mask 的 token 当成了「最可能的 token」**。约束把每个被禁止的 logit 设成
+  负无穷，于是受约束的行里绝大多数是 `-Inf`；挑前 N 个时没有看这个值，`-Inf` 就进了候选列表，
+  它的对数概率是 `-Inf` —— 一个 JSON 没法表示的浮点数。
+- **`writeJSON` 把编码错误丢掉了**。它先写 200 状态头，再 `_ = Encode(body)`，于是编码失败时
+  客户端收到的是一个「成功但什么都没有」的响应，而服务端一个字都没说。
+
+### 修法与判据
+
+**第一处**：`topAlternatives` 跳过 `-Inf` 的条目。注释里写清为什么：
+
+> 被 mask 的 token 概率恰好是零，把它列成「最可能的 token」本身就是错的；它的对数概率还是
+> JSON 编不出来的值，那正是「受约束 + 要 alternatives」这个请求空着返回的原因。
+
+**第二处**：`writeJSON` 记日志。状态码已经发出去了，改不了，但**沉默不是可选项**：
+
+```go
+if err := json.NewEncoder(w).Encode(body); err != nil {
+    slog.Error("encoding the response body failed", "status", status, "err", err)
+}
+```
+
+判据：**一个已经开始写的响应，失败也要留痕。** 「反正状态码改不了」不是丢弃错误的理由——
+那条错误正是下一个排查者唯一能拿到的线索。这一轮它花了四步才被找到，而如果当初就记了日志，
+第一步的访问日志里就该有它。
+
+### 两处测试，两处注入，其中一次抓的是「静默少量」
+
+`internal/llama` 上加的单元测试断言两件事：被 mask 的条目**不在**列表里，而且列表**补满**到请求的
+个数。第二条不是凑数——一个只过滤不补位的实现会返回比调用方要求的更少的 alternatives，那是另一种
+静默的错误答案。两次注入各自命中：
+
+```text
+去掉 -Inf 跳过              → RED "a fully masked row produced [{0 -Inf} {1 -Inf}], want no alternatives"
+把 continue 改成 break      → RED "got 0 alternatives, want 3: ... filled from the rest"
+```
+
+服务端那层另有一条 `TestWriteJSONReportsAnEncodingFailure`，注入「静默丢弃错误」→ RED
+`"an unencodable body was served silently; the log says \"\""`。
+
+### 这一轮的方法值得留成一条可复用的判据
+
+**把字段两两组合扫一遍，比读代码找缺陷便宜。** 这次扫 13 个组合花的时间，比后面定位那一个缺陷短。
+扫描写起来是十几行表驱动，而它一次给出完整清单：哪些组合正常、哪些报错、哪些静默出错。
+
+判据补一条：**扫描要断言「成功时响应体确实可用」，不只断言状态码。** 那个 200 空 body 就是状态码
+检查放过的地方——只看 `resp.StatusCode == 200` 的扫描会把它报成正常。
+
+`just check` 全绿。

@@ -1,9 +1,14 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
+	"math"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -353,4 +358,80 @@ func TestJSONObjectRefusesEcho(t *testing.T) {
 		t.Errorf("json_object on its own answered %d, want 200", jsonOnly.StatusCode)
 	}
 	_ = jsonOnly.Body.Close()
+}
+
+// TestJSONObjectWithTopLogprobsAnswers pins that the two features compose.
+//
+// A constrained request that also asks for alternatives describes a row where nearly every logit
+// has been set to negative infinity. The alternatives were selected from that row without looking,
+// so a masked token could land in the list, and its log probability is -Inf -- a number JSON has no
+// spelling for. Measured: `logprobs: 2` with json_object answered **200 with an empty body**,
+// `logprobs: 1` answered normally, and plain logprobs without the constraint answered normally.
+//
+// The empty body is the second defect this test covers. writeJSON discarded the encoder's error
+// after writing the 200 header, so an unencodable body produced a successful status with nothing
+// in it -- the worst shape for a client, which cannot tell it from a truncated connection.
+func TestJSONObjectWithTopLogprobsAnswers(t *testing.T) {
+	srv, _ := newTestServerModel(t, gguftest.Model{NoEOS: true, NoBytes: true})
+	for _, top := range []int{1, 2, 3, 5} {
+		t.Run(fmt.Sprintf("logprobs=%d", top), func(t *testing.T) {
+			body := fmt.Sprintf(`{"prompt": "hi", "max_tokens": 8, "logprobs": %d, `+
+				`"response_format": {"type": "json_object"}}`, top)
+			resp := post(t, srv.Handler(), "/v1/completions", body)
+			raw, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil {
+				t.Fatalf("reading the body: %v", err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body: %s", resp.StatusCode, raw)
+			}
+			if len(raw) == 0 {
+				t.Fatalf("a 200 response carried no body: the encoder failed and writeJSON " +
+					"discarded the error after the status was already sent")
+			}
+			var got completionResponse
+			if err := json.Unmarshal(raw, &got); err != nil {
+				t.Fatalf("decoding the body: %v; body: %s", err, raw)
+			}
+			if len(got.Choices) != 1 {
+				t.Fatalf("choices = %d, want 1", len(got.Choices))
+			}
+			// The reply still has to be a JSON document: adding logprobs must not cost the
+			// guarantee the request asked for.
+			var v any
+			if err := json.Unmarshal([]byte(got.Choices[0].Text), &v); err != nil {
+				t.Errorf("the reply %q is not a JSON document: %v", got.Choices[0].Text, err)
+			}
+		})
+	}
+}
+
+// TestWriteJSONReportsAnEncodingFailure covers the second half of that defect.
+//
+// writeJSON wrote the status and then discarded the encoder's error, so a body JSON cannot spell
+// -- a logprob of -Inf was the one that occurred -- became a 200 with nothing in it. That is the
+// worst shape a failure can take here: the client sees a success it cannot parse and has no way to
+// tell it from a truncated connection, and nothing in the server said otherwise.
+//
+// The status cannot be changed once the header is sent, so the assertion is that the failure is
+// reported. A handler that logs nothing is what made this take a panic instrumenting writeJSON to
+// find.
+func TestWriteJSONReportsAnEncodingFailure(t *testing.T) {
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+
+	w := httptest.NewRecorder()
+	writeJSON(w, http.StatusOK, map[string]any{"impossible": math.Inf(-1)})
+
+	if !strings.Contains(buf.String(), "encoding the response body failed") {
+		t.Fatalf("an unencodable body was served silently; the log says %q", buf.String())
+	}
+	// And it has to name the cause, not just the fact: the message is what an operator greps
+	// for, and "failed" alone sends them to the handler rather than to the value.
+	if !strings.Contains(buf.String(), "-Inf") {
+		t.Errorf("the log does not name the unencodable value: %q", buf.String())
+	}
 }

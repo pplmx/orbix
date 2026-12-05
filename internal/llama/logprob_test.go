@@ -229,3 +229,41 @@ func TestTopAlternativesKeepsTokenOrderOnTies(t *testing.T) {
 			got[0].Logprob, got[1].Logprob)
 	}
 }
+
+// TestTopAlternativesSkipsMaskedTokens pins that a constrained row does not report forbidden
+// tokens as likely ones.
+//
+// A constraint sets every forbidden logit to negative infinity, so a masked row is mostly -Inf.
+// Selecting alternatives without looking at that put a zero-probability token in "the most likely
+// tokens at this position", and its log probability is -Inf -- which encoding/json refuses, so a
+// request asking for alternatives under the JSON constraint answered 200 with an empty body.
+//
+// Both halves are asserted: the masked entries are absent, and the list keeps filling from the
+// unmasked ones rather than coming back short. A filter that simply dropped them without
+// compensating would answer with fewer alternatives than the caller asked for, which is a
+// different silent wrong answer.
+func TestTopAlternativesSkipsMaskedTokens(t *testing.T) {
+	masked := float32(math.Inf(-1))
+	logits := []float32{masked, 5, masked, 3, 1, masked}
+	got := topAlternatives(logits, 1, 0, 3)
+	if len(got) != 3 {
+		t.Fatalf("got %d alternatives, want 3: the masked entries should be skipped and the list "+
+			"filled from the rest", len(got))
+	}
+	want := []int32{1, 3, 4}
+	for i, w := range want {
+		if got[i].ID != w {
+			t.Fatalf("alternatives = %v, want ids %v", got, want)
+		}
+		if math.IsInf(float64(got[i].Logprob), -1) {
+			t.Errorf("alternative %d has a -Inf logprob, which JSON cannot encode", i)
+		}
+	}
+
+	// When every entry is masked there are no alternatives to report: an empty list, not a list
+	// of -Inf values.
+	allMasked := []float32{masked, masked, masked}
+	if got := topAlternatives(allMasked, 1, 0, 2); len(got) != 0 {
+		t.Errorf("a fully masked row produced %v, want no alternatives", got)
+	}
+}

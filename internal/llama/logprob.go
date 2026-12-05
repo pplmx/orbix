@@ -98,11 +98,19 @@ func TokenLogprobs(logits []float32, chosen int32, temp float32, top int) (float
 //
 // It keeps a bounded, sorted slice rather than sorting the vocabulary: top is at most
 // MaxTopLogprobs, so a full sort would spend most of its work on candidates nobody reads.
+//
+// Tokens whose logit is negative infinity are skipped. A constraint sets every forbidden entry to
+// that value, so a masked row is mostly -Inf, and including one would report a "most likely token"
+// whose probability is exactly zero -- and whose log probability is a float JSON cannot encode,
+// which made a constrained request asking for alternatives answer 200 with an empty body.
 func topAlternatives(logits []float32, scale float32, logSumExp float64, top int) []Alternative {
 	best := make([]Alternative, 0, top)
 	// worst is the logit of the last entry, the cutoff a new candidate has to beat to enter.
 	worst := float32(math.Inf(-1))
 	for i, l := range logits {
+		if math.IsInf(float64(l), -1) {
+			continue
+		}
 		if len(best) == top && l <= worst {
 			// The common case by a wide margin: most of a 32k vocabulary loses here without
 			// touching the slice.

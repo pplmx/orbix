@@ -3046,7 +3046,14 @@ var errBodyTooLarge = errors.New("request body too large")
 func writeJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(body)
+	if err := json.NewEncoder(w).Encode(body); err != nil {
+		// The status is already on the wire, so this cannot become an error response. It must
+		// still be visible: discarding it produced a 200 with an empty body, which a client
+		// cannot tell from a truncated connection, and the cause -- a logprob of -Inf from a
+		// masked row -- was reported nowhere. Measured on `logprobs: 2` with json_object before
+		// topAlternatives stopped offering masked tokens.
+		slog.Error("encoding the response body failed", "status", status, "err", err)
+	}
 }
 
 // errorBody is OpenAI's error envelope, so client libraries surface the message.

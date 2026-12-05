@@ -10552,3 +10552,63 @@ This list is checked rather than remembered: `TestReadmeCompatibilityListNamesRe
 一句**——读者会以为清单已经考虑过所有根页面，实际只是漏了一个没被想起来的。
 
 `just check` 全绿。
+
+## 第二十五轮：用仓库自己的 mutate 复核前几轮的修复，一个存活变异是「真的测不了」，2026-12-05
+
+前几轮修的 `jsonformat.go` 改了三处行为。这一轮用 `just mutate`（仓库自带的变异工具）复核，
+看那些修复是否真被测试锁住，而不是只被我自己挑的那几条注入锁住。
+
+### 结果与判读
+
+```text
+$ just mutate internal/server/jsonformat.go ./internal/server
+  line 132: caught
+  line 138: SURVIVED -- no test notices this flip
+1 of 2 survived
+```
+
+第 132 行（`wantsJSON` 的空输入返回 `false`）被抓住。第 138 行——同一个函数的
+**unmarshal 失败返回 `false`**——翻转后整套测试仍绿。
+
+按 AGENTS.md 的判据，存活变异是**待查**不是结论：要么是测试缺口，要么是等价变异/不可达。
+于是查它可不可达：
+
+```go
+checkJSONObjectResponse(req.ResponseFormat)   // server.go:1090 / :1232，先跑
+...
+jsonMode: wantsJSON(req.ResponseFormat)        // server.go:1130 / :1280，后跑
+```
+
+两个 handler 都是这个顺序，而 `checkJSONObjectResponse` 已经拒绝了「非对象」「type 不是字符串」
+「type 不认识」——所以 `wantsJSON` 跑到 `json.Unmarshal` 那一行时，`raw` 要么是空、要么能解析。
+**那个 `return false` 对任何请求都不可达。**
+
+实测佐证：四种畸形 `response_format` 走 HTTP，全部在 `checkJSONObjectResponse` 就 400 了，
+没有一个到达 `wantsJSON`。
+
+### 处理方式：写清为什么没有测试，而不是补一条假的
+
+这正是 AGENTS.md 说的那种情况——「有些改动在测试层面不可观测，这时不要写一条通过但无判别力的测试，
+改为在代码注释里说明为什么没有测试」。所以补的是注释，不是测试：
+
+> 两个 `false` 返回从请求路径够不到。两个 handler 都先跑 `checkJSONObjectResponse`…
+> 它们留着是因为这个函数也被测试调用，将来可能被某条跳过检查的路径调用；一个假定输入合法的版本
+> 会在 `"type":123` 上 panic。
+
+**没有删掉那两个分支**：编译器和可达性都能证明今天够不到，但「今天够不到」与「该删」是两件事——
+AGENTS.md 在第六轮记过同一条（`splitDigitsFromRight` 的两个 bool 参数）。这里的理由更弱一些，
+所以写明了它有多弱：留着是为了将来可能出现的调用方，不是为了今天的请求。
+
+### 一个自己踩的坑：注释里又写了行号
+
+第一版注释写的是「`just mutate` reports the unmarshal-error return (\"line 138: SURVIVED\")」。
+**行号**。而第十七轮刚把两处行号引用改成函数名，理由是「坐标随任何编辑失效」——我这句注释
+自己就带了一个坐标，下一次在这个函数上面加一行就会变成假的。
+
+改成按位置描述：「the unmarshal-error return in this function」。判据不用重新发明，第十七轮那条
+就够：**引用另一处代码按名字，不按坐标。**
+
+（顺带：`just mutate` 的输出本身是带行号的，那是**一次运行的记录**，不是文档里的指针——引用
+它的结论时不抄它的坐标。）
+
+`just check` 全绿。

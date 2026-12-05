@@ -1,0 +1,149 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/pplmx/orbix/internal/gguftest"
+)
+
+// TestCancelledEmbedLeavesTheQueue pins what a client hanging up while its embedding job is still
+// queued does to the job: it leaves, so the pump never runs it.
+//
+// withdrawEmbed is the only code that removes an entry from the embed queue other than the pump
+// draining it wholesale, and it had no test. A job left behind is not a reply to nobody -- the
+// result channel is buffered, so the send would not block -- it is a forward pass the engine runs
+// on behalf of a caller that will never read the answer, holding the model's single set of scratch
+// buffers while a live request waits behind it.
+//
+// The pump is deliberately not started: that is what keeps the job queued rather than in flight,
+// and the in-flight case is the other arm of Embed's select, which returns the pump's own answer.
+func TestCancelledEmbedLeavesTheQueue(t *testing.T) {
+	path := gguftest.Model{NoEOS: true, ContextLen: 64}.Write(t, t.TempDir())
+	e, tok := loadModelAt(t, path, Options{Blocks: 8, BlockSize: 16, MaxActive: 2})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.Embed(ctx, [][]int32{tok.Encode("hello", true)})
+		done <- err
+	}()
+
+	// Wait for the job to be admitted. queuedEmbeds takes the same mutex Embed takes to append, so
+	// observing 1 here means the append has happened and the goroutine is already in its select.
+	waitFor(t, func() bool { return e.queuedEmbeds() == 1 })
+
+	cancel()
+	// Bounded rather than a plain receive: with the withdrawal broken, Embed falls through to
+	// waiting on the result channel, and no pump is running to answer it. A bare receive would
+	// turn that into a 100-second test timeout whose output names a goroutine dump instead of the
+	// defect, which is how this same assertion first failed.
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Embed returned %v after cancellation, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Embed did not return after its context was cancelled: the job was left in the " +
+			"queue, so the call fell through to waiting for a pump that was never started")
+	}
+	if got := e.queuedEmbeds(); got != 0 {
+		t.Errorf("the embed queue holds %d jobs after a cancelled call, want 0: the withdrawal "+
+			"missed it, so the pump will run a forward pass for a caller that is gone", got)
+	}
+}
+
+// TestEmbedRunsAnUncancelledJob is the control for the test above.
+//
+// Without it, a withdrawEmbed that removed every entry unconditionally -- or an Embed that
+// returned before queueing at all -- would satisfy the cancellation test while breaking the
+// feature. Here the same shape with a live context must actually reach the model.
+func TestEmbedRunsAnUncancelledJob(t *testing.T) {
+	path := gguftest.Model{NoEOS: true, ContextLen: 64}.Write(t, t.TempDir())
+	e, tok := loadModelAt(t, path, Options{Blocks: 8, BlockSize: 16, MaxActive: 2})
+
+	vectors := make([][]float32, 0)
+	done := make(chan error, 1)
+	go func() {
+		v, err := e.Embed(context.Background(), [][]int32{tok.Encode("hello", true)})
+		vectors = v
+		done <- err
+	}()
+
+	waitFor(t, func() bool { return e.queuedEmbeds() == 1 })
+	// Pump's return value counts active *generation* sequences, so an embed-only round reports 0
+	// however much it did. The job having run is therefore read from the queue and the reply, not
+	// from that number.
+	e.Pump()
+	if err := <-done; err != nil {
+		t.Fatalf("Embed: %v", err)
+	}
+	if len(vectors) != 1 || len(vectors[0]) == 0 {
+		t.Fatalf("Embed returned %d vectors, want 1 non-empty", len(vectors))
+	}
+}
+
+// waitFor blocks until cond holds, bounded so a broken condition fails rather than hangs.
+//
+// It sleeps between polls instead of spinning. The condition is "the Embed goroutine got as far as
+// appending its job", and that goroutine needs the same engine mutex this loop takes, so a tight
+// spin starves the very thing being waited for -- measured: an unpaused loop reported "condition
+// never held" while the injected code under it was behaviourally unchanged.
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	for range 2000 {
+		if cond() {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("condition never held")
+}
+
+// TestWithdrawEmbedRemovesOnlyItsOwnJob pins the identity rule withdrawEmbed's comment describes.
+//
+// The entries are matched on the result channel, not on the sequences slice: two jobs may share a
+// backing array (a caller that reuses one), and matching on it would remove whichever came first.
+// A withdrawal that removed the wrong entry would answer the wrong caller and leave a job behind,
+// and neither shows up in a reply -- one caller gets another's vector, the other waits forever.
+//
+// Called directly rather than through Embed, because the arm it covers is the one where the job is
+// no longer queued, and reaching that from outside needs the pump to be mid-pass at the moment the
+// context is cancelled -- a window this test cannot occupy deterministically.
+func TestWithdrawEmbedRemovesOnlyItsOwnJob(t *testing.T) {
+	path := gguftest.Model{NoEOS: true, ContextLen: 64}.Write(t, t.TempDir())
+	e, tok := loadModelAt(t, path, Options{Blocks: 8, BlockSize: 16, MaxActive: 4})
+
+	shared := [][]int32{tok.Encode("hello", true)}
+	first := embedRequest{sequences: shared, result: make(chan embedResult, 1)}
+	second := embedRequest{sequences: shared, result: make(chan embedResult, 1)}
+	e.mu.Lock()
+	e.embeds = append(e.embeds, first, second)
+	e.mu.Unlock()
+
+	if !e.withdrawEmbed(second) {
+		t.Fatal("withdrawEmbed reported a queued job as absent")
+	}
+	if got := e.queuedEmbeds(); got != 1 {
+		t.Fatalf("queue holds %d jobs after withdrawing one of two, want 1", got)
+	}
+	// The survivor has to be the first one: the two share a sequences slice, so only the result
+	// channel distinguishes them.
+	e.mu.Lock()
+	survivor := e.embeds[0]
+	e.mu.Unlock()
+	if survivor.result != first.result {
+		t.Error("withdrawEmbed removed the wrong job: both share a sequences slice, and the one " +
+			"left is not the one it was not asked about")
+	}
+
+	// And a job that is not queued reports false rather than removing whatever is there.
+	if e.withdrawEmbed(second) {
+		t.Error("withdrawEmbed reported an absent job as removed")
+	}
+	if got := e.queuedEmbeds(); got != 1 {
+		t.Errorf("queue holds %d jobs after withdrawing an absent one, want 1", got)
+	}
+}

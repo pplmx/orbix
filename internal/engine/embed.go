@@ -105,6 +105,21 @@ func (e *Engine) withdrawEmbed(req embedRequest) bool {
 	return false
 }
 
+// queuedEmbeds reports how many embedding jobs are waiting for the pump.
+//
+// It has no production caller and exists for the tests: whether a cancelled call left its job
+// behind is a fact about the queue, and the queue is unexported. The alternative -- inferring it
+// from a later forward pass -- cannot distinguish "the job ran" from "some other job ran", and a
+// test that cannot tell those apart would pass on the leak it is meant to catch.
+//
+// Reading it while a Pump is running is safe but the value is already stale; a caller that needs a
+// stable answer must not have a pump started.
+func (e *Engine) queuedEmbeds() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.embeds)
+}
+
 // runEmbeds executes the queued embedding jobs and empties the queue.
 //
 // Called from Pump between rounds, which is the only place a forward pass may run. Jobs are

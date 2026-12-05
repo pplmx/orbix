@@ -10,12 +10,12 @@
 
 | 包                     | 代码行    | 函数（含方法） | 顶层函数 | 测试行    | 测试/代码 |
 | ---------------------- | --------- | -------------- | -------- | --------- | --------- |
-| `internal/server`      | 6108      | 138            | 69       | 16559     | 2.71      |
+| `internal/server`      | 6118      | 138            | 69       | 16593     | 2.71      |
 | `internal/llama`       | 5286      | 141            | 43       | 15638     | 2.96      |
 | `internal/tokenize`    | 4907      | 139            | 110      | 7528      | 1.53      |
 | `internal/chat`        | 4370      | 105            | 59       | 7501      | 1.72      |
 | `cmd/orbix`            | 4099      | 91             | 86       | 9729      | 2.37      |
-| `internal/engine`      | 2425      | 57             | 23       | 7125      | 2.94      |
+| `internal/engine`      | 2430      | 57             | 23       | 7125      | 2.93      |
 | `internal/gguf`        | 1516      | 51             | 14       | 3304      | 2.18      |
 | `internal/quant`       | 1006      | 28             | 21       | 5258      | 5.23      |
 | `internal/gguftest`    | 864       | 24             | 14       | 469       | 0.54      |
@@ -24,7 +24,7 @@
 | `internal/f16`         | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/jsongrammar` | 866       | 30             | 4        | 773       | 0.89      |
 | `internal/arch`        | 14        | 0              | 0        | 12236     | 874.00    |
-| **合计**               | **33212** | **871**        | **481**  | **90692** | **2.73**  |
+| **合计**               | **33227** | **871**        | **481**  | **90726** | **2.73**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -41,7 +41,7 @@
 三个观察：
 
 1. **仓库的重心在 token 与提示词，不在算子。** `tokenize` + `chat` 合计 9277 行，是 `kernel`（763 行）的 12.2 倍；`llama` 里真正属于"数学生成"的部分（attention、feedForward、rope、logprob）约 900 行。这与 README 的自述一致——这是学习工程，难点被有意放在"文件格式与模型格式"上。
-2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（5.23）、`kernel`（3.02）、`engine`（2.94）最高，因为它们和外部参考逐值比对；`tokenize`（1.53）与 `chat`（1.72）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
+2. **测试密度随"契约有多硬"上升，不随代码量上升。** `quant`（5.23）、`kernel`（3.02）、`engine`（2.93）最高，因为它们和外部参考逐值比对；`tokenize`（1.53）与 `chat`（1.72）最低，因为 `pre.go` 是 34 个预分词族的表驱动实现，单族覆盖成本高。`gguftest`（0.54）是测试夹具包，这个比值没有信息量。
 3. **`cmd/orbix` 的 86 个顶层函数里只有 8 个是命令入口**，其余是渲染、校验与错误解释。CLI 不是薄壳，它持有真实的业务规则（见第五节）。
 
 复算命令：
@@ -618,7 +618,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 318、`cli.cmdServe` 274、`tokenize.preFamilyOf` 277、`cli.cmdBench` 246、`server.streamOneChoice`
 352、`server.generate` 222、`cli.runTo` 182、`tokenize.loadPreTokenization` 157、`server.blockingResponse`
 141、`cli.chatSession` 135、`llama.attentionBatch` 127、`tokenize.splitKimiK2` 123、`engine.Submit`
-127、`server.handleChat` 123、`server.choiceObject` 103、`gguftest.kvs` 123、`server.resolvePrompt` 106、`server.handleMetrics` 119、`gguf.Read` 107、
+127、`server.handleChat` 133、`server.choiceObject` 103、`gguftest.kvs` 123、`server.resolvePrompt` 106、`server.handleMetrics` 119、`gguf.Read` 107、
 `chat.lex` 103、`chat.parseCompare` 105、
 `chat.evalStringMethod` 124、`chat.evalFilter` 161、`chat.collectReads` 102。
 

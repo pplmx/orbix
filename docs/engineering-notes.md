@@ -10154,3 +10154,89 @@ if err := json.NewEncoder(w).Encode(body); err != nil {
 检查放过的地方——只看 `resp.StatusCode == 200` 的扫描会把它报成正常。
 
 `just check` 全绿。
+
+## 第二十轮：扫描换到 chat 端点，翻出一处参数名归错，以及一条早就写对的注释
+
+上一轮的字段组合扫描是在 completions 上做的。这一轮换到 `/v1/chat/completions`，19 个组合里
+18 个正常——上一轮修的 `-Inf` 问题在这里也不再出现，说明那个修复覆盖了 chat 路径。
+
+### 缺陷：`tools` 被拒时，报的是 `chat_template_kwargs`
+
+```text
+{"messages":[…], "tools":[{…}]}
+  status=400 param="chat_template_kwargs"
+  msg="engine: cannot declare tools, because this model declares no chat template …"
+```
+
+调用方**没有发** `chat_template_kwargs`。客户端按 `e.param` 去高亮字段，会被指到自己请求里一个
+不存在的字段上。同时消息以 `engine:` 开头——把内部包名报给了外部调用方。
+
+两个症状同源，都在这段代码里：
+
+```go
+prompt, err := s.renderChatTurns(turns, tools, vars)
+if err != nil {
+	// The param is "chat_template_kwargs" because that is the only field whose value the
+	// renderer rejects on its own; a tools refusal is what this server decides before
+	// rendering, so it never arrives here.
+	writeRequestError(w, 400, &paramError{message: err.Error(), param: "chat_template_kwargs", …})
+```
+
+**注释里的前提是假的**：`tools` 的拒绝正是渲染器抛的（`engine.ChatRenderer.RenderConversation`），
+所以它确实「到这里」。一个共享的 `param` 常量配上一句「另一种情况不会来」的断言，两者互相支撑，
+于是谁也没再检查。
+
+### 更值得记的是：正确的做法就写在同一个函数的下面几行
+
+`RenderConversation` 里处理 `vars` 的那一支（`tools` 的 return 之后隔 7 行），注释是这么写的：
+
+```go
+// No "engine:" prefix: the server turns this straight into the message of a 400,
+// so the prefix would be the only place in that response naming an internal
+// package. Measured against a live server, every other refusal in the same
+// envelope reads as a sentence about the request.
+```
+
+**同一份论证、同一个文件、同一类错误，已经有人写过一遍了**，只是当时只修了自己那一支。这一轮做的
+是把同一条规则应用到 `tools` 那一支。
+
+判据：**修一处「这类消息不该带包名前缀」时，先搜同一个 emit 点还有谁经过它。** 那次修复留下的注释
+恰好指出了这条转发路径，而 `tools` 就走在同一条路上。
+
+### 测试的断言也是错的，而且是同一类错
+
+`TestChatRefusesTheFieldsItValidates` 本来就在测这件事，但它断言的是
+
+```go
+if !strings.Contains(body, c.param) { … }
+```
+
+对整段响应体做子串搜索。`tools` 这个用例**加进去照样通过**——因为那条消息里提到了 tools，
+`"contains tools"` 被解释用的句子满足了。这和 AGENTS.md 里那条「断言消息里的数据，不要断言模板文字」
+是同一个错误的镜像：**断言了「出现过」，而该断言的是「就是那一个」。**
+
+改成解码后比较 `e.Error.Param`，立刻红：
+
+```text
+param = "chat_template_kwargs", want "tools"
+```
+
+顺带把 completions 那一份同样的弱断言（`strings.Contains`）也换成字段比较，并给两处都加了一条
+「消息不得以 `engine:` 开头」——它是外部读者无法据以行动的东西。
+
+### 四处注入
+
+```text
+把 tools 分支的 param 改回恒为 chat_template_kwargs → RED "param = …, want tools"
+把 "engine:" 前缀加回 tools 的消息               → RED "starts with a package prefix"
+（改前）把 tools 用例加进弱断言的表                → 绿，这就是它没被发现的原因
+```
+
+第三行不是注入，是这一轮真正发生的事：**一条按子串通过的断言，在用例写进去的那一刻就已经失效了。**
+
+### 一条要记住的：表驱动测试加用例，要先确认断言有能力区分
+
+这次的顺序是反的——我先加了用例（绿），才去读断言发现它没有判别力。正确顺序是先问
+「这个新用例如果实现错了，这条断言会红吗」，答不上来就先改断言。
+
+`just check` 全绿。

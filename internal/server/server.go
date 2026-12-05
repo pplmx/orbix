@@ -1070,11 +1070,21 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		// ignored it. Naming the field and the reason is what lets a client fix the request
 		// rather than wonder why the reply did not change.
 		//
-		// The param is "chat_template_kwargs" because that is the only field whose value the
-		// renderer rejects on its own; a tools refusal is what this server decides before
-		// rendering, so it never arrives here.
+		// The param depends on which field the renderer could not use, and this used to assume
+		// there was only one. The comment that stood here said "a tools refusal is what this
+		// server decides before rendering, so it never arrives here" -- the renderer raises that
+		// refusal itself (engine.ChatRenderer.RenderConversation), so it does arrive, and every
+		// one of them reported chat_template_kwargs: a field the caller had not sent. A client
+		// highlighting e.param was sent to the wrong part of its own request.
+		//
+		// tools wins when both were sent, because that is checked first inside the renderer and
+		// so is what the message is about.
+		param := "chat_template_kwargs"
+		if len(tools) > 0 {
+			param = "tools"
+		}
 		writeRequestError(w, http.StatusBadRequest, &paramError{
-			message: err.Error(), param: "chat_template_kwargs", code: "unsupported_parameter"})
+			message: err.Error(), param: param, code: "unsupported_parameter"})
 		return
 	}
 	if err := checkJSONObjectResponse(req.ResponseFormat); err != nil {

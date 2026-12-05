@@ -9598,6 +9598,15 @@ func TestChatRefusesTheFieldsItValidates(t *testing.T) {
 			body:  `{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":false}}`,
 			param: "chat_template_kwargs",
 		},
+		{
+			// tools reaches the same renderer and is refused for the same reason, so it has to
+			// name its own field. It did not: the refusal reported chat_template_kwargs, a field
+			// the caller never sent, because one param was shared by both branches and the
+			// comment beside it assumed tools never arrived there.
+			name:  "tools on a model without a template",
+			body:  `{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{}}}]}`,
+			param: "tools",
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -9606,9 +9615,24 @@ func TestChatRefusesTheFieldsItValidates(t *testing.T) {
 			if resp.StatusCode != http.StatusBadRequest {
 				t.Fatalf("status = %d, want 400: %s", resp.StatusCode, readBody(t, resp))
 			}
-			body := readBody(t, resp)
-			if !strings.Contains(body, c.param) {
-				t.Errorf("the refusal does not name %s: %s", c.param, body)
+			// The param field, not the message text. A substring search over the body passed
+			// while the wrong param was reported: the refusal for `tools` carried
+			// param "chat_template_kwargs" and the message mentioned tools, so "contains tools"
+			// was satisfied by the sentence that explained the refusal. What a client branches
+			// on is the field, so that is what is asserted.
+			var e errorBody
+			if err := json.Unmarshal([]byte(readBody(t, resp)), &e); err != nil {
+				t.Fatalf("decoding the refusal: %v", err)
+			}
+			if e.Error.Param != c.param {
+				t.Errorf("param = %q, want %q: this is the field a client highlights, and naming "+
+					"a field the caller never sent sends them to the wrong part of the request",
+					e.Error.Param, c.param)
+			}
+			// And the message is a sentence about the request, not about this program's
+			// internals: a reader of a 400 has no way to act on a Go package name.
+			if strings.HasPrefix(e.Error.Message, "engine:") {
+				t.Errorf("the refusal message starts with a package prefix: %q", e.Error.Message)
 			}
 		})
 	}
@@ -9637,8 +9661,18 @@ func TestCompletionsRefusesTheFieldsItValidates(t *testing.T) {
 			if resp.StatusCode != http.StatusBadRequest {
 				t.Fatalf("status = %d, want 400: %s", resp.StatusCode, readBody(t, resp))
 			}
-			if body := readBody(t, resp); !strings.Contains(body, c.param) {
-				t.Errorf("the refusal does not name %s: %s", c.param, body)
+			// The param field rather than the message text, for the reason the chat variant
+			// records: a substring search over the body is satisfied by the sentence that
+			// explains the refusal, so a wrong param passes it.
+			var e errorBody
+			if err := json.Unmarshal([]byte(readBody(t, resp)), &e); err != nil {
+				t.Fatalf("decoding the refusal: %v", err)
+			}
+			if e.Error.Param != c.param {
+				t.Errorf("param = %q, want %q", e.Error.Param, c.param)
+			}
+			if strings.HasPrefix(e.Error.Message, "engine:") {
+				t.Errorf("the refusal message starts with a package prefix: %q", e.Error.Message)
 			}
 		})
 	}

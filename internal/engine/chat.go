@@ -235,7 +235,12 @@ func (r *ChatRenderer) RenderWith(turns []Turn, vars map[string]any) (string, er
 // put them, and that is refused rather than dropped -- see the caller.
 func (r *ChatRenderer) RenderConversation(turns []Turn, tools []ToolSpec, vars map[string]any) (string, error) {
 	if len(tools) > 0 && (r == nil || r.tmpl == nil) {
-		return "", fmt.Errorf("engine: cannot declare tools, because this model declares no chat " +
+		// No "engine:" prefix, for the reason the vars branch below spells out: the server turns
+		// this straight into the message of a 400, so the prefix would be the only place in that
+		// response naming an internal package. Measured before this was removed, a tools refusal
+		// read "engine: cannot declare tools, ..." while every other refusal in the same envelope
+		// read as a sentence about the request.
+		return "", fmt.Errorf("cannot declare tools, because this model declares no chat " +
 			"template this project can evaluate; its calls would reach no prompt and the model " +
 			"would answer as though it had never been told the tools exist")
 	}

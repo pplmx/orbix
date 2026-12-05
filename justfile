@@ -518,6 +518,7 @@ mutate-cmp file pkg:
     set -euo pipefail
     src="{{file}}"
     test_pkg="{{pkg}}"
+    test_pkg="${test_pkg#./}"
     scope="{{SCOPE}}"
     case "$scope" in
         pkg) test_args="./$test_pkg"; build_args="./$test_pkg" ;;
@@ -525,6 +526,14 @@ mutate-cmp file pkg:
         *) printf 'unknown SCOPE %s: use pkg or all\n' "$scope" >&2; exit 2 ;;
     esac
     [ -f "$src" ] || { echo "no such file: $src" >&2; exit 1; }
+    # Same baseline as `mutate`, and for the same reason: a red tree makes every flip look caught.
+    if ! go test "$test_args" -count=1 -timeout 120s >/dev/null 2>&1; then
+        printf 'the suite is already red before any flip, so every verdict below would describe '\
+               'that failure rather than the edit\n' >&2
+        printf 'go test %s exited non-zero on an unmodified tree; start from a green one\n' \
+               "$test_args" >&2
+        exit 2
+    fi
     # One entry per (line, comparison) pair, "LINE:WHICH". Counting the operators on the line
     # matters: `id < 0 || int(id) >= v` holds two, and flipping both at once hides which half a
     # test actually notices.
@@ -621,6 +630,7 @@ mutate file pkg:
     set -euo pipefail
     src="{{file}}"
     test_pkg="{{pkg}}"
+    test_pkg="${test_pkg#./}"
     # Interpolated by just rather than read from the environment: SCOPE is a justfile variable
     # declared with env(), and a recipe's script does not inherit that assignment as an exported
     # shell variable. `SCOPE=all just mutate ...` therefore reached this line as an empty string,
@@ -632,6 +642,17 @@ mutate file pkg:
         *) printf 'unknown SCOPE %s: use pkg or all\n' "$scope" >&2; exit 2 ;;
     esac
     [ -f "$src" ] || { echo "no such file: $src" >&2; exit 1; }
+    # A suite that is already red makes every verdict vacuous: each flip would read "caught" and
+    # the summary would describe the pre-existing failure, not the edit. check-guard has done this
+    # for its whole life; the two mutate recipes did not, and a scan run while a document's line
+    # counts were mid-edit reported every site as caught for that reason.
+    if ! go test "$test_args" -count=1 -timeout 120s >/dev/null 2>&1; then
+        printf 'the suite is already red before any flip, so every verdict below would describe '\
+               'that failure rather than the edit\n' >&2
+        printf 'go test %s exited non-zero on an unmodified tree; start from a green one\n' \
+               "$test_args" >&2
+        exit 2
+    fi
     sites=$(grep -nE '^\s*return (true|false)$' "$src" | cut -d: -f1 || true)
     if [ -z "$sites" ]; then
         echo "no boolean returns in $src"
@@ -658,7 +679,7 @@ mutate file pkg:
         awk -v n="$line" 'NR == n { if ($0 ~ /true/) sub(/true/, "false"); else sub(/false/, "true") } { print }' \
             "$backup" > "$src"
         if ! go build "$build_args" 2>/dev/null; then
-            printf '  line %s op %s: build failed after the flip\n' "$line" "$which"
+            printf '  line %s: build failed after the flip\n' "$line"
             unbuildable=$((unbuildable + 1))
             continue
         fi
@@ -672,7 +693,7 @@ mutate file pkg:
             printf '  line %s: SURVIVED -- no test notices this flip\n' "$line"
             survived=$((survived + 1))
         else
-            printf '  line %s op %s: caught\n' "$line" "$which"
+            printf '  line %s: caught\n' "$line"
         fi
     done
     cp "$backup" "$src"

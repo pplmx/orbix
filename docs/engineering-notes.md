@@ -10409,3 +10409,87 @@ import 它），跑测试——**绿**。这不该是绿的。打印中间值才
 这是「把约束提出来」而不是「删掉那段话」，正是那节给改写的判据。
 
 `just check` 全绿。
+
+## 第二十三轮：同一形态换个地方，一个整页没人检查，2026-12-05
+
+上一轮的缺陷是「守卫只遍历自己的表」。这一轮去别的守卫里找同一形态，找到一处，但形状不同：
+不是遍历错了集合，而是**集合本身漏了一个文件**。
+
+### 缺陷：`CHANGELOG.md` 不在链接守卫的输入里
+
+`TestMarkdownLinksResolve` 的输入来自两处：
+
+```go
+for _, name := range []string{"AGENTS.md", "README.md", "CONTRIBUTING.md"} {   // 硬编码
+filepath.WalkDir("docs", ...)                                                  // 递归，不会过期
+```
+
+`docs/` 那一半用 WalkDir，新页面当天就被覆盖。根目录那一半是**手写清单**，而 `CHANGELOG.md`
+不在里面。它今天没有链接，所以什么都没坏——但「没有链接可坏」和「从来没看过」在这个守卫眼里
+是同一个状态。
+
+实测：在根目录新建 `PROBE.md`，正文写一个指向不存在文件的 Markdown 链接，`TestMarkdownLinksResolve` **绿**。
+
+这不是猜的缺口：`go test` 的输出里没有任何一行提到 PROBE.md，而探针文件确实在磁盘上。
+
+### 修法：加一条守清单本身的守卫，而不是逐个补清单
+
+补 `CHANGELOG.md` 进清单只修今天的这一处；下一个根页面还会漏。所以加的是
+`TestMarkdownLinksResolveCoversEveryRootPage`：
+
+1. 读仓库根目录下**所有** `.md`；
+2. 从 `TestMarkdownLinksResolve` 的源码里**读出**它实际用的清单（不是抄一份）；
+3. 要求每个根页面要么在清单里，要么在 `noLinkCheckNeeded` 里**并写明理由**。
+
+第 2 条是关键：如果这条新守卫自己再写一份清单，它就会以同样的方式过期——**两份清单各自烂各自的**。
+读源码的写法让「清单」只有一个来源，新守卫只是要求它完整。
+
+第 3 条让「这个页面不需要检查」变成一个**写在纸上的决定**，而不是一次沉默的遗漏。`noLinkCheckNeeded`
+现在是空的（每个根页面都检查），但它存在，所以下一次要豁免时有地方可写。
+
+### 三处注入
+
+```text
+不放 CHANGELOG.md 进清单（新增守卫）        → RED "CHANGELOG.md is in neither ... 的 list nor noLinkCheckNeeded"
+把 CHANGELOG.md 加进清单后再给它加坏链接     → RED，报出「CHANGELOG.md links to …」、「which does not exist」
+豁免机制：从清单删掉但放进 noLinkCheckNeeded → 绿（豁免生效，且必须写理由）
+```
+
+第二条是这次真正的收获：**修之前**同一条坏链接是绿的，**修之后**是红的。这是判定「缺口是否真实」的
+唯一办法——不是读代码推，是把坏数据放进去看它响不响。
+
+### 另外两个同样硬编码清单的守卫，这次没动
+
+`TestDocShellBlocksParse` 与 `TestDocFileLineCitationsResolve` 的根页面清单也不含 `CHANGELOG.md`。
+没动它们，因为**先量了有没有实际后果**：
+
+```text
+$ grep -c '^FENCE' CHANGELOG.md        # 0, with FENCE replaced by three backticks
+$ grep -c '第 [0-9]* 行' CHANGELOG.md   # 0
+```
+
+两样都是 0，所以这两个守卫今天漏掉的是一个空集合。而链接守卫漏掉的是**可能的**链接，并且那种遗漏
+已经用探针证实会静默通过。
+
+判据：**同一形态在多处出现时，先量每一处的实际后果，再决定改哪些。** 三处都「补上」听起来一致，
+但其中两处只增加一次文件读取，而第三处堵的是一个已证实的洞。写下来的差别比动作本身重要——
+下一个人看到清单仍然不一致时，会知道那是量过的，不是漏的。
+
+`just check` 全绿。
+
+### 写这一节时，它自己被两条守卫拦了两次
+
+记下来是因为它比这一轮的修复更能说明守卫在起作用。
+
+**第一次**：那一节里我写了一段 `grep -c '^```' CHANGELOG.md` 放在 bash 代码块里。**三个反引号出现在
+代码块内部**，于是代码块提前结束，剩下半行变成 Markdown，`TestDocShellBlocksParse` 报
+`has a ```bash block that bash cannot parse`。
+
+**第二次**：为了说明「新建一个带坏链接的页面」，我把它写成了一个 Markdown 链接的样子——即使
+它在反引号里，`TestMarkdownLinksResolve` 仍把它当链接并报 `links to nope.md, which does not exist`。
+
+两次都是**描述一个缺陷的文字，触发了同一个缺陷的检测器**。这不是巧合：守卫的模式匹配的是语法形态，
+而我在文档里写语法形态时没有想它会先被解析一遍。
+
+判据：**在档案里演示一个坏例子时，要么描述它而不是复现它，要么确认它落在不会被解析的位置。**
+这条档案自己的两次失败是最好的例子——比抽象地说「注意转义」具体得多。

@@ -176,6 +176,43 @@ func TestAddBOSIsOverridableByTheFile(t *testing.T) {
 	}
 }
 
+// TestAddBOSHandlesATokenIdOfZero covers the lower edge of the bosID guard.
+//
+// The test above pins the on/off switch, and its fixture uses BOS id 1. Both Encode and
+// EncodeWithSpecials guard with `t.bosID >= 0`, so the flip to `> 0` drops a BOS of 0 -- and 0 is
+// a real id, the first entry of any vocabulary. Nothing in the package used a zero BOS, so the
+// flip left it green; measured.
+//
+// The two entry points are separate conditions, so each is asserted. BOSID is set with EOSID
+// non-zero because gguftest rewrites a zero pair to 1 and 2.
+func TestAddBOSHandlesATokenIdOfZero(t *testing.T) {
+	base := gguftest.Model{
+		Vocab:          []string{"<unk>", "<s>", "</s>", "\u0120", "a"},
+		TokenizerModel: "gpt2",
+		NoBytes:        true,
+		Pre:            "llama-bpe",
+		BOSID:          0,
+		EOSID:          2,
+	}
+	tok := bpeFixture(t, base)
+	if got := tok.bosID; got != 0 {
+		t.Fatalf("the fixture's BOS loaded as %d, want 0; the case does not set up what it is "+
+			"about", got)
+	}
+	for _, c := range []struct {
+		name string
+		got  []int32
+	}{
+		{"Encode", tok.Encode("a", true)},
+		{"EncodeWithSpecials", tok.EncodeWithSpecials("a", true)},
+	} {
+		if len(c.got) == 0 || c.got[0] != 0 {
+			t.Errorf("%s(\"a\", addSpecial) = %v, want BOS 0 first: a begin-of-sequence id of "+
+				"zero was treated as absent", c.name, c.got)
+		}
+	}
+}
+
 // ptrTo returns a pointer to v, for the tri-state fixture fields.
 func ptrTo[T any](v T) *T { return &v }
 

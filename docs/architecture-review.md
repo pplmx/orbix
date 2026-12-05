@@ -10,7 +10,7 @@
 
 | 包                     | 代码行    | 函数（含方法） | 顶层函数 | 测试行    | 测试/代码 |
 | ---------------------- | --------- | -------------- | -------- | --------- | --------- |
-| `internal/server`      | 5994      | 135            | 67       | 16204     | 2.70      |
+| `internal/server`      | 6027      | 136            | 67       | 16339     | 2.71      |
 | `internal/llama`       | 5278      | 141            | 43       | 15600     | 2.96      |
 | `internal/tokenize`    | 4907      | 139            | 110      | 7528      | 1.53      |
 | `internal/chat`        | 4370      | 105            | 59       | 7501      | 1.72      |
@@ -24,7 +24,7 @@
 | `internal/f16`         | 154       | 4              | 4        | 446       | 2.90      |
 | `internal/jsongrammar` | 866       | 30             | 4        | 773       | 0.89      |
 | `internal/arch`        | 14        | 0              | 0        | 12141     | 867.21    |
-| **合计**               | **33090** | **868**        | **479**  | **90204** | **2.73**  |
+| **合计**               | **33123** | **869**        | **479**  | **90339** | **2.73**  |
 
 **重构后的同一张表**（三项重构提交之后实测，是历史快照，不是当前值——上面的表才是）：
 
@@ -599,7 +599,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 第九节的三项是小时的清理，第三节到第七节是结构问题。这件事两者都不是，却是最影响阅读的：
 **24 个函数在 100 行以上**（2026-12-03 复算；本轮拆分前是 18，详见本节末尾的清单；
 用 AST 按 `FuncDecl` 的起止行数，不用括号计数——注释里的花括号会把
-统计骗成几千行；868 个函数）。本轮按当下代码逐个处理，每改一个都核对错误字符串
+统计骗成几千行；869 个函数）。本轮按当下代码逐个处理，每改一个都核对错误字符串
 与字段赋值是否逐字保留。
 
 | 函数                      | 之前 | 之后 | 拿出来的部分                                                                        |
@@ -614,7 +614,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 `cmdServe` 与 `cmdBench` 仍在 200 行以上：剩下的部分是"装配 + 运行"，是一条连续流程，再切只会
 把一步拆成两半而不减少读者要在脑中持有的东西。
 
-**现存 24 个 >=100 行函数**（`go run ./scripts/count.go -long` 实测，868 个函数）：`chat.evalExpr`
+**现存 24 个 >=100 行函数**（`go run ./scripts/count.go -long` 实测，869 个函数）：`chat.evalExpr`
 318、`cli.cmdServe` 274、`tokenize.preFamilyOf` 277、`cli.cmdBench` 246、`server.streamOneChoice`
 333、`server.generate` 222、`cli.runTo` 182、`tokenize.loadPreTokenization` 157、`server.blockingResponse`
 141、`cli.chatSession` 135、`llama.attentionBatch` 127、`tokenize.splitKimiK2` 123、`engine.Submit`

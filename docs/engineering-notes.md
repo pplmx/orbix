@@ -9645,3 +9645,100 @@ func (e *Engine) queuedEmbeds() int   // 零生产调用，注释写明只有测
 数字随改动走，所以 `docs/architecture-review.md` 的规模表又被 `count.go` 的守卫顶了一次：
 `engine` 2410→2425 行、56→57 个函数、6976→7125 测试行，合计 33075→33090 / 867→868。
 复算仍是 `go run ./scripts/count.go -table`。
+
+## 第十五轮：一个 500 该是 400，以及一个「超长输入由谁负责」的边界，2026-12-05
+
+上一轮把 0% 清单从 13 降到 9，剩下的 `writeEmbedError` 看起来只是「服务器内部的错误映射」。
+补测试时发现它不是覆盖缺口，是**一个状态码错了**。
+
+### 缺陷：调用方的输入太长，服务器报 500
+
+`writeEmbedError` 的三个分支里，只有「队列满」和「客户端挂断」被讨论过，其余全部落到
+`default: 500 "the embedding pass failed"`。而 `engine.Embed` 自己会校验长度：
+
+```go
+if len(seq) > cfg.ContextLen {
+	return nil, fmt.Errorf("engine: embed sequence %d is %d tokens, context is %d", ...)
+}
+```
+
+`handleEmbeddings` 在调 `Embed` 之前没有检查窗口，于是这条错误一路落到 500。实测两条端点的行为：
+
+```text
+POST /v1/embeddings  {"input": <20002 token 的字符串>}
+  500 {"error":{"message":"the embedding pass failed: engine: embed sequence 0 is 20002 tokens,
+       context is 64","type":"server_error"}}
+
+POST /v1/completions {"prompt": <同样长>, "max_tokens": 4}
+  400 {"error":{"message":"prompt is 20002 tokens, context is 64",
+       "type":"invalid_request_error","param":"prompt","code":"context_length_exceeded"}}
+```
+
+**同一个原因，两个状态码。** 生成端点这个行为是对的：`resolvePrompt` 在调引擎前就检查窗口，
+并且带上 `code: context_length_exceeded` 与 `param`。OpenAI 的指引是让客户端按 `code` 分支，
+而 SDK 对 500 会重试——一个纯粹因为输入太长而被拒的请求会**无限重试下去**。
+
+修法是在 handler 里补同一条检查，判据照抄生成端点：`400` + `context_length_exceeded` + `param`。
+与生成端点不同的只有 `param` 的取值：这里是 `input` 而不是 `prompt`，因为这个端点自己的字段名是
+`input`，而客户端是按 `param` 去高亮字段的。
+
+### 边界是这条检查唯一容易写错的地方
+
+`len(seq) >= s.cfg.ContextLen` 与 `>` 差一格，而这一格决定的是一个合法请求被拒还是被放行。
+`engine` 用的是 `> cfg.ContextLen`，看起来不一致，但两处问的不是同一个问题：引擎那边序列已经
+建好，问的是「放得进 cache 吗」；这里问的是「这个请求能不能被服务」，而窗口的最后一个位置留给
+生成。所以 `ContextLen` 恰好等于输入长度时必须拒——实测：
+
+```text
+63 tokens → 200
+64 tokens → 400 "input 0 is 64 tokens, context is 64"
+65 tokens → 400
+```
+
+`TestEmbeddingsContextBoundary` 把 `n-1` 与 `n` 两侧都断言了。只写一侧的话，把 `>=` 改成 `>`
+会让上界那一侧变红、下界那一侧仍然绿，而把 `>=` 改成 `>` 恰恰是把 500 那类缺陷放回来的写法。
+三次注入各自确认有判别力：
+
+```text
+>= 改成 >                    → RED 两条（200 代替 400，且边界用例点名 64）
+整段检查删掉                 → RED 两条，报出的正是 500 的症状
+param "input" 改成 "prompt"  → RED 一条，只报 param
+```
+
+### 队列满那条没有走 HTTP，理由要写下来
+
+`writeEmbedError` 的 503 分支只通过直接调用被测函数来覆盖。走 HTTP 需要「handler 问队列时队列
+恰好满」，而测试服务器的 pump 一直在排空它——那样测试是在和 pump 抢时序，不是在测映射。
+AGENTS.md 的判据是**看函数的参数，不看调用链**：这个函数只根据 `err` 与 `r.Context()` 决策，
+两者都能直接构造，所以直接调用是正确形态，不是回避。
+
+顺带确认了一个容易误判的地方：`engine.Embed` 的队列上限是 `e.maxActive`，**不是** `maxQueued`。
+两者是不同队列，embedding 没有排队深度这一说。
+
+### 一次假的「我的改动导致的失败」
+
+改完跑 `just check`，`TestModelsDocStatesTheNoGateSkipCount` 红了一次，报
+`running the suite with no gates set: exit status 1`。第一反应是「我的改动弄坏了」。核对的顺序：
+
+1. 单独跑那条测试 → 通过。
+2. 按它自己的方式跑 child suite（`ORBIX_SKIPCOUNT_CHILD=1 go test ./... -count=1 -v -skip …`）→ 退出 0。
+3. 把它与并发负载一起跑三次 → 三次都通过。
+4. 全量 `just check` 再跑三次 → 三次都 `check: ok`。
+
+结论是**一次偶发**，不是回归。机理也查到了：`TestCheckGuardRecipeReportsBothVerdicts` 会就地改写
+`docs/engineering-notes.md` 再还原，而 `just check` 并行跑各包、child suite 又整树再跑一遍，
+两边对同一份文档的读写会撞。这是**既有**的时序风险，我的改动没有引入它，只是让套件变长了一点。
+
+判据记下来：**一条只红过一两次的测试，先用它自己的运行方式复现，再下结论**。这次如果不查
+第 2、4 步，就会得出「我的改动有回归」这个错误结论；如果只跑第 2 步，又会漏掉那个真实的时序风险。
+两条都要，才算查过。
+
+### 结果
+
+`just coverage` 的 0% 清单 9 → 8（少掉 `writeEmbedError`）。`just check`、`just docs` 连续三次全绿。
+
+一处副作用值得记：补的那段检查让 `handleEmbeddings` 涨到 107 行，`docs/architecture-review.md` 的
+「>=100 行函数」守卫立刻报出来，要求把它列进清单。按那份清单自己的规矩（「拆开后能给出一个可命名
+的单元才拆」），窗口检查正好是一个可命名的单元，于是抽成 `checkEmbeddingWindow`，函数回到线下、
+清单仍是 24 项，而新函数被三个测试覆盖。守卫在这里起的作用不是催我改文档，是催我想清楚这段代码
+该不该单独成函数。

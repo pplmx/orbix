@@ -118,6 +118,10 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		promptTokens += len(sequences[i])
 	}
 
+	if !s.checkEmbeddingWindow(w, sequences) {
+		return
+	}
+
 	if err := checkDimensions(req.Dimensions, s.hiddenSize()); err != nil {
 		writeRequestError(w, http.StatusBadRequest, err)
 		return
@@ -237,6 +241,35 @@ func (s *Server) embeddingInputs(raw json.RawMessage) (texts []string, tokens []
 		return nil, ids, nil
 	}
 	return texts, nil, nil
+}
+
+// checkEmbeddingWindow refuses an input longer than the context window, and reports whether the
+// request may proceed.
+//
+// The bound is checked here, before the engine sees the request, because the reason is the
+// caller's input and the status has to say so. engine.Embed refuses the same over-long input, and
+// without this the refusal reached writeEmbedError, whose fallback arm reports "the embedding pass
+// failed" as a 500 -- telling a client the server had broken when the fix was to send less. The
+// generation endpoint answers this situation with 400 and context_length_exceeded (resolvePrompt),
+// and a coded 400 is what OpenAI's guidance tells a client to branch on.
+//
+// The comparison is against ContextLen, the same bound the engine enforces, and it is per input
+// rather than on the sum: each sequence is its own forward pass, so three inputs of half the
+// window are fine even though their total is not.
+//
+// param is "input", not "prompt": this endpoint names its field input, and a client highlights
+// whichever field param names. The message keeps the index because a batch of several inputs has
+// to say which one to shorten.
+func (s *Server) checkEmbeddingWindow(w http.ResponseWriter, sequences [][]int32) bool {
+	for i, seq := range sequences {
+		if len(seq) >= s.cfg.ContextLen {
+			writeRequestError(w, http.StatusBadRequest, newParamError(
+				"input", "context_length_exceeded",
+				"input %d is %d tokens, context is %d", i, len(seq), s.cfg.ContextLen))
+			return false
+		}
+	}
+	return true
 }
 
 // checkEncodingFormat validates OpenAI's encoding_format member.

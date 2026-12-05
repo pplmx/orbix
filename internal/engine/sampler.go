@@ -146,27 +146,24 @@ func NewSamplerRand(seed int64) *rand.Rand {
 // The contract is per-step and in order:
 //
 //   - Mask is called with the logits the sampler is about to read, the number of tokens the
-//     reply may still use counted from now, and the count of steps already taken. It masks the
-//     row in place and reports how many tokens remain legal; zero means no token can continue,
-//     and the sequence should be finished rather than sampled.
+//     reply may still use counted from now. It masks the row in place and reports how many
+//     tokens remain legal; zero means no token can continue, and the sequence should be
+//     finished rather than sampled.
 //   - Accept is called with the token that was actually chosen, after the choice. It must not
 //     depend on being called only with masked tokens -- a stop string or a cancellation can end
 //     a reply mid-constraint.
 //   - Satisfied reports that the constrained region is complete, so the sequence should stop
 //     rather than keep generating. Without it a reply that finished a JSON object early would
 //     spend the rest of its budget emitting whitespace, which parses but is not an answer.
-//   - Close returns the bytes that finish the constrained region, appended to the reply when it
-//     ends. Nil means nothing is owed.
 //
 // None of the three may retain the logits slice, which the engine reuses between steps.
 //
 // An implementation is not safe for concurrent use, and does not need to be: one belongs to one
 // sequence, and the engine runs its sequences one at a time on the pump goroutine.
 type Constraint interface {
-	Mask(logits []float32, remaining, step int) int
+	Mask(logits []float32, remaining int) int
 	Accept(token int32)
 	Satisfied() bool
-	Close() []byte
 }
 
 // NewConstrained returns a sampler that applies c before delegating to inner.
@@ -181,20 +178,19 @@ type Constraint interface {
 // keeps is about the end of the reply as much as the middle: a document left unclosed at
 // max_tokens does not parse, so the mask refuses any step that would leave no room to close it.
 func NewConstrained(c Constraint, inner Sampler, budget int) *ConstrainedSampler {
-	return &ConstrainedSampler{constraint: c, inner: inner, budget: budget, remaining: budget}
+	return &ConstrainedSampler{constraint: c, inner: inner, remaining: budget}
 }
 
 // ConstrainedSampler applies a Constraint to each row before sampling from it.
 //
-// It is exported because the caller that built the constraint is the caller that has to close the
-// response text: the closing bytes are not tokens, so they cannot travel through the event stream
-// the way generated tokens do. internal/server appends them itself, from the same object.
+// The wrapper keeps no closing bytes to hand back. A reply cut off inside a structure still needs
+// a suffix to parse, and internal/server derives that suffix from the reply text itself
+// (closeJSON), because only the text is available to both the streamed and the blocking response
+// path. Re-deriving is also idempotent, so a reply that already ends properly is not closed twice.
 type ConstrainedSampler struct {
 	constraint Constraint
 	inner      Sampler
-	budget     int
 	remaining  int
-	step       int
 	// lastLegal is what the last Mask call reported: zero means the row had nothing left.
 	lastLegal int
 }
@@ -205,10 +201,9 @@ type ConstrainedSampler struct {
 // internal generator unadvanced, which makes a seeded reply differ from the same request without
 // a constraint; the token is discarded by the engine, and Exhausted is how it knows to.
 func (s *ConstrainedSampler) Next(logits []float32) int32 {
-	s.lastLegal = s.constraint.Mask(logits, s.remaining, s.step)
+	s.lastLegal = s.constraint.Mask(logits, s.remaining)
 	tok := s.inner.Next(logits)
 	s.constraint.Accept(tok)
-	s.step++
 	if s.remaining > 0 {
 		s.remaining--
 	}
@@ -216,15 +211,8 @@ func (s *ConstrainedSampler) Next(logits []float32) int32 {
 }
 
 // Exhausted reports that the last Mask call left no legal token, so the sequence should finish
-// with Close rather than with what Next returned.
+// rather than with what Next returned.
 func (s *ConstrainedSampler) Exhausted() bool { return s.lastLegal == 0 }
 
 // Satisfied reports that the constrained region is complete and the sequence should stop.
 func (s *ConstrainedSampler) Satisfied() bool { return s.constraint.Satisfied() }
-
-// Finish returns the bytes that complete the reply, or nil when nothing is owed.
-func (s *ConstrainedSampler) Finish() []byte { return s.constraint.Close() }
-
-// Steps reports how many tokens the sampler has produced, for a caller that needs to describe
-// where a reply stopped.
-func (s *ConstrainedSampler) Steps() int { return s.step }

@@ -10,9 +10,9 @@ import (
 // jsonConstraint keeps a reply parseable as JSON.
 //
 // It is the server's half of constrained decoding: internal/jsongrammar decides what the grammar
-// permits and internal/engine carries the mask to the sampler, while this file does the two things
-// neither of them can -- build the vocabulary's byte view for the tokenizer in front of it, and
-// remember the closing bytes a response needs once generation stops.
+// permits and internal/engine carries the mask to the sampler, while this file does the one thing
+// neither of them can: build the vocabulary's byte view for the tokenizer in front of it. The
+// closing bytes a stopped reply needs are derived from the text by closeJSON, below.
 //
 // # Why the vocabulary comes from here
 //
@@ -23,11 +23,6 @@ import (
 // family.
 type jsonConstraint struct {
 	mask *jsongrammar.Mask
-	// budget is the tokens this reply may use, kept so Satisfied can tell "the document closed"
-	// from "the budget ran out before it did".
-	budget int
-	// step counts tokens accepted, for the same reason.
-	step int
 }
 
 // newJSONConstraint builds a constraint over tok's vocabulary.
@@ -38,39 +33,30 @@ type jsonConstraint struct {
 // invalidated by something that never changes today. The cost is one allocation of the vocabulary's
 // total bytes per constrained request, which is the same order as the logits row the sampler
 // already touches.
-func newJSONConstraint(tok *tokenize.Tokenizer, vocabSize, budget int) *jsonConstraint {
+func newJSONConstraint(tok *tokenize.Tokenizer, vocabSize int) *jsonConstraint {
 	bytes := make([][]byte, vocabSize)
 	for id := range vocabSize {
 		bytes[id] = tok.PieceBytes(int32(id))
 	}
-	return &jsonConstraint{mask: jsongrammar.NewMask(bytes), budget: budget}
+	return &jsonConstraint{mask: jsongrammar.NewMask(bytes)}
 }
 
 // Mask applies the grammar to one row of logits.
-func (c *jsonConstraint) Mask(logits []float32, remaining, step int) int {
-	// The budget is authoritative here rather than remaining: the engine passes the tokens it has
-	// left, while a constraint that stopped early -- because the document closed, or because a
-	// stop string ended it -- would otherwise keep masking against a budget that no longer
-	// describes this reply.
+func (c *jsonConstraint) Mask(logits []float32, remaining int) int {
+	// remaining is the engine's own count of the tokens this reply may still use, so the mask
+	// bounds the ending by the budget the sampler is actually spending rather than by a second
+	// copy of max_tokens kept here -- a copy that would be wrong for any sequence the engine
+	// ended early, for a stop string or a closed document.
 	return c.mask.Apply(logits, remaining)
 }
 
 // Accept feeds the chosen token to the grammar.
 func (c *jsonConstraint) Accept(token int32) {
 	c.mask.Accept(token)
-	c.step++
 }
 
 // Satisfied reports that the document is complete.
 func (c *jsonConstraint) Satisfied() bool { return c.mask.Complete() }
-
-// Close returns the bytes that finish the document.
-//
-// They are not tokens, so they cannot travel through the event stream the way generated text
-// does; the response builder appends them. Nil here means the reply already ends on a whole
-// document, which is the normal case: the mask's budget rule keeps the ending short enough that
-// the last token usually closes it.
-func (c *jsonConstraint) Close() []byte { return c.mask.Close() }
 
 // checkJSONObjectResponse accepts response_format {"type": "json_object"}.
 //

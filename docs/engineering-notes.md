@@ -9458,3 +9458,100 @@ Flush -- writeHuman, printQuantization and printTensors.
 坐标随任何编辑失效，而那与改动无关。`TestServerTestCitesTheEnvelopeConstructionLine` 还按行号检查
 `server.go:1936`，它描述的是「envelope 在函数顶部构造一次」这个位置关系，换名字要另想办法（该位置没有
 独立函数名），所以留着；但同一个模式在两个文件里用了两种引用方式，这件事本身值得知道。
+
+## 第十三轮核对：一个接口的两个方法零调用，以及删它之后露出来的三句谎，2026-12-05
+
+上一轮建议「换一件有独立价值的事」。这一轮从覆盖率剖面里剩下的 0% 函数出发，但**没有**把它们当缺口
+——`just coverage` 的 0% 清单里有 `main`、`printTable` 这类本来就跑不到的。挑的是
+`engine.ConstrainedSampler.Finish`：一个导出方法，0.0%，而且它调用的接口方法
+`Constraint.Close` 也是 0.0%。两个一起 0% 通常意味着整条链没人用。
+
+### 判据是删掉再跑，不是数引用
+
+先确认它在 HEAD 上就没有调用方：
+
+```bash
+git show HEAD:internal/engine/sampler.go | grep -n "Finish()"
+git grep -n "\.Finish()" HEAD -- internal/engine internal/server | grep -v "span.Finish\|st.Finish"
+```
+
+第一条输出 `226:func (s *ConstrainedSampler) Finish() []byte { return s.constraint.Close() }`，
+第二条**无输出**——只有定义，没有调用点。然后把它连同一圈一起删掉，`go build` 通过、
+`go test ./internal/engine ./internal/server ./internal/jsongrammar` 三个包全绿。
+
+删掉的东西与它们各自的调用点数：
+
+| 符号                                        | 生产调用 | 测试调用 |
+| ------------------------------------------- | -------- | -------- |
+| `ConstrainedSampler.Finish`                 | 0        | 0        |
+| `ConstrainedSampler.Steps`                  | 0        | 0        |
+| `Constraint.Close`（接口方法）              | 0        | 0        |
+| `jsonConstraint.Close`                      | 0        | 0        |
+| `ConstrainedSampler.budget` 字段            | 0 次读取 | —        |
+| `jsonConstraint.budget`、`.step` 字段       | 0 次读取 | —        |
+| `Constraint.Mask` 的 `step` 参数            | 0 次读取 | —        |
+
+`step` 那条是删完 `Steps()` 才露出来的：接口把「已经走了几步」传给实现，而唯一实现
+`jsonConstraint.Mask` 从来没读过它。注释里写着「and the count of steps already taken」，读起来像有
+消费者，实际上那半句在描述一个不存在的契约。
+
+### 三句与实现矛盾的注释
+
+删代码本身平淡，有价值的是它暴露的三处**描述了一个从未存在过的设计**的注释：
+
+1. `Constraint` 的接口文档列了「Close returns the bytes that finish the constrained region,
+   appended to the reply when it ends」。收尾字节确实会被追加，但**不是**从这里——是
+   `internal/server/jsonformat.go` 的 `closeJSON` 用 `State.Finish` 从回复文本重新推出来的。
+2. `ConstrainedSampler` 的类型注释说「internal/server appends them itself, from the same object」。
+   同样是假的：server 追加的是它自己从文本算出来的，不是这个对象给的。
+3. `Mask.Close` 的注释说「A caller appends these after the last generated token」，
+   而它的调用方只有三个测试。
+4. `Mask.State` 的注释说「a caller needs for two things: asking whether the document is
+   complete, and appending the closing suffix」——这两件事分别由 `Complete()` 和 `Close()` 提供了，
+   `State` 自己零生产调用，只有 `mask_test.go:185` 在失败消息里用它。
+
+四处都是同一个形态：**注释按「本来打算怎么接」写，而接法没实现**。它们的代价不是误导读者少写代码，
+而是让读者以为有一条已经验过的路径——第 1、2 条会让人以为收尾字节来自 mask，从而在排查「回复少了
+右括号」时去查错地方。
+
+处理方式不是删注释，是**把真实契约写出来**：`closeJSON` 为什么从文本重推（两条响应路径只有文本都拿得到，
+且重推是幂等的），`Mask.Close` 与 `Mask.State` 各自的测试观察口性质。这正是 AGENTS.md 那条
+「可删和该删是两件事」的应用——`Mask.Close` 的返回值仍被三个测试用来断言「这只 mask 放过的字节总能
+解析」，删掉它等于删掉那条断言。
+
+### 顺带：Arbitrary 数字守卫全部亮了一次
+
+改完跑 `just check`，红的不是我的改动，是文档里跟着走的**五个快照数字**：
+`docs/architecture-review.md` 的规模表（`engine` 2422→2410 行、58→56 个函数，`server` 6008→5994、
+136→135，`jsongrammar` 857→862，合计 33092→33071 / 870→867）与正文里两处 `870 个函数`、一处
+`engine`（2.88→2.89）。这些由 `TestArchitectureReviewSizeTableMatchesTheCode`、
+`TestArchitectureReviewLongFunctionCountsMatchTheCode`、`TestArchitectureReviewObservationsMatchTheTable`
+守着，用同一条命令复算：
+
+```bash
+go run ./scripts/count.go -table
+go run ./scripts/count.go -long | head -1
+```
+
+**这次是守卫先发现、我去改文档，而不是我改了文档再跑。** 那三条测试的注释一直说「这份清单已经悄悄
+过期两次」，本轮它挡住了第三次——而且是在一个只想删几行死代码的提交上。这值得记下来：**规模表的守卫
+会让任何改动 Functions 或行的提交都必须带上文档更新**，这不是噪音，是它唯一的用处。
+
+### 结果
+
+`just coverage` 的 0% 清单从 13 项降到 10 项（少掉 `ConstrainedSampler.Finish`、
+`ConstrainedSampler.Steps` 与 `jsonConstraint.Close`），没有新增 0%。这个 13 是把
+`sed -n '/functions at 0%:/,$p'` 之后的 `github.com` 行数一遍得到的，两份剖面都按同一条命令数：
+
+```bash
+sed -n '/functions at 0%:/,$p' /tmp/cov.log | grep -c "^  github.com"   # 改动前：13
+sed -n '/functions at 0%:/,$p' /tmp/cov2.log | grep -c "^  github.com"  # 改动后：10
+```
+
+（这一句最初写的是「12 项」，是我没有数、按印象写的。改数是把印象换成命令的修法，不是换个数字。）
+留下的三项 `withdrawEmbed`、`writeEmbedError` 与 `Mask.State` 都是本轮没碰的存量项：
+前两项是遮罩之外的失败收尾路径，`Mask.State` 只有 `mask_test.go:185` 用它报失败位置。
+`just check`、`just docs` 全绿。
+
+`internal/` 四个文件合计 +37/-54，净减 17 行（`git diff --numstat internal/`），行为零变化。
+这正是那一类改动的判据：**删掉之后没有任何测试变红，也没有任何测试失去判别力**。

@@ -45,8 +45,12 @@ func (m *Mask) Reset() {
 	m.state = State{}
 }
 
-// State exposes the parser, which a caller needs for two things: asking whether the document is
-// complete, and appending the closing suffix when the budget runs out.
+// State exposes the parser, which a test uses to report where a step was refused.
+//
+// It has no production caller: the two questions a reply path asks are answered by Complete and
+// Close, which this method's return value would only duplicate. It is kept for Allowed's test,
+// where a failing case has to say which position the mask was in -- a message naming the byte and
+// the budget is not enough to tell a wrong verdict from a wrong setup.
 func (m *Mask) State() *State { return &m.state }
 
 // Allowed reports whether token id may be emitted next, without changing the mask.
@@ -135,10 +139,15 @@ func (m *Mask) Accept(id int32) bool {
 
 // Close returns the bytes that finish the document, or nil when it cannot be finished.
 //
-// A caller appends these after the last generated token. At this point the mask's own budget
-// rule has kept the ending short enough, so nil here means the reply was cut by something other
-// than the token budget -- a stop string, cancellation -- and the caller has to decide whether to
-// emit what it has.
+// It has no production caller, and it is kept for the tests that use it as an observation point:
+// replaying a whole reply through Accept and then asking Close is how "the bytes this mask let
+// through always parse" is asserted without going through a model. The reply path does not use it
+// -- internal/server's closeJSON re-derives the suffix from the reply text with State.Finish,
+// because only the text is in hand on both the streamed and the blocking path.
+//
+// The mask's own budget rule keeps the ending short enough, so nil here means the reply was cut by
+// something other than the token budget -- a stop string, cancellation -- and a caller has to
+// decide whether to emit what it has.
 func (m *Mask) Close() []byte { return m.state.Finish() }
 
 // Complete reports whether a whole document has been emitted.

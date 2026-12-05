@@ -1519,7 +1519,7 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request, p generatePara
 		// sharing one would have the second choice's grammar start where the first stopped.
 		for i := range samplers {
 			samplers[i] = engine.NewConstrained(
-				newJSONConstraint(s.tok, s.eng.Model().Config().VocabSize, maxTokens),
+				newJSONConstraint(s.tok, s.eng.Model().Config().VocabSize),
 				samplers[i], maxTokens)
 		}
 	}

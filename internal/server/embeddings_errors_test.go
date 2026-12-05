@@ -28,7 +28,7 @@ import (
 func TestEmbeddingsContextOverflowIsA400(t *testing.T) {
 	srv, _ := newTestServer(t)
 
-	w := embedRequest(t, srv, `{"input": [[`+idsExceeding(srv.cfg.ContextLen)+`]]}`)
+	w := embedRequest(t, srv, `{"input": [[`+idsExceeding(srv.cfg.ContextLen+1)+`]]}`)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d for an input longer than the window, want 400; body: %s",
 			w.Code, w.Body.String())
@@ -47,24 +47,27 @@ func TestEmbeddingsContextOverflowIsA400(t *testing.T) {
 
 // TestEmbeddingsContextBoundary checks the edge the bound has to get right.
 //
-// An input of ContextLen-1 tokens is servable and of ContextLen tokens is not, and that line is
-// where an off-by-one shows up. Both directions are asserted here because a bound written as ">"
-// refuses a legal request and one written as ">=" accepts a request the engine then rejects as a
-// 500 -- the defect this pair exists for.
+// An input of exactly ContextLen tokens is servable: an embedding pass reads the whole window and
+// writes no continuation, so unlike a completion it needs no free position for a first token, and
+// engine.Embed accepts that length. One token past it is not. Both sides are asserted because each
+// caught a different mistake during this change: `>=` refused a request the engine serves, and
+// removing the check let the engine's refusal escape as a 500.
 func TestEmbeddingsContextBoundary(t *testing.T) {
 	srv, _ := newTestServer(t)
 	n := srv.cfg.ContextLen
 
-	ok := embedRequest(t, srv, `{"input": [[`+idsExceeding(n-1)+`]]}`)
-	if ok.Code != http.StatusOK {
-		t.Errorf("an input of %d tokens was refused with %d; the window is %d, so it fits: %s",
-			n-1, ok.Code, n, ok.Body.String())
+	for _, size := range []int{n - 1, n} {
+		w := embedRequest(t, srv, `{"input": [[`+idsExceeding(size)+`]]}`)
+		if w.Code != http.StatusOK {
+			t.Errorf("an input of %d tokens was answered %d, want 200: the window is %d and an "+
+				"embedding pass can read all of it: %s", size, w.Code, n, w.Body.String())
+		}
 	}
-	over := embedRequest(t, srv, `{"input": [[`+idsExceeding(n)+`]]}`)
+	over := embedRequest(t, srv, `{"input": [[`+idsExceeding(n+1)+`]]}`)
 	if over.Code != http.StatusBadRequest {
-		t.Errorf("an input of exactly %d tokens was answered %d, want 400: the engine refuses "+
-			"that length, so accepting it here turns the caller's mistake into a 500",
-			n, over.Code)
+		t.Errorf("an input of %d tokens was answered %d, want 400: the engine refuses that "+
+			"length, so accepting it here turns the caller's mistake into a 500",
+			n+1, over.Code)
 	}
 }
 

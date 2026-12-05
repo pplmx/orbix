@@ -253,16 +253,22 @@ func (s *Server) embeddingInputs(raw json.RawMessage) (texts []string, tokens []
 // generation endpoint answers this situation with 400 and context_length_exceeded (resolvePrompt),
 // and a coded 400 is what OpenAI's guidance tells a client to branch on.
 //
-// The comparison is against ContextLen, the same bound the engine enforces, and it is per input
-// rather than on the sum: each sequence is its own forward pass, so three inputs of half the
-// window are fine even though their total is not.
+// The comparison is against ContextLen and it accepts an input of exactly that length, which is
+// deliberately looser than the generation endpoint's `>=` check. The two differ because the
+// endpoints ask different questions: a completion must leave a position free to emit its first
+// token, while an embedding pass reads the whole window and writes no continuation, and
+// engine.Embed accepts len(seq) == ContextLen for that reason. Rejecting here would refuse a
+// request the engine serves.
+//
+// It is per input rather than on the sum: each sequence is its own forward pass, so three inputs
+// of half the window are fine even though their total is not.
 //
 // param is "input", not "prompt": this endpoint names its field input, and a client highlights
 // whichever field param names. The message keeps the index because a batch of several inputs has
 // to say which one to shorten.
 func (s *Server) checkEmbeddingWindow(w http.ResponseWriter, sequences [][]int32) bool {
 	for i, seq := range sequences {
-		if len(seq) >= s.cfg.ContextLen {
+		if len(seq) > s.cfg.ContextLen {
 			writeRequestError(w, http.StatusBadRequest, newParamError(
 				"input", "context_length_exceeded",
 				"input %d is %d tokens, context is %d", i, len(seq), s.cfg.ContextLen))

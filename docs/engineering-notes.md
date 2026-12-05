@@ -9678,32 +9678,57 @@ POST /v1/completions {"prompt": <同样长>, "max_tokens": 4}
 并且带上 `code: context_length_exceeded` 与 `param`。OpenAI 的指引是让客户端按 `code` 分支，
 而 SDK 对 500 会重试——一个纯粹因为输入太长而被拒的请求会**无限重试下去**。
 
-修法是在 handler 里补同一条检查，判据照抄生成端点：`400` + `context_length_exceeded` + `param`。
-与生成端点不同的只有 `param` 的取值：这里是 `input` 而不是 `prompt`，因为这个端点自己的字段名是
-`input`，而客户端是按 `param` 去高亮字段的。
+修法是在 handler 里补窗口检查，状态码与 code 照抄生成端点：`400` + `context_length_exceeded`。
+与生成端点不同的有两处，各自都有理由：
 
-### 边界是这条检查唯一容易写错的地方
+1. **`param` 是 `input` 而不是 `prompt`**：这个端点自己的字段名是 `input`，而客户端按 `param` 去
+   高亮字段。
+2. **边界是 `>` 而不是 `>=`**：这一格我第一版写错了，见下节。
 
-`len(seq) >= s.cfg.ContextLen` 与 `>` 差一格，而这一格决定的是一个合法请求被拒还是被放行。
-`engine` 用的是 `> cfg.ContextLen`，看起来不一致，但两处问的不是同一个问题：引擎那边序列已经
-建好，问的是「放得进 cache 吗」；这里问的是「这个请求能不能被服务」，而窗口的最后一个位置留给
-生成。所以 `ContextLen` 恰好等于输入长度时必须拒——实测：
+### 边界差一格，而我第一版写错了方向
 
-```text
-63 tokens → 200
-64 tokens → 400 "input 0 is 64 tokens, context is 64"
-65 tokens → 400
+我第一版写成 `len(seq) >= s.cfg.ContextLen`，理由看着很顺：「生成端点就是 `>=`，窗口最后一个位置
+留给第一个生成的 token」。跑完整门禁全绿，四个断言都过——**因为它诚实地测了我写错的那条线**。
+
+错在哪：embedding 不生成任何东西。它读满整个窗口然后池化，不需要为「下一个 token」留位置。
+`engine.Embed` 自己的检查是 `len(seq) > cfg.ContextLen`，也就是说长度**恰好等于**窗口的输入是被
+引擎接受的。我的 `>=` 于是拒绝了一个修复前能成功、修复后引擎也照样能跑的请求——一个我自己引入的
+回归，而且测试全绿。
+
+发现它靠的是直接问引擎，而不是继续读代码：
+
+```go
+ids := make([]int32, cfg.ContextLen)      // 64 个，正好一个窗口
+v, err := e.Embed(context.Background(), [][]int32{ids})
+// len(ids)=64 err=<nil> vectors=1
 ```
 
-`TestEmbeddingsContextBoundary` 把 `n-1` 与 `n` 两侧都断言了。只写一侧的话，把 `>=` 改成 `>`
-会让上界那一侧变红、下界那一侧仍然绿，而把 `>=` 改成 `>` 恰恰是把 500 那类缺陷放回来的写法。
-三次注入各自确认有判别力：
+所以两处判断的差别不是笔误，是两个不同的问句：
+
+| 位置                    | 判断              | 问的是                                       |
+| ----------------------- | ----------------- | -------------------------------------------- |
+| `resolvePrompt`（生成） | `>= ContextLen`   | 这条请求能不能既装下提示词、又留一个位置出词 |
+| `engine.Embed`          | `> ContextLen`    | 这条序列放不放得进 cache                     |
+| 本检查（embedding）     | `> ContextLen`    | 与引擎同一个问句，前置到 handler 好给 400    |
+
+判据写下来：**抄一个相邻实现的检查条件之前，先确认两处问的是同一个问题。** 这次的「照抄生成端点」
+听起来像一致性，实际是把一个不适用于本端点的约束搬了过来。
+
+### 边界两侧都要断言，因为两侧各挡住一个不同的错误
+
+`TestEmbeddingsContextBoundary` 现在断言 `n-1` 与 `n` 都是 200、`n+1` 是 400。三侧都留是有代价
+的教训——先前只断言了 `n-1` 与 `n`（都期望 400），所以把 `>` 写成 `>=` 时它是绿的。
+
+四次注入，各自点名不同的错误：
 
 ```text
->= 改成 >                    → RED 两条（200 代替 400，且边界用例点名 64）
-整段检查删掉                 → RED 两条，报出的正是 500 的症状
-param "input" 改成 "prompt"  → RED 一条，只报 param
+>  改成 >=                    → RED "an input of 64 tokens was answered 400, want 200"
+整段检查删掉                  → RED 两条，报出 500 "the embedding pass failed: ... 65 tokens"
+param "input" 改成 "prompt"   → RED 一条，只报 param
+（第一版错误的期望值）         → 全绿，这就是它没被发现的原因
 ```
+
+最后一行不是一次注入，是这次改动本身：一条按错理由通过的测试，在注入之前就已经存在了。
 
 ### 队列满那条没有走 HTTP，理由要写下来
 
@@ -9715,27 +9740,46 @@ AGENTS.md 的判据是**看函数的参数，不看调用链**：这个函数只
 顺带确认了一个容易误判的地方：`engine.Embed` 的队列上限是 `e.maxActive`，**不是** `maxQueued`。
 两者是不同队列，embedding 没有排队深度这一说。
 
-### 一次假的「我的改动导致的失败」
+### 两次假的「我的改动导致的失败」，以及它们的真实机理
 
-改完跑 `just check`，`TestModelsDocStatesTheNoGateSkipCount` 红了一次，报
-`running the suite with no gates set: exit status 1`。第一反应是「我的改动弄坏了」。核对的顺序：
+改动期间全量 `just check` 红过两次，都是 `TestModelsDocStatesTheNoGateSkipCount` 报
+`running the suite with no gates set: exit status 1`。核对的顺序：
 
-1. 单独跑那条测试 → 通过。
+1. 单独跑那条测试 → 通过（后来复测 5 次，**0 次失败**）。
 2. 按它自己的方式跑 child suite（`ORBIX_SKIPCOUNT_CHILD=1 go test ./... -count=1 -v -skip …`）→ 退出 0。
 3. 把它与并发负载一起跑三次 → 三次都通过。
-4. 全量 `just check` 再跑三次 → 三次都 `check: ok`。
+4. 改动期间全量 `just check` 共跑 7 次（都在上述满载条件下）→ 5 次 ok，2 次红。
 
-结论是**一次偶发**，不是回归。机理也查到了：`TestCheckGuardRecipeReportsBothVerdicts` 会就地改写
-`docs/engineering-notes.md` 再还原，而 `just check` 并行跑各包、child suite 又整树再跑一遍，
-两边对同一份文档的读写会撞。这是**既有**的时序风险，我的改动没有引入它，只是让套件变长了一点。
+所以是**低概率偶发**，不是回归：两次红分别出现在两轮不同的改动之后，而中间那几轮为绿的运行里
+代码是同一份。
 
-判据记下来：**一条只红过一两次的测试，先用它自己的运行方式复现，再下结论**。这次如果不查
-第 2、4 步，就会得出「我的改动有回归」这个错误结论；如果只跑第 2 步，又会漏掉那个真实的时序风险。
-两条都要，才算查过。
+机理也查到了，而且是 `just check` 自身的结构问题：`TestCheckGuardRecipeReportsBothVerdicts`
+会**就地改写** `docs/engineering-notes.md` 再还原，而 `TestModelsDocStatesTheNoGateSkipCount`
+会起一个 child 进程把整棵树再跑一遍。`just check` 并行跑各包，于是「改写文档的测试」与
+「读整棵树的孩子套件」可以同时发生，孩子那边读到半改的文档就红。这是**既有**的时序风险，
+本轮没有引入它。
+
+**这台机器的负载是另一个必须写下来的条件。** 量这些的时候 `uptime` 报
+`load average: 275.80`，`nproc` 是 128——机器被一套无关的 Rust 测试压到两倍超额订阅。所以上面那个
+「7 次里红 2 次」既不能当成这个仓库的失败率，也不能当成那两处时序风险的严重程度：它量的是
+**两倍超订机器上的**概率。同一条 child suite 在负载轻的时候跑 5 次 0 失败，两个数字不矛盾，
+它们各自的条件不同。
+
+判据记下来三条：
+
+- **一条只红过一两次的测试，先用它自己的运行方式复现，再下结论。** 只跑 `just check` 反复重试
+  得到的是「有时红有时绿」，那不能区分回归与偶发；跑 child suite（第 2 步）才能回答「这个机制本身
+  是不是坏的」。
+- **报频率要给分母，也要给机器条件。** 「红过一次」和「7 次里红 2 次」是两个事实；而
+  「load average 275 时 7 次里红 2 次」与「空闲时 9 次全绿」是同一件事的两种条件，只写其中一个
+  会让下一个读者以为仓库不稳或以为它稳。`uptime` 与 `nproc` 要跟数字一起写。
+- **并发类结论在满载机器上不做。** 这与 AGENTS.md 里「跑并行 benchmark 前先看机器闲不闲」是同一条，
+  只是范围比 benchmark 大：任何依赖时序的测试反复跑，都是在测「抢不抢得到核」。
 
 ### 结果
 
-`just coverage` 的 0% 清单 9 → 8（少掉 `writeEmbedError`）。`just check`、`just docs` 连续三次全绿。
+`just coverage` 的 0% 清单 9 → 8（少掉 `writeEmbedError`）。`just check` 全量跑 7 次，5 次 ok、
+2 次是上面那个既有偶发；最后一次改动之后连跑 4 次全绿。`just docs` 无问题。
 
 一处副作用值得记：补的那段检查让 `handleEmbeddings` 涨到 107 行，`docs/architecture-review.md` 的
 「>=100 行函数」守卫立刻报出来，要求把它列进清单。按那份清单自己的规矩（「拆开后能给出一个可命名

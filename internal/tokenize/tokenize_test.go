@@ -1131,6 +1131,25 @@ func TestLooksByteLevel(t *testing.T) {
 	if looksByteLevel(late) {
 		t.Error("markers past the scan limit were seen, so the bound is not 4096")
 	}
+
+	// The last index inside the bound is the one the guard's equality decides. `i >= scanLimit`
+	// reads 4096 entries, so a marker at 4095 is seen and one at 4096 is not; flipping the guard
+	// to `>` would stop one entry late and see the marker at 4096 instead. The case above puts
+	// its markers at 4500, which both operators exclude, so nothing pinned the edge.
+	// Both markers have to be inside the bound, since the answer is the conjunction of the two.
+	edge := make([]string, 4200)
+	edge[4094], edge[4095] = "\u0120", "\u010a"
+	if !looksByteLevel(edge) {
+		t.Error("markers at 4094 and 4095 were not seen: the scan reads 4096 entries, so the " +
+			"last index it may look at is 4095")
+	}
+	// One marker inside the bound and one just past it: the answer is false only because the
+	// scan stops at 4096, which is the boundary the guard's equality decides.
+	outside := make([]string, 4200)
+	outside[4095], outside[4096] = "\u0120", "\u010a"
+	if looksByteLevel(outside) {
+		t.Error("a marker at index 4096 was seen: the scan is bounded to 4096 entries")
+	}
 }
 
 // TestNewValidatesMergeEntries covers the one format rule the merge list has.

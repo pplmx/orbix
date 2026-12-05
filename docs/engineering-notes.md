@@ -4200,7 +4200,13 @@ inspect.go 顶部插一行        → RED，"cites inspect.go:69 ... that line r
 
 第 1936 行实测正是 `ew, ok := newEventWriter(w, ..., eventEnvelope{...})`。
 
-`TestServerTestCitesTheEnvelopeConstructionLine` 沿用上一轮的做法：**守性质不守数字**——被引用的行必须同时含 `newEventWriter` 与 `eventEnvelope{`。代码移动且行号已更新 → 绿；只移动不改 → 红。
+那条守卫沿用上一轮的做法：**守性质不守数字**——被引用的行必须同时含 `newEventWriter` 与
+`eventEnvelope{`。代码移动且行号已更新 → 绿；只移动不改 → 红。
+
+（**它已于 2026-12-05 删除。** 那条注释里的行号在一次无关的修复中被撞坏，于是改成只写函数名
+`streamResponse`：事实由 `TestModernGoDocCitesTheEnvelopeConstruction` 按名字核对，而「这条注释还写着
+那句论证吗」由 `TestServerTestCitesTheEnvelopeConstruction` 守。这里保留原文，因为它记录的做法在当时
+是对的；旧名字不再写出来，因为本文档不允许提一个不存在的测试。）
 
 两条注入：
 
@@ -9455,9 +9461,14 @@ Flush -- writeHuman, printQuantization and printTensors.
 ```
 
 **判据：一条注释引用另一处代码时，按名字而不是按坐标。** 名字随重命名失效，那正是需要人看一眼的时刻；
-坐标随任何编辑失效，而那与改动无关。`TestServerTestCitesTheEnvelopeConstructionLine` 还按行号检查
-`server.go:1936`，它描述的是「envelope 在函数顶部构造一次」这个位置关系，换名字要另想办法（该位置没有
-独立函数名），所以留着；但同一个模式在两个文件里用了两种引用方式，这件事本身值得知道。
+坐标随任何编辑失效，而那与改动无关。另一条守卫还按行号检查 `server.go:1936`，它描述的是
+「envelope 在函数顶部构造一次」这个位置关系，换名字要另想办法（该位置没有独立函数名），所以留着；
+但同一个模式在两个文件里用了两种引用方式，这件事本身值得知道。
+
+**这句话在 2026-12-05 被自己推翻了。** 那次「换名字要另想办法」的判断是错的：那句话本来就已经写着
+`streamResponse`，行号只是重复了一遍名字。删掉数字，剩下的话照样成立，而守卫可以按名字核对——
+`TestModernGoDocCitesTheEnvelopeConstruction` 就是这么做，且它正是本文上一段预测的「迟早还会咬人」那处。
+判据补一条：**说「这个位置没有独立函数名」之前，先读一遍那句话**——它可能已经有名字了。
 
 ## 第十三轮核对：一个接口的两个方法零调用，以及删它之后露出来的三句谎，2026-12-05
 
@@ -9987,5 +9998,72 @@ where the code is.
 
 那是一份**历史审计记录**，行号在里面是「当时在哪儿」的证据，不是「现在在哪儿」的指针。把它改成函数名
 会抹掉这份证据。判据：**指针要换成名字，档案要留着坐标并写明它是坐标。**
+
+`just check` 全绿。
+
+## 第十八轮：`echo` 与 `json_object` 的组合无解，以及一次「拆函数」推翻了自己前一轮的判断，2026-12-05
+
+### 缺陷：两个字段各自都合理，合起来描述的回复不存在
+
+`echo: true` 把 prompt 放在生成文本前面；`response_format: {"type": "json_object"}` 只把**生成的那
+部分**约束成 JSON。两者一起用时，回复是 prompt 拼上 JSON 文档：
+
+```text
+{"prompt":"prompt text","max_tokens":4,"echo":true,"response_format":{"type":"json_object"}}
+  非流式 text="prompt textnull"  可解析=false
+  流式   text="prompt textnull"  可解析=false
+```
+
+这不是「收尾字节没补够」——补多少都没用，因为违法的部分在文档**外面**。README 的承诺是
+「masks every sampling step down to the tokens that keep the reply a valid JSON document, so the
+result always parses」，这条组合直接违反了它，而文档里一个字都没提。
+
+处理方式和紧邻的 `suffix and echo cannot be combined` 一样：**400 点名两个字段**，说清为什么无解，
+并给出两个方向（去掉 echo，或去掉 response_format）。各自单独用仍然正常，测试里的两条对照就是钉这个。
+
+### 三次注入，其中两次是「过宽/过窄」
+
+```text
+把检查整段删掉              → RED（一条用例就停：它用 t.Fatalf，报 "status = 200 ... want 400"）
+改成只有 echo 就拒绝（过宽）  → RED "echo on its own answered 400, want 200"
+改成只有 jsonMode 就拒绝（过窄）→ RED "json_object on its own answered 400, want 200"
+```
+
+后两条是**对照断言**抓到的。只写「组合必须 400」这一条会同时被上面三种实现满足两种——一个无条件
+拒绝 echo 的实现、一个无条件拒绝 json_object 的实现，都能让主断言变绿。**一个「必须拒绝」的测试
+必须配一个「单独用必须成功」的对照组**，否则它验的是「这里有个 if」，不是那张真值表。
+
+### 上一轮说「换名字要另想办法」，这一轮证明是错的
+
+加完检查后 `handleCompletion` 涨到 113 行，长函数守卫要求把它列进清单。按那份清单自己的规矩
+（「拆开后能给出一个可命名的单元才拆」），这条拒绝正好是一个可命名的单元，于是抽成
+`checkEchoWithJSON`，函数回到线下、清单仍是 24 项。
+
+抽的时候踩了一个值得记的坑：我两次想把它插到 `checkJSONObjectResponse(req.ResponseFormat)` 后面，
+两次都插进了 **chat** 的处理函数——因为那段代码在文件里出现两次，而我按文本锚点匹配。chat 那条
+路径上 `echo` 早就被无条件拒绝了，所以插进去的检查**永远不可达**，测试照样红。第三次改成先定位
+`func (s *Server) handleCompletion(` 的函数边界、再在边界内找锚点，才落对位置。
+
+判据：**在一份出现两次的代码附近插入时，锚点要包含函数边界，不能只用一个四处可见的调用。**
+
+### 又一次被行号引用绊到，这次是在测试注释里
+
+改完之后那条按行号检查信封构造位置的守卫红了：`server_test.go` 的注释里写着
+`(server.go:1957)`，被我这轮的插入推走了。
+
+上一轮我在这里断言过「该位置没有独立函数名，换名字要另想办法」——**那句话是错的**。它说的是
+`streamResponse`，名字本来就在句子里，行号只是重复了一遍。于是：
+
+- 删掉那一行注释里的数字；
+- 删掉那条按行号检查的守卫，改成 `TestServerTestCitesTheEnvelopeConstruction`，只断言那句
+  「envelope 在 streamResponse 顶部构造一次」还在；
+- 事实本身由上一轮写的 `TestModernGoDocCitesTheEnvelopeConstruction` 按名字核对，两处指向同一件事但
+  守的是不同文件，所以两条都留着。
+
+**判据补一条：说「这个位置没有独立函数名」之前，先读一遍那句话。** 它可能已经有名字了。
+
+删守卫还有一处连带：`docs/engineering-notes.md` 里两处提到了那个被删的测试名，而
+`TestDocsCiteRealTestNames` 不允许文档提到不存在的测试。改法不是删掉那两段历史，而是把名字隐去、
+改写成「那条守卫」，并注明它已被哪个测试取代——**历史记录可以有，但里面的名字不能指向空气。**
 
 `just check` 全绿。

@@ -1223,6 +1223,10 @@ func (s *Server) handleCompletion(w http.ResponseWriter, r *http.Request) {
 		writeRequestError(w, http.StatusBadRequest, err)
 		return
 	}
+	if err := checkEchoWithJSON(req); err != nil {
+		writeRequestError(w, http.StatusBadRequest, err)
+		return
+	}
 	bias, err := logitBias(req.LogitBias, s.eng.Model().Config().VocabSize)
 	if err != nil {
 		writeRequestError(w, http.StatusBadRequest, err)

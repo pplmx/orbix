@@ -51,10 +51,13 @@ names it. [Usage](docs/usage.md) has the reasoning for each refusal.
 - **completions**: `model`, `prompt` and the same sampling members, plus `logprobs` (a count here,
   where chat's is a boolean), `suffix`, `echo` and `best_of`.
 - **constrained**: `response_format: {"type": "json_object"}` masks every sampling step down to the
-  tokens that keep the reply a valid JSON document, so the result always parses.
+  tokens that keep the reply a valid JSON document, so the result always parses. One combination is
+  refused because it cannot: `echo`, which puts the prompt ahead of the generated text and so leaves
+  the reply outside the document whatever the constraint does.
 - **refused, each by name**: `response_format`'s `json_schema` (matching a schema needs its own
   keywords in the mask), `tool_choice: "required"` and a named `tool_choice`, `function.strict`, the
-  deprecated `functions`/`function_call` pair, and `echo` on chat.
+  deprecated `functions`/`function_call` pair, `echo` on chat, and `echo` together with
+  `response_format: {"type": "json_object"}` on completions.
 - **content parts**: `type: "text"` only. Anything else is refused with the caller's own `type`
   quoted back rather than dropped, because an image part answered from its text alone is a reply to
   a question nobody asked.

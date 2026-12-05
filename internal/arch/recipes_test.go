@@ -1651,52 +1651,36 @@ var flushThenErr = regexp.MustCompile(`tw\.Flush\(\)[^}]*ew\.err`)
 // whitespace between them rather than assuming one line.
 var lintFlushFunctions = regexp.MustCompile(`(?s)-- (\w+),\s+(\w+)\s+and\s+(\w+)\. So the check`)
 
-// TestServerTestCitesTheEnvelopeConstructionLine holds a line reference inside a test comment.
+// TestServerTestCitesTheEnvelopeConstruction by name holds the comment that says where the
+// envelope is built.
 //
 // server_test.go explains which of its two assertions has discriminating power, and the argument
 // for the first one rests on a fact about the production code: "eventEnvelope is built once, at
-// the top of streamResponse (server.go:1934), before any event is read". If the envelope is ever
-// built per event, that argument collapses and the test's first assertion starts meaning
-// something -- or, worse, stops meaning what the comment says.
+// the top of streamResponse, before any event is read". If the envelope is ever built per event,
+// that argument collapses and the test's first assertion starts meaning something -- or, worse,
+// stops meaning what the comment says.
 //
-// The line number is checked by property rather than by value, the same way the .golangci.yml
-// references are: the cited line has to be the call that constructs the envelope. A moved call
-// with an updated number passes; a moved call with the old number fails and says what it found.
-func TestServerTestCitesTheEnvelopeConstructionLine(t *testing.T) {
+// The comment used to carry a line number beside the function name, and the number went stale the
+// first time anything earlier in server.go changed -- twice in one session, the second time from a
+// fix unrelated to this claim. The name is the part that carries the argument, so the number is
+// gone and the fact is checked once, by TestModernGoDocCitesTheEnvelopeConstruction: that test
+// resolves the function the document names and requires its body to construct an eventEnvelope.
+//
+// What remains here is the assertion that the test comment and that document still make the same
+// claim. If either stops naming streamResponse, this fails and says which one drifted, which is the
+// part a single guard in the other file could not cover.
+func TestServerTestCitesTheEnvelopeConstruction(t *testing.T) {
 	root := repoRoot(t)
-
 	test, err := os.ReadFile(filepath.Join(root, "internal", "server", "server_test.go"))
 	if err != nil {
 		t.Fatalf("reading server_test.go: %v", err)
 	}
-	ref := serverLineRef.FindStringSubmatch(string(test))
-	if ref == nil {
-		t.Fatalf("server_test.go no longer cites a server.go line number; update this pattern or " +
-			"restore the sentence")
-	}
-	n, err := strconv.Atoi(ref[1])
-	if err != nil {
-		t.Fatalf("the cited line number %q is not a number", ref[1])
-	}
-
-	src, err := os.ReadFile(filepath.Join(root, "internal", "server", "server.go"))
-	if err != nil {
-		t.Fatalf("reading server.go: %v", err)
-	}
-	lines := strings.Split(strings.TrimRight(string(src), "\n"), "\n")
-	if n < 1 || n > len(lines) {
-		t.Fatalf("server_test.go cites server.go:%d, which is not a line in a %d-line file",
-			n, len(lines))
-	}
-	cited := strings.TrimSpace(lines[n-1])
-	if !strings.Contains(cited, "newEventWriter") || !strings.Contains(cited, "eventEnvelope{") {
-		t.Errorf("server_test.go cites server.go:%d as where eventEnvelope is built; that line "+
-			"reads %q", n, cited)
+	if !strings.Contains(string(test), "top of streamResponse") {
+		t.Errorf("server_test.go no longer says the envelope is built at the top of " +
+			"streamResponse; that sentence is the argument for why its first assertion cannot " +
+			"fail, so it is checked rather than assumed")
 	}
 }
-
-// serverLineRef captures the server.go line number the test comment quotes.
-var serverLineRef = regexp.MustCompile(`server\.go:(\d+)`)
 
 // TestMemoryBandArithmeticRecomputes checks the parameters-to-gibibytes chain in
 // docs/configuration.md and the copy of its conclusion in README.

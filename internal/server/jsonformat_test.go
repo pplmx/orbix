@@ -297,3 +297,60 @@ func TestJSONObjectStreamsTheSameTextAsItBlocks(t *testing.T) {
 		})
 	}
 }
+
+// TestJSONObjectRefusesEcho pins the one combination where the JSON promise and another field
+// cannot both hold.
+//
+// `echo: true` puts the prompt ahead of the generated text. Under json_object the generated part
+// is constrained to be a JSON document, so the reply becomes the prompt concatenated with that
+// document -- measured: "prompt textnull" -- and no amount of closing the document makes that
+// parse. The two fields are individually reasonable and jointly impossible, so the pair is refused
+// by name rather than served as text that breaks the guarantee the request asked for.
+//
+// This mirrors the suffix+echo refusal next to it: same shape of conflict, same answer, and the
+// message names both fields so a client knows which one to drop.
+func TestJSONObjectRefusesEcho(t *testing.T) {
+	srv, _ := newTestServerModel(t, gguftest.Model{NoEOS: true, NoBytes: true})
+	for _, body := range []string{
+		`{"prompt": "hi", "max_tokens": 4, "echo": true,
+		  "response_format": {"type": "json_object"}}`,
+		`{"prompt": "hi", "max_tokens": 4, "echo": true, "stream": true,
+		  "response_format": {"type": "json_object"}}`,
+	} {
+		resp := post(t, srv.Handler(), "/v1/completions", body)
+		if resp.StatusCode != http.StatusBadRequest {
+			_ = resp.Body.Close()
+			t.Fatalf("status = %d for echo with json_object, want 400: the echoed prompt makes "+
+				"the reply unparseable whatever the generated part is", resp.StatusCode)
+		}
+		var e errorBody
+		if err := json.NewDecoder(resp.Body).Decode(&e); err != nil {
+			_ = resp.Body.Close()
+			t.Fatalf("decoding the refusal: %v", err)
+		}
+		_ = resp.Body.Close()
+		for _, want := range []string{"echo", "response_format"} {
+			if !strings.Contains(e.Error.Message, want) {
+				t.Errorf("the refusal does not name %s, so a client cannot tell which field to "+
+					"drop: %q", want, e.Error.Message)
+			}
+		}
+	}
+
+	// The control: each field on its own still works. Without this, a check that refused echo
+	// outright -- or json_object outright -- would satisfy the assertions above.
+	echoOnly := post(t, srv.Handler(), "/v1/completions",
+		`{"prompt": "hi", "max_tokens": 4, "echo": true}`)
+	if echoOnly.StatusCode != http.StatusOK {
+		_ = echoOnly.Body.Close()
+		t.Errorf("echo on its own answered %d, want 200", echoOnly.StatusCode)
+	}
+	_ = echoOnly.Body.Close()
+	jsonOnly := post(t, srv.Handler(), "/v1/completions",
+		`{"prompt": "hi", "max_tokens": 4, "response_format": {"type": "json_object"}}`)
+	if jsonOnly.StatusCode != http.StatusOK {
+		_ = jsonOnly.Body.Close()
+		t.Errorf("json_object on its own answered %d, want 200", jsonOnly.StatusCode)
+	}
+	_ = jsonOnly.Body.Close()
+}

@@ -58,6 +58,31 @@ func (c *jsonConstraint) Accept(token int32) {
 // Satisfied reports that the document is complete.
 func (c *jsonConstraint) Satisfied() bool { return c.mask.Complete() }
 
+// checkEchoWithJSON refuses the one pair of fields that cannot both be honoured.
+//
+// echo puts the prompt ahead of the generated text; json_object constrains only the generated part
+// to be a JSON document. Together the reply is the prompt concatenated with that document --
+// measured "prompt textnull" -- which does not parse whatever the document says, and no closing
+// bytes can repair a prefix that is already outside it.
+//
+// Refused by name rather than served as text that breaks the guarantee the request asked for: a
+// caller who set response_format is going to hand the reply to a JSON parser, and learning it there
+// is worse than being told here. The message names both fields so a client knows which to drop,
+// and each one alone still works, which is what the test's controls pin.
+//
+// This lives beside checkJSONObjectResponse rather than in the handler because it is a statement
+// about what the JSON constraint can promise, which is this file's subject.
+func checkEchoWithJSON(req completionRequest) error {
+	if req.Echo == nil || !*req.Echo || !wantsJSON(req.ResponseFormat) {
+		return nil
+	}
+	return newParamError("echo", "unsupported_parameter",
+		"echo and response_format json_object cannot be combined: echo puts the prompt ahead of "+
+			"the generated text, and only the generated text is constrained to be JSON, so the "+
+			"reply would be the prompt followed by a JSON document and would not parse; drop echo "+
+			"to get a parseable reply, or drop response_format to get the prompt back")
+}
+
 // checkJSONObjectResponse accepts response_format {"type": "json_object"}.
 //
 // OpenAI's json_object is a promise, not a hint: "ensures the message the model generates is valid

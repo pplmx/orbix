@@ -516,7 +516,12 @@ would generate the default length for a caller who reached for a limit, and noth
 response would say so.
 
 `echo: true` on completions returns the prompt ahead of the generated text rather than refusing
-it. Two things about it are worth knowing. The stop list applies to the generated part only, so a
+it. It is refused together with `response_format: {"type": "json_object"}`, because the two describe
+a reply that cannot exist: the constraint applies to the generated part only, so the reply would be
+the prompt followed by a JSON document -- measured `"prompt textnull"` -- and no closing bytes repair
+a prefix outside the document. Either field alone works; the message names both.
+
+Two things about `echo` are worth knowing. The stop list applies to the generated part only, so a
 stop string that appears in the prompt does not truncate the prompt; the echoed text is exactly
 what the caller sent. And the echoed prompt is not counted in `completion_tokens` -- it is already
 in `prompt_tokens`, and counting it twice would bill the same text once per field. That last point

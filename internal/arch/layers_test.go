@@ -437,3 +437,122 @@ func findTypeDecl(t *testing.T, root string, re *regexp.Regexp) (string, bool) {
 }
 
 var radixTreeDecl = regexp.MustCompile(`(?m)^type\s+\w*Radix\w*\b`)
+
+// TestEveryInternalPackageIsInTheLayerTable closes the gap the rule above assumes is already shut.
+//
+// AGENTS.md says the guard "遍历每个 internal 包" and that a new package outside the table is reported
+// as "not in the layer table" rather than silently skipped. Neither was true: the loop in
+// TestInternalPackagesOnlyImportDownward ranges over the layer map's own keys, so a directory the
+// table does not name is never visited -- and a package that is never visited cannot be reported as
+// unlisted. Measured 2026-12-05 by adding internal/tmpprobe with `import _ ".../internal/llama"`,
+// an upward edge by any reading: the guard stayed green.
+//
+// That is the failure AGENTS.md names explicitly, and it matters more than a normal gap because the
+// table is also the thing that says a package exists at all. A package with no rank is outside every
+// rule in this file, silently.
+func TestEveryInternalPackageIsInTheLayerTable(t *testing.T) {
+	root := repoRoot(t)
+	internal := filepath.Join(root, "internal")
+
+	entries, err := os.ReadDir(internal)
+	if err != nil {
+		t.Fatalf("reading internal/: %v", err)
+	}
+	seen := 0
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		// Two kinds of directory are outside the rule, and both have to be named rather than
+		// inferred, or the rule quietly stops covering real packages again.
+		//
+		//   - A directory with no non-test .go file at all: internal/arch is one. It holds the
+		//     guards themselves, and "Package arch holds no code" is its own doc.go's first line.
+		//   - A package only tests import: internal/gguftest exists to build fixtures, and
+		//     nothing outside a _test.go file reaches it. Its own downward edges are still worth
+		//     knowing, but giving it a rank would put a test fixture in the production stack and
+		//     force docs/architecture.md to draw it there.
+		if !hasNonTestGoFile(t, filepath.Join(internal, name)) {
+			continue
+		}
+		if testOnlyPackages[name] {
+			// The exemption is a claim that nothing outside a test imports this package. If that
+			// stops being true the package is production code and needs a rank, so the claim is
+			// checked rather than trusted -- otherwise this list would quietly excuse a package
+			// the moment it gained a real importer.
+			if importer := productionImporterOf(t, internal, name); importer != "" {
+				t.Errorf("internal/%s is exempt as a test-only package, but internal/%s imports "+
+					"it outside a test file; give it a rank and remove the exemption", name, importer)
+			}
+			continue
+		}
+		seen++
+		if _, ok := layer[name]; !ok {
+			t.Errorf("internal/%s is a package and is not in the layer table; add it with its "+
+				"rank, or the downward-import rule does not cover it at all", name)
+		}
+	}
+	if seen < 10 {
+		t.Fatalf("found %d packages under internal/, too few to be the real tree", seen)
+	}
+}
+
+// testOnlyPackages names the packages that are not part of the production stack, with the reason
+// each is exempt. A package belongs here only when nothing outside a _test.go file imports it;
+// the check below is what keeps this list honest about the second kind, since a package that gains
+// a production importer would still be skipped here.
+var testOnlyPackages = map[string]bool{
+	"gguftest": true, // builds synthetic checkpoints for tests; no production importer
+}
+
+// productionImporterOf returns the name of a package under internal/ that imports target from a
+// non-test file, or "" when none does.
+func productionImporterOf(t *testing.T, internal, target string) string {
+	t.Helper()
+	entries, err := os.ReadDir(internal)
+	if err != nil {
+		t.Fatalf("reading %s: %v", internal, err)
+	}
+	// packageImports returns bare package names, not full import paths.
+	want := target
+	for _, e := range entries {
+		if !e.IsDir() || e.Name() == target {
+			continue
+		}
+		if packageImports(t, filepath.Join(internal, e.Name()))[want] {
+			return e.Name()
+		}
+	}
+	return ""
+}
+
+// hasNonTestGoFile reports whether dir holds a .go file that is not a test and that declares
+// something.
+//
+// The declaration check is what separates a package from a directory that only explains itself:
+// internal/arch is fourteen lines of doc.go and 60 test files, and "Package arch holds no code" is
+// how its own doc.go opens. Counting any non-test file would put it in the rule's scope and demand
+// a rank for a package that has nothing to rank.
+func hasNonTestGoFile(t *testing.T, dir string) bool {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("reading %s: %v", dir, err)
+	}
+	decl := regexp.MustCompile(`(?m)^(func|type|var|const) `)
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatalf("reading %s: %v", name, err)
+		}
+		if decl.Match(raw) {
+			return true
+		}
+	}
+	return false
+}

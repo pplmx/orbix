@@ -10337,3 +10337,75 @@ grep -rn "Error.Param" --include=*_test.go internal | grep -c "!="
 上表每一行都给出了方法和结论；这些面在**当前代码**上是干净的。下一轮若继续，值得换的不是另一个端点，
 而是另一个性质——例如并发下的行为、或与真实 checkpoint 的数值对齐（`/models` 下有四份，上一轮没用到）。
 `just check` 全绿。
+
+## 第二十二轮：一条守卫承诺了它没有做的事，以及修它时又踩了同一个坑，2026-12-05
+
+### 缺陷：AGENTS.md 说表外的包会报错，实际是静默跳过
+
+硬约束那段一直写着：
+
+> 新包必须加进 `layer` 表，否则守卫报「not in the layer table」而不是静默跳过
+
+实测不成立。`TestInternalPackagesOnlyImportDownward` 的循环是
+
+```go
+for name, rank := range layer {      // 遍历的是表自己的键
+```
+
+**表里没有的包根本不会被访问**，而一个不被访问的包不可能被报成「不在表里」。那句 `not in the
+layer table` 的错误分支只在**已登记**的包 import 了未登记的包时才触发，方向正好相反。
+
+实测：新建 `internal/tmpprobe`，`import _ "github.com/pplmx/orbix/internal/llama"`，跑守卫——
+**绿**。按任何读法那都是一条越级的边（tmpprobe 无级别，llama 是 7）。
+
+这正是 AGENTS.md 自己在「守卫自己会失效」那节列的第一种形态：守卫还在跑、还是绿的，但它已经不看
+原来那件事了。
+
+### 修法：扫目录，而不是扫表的键
+
+新增 `TestEveryInternalPackageIsInTheLayerTable`：读 `internal/` 下的目录，每个**有代码**的
+包都必须在 `layer` 表里。实测它能抓住上面那个探针包。
+
+两类目录要排除，都必须**具名**而不是靠推断，否则规则又会悄悄不覆盖真包：
+
+| 目录                | 为什么不在规则内                                                                |
+| ------------------- | ------------------------------------------------------------------------------- |
+| `internal/arch`     | 只有 14 行 `doc.go`，自己的第一句就是「Package arch holds no code」             |
+| `internal/gguftest` | 只被 `_test.go` 引用，给它排名等于让测试夹具进生产栈并逼 `architecture.md` 画它 |
+
+第二条的排除不是信任，是**当场核对**：`productionImporterOf` 扫一遍 `internal/` 各包的非测试
+import，一旦有人真的用了它，测试就报「豁免作废，请给它排名」。
+
+### 修的过程里踩了同一个坑两次
+
+`productionImporterOf` 第一版查的是
+
+```go
+want := module + "internal/" + target      // "github.com/pplmx/orbix/internal/jsongrammar"
+```
+
+而 `packageImports` 返回的是**裸包名**（`"jsongrammar"`）。于是查找永远为空，豁免检查**永远不触发**——
+和它要修的那个缺陷是同一个形态：**一条看起来在做检查、实际上什么都没检查的代码。**
+
+发现方式不是读代码，是注入：把 `jsongrammar` 加进豁免表并从 `layer` 里删掉（`server` 生产代码确实
+import 它），跑测试——**绿**。这不该是绿的。打印中间值才看到 `importer=""`。
+
+判据：**新加的检查必须做一次「它应该报错」的注入，而且要看它真的报了错。** 这一轮如果不是那一步，
+我交上去的就是一条和原缺陷同类的新缺陷。
+
+（第一次注入还选错了对象：我先试把 `kernel` 加进豁免表，而 `kernel` 本来就在 `layer` 里，循环在
+豁免分支之前就 `continue` 了。选一个**同时**满足「不在表里」与「被生产代码 import」的包才有意义。）
+
+### 顺手改掉了 AGENTS.md 里的一句历史叙述
+
+修完之后我在 AGENTS.md 那句约束后面写了「这条是 2026-12-05 补的：在那之前……」——**AGENTS.md 自己
+的规则明确禁止改动历史**（「`git log` 是权威」）。`TestCommentsDoNotNarrateTheirOwnHistory` 只管
+`.go` 注释、不管 Markdown，所以它没拦我。
+
+改成把约束本身写清楚：
+
+> 两条都需要——只遍历表自己的键时，表外的包整条规则都碰不到。
+
+这是「把约束提出来」而不是「删掉那段话」，正是那节给改写的判据。
+
+`just check` 全绿。

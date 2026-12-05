@@ -10612,3 +10612,65 @@ AGENTS.md 在第六轮记过同一条（`splitDigitsFromRight` 的两个 bool �
 它的结论时不抄它的坐标。）
 
 `just check` 全绿。
+
+## 第二十六轮：把 mutate 铺到主要包上，48 个变异里 3 个存活且都已写明理由，2026-12-05
+
+上一轮对着 `jsonformat.go` 跑了一次 `just mutate`。这一轮跑遍所有带布尔返回的非测试文件，
+目的是回答一个只有这个工具能回答的问题：**前几轮修的、以及一直没动过的那些判断，是否真的被测试锁住。**
+
+### 全部结果
+
+| 文件                            | 站点 | 存活              |
+| ------------------------------- | ---- | ----------------- |
+| `internal/server/server.go`     | 20   | 2                 |
+| `internal/engine/engine.go`     | 12   | 0                 |
+| `internal/llama/prefix.go`      | 6    | 0                 |
+| `internal/server/logprobs.go`   | 4    | 0                 |
+| `internal/server/embeddings.go` | 2    | 0                 |
+| `internal/engine/embed.go`      | 2    | 0                 |
+| `internal/server/jsonformat.go` | 2    | 1（上一轮已处理） |
+
+`internal/server/tools.go`、`internal/llama/forward.go`、`internal/llama/batch.go` 报
+「no boolean returns」——前向与 kernel 路径是数值计算，本来就没有布尔判据，这不是缺口。
+
+**调度器的 12 个判断和前缀索引的 6 个全部被抓住**，这两处是「改变一处就会静默出错」的地方，
+所以这个数字值得记：它们不是靠覆盖率支撑的，而是靠断言真的有判别力。
+
+### 两个存活点，代码里早就写明了理由
+
+```text
+server.go  line 2114  return false   (streamChoices 里 select 的 <-done 分支)
+server.go  line 3652  return false   (eventWriter.send 里 json.Marshal 失败)
+```
+
+两处都各有一段注释，写明它是不可达的、以及为什么。2114 那段原文：
+
+> `done` is closed only once the drain loop above has set broken, and from then on it stops calling
+> writeItem, so no emit is in flight to observe it. Measured -- this line has 0 executions over the
+> whole package's tests, and flipping it to `true` leaves every test green.
+
+3652 那段：「maps of strings, ints, nils and nested maps of the same, none of which can fail to
+encode」。
+
+**我没有直接采信注释。** 两处各做了一次独立注入：
+
+```text
+2114 改 true → go test ./internal/server/  → ok（存活，与注释一致）
+3652 改 true → go test ./...               → 0 个包 FAIL（存活，与注释一致）
+```
+
+判据：**注释声称一个分支不可达时，注入一次确认它确实不被观察，比读注释快，也比读注释可信。**
+这两条注释是之前某轮写的，写的时候大概也这么验过——但「当时验过」和「现在仍然成立」之间隔着
+几次重构，而注释不会跟着代码一起被重验。
+
+### 这一轮改变了什么
+
+代码一行没改。产出是**一份可复算的证据**：七份剖面合计 48 个布尔判据，45 个被测试锁住，3 个是
+有写明理由、并经独立注入确认的不可达分支（`server.go` 两个、`jsonformat.go` 一个）。这类结论平时只能靠「应该有测试吧」，这一轮给了它一个数字和一条命令：
+
+```bash
+just SCOPE=all mutate internal/server/server.go ./internal/server
+```
+
+`SCOPE=all` 是必要的：默认的 `pkg` 只跑单包测试，而 `server` 的判断有多处是由 `engine` 和
+`internal/arch` 的测试间接覆盖的，窄范围跑出来的存活数会偏高。

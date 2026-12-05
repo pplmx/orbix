@@ -100,3 +100,23 @@ func TestBiasedIgnoresIdsOutsideTheVocabulary(t *testing.T) {
 		}
 	}
 }
+
+// TestBiasedAppliesToTokenZero covers the lower edge of the id guard.
+//
+// The out-of-range test above covers a negative id and an id past the vocabulary; neither puts a
+// bias on token 0, so flipping `tb.ID < 0` to `<= 0` left the package green -- measured. Token 0
+// is not an exotic id: it is the first entry of every vocabulary, and it is what a caller passes
+// in logit_bias to ban or promote it.
+func TestBiasedAppliesToTokenZero(t *testing.T) {
+	// Token 0 starts lowest, so only a bias that actually reaches it can make it the pick.
+	logits := []float32{0.1, 3, 0.2}
+	bias := Biased{Bias: []TokenBias{{ID: 0, Bias: 10}}, Inner: greedySampler{}}
+	if got := bias.Next(logits); got != 0 {
+		t.Errorf("pick = %d, want 0: a bias on the first token of the vocabulary was dropped",
+			got)
+	}
+	if logits[0] != 10.1 {
+		t.Errorf("logit 0 = %v after a 10 bias, want 10.1: token 0 was treated as out of range",
+			logits[0])
+	}
+}

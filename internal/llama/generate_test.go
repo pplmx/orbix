@@ -162,6 +162,36 @@ func TestGenerateOptionHandling(t *testing.T) {
 		t.Fatal("the fixture defines no end-of-sequence id")
 	}
 
+	// The guard is `eos >= 0`, so the equality is the value worth pinning: EOSID 0 is a real
+	// id in a vocabulary and the flip to `> 0` drops it from the stop set. Every fixture in
+	// this package uses EOSID 1 or 2, so nothing else reaches zero -- measured, the flip left
+	// the package green. BOSID is set explicitly because gguftest treats both fields being
+	// zero as "caller said nothing" and rewrites them to 1 and 2.
+	t.Run("an end-of-sequence id of zero still stops", func(t *testing.T) {
+		path := gguftest.Model{ContextLen: 64, BOSID: 1, EOSID: 0}.Write(t, t.TempDir())
+		m, err := New(path)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if got := m.Config().EOSID; got != 0 {
+			t.Fatalf("the fixture's EOSID loaded as %d, want 0; the case does not set up what "+
+				"it is about", got)
+		}
+		// Learn what the model emits, then ask it to stop on token 0. Whether the argmax
+		// reaches 0 is a property of the fixture's weights, so the case drives generation with
+		// a sampler that answers 0 -- the stop set is the only thing under test.
+		free := run(t, newModel(t), fixedSampler{tok: 0}, GenerateOptions{MaxTokens: 4})
+		if len(free) <= 2 {
+			t.Fatalf("the zero sampler produced only the prompt (%v)", free)
+		}
+		stopped := run(t, m, fixedSampler{tok: 0}, GenerateOptions{MaxTokens: 4})
+		if len(stopped) != 2 {
+			t.Errorf("Generate with EOSID 0 and a sampler that always answers 0 returned %v; "+
+				"want just the prompt: token 0 is the end-of-sequence id and was not in the "+
+				"stop set", stopped)
+		}
+	})
+
 	t.Run("nil sampler means greedy", func(t *testing.T) {
 		m := newModel(t)
 		withNil := run(t, m, nil, GenerateOptions{MaxTokens: 6})

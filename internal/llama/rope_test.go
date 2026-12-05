@@ -590,6 +590,29 @@ func TestRopeFreqsLoadsFromTheTensor(t *testing.T) {
 		}
 	})
 
+	// A zero factor at index 0 is the boundary of the search that finds it. The case below puts
+	// its zero at the last index, which `i >= 0` and `i > 0` both catch; moving the zero to the
+	// front is the value that separates them, and nothing else in the suite places a zero there.
+	// Flipping the guard to `i > 0` left the package green before this case existed.
+	t.Run("rejects a zero factor at index zero", func(t *testing.T) {
+		c := base
+		c.ropeFreqs = make([]float32, want)
+		for i := range c.ropeFreqs {
+			c.ropeFreqs[i] = 1
+		}
+		c.ropeFreqs[0] = 0
+		_, err := New(buildTinyWeights(t, c))
+		if err == nil {
+			t.Fatal("a zero rope_freqs factor at index 0 was accepted; the rope divides that " +
+				"dimension's angle by zero from the first position on, so every cos and sin is NaN")
+		}
+		// Index 0 stated exactly: a message that named only the tensor would leave the reader
+		// scanning for which of the factors is the zero.
+		if !strings.Contains(err.Error(), "zero at index 0") {
+			t.Errorf("error = %q, want it to state %q", err, "zero at index 0")
+		}
+	})
+
 	// A zero factor is the case checkFinite cannot catch: zero is finite, and the rope divides
 	// that dimension's theta by it, so theta/0 is +Inf, math.Cos(+Inf) is NaN, and every
 	// position's cos and sin for that dimension pair are NaN from the first token on. Measured

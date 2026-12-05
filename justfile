@@ -500,6 +500,105 @@ coverage:
 # can be reported as caught by a size-table guard. Confirm the failing package is the one whose
 # behaviour you meant to test, and start from a green tree.
 
+# `mutate` finds sites with `^\s*return (true|false)$`, so it never sees `>` versus `>=` -- and that
+# is the shape this repository has been bitten by: an embedding window that rejected a legal input,
+# and a guard whose `<=` fast path silently reordered a round. Both were found by flipping
+# comparisons by hand, which is neither reproducible nor cheap to repeat.
+#
+# The flip is `>`<->`>=` and `<`<->`<=`. Those pairs differ only on equality, so a flip survives
+# exactly when no test puts the value on the boundary -- which is the property worth knowing.
+#
+# Same contract as `mutate`: exits 0 even with survivors, because a survivor is a question, not a
+# verdict. Sites that do not compile after the flip are counted separately, and -timeout bounds a
+# flip that makes a test wait forever.
+
+# Flip each comparison operator in a file and report which flips the suite notices.
+mutate-cmp file pkg:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    src="{{file}}"
+    test_pkg="{{pkg}}"
+    scope="{{SCOPE}}"
+    case "$scope" in
+        pkg) test_args="./$test_pkg"; build_args="./$test_pkg" ;;
+        all) test_args="./..."; build_args="./..." ;;
+        *) printf 'unknown SCOPE %s: use pkg or all\n' "$scope" >&2; exit 2 ;;
+    esac
+    [ -f "$src" ] || { echo "no such file: $src" >&2; exit 1; }
+    # One entry per (line, comparison) pair, "LINE:WHICH". Counting the operators on the line
+    # matters: `id < 0 || int(id) >= v` holds two, and flipping both at once hides which half a
+    # test actually notices.
+    sites=$(grep -nE '^\s*if .*(>=|<=|>|<) .*\{$' "$src" | while IFS=: read -r ln _; do
+        text=$(sed -n "${ln}p" "$src")
+        n=$(printf '%s' "$text" | grep -oE '>=|<=|>|<' | wc -l)
+        i=1
+        while [ "$i" -le "$n" ]; do printf '%s:%s\n' "$ln" "$i"; i=$((i + 1)); done
+    done || true)
+    if [ -z "$sites" ]; then
+        echo "no comparison sites in $src"
+        exit 0
+    fi
+    backup=$(mktemp)
+    cp "$src" "$backup"
+    trap 'cp "$backup" "$src"; rm -f "$backup"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    total=$(printf '%s\n' "$sites" | wc -l)
+    printf '%s: %d comparison site(s), tests from %s\n' "$src" "$total" "$test_args"
+    survived=0
+    unbuildable=0
+    for site in $sites; do
+        line=${site%%:*}
+        which=${site##*:}
+        cp "$backup" "$src"
+        # Exactly one operator per line is flipped, and which one is decided before the edit.
+        # Flipping every operator on the line turns `id < 0 || int(id) >= v` into
+        # `id <= 0 || int(id) > v` -- two changes at once, so a test that catches either one
+        # reports the pair as caught and a survivor says nothing about which half was unnoticed.
+        # Measured: with the all-operators version, a new test for the `>=` half still reported
+        # SURVIVED because the `<` half went red first.
+        #
+        # awk picks the operator to flip by position: the nth comparison on the line, where n
+        # cycles over the sites found there. A line with one operator therefore yields one
+        # mutant, and a line with two yields two runs rather than one.
+        awk -v n="$line" -v which="$which" '
+            NR != n { print; next }
+            {
+                ops = 0
+                out = ""
+                rest = $0
+                while (match(rest, />=|<=|>|</)) {
+                    ops++
+                    op = substr(rest, RSTART, RLENGTH)
+                    if (ops == which) {
+                        if (op == ">=")      op = ">"
+                        else if (op == ">")  op = ">="
+                        else if (op == "<=") op = "<"
+                        else                 op = "<="
+                    }
+                    out = out substr(rest, 1, RSTART - 1) op
+                    rest = substr(rest, RSTART + RLENGTH)
+                }
+                print out rest
+            }' "$backup" > "$src"
+        if ! go build "$build_args" 2>/dev/null; then
+            printf '  line %s op %s: build failed after the flip\n' "$line" "$which"
+            unbuildable=$((unbuildable + 1))
+            continue
+        fi
+        if go test "$test_args" -count=1 -timeout 120s >/dev/null 2>&1; then
+            printf '  line %s op %s: SURVIVED -- no test puts this value on the boundary\n' "$line" "$which"
+            survived=$((survived + 1))
+        else
+            printf '  line %s op %s: caught\n' "$line" "$which"
+        fi
+    done
+    cp "$backup" "$src"
+    if [ "$unbuildable" -gt 0 ]; then
+        printf '%d of %d site(s) never tested: the flip did not compile\n' "$unbuildable" "$total"
+    fi
+    printf '%d of %d survived -- read each site before treating it as a gap\n' "$survived" "$total"
+
 # Flip each boolean return in a file and report which flips the suite notices.
 mutate file pkg:
     #!/usr/bin/env bash
@@ -543,15 +642,21 @@ mutate file pkg:
         awk -v n="$line" 'NR == n { if ($0 ~ /true/) sub(/true/, "false"); else sub(/false/, "true") } { print }' \
             "$backup" > "$src"
         if ! go build "$build_args" 2>/dev/null; then
-            printf '  line %s: build failed after the flip\n' "$line"
+            printf '  line %s op %s: build failed after the flip\n' "$line" "$which"
             unbuildable=$((unbuildable + 1))
             continue
         fi
-        if go test "$test_args" -count=1 >/dev/null 2>&1; then
+        # -timeout is set below go test's 10-minute default on purpose. A flip can make a test
+        # wait for something that never arrives, and without this the verdict takes ten minutes to
+        # arrive; more importantly, a run cut short by an outside limit writes nothing, and a
+        # scanner that decides by pattern-matching output reads that silence as a survivor.
+        # Here the limit is go test's own, so it reports a timeout panic the same way it reports
+        # any other failure -- caught.
+        if go test "$test_args" -count=1 -timeout 120s >/dev/null 2>&1; then
             printf '  line %s: SURVIVED -- no test notices this flip\n' "$line"
             survived=$((survived + 1))
         else
-            printf '  line %s: caught\n' "$line"
+            printf '  line %s op %s: caught\n' "$line" "$which"
         fi
     done
     cp "$backup" "$src"

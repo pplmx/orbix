@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -353,4 +354,73 @@ func joinInts(ids []int32) string {
 		parts[i] = strconv.Itoa(int(id))
 	}
 	return strings.Join(parts, ", ")
+}
+
+// TestEmbeddingsRefusesTheTokenIDAtTheVocabularySize pins the bound itself, not merely "far out".
+//
+// The table above refuses token id 999999999, which `>=` and `>` both reject, so it cannot tell
+// the two apart. Exactly VocabSize can: `>=` refuses it and `>` admits it, and an admitted id
+// indexes one past the embedding matrix -- measured, the client gets a 500 rather than a 400.
+// Flipping that comparison left every test green before this one existed.
+//
+// The id is read from the model so a fixture change cannot leave this asserting a bound that is
+// no longer the bound.
+func TestEmbeddingsRefusesTheTokenIDAtTheVocabularySize(t *testing.T) {
+	srv, _ := newTestServer(t)
+	v := srv.eng.Model().Config().VocabSize
+	body := fmt.Sprintf(`{"input": [[0, %d]]}`, v)
+
+	w := embedRequest(t, srv, body)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("token id %d (the vocabulary size) answered %d, want 400: the largest legal id "+
+			"is %d, and admitting %d indexes past the embedding matrix",
+			v, w.Code, v-1, v)
+	}
+	if !strings.Contains(w.Body.String(), "outside the vocabulary") {
+		t.Errorf("the refusal does not say the id is outside the vocabulary: %s", w.Body.String())
+	}
+}
+
+// TestEmbeddingsAcceptsDimensionsAtTheHiddenSize pins the other side of that bound.
+//
+// The refusal table rejects dimensions 99999, which is past the hidden size by any comparison, so
+// it cannot tell `>` from `>=`. Exactly the hidden size can: it is the widest vector the model can
+// produce, so it has to be served. Flipping the comparison to `>=` rejects it and left every test
+// green -- a legal request answered 400. Measured by making that flip and asking for dimensions 32
+// on the 32-wide fixture: 400 instead of 200.
+func TestEmbeddingsAcceptsDimensionsAtTheHiddenSize(t *testing.T) {
+	srv, _ := newTestServer(t)
+	h := srv.hiddenSize()
+
+	w := embedRequest(t, srv, fmt.Sprintf(`{"input": "hi", "dimensions": %d}`, h))
+	if w.Code != http.StatusOK {
+		t.Fatalf("dimensions %d (the model's own width) answered %d, want 200: the hidden size is "+
+			"the widest vector this model can produce, and `>=` here refuses it: %s",
+			h, w.Code, w.Body.String())
+	}
+	got := decodeEmbeddings(t, w)
+	if n := len(got.Data[0].Embedding); n == 0 {
+		t.Fatalf("the embedding is empty")
+	}
+}
+
+// TestEmbeddingsAcceptsTokenZero pins the lower edge of the same bound.
+//
+// The refusal table covers an id far above the vocabulary, and the test above covers exactly the
+// vocabulary size; neither says anything about id 0. Writing `id <= 0 || id >= v` -- the shape a
+// single-operator mutation sweep is looking for -- refuses id 0, and id 0 is a real token in every
+// vocabulary this engine loads. Measured: with that change every test stayed green, and a request
+// carrying `[[0]]` answered 400 instead of 200.
+func TestEmbeddingsAcceptsTokenZero(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	w := embedRequest(t, srv, `{"input": [[0]]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("token id 0 answered %d, want 200: zero is the first id in the vocabulary, and "+
+			"the refusal above is about ids that do not exist: %s", w.Code, w.Body.String())
+	}
+	got := decodeEmbeddings(t, w)
+	if len(got.Data) != 1 {
+		t.Fatalf("got %d embeddings for one input", len(got.Data))
+	}
 }

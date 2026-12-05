@@ -2189,3 +2189,81 @@ func TestConfigFixtureBuilderEncodesEveryValueType(t *testing.T) {
 		})
 	}
 }
+
+// TestLoadConfigAcceptsRopeDimAtHeadDim covers the inclusive end of the (0, head_dim] bound.
+//
+// TestLoadConfigRejects refuses rope.dimension_count 6 against a head_dim of 4, and `>` and `>=`
+// both reject 6 -- so it cannot tell the two apart. Exactly head_dim is the only value where they
+// differ, and `>=` there refuses a legal file: the rotation would simply use every dimension it
+// has. Measured by flipping that comparison: the whole suite stayed green.
+func TestLoadConfigAcceptsRopeDimAtHeadDim(t *testing.T) {
+	c := defaultTiny()
+	kvs := replaceKey(c.kvs(), "llama.rope.dimension_count", u32Val(uint32(c.headDim())))
+	f, err := gguf.Read(bytes.NewReader(buildFile(kvs, c.tensors(), nil)))
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	cfg, err := LoadConfig(f)
+	if err != nil {
+		t.Fatalf("rope.dimension_count equal to head_dim (%d) was refused: %v; the bound is "+
+			"(0, head_dim], so the endpoint is legal", c.headDim(), err)
+	}
+	if cfg.RopeDim != c.headDim() {
+		t.Errorf("RopeDim = %d, want %d", cfg.RopeDim, c.headDim())
+	}
+}
+
+// TestLoadConfigAcceptsKeyLengthAtHidden covers the inclusive end of key_length's (0, hidden] bound.
+//
+// TestLoadConfigRejects refuses 64 and 0 against a hidden size of 8, and both `>` and `>=` reject
+// 64 -- so neither case can tell the two comparisons apart. Exactly hidden is the only value where
+// they differ, and the error message states the bound as "(0, %d]", so refusing it would contradict
+// the sentence the code itself prints. Measured by flipping that comparison to `>=`: the whole suite
+// stayed green.
+//
+// heads is set to 1 so that the derived per-head width equals hidden and the attention tensors this
+// fixture builds are the right shape for the override; with two heads the file would be refused
+// later, by the tensor-shape check, for a reason that has nothing to do with this bound.
+func TestLoadConfigAcceptsKeyLengthAtHidden(t *testing.T) {
+	c := defaultTiny()
+	c.heads, c.kvHeads = 1, 1
+	kvs := append(c.kvs(), kv{"llama.attention.key_length", u32Val(uint32(c.hidden))})
+	f, err := gguf.Read(bytes.NewReader(buildFile(kvs, c.tensors(), nil)))
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	cfg, err := LoadConfig(f)
+	if err != nil {
+		t.Fatalf("attention.key_length equal to embedding_length (%d) was refused: %v; the bound "+
+			"is (0, embedding_length], so the endpoint is legal", c.hidden, err)
+	}
+	if cfg.HeadDim != c.hidden {
+		t.Errorf("HeadDim = %d, want %d: the override sets the per-head width outright", cfg.HeadDim, c.hidden)
+	}
+}
+
+// TestLoadConfigRejectsZeroRopeDim covers the lower end of that same (0, head_dim] bound.
+//
+// The case above refuses 6 against a bound of 4, which `>` and `>=` both reject; this one refuses
+// 0, which only `<= 0` catches. Relaxing that to `< 0` accepts a file whose rotation dimension is
+// zero, and nothing downstream refuses it: NewRope then builds nPairs = 0, so cos and sin are empty
+// for every position and the forward pass rotates nothing at all. The model loads, answers, and is
+// silently not a RoPE model.
+//
+// Measured by flipping `<= 0` to `< 0`: the whole suite stayed green.
+func TestLoadConfigRejectsZeroRopeDim(t *testing.T) {
+	c := defaultTiny()
+	kvs := replaceKey(c.kvs(), "llama.rope.dimension_count", u32Val(0))
+	f, err := gguf.Read(bytes.NewReader(buildFile(kvs, c.tensors(), nil)))
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	_, err = LoadConfig(f)
+	if err == nil {
+		t.Fatalf("rope.dimension_count = 0 was accepted; the bound is (0, head_dim], and a zero " +
+			"rotation builds no cos/sin pairs at all, so the model would attend without RoPE")
+	}
+	if !strings.Contains(err.Error(), "rope.dimension_count") {
+		t.Errorf("error = %v, want it to name rope.dimension_count", err)
+	}
+}

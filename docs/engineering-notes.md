@@ -10873,3 +10873,81 @@ line 233 op 2: caught       ← int(id) >= v 改成 >，我的测试抓到了
 最终 `internal/server/embeddings.go` 七个站点：一个等价存活，六个被抓住。
 
 `just check` 全绿。
+
+## 第三十轮：配方自己报了一次假的「全部抓住」，因为它没说是谁抓住的，2026-12-05
+
+上一轮造了 `mutate-cmp`。这一轮拿它扫 `internal/llama/config.go`（24 个比较站点，超参数校验），
+第一遍报 **8 个存活**。
+
+### 其中两个是真的边界缺口
+
+两者都是区间的**闭端**，而现有测试只测了远离端点的值：
+
+| 站点                   | 边界            | 现有测试用的值  | 翻成 `>=` 后的后果               |
+| ---------------------- | --------------- | --------------- | -------------------------------- |
+| `attention.key_length` | `(0, hidden]`   | 64（hidden=8）  | 恰好等于 hidden 的合法文件被拒   |
+| `rope.dimension_count` | `(0, head_dim]` | 6（head_dim=4） | 恰好等于 head_dim 的合法文件被拒 |
+
+`key_length` 那条尤其值得记：**错误消息自己写着 `outside (0, %d]`**——方括号表示闭区间，
+而代码用 `>` 检查，两者一致；但把它改成 `>=` 之后，代码与它自己打印的那句话矛盾，而没有任何测试
+发现。判据：**错误消息里的区间记号（`[` 与 `]`）是对边界语义的断言，值得有一条测试站在端点上。**
+
+两条都补了接受性测试（放进 `TestLoadConfigRejects` 是错的——那张表只测拒绝），并各自注入确认会红。
+
+`key_length` 的测试还要把 `heads` 设成 1，否则夹具生成的注意力张量形状不对，文件会因**另一个**原因
+被拒——那样测试就变成了在测张量校验，而不是这条边界。
+
+### 然后配方报「0 of 24 survived」，而这是假的
+
+补完两个测试后重跑 `SCOPE=all`，报全部抓住。但手工验剩下六个时，它们**全都还活着**。差异查下来是：
+
+```text
+$ just SCOPE=all mutate-cmp internal/llama/config.go ./internal/llama
+  ...
+  0 of 24 survived
+```
+
+`SCOPE=all` 跑的是 `./...`，其中包括 `internal/arch`——而那些守卫里有一条比较**文档里的测试行数**。
+翻转一个比较不改变行数，但翻转后如果 `go vet`/构建产生的行数变化，或者该守卫本来就会因为别的
+原因变红，它就把整个 `go test ./...` 弄成非零，于是每个变异都被记成 caught。
+
+实测单个变异：`./...` 下 2 个 FAIL，全是 `TestArchitectureReviewSizeTableMatchesTheCode`；
+`./internal/llama` 下 0 个 FAIL。**两者对同一次翻转给出相反结论。**
+
+这条 justfile 里本来就有注释警告过（「a flip can be reported as caught by a size-table guard」），
+但它只是散文，配方本身不区分。这一轮给配方加了第三列：每次 caught 都打印**是哪个包**抓住的，
+并在总结里点名有多少个不是来自被测包：
+
+```text
+  line 980 op 1: caught by github.com/pplmx/orbix/internal/arch
+24 caught by a package other than internal/llama; under SCOPE=all, internal/arch compares
+documents against line counts, so those verdicts may say nothing about behaviour
+```
+
+**24 比 24 全部来自 `internal/arch`**——也就是说这个文件根本不该用 `SCOPE=all` 扫，用
+`SCOPE=pkg` 才问的是「llama 自己的测试有没有守住这些边界」。
+
+判据补两条：
+
+1. **一个 verdict 要带上「谁给出的」。** 只报 caught/survived 的扫描，在 `./...` 这种宽范围下会把
+   无关守卫的失败算进结果。
+2. **散文里的警告不等于机械的防护。** 这条 justfile 注释存在了好几轮，而配方每次仍在产生这个误判；
+   改成让它**打印来源**之后，误判当场变成可见的。
+
+### 最终
+
+补完这三个之后 `SCOPE=pkg` 再跑：24 个站点里 17 个被 llama 自己的测试守住，7 个存活，逐个看过：
+
+| 站点                                | 性质                                                           |
+| ----------------------------------- | -------------------------------------------------------------- |
+| `expert_count > 0`（551）           | 显式写 0 与不写等价，都表示「用缺省值」。等价变异。            |
+| `expert_used_count > 0`（554）      | 同上。                                                         |
+| `expert_used > experts`（566）      | 两个值都来自文件，改 `>=` 会让「相等」也被拒——但相等是合法的。 |
+| `sliding_window > 0`（600）         | 同 551。                                                       |
+| `sliding_window_pattern < 0`（753） | 改 `<=` 会让 0 被拒，而 0 已在上面被当作「未声明」处理过。     |
+| `WindowLen > 0`（980）              | 同上，是赋值后的读回判断。                                     |
+
+六个都是「0 表示未声明」这一族，翻转后只影响「显式写 0」这一种输入，而 0 在下游被当作缺省值处理——
+**等价变异，不补测试**。`expert_used > experts` 不在存活名单里：实测它被三个测试抓住。
+
+`just check` 全绿。

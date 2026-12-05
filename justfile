@@ -547,6 +547,7 @@ mutate-cmp file pkg:
     printf '%s: %d comparison site(s), tests from %s\n' "$src" "$total" "$test_args"
     survived=0
     unbuildable=0
+    arch_note=0
     for site in $sites; do
         line=${site%%:*}
         which=${site##*:}
@@ -590,7 +591,17 @@ mutate-cmp file pkg:
             printf '  line %s op %s: SURVIVED -- no test puts this value on the boundary\n' "$line" "$which"
             survived=$((survived + 1))
         else
-            printf '  line %s op %s: caught\n' "$line" "$which"
+            # Name the package that failed. With SCOPE=all the tree includes internal/arch, whose
+            # guards compare documents against line counts, so a flip that changes a file's length
+            # is reported as caught by a size-table guard -- which says nothing about behaviour.
+            # Measured 2026-12-05: flipping `sliding_window > 0` to `>= 0` failed only that guard,
+            # and the run read as "caught" until the package was printed.
+            pkg=$(go test "$test_args" -count=1 -timeout 120s 2>&1 |
+                  grep -E '^FAIL\s' | head -1 | awk '{print $2}' || true)
+            printf '  line %s op %s: caught%s\n' "$line" "$which" "${pkg:+ by $pkg}"
+            if [ -n "$pkg" ] && [ "$pkg" != "./$test_pkg" ] && [ "$scope" = all ]; then
+                arch_note=$((arch_note + 1))
+            fi
         fi
     done
     cp "$backup" "$src"
@@ -598,6 +609,11 @@ mutate-cmp file pkg:
         printf '%d of %d site(s) never tested: the flip did not compile\n' "$unbuildable" "$total"
     fi
     printf '%d of %d survived -- read each site before treating it as a gap\n' "$survived" "$total"
+    if [ "$arch_note" -gt 0 ]; then
+        printf '%d caught by a package other than %s; under SCOPE=all, internal/arch compares\n' \
+            "$arch_note" "$test_pkg"
+        printf 'documents against line counts, so those verdicts may say nothing about behaviour\n'
+    fi
 
 # Flip each boolean return in a file and report which flips the suite notices.
 mutate file pkg:

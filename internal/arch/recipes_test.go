@@ -454,8 +454,8 @@ func dispatchCases(t *testing.T, src string) []string {
 	return names
 }
 
-// TestAgentDocQuantCrossCheckCountMatchesTheCorpus checks the value count in AGENTS.md's
-// xcheck-quant recipe line.
+// TestNotesDocQuantCrossCheckCountMatchesTheCorpus checks the value count in engineering-notes.md's
+// xcheck-quant row.
 //
 // That figure is quoted in prose and nothing computed it, so it drifted: the line said 17770 while
 // `just xcheck-quant` reports 14750. The corpus is built by qdump_test.go as two arithmetic blocks
@@ -467,7 +467,7 @@ func dispatchCases(t *testing.T, src string) []string {
 // adding a format or changing a block size fails here rather than leaving the prose behind. What it
 // cannot see is the Python side: if scripts/quant_xcheck.py stopped comparing every value, this
 // would still pass. The script now prints the total, which is the check for that half.
-func TestAgentDocQuantCrossCheckCountMatchesTheCorpus(t *testing.T) {
+func TestNotesDocQuantCrossCheckCountMatchesTheCorpus(t *testing.T) {
 	doc, err := os.ReadFile(filepath.Clean(filepath.Join("..", "..", "docs", "engineering-notes.md")))
 	if err != nil {
 		t.Fatalf("read engineering-notes.md: %v", err)
@@ -522,8 +522,8 @@ var quantFormatRow = regexp.MustCompile(`\{"[A-Z0-9_]+", gguf\.[A-Z0-9_]+, (\d+)
 // multiplier in `make([]byte, f.size*N)` for the arithmetic run and the seeded run.
 var quantBlockCount = regexp.MustCompile(`f\.size\*(\d+)`)
 
-// TestAgentDocRopeCrossCheckCountMatchesTheCorpus checks the two figures in AGENTS.md's
-// xcheck-rope recipe line against the table ropedump_test.go actually writes.
+// TestNotesDocRopeCrossCheckCountMatchesTheCorpus checks the two figures in engineering-notes.md's
+// xcheck-rope row against the table ropedump_test.go actually writes.
 //
 // Same shape as the quant guard above and for the same reason: the line said "6 组参数" while the
 // spec table had eight, and nothing recomputed it. Measured 2026-11-29: the dump holds 8 cases and
@@ -533,7 +533,7 @@ var quantBlockCount = regexp.MustCompile(`f\.size\*(\d+)`)
 // headDim values. Reading them here rather than running the cross-check keeps this a unit test;
 // the cost is that it cannot see the Python side, which is why scripts/rope_xcheck.py prints its
 // own totals.
-func TestAgentDocRopeCrossCheckCountMatchesTheCorpus(t *testing.T) {
+func TestNotesDocRopeCrossCheckCountMatchesTheCorpus(t *testing.T) {
 	doc, err := os.ReadFile(filepath.Clean(filepath.Join("..", "..", "docs", "engineering-notes.md")))
 	if err != nil {
 		t.Fatalf("read engineering-notes.md: %v", err)

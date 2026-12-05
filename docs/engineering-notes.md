@@ -394,8 +394,8 @@ table does not list it」；把 `AGENTS.md` 的「十三个 job」改成「十�
 
 | 命令                | 当前值                        | 由哪条测试复算                                     |
 | ------------------- | ----------------------------- | -------------------------------------------------- |
-| `just xcheck-rope`  | RoPE 的 8 cases、2560 值      | `TestAgentDocRopeCrossCheckCountMatchesTheCorpus`  |
-| `just xcheck-quant` | quant 14 formats/14750 values | `TestAgentDocQuantCrossCheckCountMatchesTheCorpus` |
+| `just xcheck-rope`  | RoPE 的 8 cases、2560 值      | `TestNotesDocRopeCrossCheckCountMatchesTheCorpus`  |
+| `just xcheck-quant` | quant 14 formats/14750 values | `TestNotesDocQuantCrossCheckCountMatchesTheCorpus` |
 
 其余几条（jinja 的 1016、预分词器 10 families/1200 inputs、fixture 18 keys/21 tensors）仍是
 **没有守卫的快照**，只在这里记录最近一次实测。2026-11-28 一次复算把三处过期的改了过来——jinja
@@ -609,11 +609,26 @@ cat /tmp/out.log
 2026-11-29 用它复验了 `AGENTS.md` 里两条计数守卫，都是 RED：
 
 ```text
-just check-guard AGENTS.md '14 种格式、14750 个值' '14 种格式、14751 个值' \
-  TestAgentDocQuantCrossCheckCountMatchesTheCorpus      -> RED
-just check-guard AGENTS.md '8 组参数' '9 组参数' \
-  TestAgentDocRopeCrossCheckCountMatchesTheCorpus       -> RED
+The two guards below are reproduced with a pattern taken from the row itself:
+
+```text
+$ just check-guard docs/engineering-notes.md \
+    '<the xcheck-quant table row, verbatim>' '<same row with 14750 changed to 14751>' \
+    TestNotesDocQuantCrossCheckCountMatchesTheCorpus
+RED after breaking it -- TestNotesDocQuantCrossCheckCountMatchesTheCorpus notices (looked in ./internal/arch)
 ```
+
+**The pattern cannot be written out here literally.** Any command printed in this file becomes a
+second copy of the text it edits, so check-guard reports exit 2 ("contains it in 2 places") rather
+than a verdict -- and it is right to: an edit hitting two copies would describe a different one
+from the copy the guard reads. Take the row from line 398 with `grep -n 'xcheck-quant'` and edit
+it in place. Measured 2026-12-05: with the row as the pattern, both guards report RED; with the
+value alone as the pattern, both report exit 2 and print the two lines.
+
+That refusal is itself the documented exit-2 case, so reproducing these two guards means accepting
+one round of narrowing first.
+
+```text
 
 这两条守的是"交叉验证覆盖了多少个值、多少组参数"，数字只在这两处与世界对账，写错不会有别的工具发现。
 
@@ -711,7 +726,7 @@ SCOPE=all  internal/gguftest/gguftest.go: 2 candidate site(s), tests from ./...
 
 `ran < wanted`（编辑已做、但有包没执行到）那条也实测可达：`TestRenderChatPrompt` 同时定义在 `cmd/orbix` 与 `internal/engine`，给 `internal/engine` 塞一个未定义符号后，配方报 `the guard ran 1 time(s) across 2 package(s)` 并退 2——**编译失败不会被读成 RED**。
 
-然后补了 `TestCheckGuardRecipeReportsBothVerdicts`，真的调用 `just` 并断言四个退出码。选 `AGENTS.md` 的 xcheck-quant 计数句配 `TestAgentDocQuantCrossCheckCountMatchesTheCorpus`，因为一次完整 RED 实测 0.38 s，能进普通套件；慢的主体就只好加门禁，而加门禁的守卫等于不跑。
+然后补了 `TestCheckGuardRecipeReportsBothVerdicts`，真的调用 `just` 并断言四个退出码。选 `docs/engineering-notes.md` 的 xcheck-quant 计数句配 `TestNotesDocQuantCrossCheckCountMatchesTheCorpus`，因为一次完整 RED 实测 0.38 s，能进普通套件；慢的主体就只好加门禁，而加门禁的守卫等于不跑。
 
 **注入时发现自己的断言过窄。** 先把 `if [ "$before" -eq 0 ]` 那段 no-op 拒绝删掉，测试红了，但报的是措辞不符——因为后面 `if cmp -s "$doc" "$backup"` 也拦得住，退出码仍是 2。把两处拒绝全部删掉后才是真红：配方对一份**根本没被改动**的文档报 `GREEN ... has no teeth`。所以这两处保护缺一不可，而只断言退出码 + 一条宽容的措辞检查（`no-op` 或 `changed nothing`）才既抓得住又不误报。
 
@@ -2914,7 +2929,7 @@ e=-11: after shift mant=0 round=0 rem=16777215
 | 守卫                                               | 破坏方式                              | 结果    |
 | -------------------------------------------------- | ------------------------------------- | ------- |
 | `TestDocsCiteRealTestNames`                        | 把一个真实测试名换成不存在的名字      | **RED** |
-| `TestAgentDocQuantCrossCheckCountMatchesTheCorpus` | `14750 个值` → `99999 个值`           | **RED** |
+| `TestNotesDocQuantCrossCheckCountMatchesTheCorpus` | `14750 个值` → `99999 个值`           | **RED** |
 | `TestArchitectureReviewStatesTheMarkdownFileCount` | `通过，13 个文件（含本文）` → `99 个` | **RED** |
 
 三条都是 RED，说明这三个守卫仍在看它们声称在看的东西。三次调用之后 `git status --short` 是干净的，配方自己的 `trap 'cp "$backup" "$doc"' EXIT` 恢复了文件——这一点值得确认，因为一个不恢复的破坏性工具会让下一次读数变成假的。
@@ -2949,7 +2964,7 @@ e=-11: after shift mant=0 round=0 rem=16777215
 
 上一节末尾写过「本轮之后，剩下那 46 个守卫也可以用同一条命令逐个过一遍」。那个 46 没有工具算过，这一轮去复算，发现它错在两处：
 
-**第一处是「剩下」。** 那三个刚被 `check-guard` 验过的守卫——`TestDocsCiteRealTestNames`、`TestAgentDocQuantCrossCheckCountMatchesTheCorpus`、`TestArchitectureReviewStatesTheMarkdownFileCount`——**本身就在这 46 个里面**。实测在 `14ea136` 上按「测试直接或经同包 helper 读到某个 `.md`」这个定义数，集合是 46 个，三个都在其中（`grep -c` 得 3）。所以「剩下」是 43。
+**第一处是「剩下」。** 那三个刚被 `check-guard` 验过的守卫——`TestDocsCiteRealTestNames`、`TestNotesDocQuantCrossCheckCountMatchesTheCorpus`、`TestArchitectureReviewStatesTheMarkdownFileCount`——**本身就在这 46 个里面**。实测在 `14ea136` 上按「测试直接或经同包 helper 读到某个 `.md`」这个定义数，集合是 46 个，三个都在其中（`grep -c` 得 3）。所以「剩下」是 43。
 
 **第二处更根本：46 这个数取决于怎么定义「读文档的守卫」，而那句话没说。** 同一棵树上有三个都说得通的口径：
 
@@ -4741,7 +4756,7 @@ AGENTS.md 说「cross-build（**5 个平台**的 CGO_ENABLED=0 构建）」，�
 
 加一个平台而不改文档，会让那句话描述的比实际跑的**窄**；删一个而不改，会让它声称 Recipe 已经不做的覆盖——**后者才危险**，读者正是靠这句话判断某平台是否支持。
 
-`TestAgentsDocCrossTargetCountMatchesTheJustfile` 从列表本身重算。顺带查每项**恰好一个斜杠**，因为配方的循环靠 `split` 一次得到 GOOS/GOARCH。
+`TestNotesDocCrossTargetCountMatchesTheJustfile` 从列表本身重算。顺带查每项**恰好一个斜杠**，因为配方的循环靠 `split` 一次得到 GOOS/GOARCH。
 
 三条注入 RED：
 
@@ -5322,7 +5337,7 @@ building bin/orbix-darwin-arm64
 building bin/orbix-windows-amd64.exe
 ```
 
-逐个读回 `CGO_ENABLED=0` 标记，三个抽查目标（linux/amd64、darwin/arm64、windows/amd64）**各命中 2 处**。这与 `TestAgentsDocCrossTargetCountMatchesTheJustfile`、`TestReleaseWorkflowProducesTheTagsReadmePromises` 的名单一致。
+逐个读回 `CGO_ENABLED=0` 标记，三个抽查目标（linux/amd64、darwin/arm64、windows/amd64）**各命中 2 处**。这与 `TestNotesDocCrossTargetCountMatchesTheJustfile`、`TestReleaseWorkflowProducesTheTagsReadmePromises` 的名单一致。
 
 「不能运行的目标也能这样查」——标记写在二进制文件里，读得到。这是 cross-build 这个 job 唯一能对 macos/windows 做的事。
 
@@ -5342,7 +5357,7 @@ building bin/orbix-windows-amd64.exe
 
 ### 14750 这条守卫复算了格式数，但块数是手写的，2026-11-29
 
-`TestAgentDocQuantCrossCheckCountMatchesTheCorpus` 会从 `qdump_test.go` 的表里读每个格式的 `blockSize`，乘以块数得到总值，再和 AGENTS.md 的「14750」比。公式那一半是真复算，另一半不是：
+`TestNotesDocQuantCrossCheckCountMatchesTheCorpus` 会从 `qdump_test.go` 的表里读每个格式的 `blockSize`，乘以块数得到总值，再和 `docs/engineering-notes.md` 的「14750」比。公式那一半是真复算，另一半不是：
 
 ```go
 const blocksPerFormat = 2 + 8 // the arithmetic run plus the eight seeded blocks
@@ -7333,7 +7348,7 @@ just xcheck (MODEL)  → 290 tensors compared; all agree on type, shape and SHA-
 `engineering-notes.md` 那张表说 jinja/预分词器/fixture 三个数字是「没有守卫的快照」，实测
 1016→（现在 1485）、10 families/1200 inputs、18 keys/21 tensors **当前都还对**，且文档明说它们
 是快照。表里另外两行（RoPE 8 cases/2560 值、quant 14 formats/14750 值）**有守卫**，
-`TestAgentDocRopeCrossCheckCountMatchesTheCorpus` 注入 9 cases 后立刻报
+`TestNotesDocRopeCrossCheckCountMatchesTheCorpus` 注入 9 cases 后立刻报
 `the review page records 9 cases ... ropedump_test.go's table has 8`。
 
 ### 上一轮只修了三个，还有两个同样的洞，2026-12-01
@@ -8251,7 +8266,7 @@ if bad != "" {
 ## 一个只读 justfile 的文档守卫
 
 `internal/arch/crosstargets_test.go` 里那个测试叫
-`TestAgentsDocCrossTargetCountMatchesTheJustfile`，注释第一句是：
+`TestNotesDocCrossTargetCountMatchesTheJustfile`，注释第一句是：
 
 > checks the count AGENTS.md gives for `just cross`
 
@@ -8271,6 +8286,14 @@ for _, tgt := range targets {
 
 读一次 `justfile`，解析 `CROSS_TARGETS`，检查每一项恰好一个斜杠。**结束。** 那个下限
 `len(targets) < 3` 只防「正则没读到」，不防「文档说 3 个、实际 5 个」。
+
+**后续（2026-12-05）：名字已改，注释也已修。** 这个测试现在叫
+`TestNotesDocCrossTargetCountMatchesTheJustfile`，并读 `docs/engineering-notes.md` 的那一行——
+上面那段分析写的是改名**之前**的状态，保留是因为它记录了「名字撒谎」这类缺陷长什么样。同一次
+核对里另外两个守卫（`TestNotesDocQuantCrossCheckCountMatchesTheCorpus` 与
+`TestNotesDocRopeCrossCheckCountMatchesTheCorpus`）也是同一个形状：名字说 AgentDoc，函数体读的是
+`docs/engineering-notes.md`。三个都改了名，因为**代码是对的**（`c9e9ad4` 有意把配方事实搬出
+AGENTS.md），撒谎的是名字。
 
 ## 那句话去哪了
 
@@ -8329,7 +8352,7 @@ if documented != len(targets) {
 
 ```text
 $ sed -i '136s/5 个平台的/6 个平台的/' docs/engineering-notes.md
---- FAIL: TestAgentsDocCrossTargetCountMatchesTheJustfile (0.00s)
+--- FAIL: TestNotesDocCrossTargetCountMatchesTheJustfile (0.00s)
     crosstargets_test.go:72: docs/engineering-notes.md says 6 platforms; the justfile's
     CROSS_TARGETS holds 5 ([linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64])
 ```
@@ -8338,7 +8361,7 @@ $ sed -i '136s/5 个平台的/6 个平台的/' docs/engineering-notes.md
 
 ```text
 $ sed -i '136s/`CGO_ENABLED=0` 构建/CGO 关闭构建/' docs/engineering-notes.md
---- FAIL: TestAgentsDocCrossTargetCountMatchesTheJustfile (0.01s)
+--- FAIL: TestNotesDocCrossTargetCountMatchesTheJustfile (0.01s)
     crosstargets_test.go:63: docs/engineering-notes.md no longer states the cross-build target
     count as a row of the CI job table; restore that phrasing or update crossDocCount
 ```
@@ -8386,7 +8409,7 @@ comments around them"）把那段配方事实搬出了 `AGENTS.md`，搬运时�
 `AGENTS.md` 里搜不到「剩的六个」，只剩「丢 0% 之前先跑 `just coverage`」这类与拆组无关的建议。
 原文的最后一份在 `docs/engineering-notes.md` 的案例研究里，作为引文存在。
 
-这和上一轮的 `TestAgentsDocCrossTargetCountMatchesTheJustfile` 是同一个形态、同一个搬运提交。
+这和上一轮的 `TestNotesDocCrossTargetCountMatchesTheJustfile` 是同一个形态、同一个搬运提交。
 两次都是「文档那半边搬走了，守卫那半边留下了」。
 
 ### 先证明它还在承重

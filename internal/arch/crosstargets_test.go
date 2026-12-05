@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-// TestAgentsDocCrossTargetCountMatchesTheJustfile checks the count the docs give for `just cross`.
+// TestNotesDocCrossTargetCountMatchesTheJustfile checks the count the docs give for `just cross`.
 //
 // The sentence is: "5 个平台的 CGO_ENABLED=0 构建；编译后读回产物里的 `build\tCGO_ENABLED=0`
 // 标记". Five is the length of the justfile's CROSS_TARGETS list, and nothing compared the two.
@@ -28,7 +28,7 @@ import (
 // of that file, so this guard went on passing while reading nothing but the justfile. It reads
 // docs/engineering-notes.md now, and a rewrite that removes the row fails here instead of leaving
 // the count unread.
-func TestAgentsDocCrossTargetCountMatchesTheJustfile(t *testing.T) {
+func TestNotesDocCrossTargetCountMatchesTheJustfile(t *testing.T) {
 	root := repoRoot(t)
 	justfile, err := os.ReadFile(filepath.Join(root, "justfile"))
 	if err != nil {

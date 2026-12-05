@@ -22,7 +22,8 @@ import (
 //   - refusal (exit 2) when the pattern matches nothing, so the edit would be a no-op and a green
 //     result would be a verdict on an unchanged document.
 //
-// The pair used is AGENTS.md's xcheck-quant count and TestAgentDocQuantCrossCheckCountMatchesTheCorpus.
+// The pair used is engineering-notes.md's xcheck-quant count and
+// TestNotesDocQuantCrossCheckCountMatchesTheCorpus.
 // It is a good subject because the sentence and the guard are both small and fast: measured
 // 2026-11-29 at 0.38 s for a full RED run, so this can live in the ordinary suite rather than
 // behind a gate. A guard with a slow subject would have to be skipped, and a skipped guard is the
@@ -40,7 +41,7 @@ func TestCheckGuardRecipeReportsBothVerdicts(t *testing.T) {
 		doc    = "docs/engineering-notes.md"
 		intact = "quant 14 formats/14750 values"
 		broken = "quant 14 formats/14751 values"
-		guard  = "TestAgentDocQuantCrossCheckCountMatchesTheCorpus"
+		guard  = "TestNotesDocQuantCrossCheckCountMatchesTheCorpus"
 	)
 	// An untouched copy, restored after each case. The recipe restores the document itself through
 	// its trap, but this test asserts the repository is clean afterwards rather than trusting it.
@@ -86,8 +87,9 @@ func TestCheckGuardRecipeReportsBothVerdicts(t *testing.T) {
 	})
 
 	t.Run("GREEN when the guard does not read that claim", func(t *testing.T) {
-		// The rope count is in AGENTS.md too, and the quant guard does not read it. GREEN here is
-		// the recipe telling the truth about a mismatch between the edit and the guard named.
+		// The rope count is in the same document, and the quant guard does not read it. GREEN
+		// here is the recipe telling the truth about a mismatch between the edit and the guard
+		// named.
 		code, out := run("check-guard", doc, "RoPE 的 8 cases", "RoPE 的 9 cases", guard)
 		if code != 1 {
 			t.Fatalf("a guard that cannot see the edit exited %d, want 1 (GREEN); output:\n%s",
@@ -99,7 +101,7 @@ func TestCheckGuardRecipeReportsBothVerdicts(t *testing.T) {
 	})
 
 	t.Run("refuses a pattern the document does not contain", func(t *testing.T) {
-		code, out := run("check-guard", doc, "这段文本在 AGENTS.md 里不存在ZYQ", "x", guard)
+		code, out := run("check-guard", doc, "这段文本在两份文档里都不存在ZYQ", "x", guard)
 		if code != 2 {
 			t.Fatalf("a pattern that matches nothing exited %d, want 2; a no-op edit that "+
 				"still reports a verdict is the failure the refusal exists to prevent. "+

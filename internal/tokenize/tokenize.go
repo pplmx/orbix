@@ -914,6 +914,11 @@ func (t *Tokenizer) EncodeWithSpecials(text string, addSpecial bool) []int32 {
 		}
 		i += size
 	}
+	// The tail is the text after the last marker. `start < len(text)` rather than `<=` because a
+	// marker at the very end leaves nothing to encode -- and the stricter form is the one that
+	// says so. The two are equivalent in output rather than in intent: encodeTextPart returns no
+	// tokens for "", so flipping this still leaves the suite green (measured). It is written this
+	// way so the reader does not have to check encodeTextPart to know that.
 	if start < len(text) {
 		out = append(out, t.encodeTextPart(text[start:], first)...)
 	}

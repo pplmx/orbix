@@ -4252,6 +4252,11 @@ func TestRaiseExceptionCarriesTheTemplatesMessage(t *testing.T) {
 		// The argument is evaluated like any other expression.
 		{`{% for m in messages %}{{ raise_exception('bad role ' + m.role) }}{% endfor %}`,
 			"template raised: bad role user"},
+		// No argument at all. The guard is `len(t.args) > 0`, so the flip to `>= 0` reads
+		// t.args[0] on an empty slice and the renderer panics -- measured, "index out of range
+		// [0] with length 0" out of a template that is otherwise a legal call. Every case above
+		// passes an argument, which is why the flip left the package green.
+		{`{{ raise_exception() }}`, "template raised: the template raised an exception"},
 	}
 	for _, tc := range cases {
 		parsed, err := Parse(tc.src)

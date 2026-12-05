@@ -139,6 +139,18 @@ func TestVariablesRenderLikeJinja2(t *testing.T) {
 			map[string]any{"xs": []any{1, 2, 3}}, "[1, 2, 3]"},
 		{"tojson of a number in a map", `{{ m|tojson }}`,
 			map[string]any{"m": map[string]any{"n": 5}}, `{"n": 5}`},
+		// A json.Number arrives with whatever text the caller's decoder produced, and the
+		// variables field is documented to carry one. "1e" gets past the digit and fraction
+		// arms -- 1 is a digit -- and reaches the exponent sign lookahead at the very end of
+		// the string. That lookahead reads text[i] under `i < len(text)`, so flipping it to
+		// `<=` panics on this input; measured end to end through Template.Render, which
+		// reported "index out of range [2] with length 2" instead of the quoted string. The
+		// three offsets the comment on jsonNumberLiteral calls unreachable are unreachable from
+		// this package's own numbers; they are reachable from a caller's.
+		{"tojson of a json.Number ending in the exponent marker", `{{ n|tojson }}`,
+			map[string]any{"n": json.Number("1e")}, `"1e"`},
+		{"tojson of a json.Number ending in an exponent sign", `{{ n|tojson }}`,
+			map[string]any{"n": json.Number("1e+")}, `"1e+"`},
 		// A string that looks numeric stays a JSON string. This is the case a rule of "emit
 		// anything that parses as a number" would break, and it is what isNumber distinguishes.
 		{"tojson of a numeric string", `{{ s|tojson }}`, map[string]any{"s": "5"}, `"5"`},

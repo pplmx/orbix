@@ -339,6 +339,17 @@ fuzz:
                 echo "$t matched no fuzz target in $pkg" >&2
                 exit 1
             fi
+            # The coverage line, not the last two lines.
+            #
+            # `tail -2` printed PASS and `ok <pkg>` -- the two lines that say the run finished
+            # and nothing about whether it explored anything. Go reports the exec rate and the
+            # count of inputs that reached new coverage on every tick, and that count is the
+            # only evidence a fuzz target is doing work rather than re-running its seeds.
+            # Measured while adding this: one target reached 58 corpus entries in 20 seconds at
+            # ~1.2M execs/sec, while a target whose seed corpus already covers its input space
+            # reports "new interesting: 0" for the whole run. Both print PASS.
+            printf '%s\n' "$out" | grep 'new interesting' | tail -1 ||
+                printf '  (no coverage line; the run may have been too short to report one)\n'
             printf '%s\n' "$out" | tail -2
         done
     done

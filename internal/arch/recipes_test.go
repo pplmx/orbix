@@ -2089,3 +2089,37 @@ func TestGateRecipesKeepTheFlagsTheirDescriptionsName(t *testing.T) {
 		}
 	}
 }
+
+// TestFuzzRecipeShowsItsCoverageLine keeps `just fuzz` reporting what it explored.
+//
+// The recipe captured each run's output and printed `tail -2`, which is PASS followed by
+// `ok <pkg>`: two lines that say the run finished and nothing about whether it found anything.
+// Go prints the exec count and "new interesting: N" on every tick, and that N is the only
+// evidence a target is exploring rather than re-running its seed corpus -- a target whose input
+// space its seeds already cover reports `new interesting: 0` for the whole run and still prints
+// PASS.
+//
+// The check is on the recipe body rather than on a run, because running ten targets for their
+// full budget is not something a gate can do. What it can enforce is that the line is grepped
+// for and printed, which is the part that went wrong.
+func TestFuzzRecipeShowsItsCoverageLine(t *testing.T) {
+	root := repoRoot(t)
+	body, err := os.ReadFile(filepath.Join(root, "justfile"))
+	if err != nil {
+		t.Fatalf("reading justfile: %v", err)
+	}
+	recipe := recipeBody(t, string(body), "fuzz")
+	if recipe == "" {
+		t.Fatal("justfile has no fuzz recipe")
+	}
+	if !strings.Contains(recipe, "new interesting") {
+		t.Errorf("the fuzz recipe no longer prints Go's \"new interesting\" line, so a run that "+
+			"explores nothing reads the same as one that does:\n%s", recipe)
+	}
+	// And the capture has to reach that line rather than discarding it. `tail -2` alone is the
+	// shape this replaced.
+	commands := recipeCommands(recipe)
+	if strings.Contains(commands, "tail -2") && !strings.Contains(commands, "grep 'new interesting'") {
+		t.Errorf("the fuzz recipe still discards the coverage output:\n%s", commands)
+	}
+}

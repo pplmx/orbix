@@ -11768,3 +11768,67 @@ if start < 0 || start > l.size || nbytes < 0 || nbytes > l.size-start {
 `clampIndex` 反向 -1——都是「某个具体输入会走错路」。防御性代码没有这种输入。
 
 `just check` 全绿。
+
+## 第四十三轮：实跑 10 个 fuzz target、五个平台交叉编译，以及一个配方在吞掉证据，2026-12-06
+
+前两轮的变异扫描几乎只剩等价变异（第 41 轮 11/12、第 42 轮 8/8）。这轮换成**跑那些不进
+`check` 的门槛**。
+
+### 10 个 fuzz target，各 60 秒，全 PASS
+
+上次实跑是 2026-11-29（15 秒预算），此后的代码增长了不少。这轮用 `FUZZTIME=60s`：
+
+```text
+10 个 target，全部 PASS，exit 0，无新语料落盘
+```
+
+无新语料是**正常的**：Go 只在崩溃时写 `testdata/fuzz`，探索到的新覆盖留在构建缓存里。
+
+### 但配方在吞掉「有没有在探索」这件事
+
+上面那行 `PASS` 是配方打印的**唯一**内容——它 `tail -2` 输出，留下的是 `PASS` 与 `ok <pkg>`。
+这两行说明「跑完了」，不说明「跑到过什么」。
+
+单独跑一个 target 才看见 Go 真正报的东西：
+
+```text
+fuzz: elapsed: 3s, execs: 1897032 (632244/sec), new interesting: 1 (total: 58)
+```
+
+`new interesting` 是 fuzz 有没有判别力的唯一证据。改成打印这一行之后，同一轮的 5 秒快速验证
+立刻暴露出两类 target：
+
+```text
+chat/FuzzParse              new interesting: 1 (total: 1125)   ← 还在探索
+kernel/FuzzMatVecShapes     new interesting: 1 (total: 59)     ← 还在探索
+gguf/FuzzRead               new interesting: 0 (total: 356)    ← 语料已饱和
+llama/FuzzLoadConfig        new interesting: 0 (total: 256)    ← 语料已饱和
+quant/FuzzDecode            new interesting: 0 (total: 200)    ← 语料已饱和
+```
+
+**两类都打印 PASS。** 没有这一行，读到 `fuzz: ok` 的人会以为十个 target 都在有效地找 bug。
+
+补 `TestFuzzRecipeShowsItsCoverageLine` 守住这一行，注入（删掉 grep）→ RED。
+
+### 五个平台交叉编译，并验证产物真的能跑
+
+`just cross` 五个目标全部构建成功。但「构建成功」与「产物可用」是两件事，所以另跑了：
+
+```text
+./bin/orbix-linux-amd64 version   -> orbix v0.4.0-47-g9a03896, exit 0
+readelf -d bin/orbix-linux-amd64  -> There is no dynamic section in this file.
+ldd   bin/orbix-linux-amd64       -> not a dynamic executable
+```
+
+最后两条是 AGENTS.md 那条「**NEVER** 引入 CGo」在**产物**上的验证，不是在看构建命令。
+版本串来自 `git describe`，也顺带确认 LDFLAGS 真的注入了进去。
+
+### 判据
+
+**一个门槛「通过」不说明它覆盖了什么。** fuzz 的 PASS、交叉编译的 exit 0、变异的 caught——
+都属于「跑完了」，而不同的问题需要不同的证据行：fuzz 要 `new interesting`，二进制要
+`no dynamic section`，变异要「注入后确实红了」。
+
+配方吞掉证据这件事能持续到现在，是因为 `fuzz: ok` 看起来像结论。它不是。
+
+`just check` 全绿。

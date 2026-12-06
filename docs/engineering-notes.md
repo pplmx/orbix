@@ -14527,3 +14527,44 @@ mant=0x7fffff  f=5.9604640e-08  -> 0x0001
 `architecture-review.md` 的 f16 行要同步——后者是第九十二轮那条守卫抓的，它现在的消息直接给出动作。
 
 `just check` 全绿。
+
+## 第一百轮：上一轮的方法是「读注释里的具体数值去验证」，这一轮它先误伤了一次，2026-12-06
+
+上一轮发现 `f16` 里一句带具体数值的注释是错的，于是这轮拿同样的方法扫 `// Measured` —— 全仓 119 处。
+
+### 挑中的那一条，我先读错了
+
+`internal/arch/recipes_test.go:944`：
+
+> Measured: removing the end-of-file-fixer exclusion leaves the whole suite green, because nothing
+> runs the hooks during a test run.
+
+我删掉 `.pre-commit-config.yaml` 第 25 行的 `exclude`，`internal/arch` **红了**（
+`TestTemplateAssetsAreExcludedFromEveryWhitespaceHook`）。按上一轮的做法，这就是「注释又错了」。
+
+**不是。** 那句话描述的是**这个测试写出来之前**的状态——它正是这个测试存在的理由，紧接着的两行
+注释就在说「`TestTemplateAssetsAreExcludedFromEveryWhitespaceHook` would catch a file that these
+let through」，即：有这条测试之后，移除当然会红。
+
+### 与上一轮的区别
+
+`f16` 那条注释说的是**当前代码的性质**（「`e <= -10` 是同一个函数」），那句话可以用当前代码直接
+检验，而它错了。
+
+这一条说的是**历史状态**（「在加这条测试之前，删掉排除项不会红」），当前代码检验不了它——现在红，
+恰恰是它自己的产物。
+
+### 顺带确认的一件事
+
+`.pre-commit-config.yaml` 里有两处相同的 `exclude: ^internal/chat/testdata/.*\.jinja$`（第 25 行
+`end-of-file-fixer`、第 48 行 `mixed-line-ending`）。它们属于不同 hook，不是重复。
+
+### 判据
+
+**「注释里写了具体数值」只是筛选条件，不是判据。** 判据还得加一句：**那句话能不能用当前代码直接检验。**
+能，就去验（上一轮）；不能，先读它在描述哪一刻的状态（这一轮）。
+
+这一轮没有产出改动，但排除了一个假的缺陷候选——而上一轮的真缺陷正是从同一批候选里出来的，
+所以两者都值得走一遍。
+
+`just check` 全绿。

@@ -14616,3 +14616,37 @@ float32 sum = +Inf, scale = 0, would give 0
 读完注释就够的三次里，有两次的注释还附带可复算的数值——那些都验了。**剩下的是设计与文档都对的那部分。**
 
 `just check` 全绿。
+
+## 第一百零二轮：冷缓存全量构建与测试，以及一个查过没做的方向，2026-12-06
+
+前几轮都在读注释与守卫。这轮做一件 AGENTS.md 里写着但一直没单独做过的事：**在没有构建缓存的
+情况下，确认 HEAD 能构建、能测通**。
+
+### 干净构建
+
+```bash
+go clean -cache
+CGO_ENABLED=0 go build ./...   -> exit 0
+CGO_ENABLED=0 go test ./...    -> exit 0，14 个包 ok，0 失败，22.9 s wall（3m48s CPU）
+```
+
+`just check` 平时是 21 秒，冷缓存后 22.9 秒——**这个仓库没有从缓存里获得太多**，也就是说那 21 秒
+是真实的编译加测试时间，不是缓存命中率造成的错觉。
+
+### 查过没做的方向
+
+- **12 个守卫读 `architecture-review.md`**：`commitrefs`、`readmelayers`、`longfuncs`、`recipes`、
+  `xrefdoc`、`perftable`、`observations`、`sizecoverage`、`forwardclaim`、`forwardsizes` 等。
+  逐个看名字它们守的是不同事实（尺寸表、长函数表、性能表、观察项、引用路径），**不是冗余覆盖**。
+- **`// Measured` 注释里可复算的那部分**：这一轮挑中的是 `server_test.go:7154`
+  （`"xxabyyabc"` 配合 `["abc","ab"]` 在 2 处截断），而它**已经有七条用例**在
+  `TestCutAtStopChoosesTheLeftmostMatch` 里。注释与测试讲的是同一件事，属于写得好的那种。
+
+### 判据
+
+**「这一轮没有代码改动」有两种：查完了没找到，和没查。** 这轮是前者，证据是两条：冷缓存构建与
+测试都绿，以及上面两个方向各自的结论。
+
+这与第六十六轮那次盘点不同：那次盘的是**跑过哪些门槛**，这次盘的是**改过的代码在无缓存下还站不站得住**。
+
+`just check` 全绿。

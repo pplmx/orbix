@@ -12638,3 +12638,51 @@ internal/server/server.go: 20 candidate site(s)
 被一套覆盖过，其中主要包两套都跑过。
 
 `just check` 全绿。
+
+## 第五十九轮：三处核对都没发现缺陷，以及同一个坑第五次踩到，2026-12-06
+
+这轮换了三个方向，都没有找到可以改的东西。记录是为了下一轮不必再试这三条。
+
+### 一、`release-preview` 只列 20 条，而区间有 65 个提交
+
+`just release-preview` 报 `0.4.0 → 0.5.0`，`Feat` 两条、`Fix` 十五条、`Refactor` 若干。
+
+但 `git log --oneline v0.4.0..HEAD | wc -l` 是 **65**。
+
+差额全是 `test(...)` 与 `docs(...)` 提交——**Conventional Commits 的默认行为**，这两类不进
+changelog。核对过：`feat` 与 `fix` 的提交数与预览逐条对得上，没有遗漏。
+
+这一点值得写下来，因为本会话新增的提交**大多**是 `test` 和 `docs`。它们改变的是测试与记录，对
+使用者不可见，所以不出现是正确的——但这也意味着**第 31 轮以来的三十多个提交，在下一版的 changelog
+里几乎不会留下痕迹**。那是这套约定的本意，不是事故。
+
+### 二、README 的 quick start 报错消息与退出码
+
+```bash
+orbix serve --model ./models/qwen2.5-7b-instruct-q4_0.gguf --addr :8080
+orbix: serve: open ./models/...: no such file or directory     exit 1
+```
+
+README 自己写着这条命令会答 `no such file or directory`，实际一致，退出码 1。第 49 轮跑过同一路径
+（用的是 `/tmp` 下的真实模型），这轮补上了「文件不在时」的那一半。
+
+### 三、`report` 的错误到退出码映射
+
+`main` 把 `report(run(...))` 交给 `os.Exit`，映射本身有测试（`TestCommandHelpIsNotAFailure`
+直接断言 `report` 的返回值，理由是 `main` 会结束测试进程）。`-h` 返回 0、其他错误返回 1，都覆盖了。
+
+### 同一个坑，第五次
+
+第二条里我第一次读退出码用的是：
+
+```bash
+./bin/orbix serve ... 2>&1 | head -3; echo "--- exit=$? ---"
+```
+
+读到 `exit=0`，而真实退出码是 1——**`$?` 属于 `head`**。这正是第 55 轮记作「第四次」的那个形态，
+而我在**它自己的笔记写在三行之前**的情况下又踩了一次。
+
+前四次我记的判据是「先问 `$?` 属于谁」。这次的操作教训更具体：**需要退出码时，把输出重定向到
+文件或用 `>/dev/null`，不要接管道**。判据是给人看的提醒，而 `>/dev/null` 是改动作本身。
+
+`just check` 全绿。

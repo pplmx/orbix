@@ -14127,3 +14127,47 @@ n=512  9.180 / 7.012 / 7.164      文档 3.34 / 3.31 / 3.28    差 2–2.7 倍
 能给的。下一轮若再遇到，从这里开始，不要重走上面三条。
 
 `just check` 全绿。
+
+## 第九十一轮：给那条间歇测试加了完整日志，并排除了第四个假说，2026-12-06
+
+### 排除了第四个
+
+上一轮剩下的可疑点之一是「某个包的第二遍改了 `qdump_test.go` 依赖的全局状态」。这轮查得更直接：
+**有没有别的测试会写 `docs/` 下的文件**。
+
+```bash
+rg -ln "os.WriteFile.*docs/|WriteFile\(.*docs" --glob '*_test.go' internal/   # 空
+```
+
+没有。唯一会改文档的是 `check-guard`，而它已经被子进程的 `-skip` 排除，且单独用
+`-count=2 -shuffle=on` 跑三次都绿。
+
+### 加的东西：失败时把子进程的完整输出落盘
+
+```go
+if dump := filepath.Join(t.TempDir(), "child-output.txt"); os.WriteFile(dump, out, 0o644) == nil {
+    t.Logf("the child's full output is at %s", dump)
+}
+```
+
+`failureLines` 只取 40 行、只取 FAIL 块。这对「报告里看不出哪条测试红了」是够的，对「想知道那一遍
+还发生了什么」不够。完整输出留在 `t.TempDir()` 里，测试结束即删——它的读者就是看着失败信息的人。
+
+### 加完之后立刻触发了一次，但不是同一条
+
+```text
+--- FAIL: TestArchitectureReviewSizeTableMatchesTheCode (0.17s)
+```
+
+**这词儿是我自己造成的**：新增的日志行改变了 `internal/quant` 的测试行数，而
+`docs/architecture-review.md` 那张表还写着旧值。更新 5431 → 5439、总数 93508 → 93516。
+
+这恰好演示了本次改动的用处：**报告里直接给出了失败的测试名**，一行就定位到，不用再去翻输出。
+
+### 判据
+
+**当一条间歇失败无法复现时，先补上「它下次失败时能留下什么」，而不是继续猜。** 这一轮排除了第四个
+假说、增加了落盘、并立刻被一次真实的失败验证了报告链路——那条失败来自我自己的改动，但报告的
+清晰度是通用的。
+
+`just check` 全绿。

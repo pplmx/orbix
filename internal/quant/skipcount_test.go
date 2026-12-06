@@ -85,6 +85,14 @@ func runSuiteWithNoGates(t *testing.T) int {
 		// report said the child exited 1 and named nothing. Measured 2026-12-06 on a `-shuffle`
 		// run: the message was "exit status 1" followed by forty lines of FuzzPreSplit subtests,
 		// and the failing test was nowhere in it.
+		// The whole child output is written beside the report rather than truncated into it. This
+		// test has failed intermittently under `-count=2 -shuffle=on` -- about one run in three or
+		// four -- and every report so far named a single test with no way to check what else the
+		// run did. t.TempDir is removed when the test ends, so the path only helps while the
+		// failure is on screen; that is the one moment it is wanted.
+		if dump := filepath.Join(t.TempDir(), "child-output.txt"); os.WriteFile(dump, out, 0o644) == nil {
+			t.Logf("the child's full output is at %s", dump)
+		}
 		t.Fatalf("running the suite with no gates set: %v\n%s", err,
 			failureLines(string(out), 40))
 	}

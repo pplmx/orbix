@@ -13257,3 +13257,36 @@ AGENTS.md 分层表的分工一致。案例（`--timeout 0s` 那次）留在这�
 搜索要搜**工具名**（「删掉实现」），不是搜结论（「没有判别力」）。
 
 `just check` 全绿。
+
+## 第七十二轮：`just xcheck` 对真实 checkpoint 跑了一遍，57 个张量一致，2026-12-06
+
+第 44 轮复算清单里跑的是四个 `xcheck-*`（都不需要 checkpoint）。`just xcheck` 本身没对真实文件跑过，
+这轮补上。
+
+```text
+MODEL=/tmp/stories15M-q4_0.gguf just xcheck
+57 tensors compared; all agree on type, shape and SHA-256
+```
+
+`stories15M-q4_0.gguf` 有 57 个张量，与配方注释里记的「四份文件 33、57、201、290 个张量」中的 57
+对得上。
+
+### 两次调用错误的记录
+
+我先把路径当位置参数传（`just xcheck /tmp/…`），再把 `MODEL=…` 放在配方名后面，两次都被 `just`
+当成「没有这个配方」。
+
+正确形式是环境变量在前：`MODEL=… just xcheck`。文档里写的就是这个形式（`docs/models.md:404`、
+`docs/architecture-review.md:451`），**是我没照文档抄**。
+
+### 本轮另外三项核对
+
+- `just --list` 的 35 条配方全部有描述，没有空的。
+- `feedForward` 30 行、其中 2 行注释——不是「注释比函数体长」的情形。
+- `CONTRIBUTING.md` 的「Cross-checking a checkpoint」一节（第 107 行）已经介绍 `just xcheck`，而
+  「layers below the server」那一节只列四个不需要 checkpoint 的，分工正确。
+
+三项都没有成为改动。**`just xcheck` 的这次实跑是这轮唯一的产出**，写在这里是为了让下一个拿到真实
+GGUF 的人知道它可跑、以及输出长什么样。
+
+`just check` 全绿。

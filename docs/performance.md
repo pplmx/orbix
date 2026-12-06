@@ -12,6 +12,16 @@ would redden on unrelated commits and then be skipped out of habit. To reproduce
 command the paragraph names, with the flags and checkpoint it names; where a paragraph gives a
 figure without a command, treat it as the shape to expect rather than a target.
 
+**The first run of a command reads lower than the rest.** Any figure that took repeated runs
+quotes a median for this reason, but a reader reproducing one may take only the first. On
+stories15M-q4_0 the first `orbix bench --concurrency 1 --max-tokens 32 --requests 16` of a session
+took 3.65 s against 2.05 s and 1.99 s for the next two, roughly 1.8x slower; a separate session
+measured 54.4 tok/s first and 249.6 on the rerun, a break of 4.5x.
+
+The size of the gap is not reproducible -- it moves with the host like every other figure here --
+so what to keep is the direction: discard the first sample of a session, or run the command twice
+and read the second.
+
 - **Prefill throughput improves with prompt length, within the window.** Attention is O(n^2) but
   parallelises over positions, while the projections are O(n) over columns that do not grow, so
   the growing term is the one that gains workers.

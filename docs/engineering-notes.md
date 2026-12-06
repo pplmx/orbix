@@ -13417,3 +13417,49 @@ CPU，机器一忙它反而更差**。这是「满载时测的是抢不抢得到
 上是 4 倍。本文件记过「benchmark 样本量要够」，这一轮的形态是**样本之间的顺序也算条件**。
 
 `just check` 全绿。
+
+## 第七十六轮：想给 performance.md 补一条「第一遍是冷的」，差点把不可复现的数字写进去，2026-12-06
+
+上一轮发现「第一次跑 54.4、后面三次 248」——冷启动。`docs/performance.md` 全文没提这件事，而它
+直接影响读者能不能复算出页面上的数字。
+
+### 第一次写进去的东西
+
+补了一句话，附具体读数：
+
+> Measured on stories15M-q4_0 with `orbix bench --concurrency 1 --max-tokens 32 --requests 16`:
+> 140.3 tok/s over 3.65 s, then 249.2 over 2.05 s and 257.0 over 1.99 s.
+
+### 然后重跑了一次
+
+```text
+65.2 / 142.1 / 74.9 tok/s
+```
+
+**与刚写下的 140/249/257 完全不同。** 负载从 190 涨到 277，读数跟着散开。
+
+那三个数是我在负载 190 时的一次观测，把它写成「Measured ... 140.3 ... 249.2 ... 257.0」，
+形式上像是在给可复算的读数，实际上是一次快照——而这页最开头就在说快照是怎么来的、
+以及为什么不设守卫。
+
+### 改成什么
+
+保留**方向**，给出两次独立观测，并写明幅度不可复现：
+
+> On stories15M-q4_0 the first `orbix bench ...` of a session took 3.65 s against 2.05 s and 1.99 s
+> for the next two, roughly 1.8x slower; a separate session measured 54.4 tok/s first and 249.6
+> on the rerun, a break of 4.5x.
+>
+> The size of the gap is not reproducible -- it moves with the host like every other figure here --
+> so what to keep is the direction: discard the first sample of a session, or run the command twice
+> and read the second.
+
+### 判据
+
+**「我测到了 X」不等于「X 该写进文档」。** 写之前问一句：**换一个时刻重跑，还会是 X 吗？**
+这一轮问了，答案是不会，而那正是这页开头声明过的事。
+
+本文件记过「重跑改的是文档，不是记忆」，这一轮是它的前置版本：**重跑发生在写之前**，所以没有把
+一次快照当成性质记下来。
+
+`just check` 全绿。

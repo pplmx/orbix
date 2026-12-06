@@ -10945,3 +10945,105 @@ c.WindowLen > 0（980）      同上，赋值后的读回判断
 这一轮新增两个测试（`rope.dimension_count = 0`、Gemma 2 窗口缺省），都已注入验证。
 
 `just check` 全绿。
+
+## 第三十一轮：README 的镜像 tag 落后一个发布，两个守卫都盯着错的那件事，2026-12-06
+
+这一轮从「哪个说法没人核对」入手，而不是从覆盖率或变异扫描的清单入手。第一处就在 README 的
+容器一节：
+
+```bash
+docker run --rm -p 8080:8080 \
+  ghcr.io/pplmx/orbix:0.3.0 \
+  serve --model /models/your-model.gguf
+```
+
+`v0.4.0` 已经打了 tag（`adaec38`），而这里还写着 `0.3.0`，下面那句 `Tags are` 同样落后。
+
+### 为什么两个守卫都没红
+
+README 的这个 tag 有两条守卫，**两条都绿**：
+
+1. 早先那条守卫问的是「这个 tag 存在吗」。`v0.3.0` 存在，所以绿。
+2. `TestReleaseWorkflowProducesTheTagsReadmePromises` 拿 README 的 tag 与
+   `[]string{"0.3.0", "0.3", "latest"}` 比——**那份字面量就是 README 自己那句话的副本**。
+   两边一起过期，比较当然相等。
+
+在 `v0.4.0` 那个 tag 上直接复现（`git worktree add /tmp/orbix-v040 v0.4.0`）：
+
+```text
+74:  ghcr.io/pplmx/orbix:0.3.0 \
+1168:	for _, want := range []string{"0.3.0", "0.3", "latest"} {
+ok  	github.com/pplmx/orbix/internal/arch	0.016s
+```
+
+也就是**整个 `v0.4.0` 生命周期里，README 都指着一个旧镜像，而套件全绿**。
+
+### 存在 ≠ 最新
+
+第一个守卫的判据本身弱了一半。「tag 存在」只挡住 `manifest unknown`，而 tag 过期的坏处不同：
+命令**能跑**，只是读者拿到的是一年前的发布。它能跑，所以没人来报——比报错更糟。
+
+改成与**最新** tag 比，并让另一个守卫从 `git tag` 推导那两个版本号，只把 `latest` 留作字面量
+（它才是 `release.yml` 的 semver pattern 真正固定下来的东西）。
+
+注入验证，两处都红：
+
+```text
+README.md lists tags [0.3.0 0.3 latest] but not "0.4.0", which the newest tag v0.4.0 makes
+  the release configuration produce
+README.md's container example pulls v0.3.0, and the newest tag is v0.4.0. An old tag still
+  resolves, so a reader gets a working command that is one release behind ...
+```
+
+这里要记的是判据：**一致性守卫挡不住「一致地错」**。第 2 条守卫守的是「README 与 release.yml
+说的是同一件事」，而它比的那一侧是 README 的副本，于是两边一起错。改成从 tag 列表推导之后，
+它才变成不变量（「这个 tag 必须是最新的那个」）。
+
+### 改名连带的一串
+
+那条守卫从「存在」改成了「最新」，名字也跟着从 `...IsARelease` 改成 `...IsTheNewestRelease`。名字撒谎的守卫比
+没有守卫更糟，所以改名字而不是改代码。
+
+`TestDocsCiteRealTestNames` 立刻报出四处 `docs/engineering-notes.md` 的旧名引用。这正是它该抓的：
+改了代码没改文档。三处代码注释里的引用也一起改了。
+
+### 顺手：`jsongrammar` 的三个边界，以及一段死代码
+
+同一天稍早，`just mutate-cmp internal/jsongrammar/mask.go internal/jsongrammar` 报 7 个站点里 6 个
+存活。逐个读：
+
+- **`Allowed` 的三条边界**（`id < 0`、`int(id) >= len`、`after < 0`）：现有测试全用词表内、
+  budget > 0 的输入，边界上没有任何值。补 `TestAllowedAndAcceptGuardTheirArguments`，三处全红。
+  其中 `>= len` 那一条翻成 `> len` 是**越界 panic**，不是错误答案。
+  这里有个细节：`vocabFrom()` 的第 0 个 token 发的是 NUL 字节，任何 JSON 位置都不接受它，所以
+  「拒绝 token 0」看起来是对的。换成 `[][]byte{{'{'}, {'}'}}` 才让 `id <= 0` 这个 flip 可见。
+- **`Accept` 的同两条边界**：同样没有测试。补进同一条用例。
+- **`canFinishHere` 是死代码**：它的 `after != 0` 分支只被 `n < 0 && after == 0` 调用，永远走不到；
+  `Finish() != nil` 与 `MinClose() < 0` 是同一件事（`MinClose` 就是 `len(Finish())`）。
+  我的新测试补上之后，删除整个函数，`go build ./...`、`jsongrammar`、`server`、`engine` 全绿。
+
+第二条论据没有靠读代码下结论：跑 20000 个随机 `State` 验证 `MinClose() == -1 ⟺ Finish() == nil`，
+零反例。判据是「删掉再跑」，不是「我觉得它没用」。
+
+补的测试 `TestMaskRefusesAStepThatLeavesAnUnfinishableState` 覆盖的是**真正成立的那条规则**：
+半个字符（`0xE4` 后面还差两个字节）在 `after == 0` 时必须拒绝。注入「删掉第二支」与
+「`after == 0` 翻成 `after != 0`」都红。
+
+`State()` 从 0% 到 100%：它唯一的调用点在 `Fatalf` 的消息里，绿色运行永远到不了——诊断代码是
+最容易烂在无人处的东西。补 `TestStateDescribesTheMasksPosition` 断言它说的是真话（起始、
+中途、完成、`Reset` 之后）。
+
+### 剩下的两个存活，逐条读了
+
+```text
+line 93 op 1  n >= 0 → n > 0     n == 0 时两条路都 return true，等价
+line 95 op 1  after == 0 → after <= 0   上一行已拒绝 after < 0，等价
+```
+
+两个都是等价变异，不补测试。这与前几轮记的是同一类：**存活不是缺陷，是要读的那个问题。**
+
+### 最终
+
+- `just check` 全绿，`just docs` 无问题，`just hooks` 全过。
+- `internal/jsongrammar`：代码 852 行 / 29 个函数 / 测试 917 行，测试/代码 1.08。
+- 规模表按 `go run ./scripts/count.go -table` 重算，`871 个函数` 两处也改成 870。

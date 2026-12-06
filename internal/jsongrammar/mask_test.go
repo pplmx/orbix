@@ -331,3 +331,147 @@ func TestEveryBudgetProducesAParseableReply(t *testing.T) {
 		}
 	}
 }
+
+// TestAllowedAndAcceptGuardTheirArguments covers the four comparisons that decide whether an id
+// is addressable at all, each on its own boundary.
+//
+// These survived a `just mutate-cmp internal/jsongrammar/mask.go internal/jsongrammar` run: every
+// existing test drove Allowed and Accept with ids well inside the vocabulary and a budget above
+// zero, so `< 0` could become `<= 0`, `>= len` could become `> len`, and `after < 0` could become
+// `after <= 0` with the suite green. The first and third are wrong answers; the second is a panic,
+// because `m.bytes[id]` one past the end indexes out of range. Which one a caller meets depends on
+// the vocabulary, not on anything a test with a 256-byte alphabet would show by accident.
+//
+// Token 0 is the boundary worth exercising rather than id 1: a vocabulary's first entry is a real
+// token and a legal one here, so a `<= 0` mistake rejects it. The old suite could not see that
+// because vocabFrom's entry 0 is a NUL byte, which no position in a JSON document accepts, so
+// refusing it looked correct.
+func TestAllowedAndAcceptGuardTheirArguments(t *testing.T) {
+	// A two-entry vocabulary whose first token is legal at the start of a document. With
+	// vocabFrom, token 0 emits NUL and is refused by the grammar rather than by the bounds.
+	small := NewMask([][]byte{{'{'}, {'}'}})
+	if !small.Allowed(0, 10) {
+		t.Error("Allowed refused token 0, which opens an object; the id lower bound rejects a " +
+			"legal token when it is written as <= 0")
+	}
+	if !small.Accept(0) {
+		t.Error("Accept refused token 0 for the same reason")
+	}
+
+	// One past the last id. Allowed has to answer false; Accept has to answer false too, since
+	// the only other option is reading m.bytes[id] out of range.
+	one := NewMask([][]byte{{'{'}})
+	if one.Allowed(1, 10) {
+		t.Error("Allowed accepted id 1 in a one-entry vocabulary")
+	}
+	if one.Accept(1) {
+		t.Error("Accept accepted id 1 in a one-entry vocabulary; it would index out of range")
+	}
+	if one.Allowed(-1, 10) {
+		t.Error("Allowed accepted a negative id")
+	}
+	if one.Accept(-1) {
+		t.Error("Accept accepted a negative id")
+	}
+
+	// A complete document is the state where a zero budget is not the same as a negative one:
+	// trailing whitespace is part of a JSON text, so it is legal with nothing left to spend,
+	// while the budget itself must not be negative. Writing the bound as `after <= 0` refuses
+	// the whitespace a model may legitimately end on.
+	done := NewMask(vocabFrom())
+	for _, b := range []byte(`{}`) {
+		if !done.Accept(int32(b)) {
+			t.Fatalf("setup byte %q refused", b)
+		}
+	}
+	if !done.Complete() {
+		t.Fatalf("setup did not complete the document")
+	}
+	if !done.Allowed(' ', 0) {
+		t.Error("Allowed refused a trailing space with no budget left, on a document that is " +
+			"already complete")
+	}
+	if done.Allowed('{', -1) {
+		t.Error("Allowed accepted a negative budget")
+	}
+}
+
+// TestMaskRefusesAStepThatLeavesAnUnfinishableState pins the negative-MinClose half of the budget
+// rule, which no test covered.
+//
+// `just mutate-cmp internal/jsongrammar/mask.go` reported both comparison operators in Allowed's
+// second branch as surviving, and reading the branch showed why: `!next.Complete()` is always true
+// there (a complete document has MinClose 0, not a negative one) and `!canFinishHere(...)` is the
+// same test as `MinClose() < 0`, since MinClose is Finish's length and Finish returns nil exactly
+// when it has nothing to append. What the branch really says is "a token that lands mid-character
+// or mid-escape is refused when there is no budget left to finish it", and only the mid-character
+// case is reachable at the mask's interface: a token's bytes are replayed, so an escape's own
+// digits arrive in the same step.
+func TestMaskRefusesAStepThatLeavesAnUnfinishableState(t *testing.T) {
+	// Inside a string, 0xE4 opens a three-byte character: the state after it owes two more bytes
+	// and no suffix can complete it, which is MinClose -1.
+	tok := int32(0xE4)
+	for _, c := range []struct {
+		after int
+		want  bool
+		why   string
+	}{
+		{0, false, "no budget is left to finish the character, so the reply would end mid-rune"},
+		{1, true, "one token is enough to write the two remaining bytes"},
+		{2, true, "more budget than needed is still enough"},
+	} {
+		m := NewMask(vocabFrom())
+		if !m.Accept('"') {
+			t.Fatal("the opening quote was refused")
+		}
+		if got := m.Allowed(tok, c.after); got != c.want {
+			t.Errorf("Allowed(0xE4, after=%d) = %v, want %v: %s", c.after, got, c.want, c.why)
+		}
+	}
+
+	// The budget-of-one case the comment beside the rule describes: a token whose own bytes are
+	// the whole document leaves MinClose 0, not a negative number, so it is admitted with nothing
+	// left to spend. Without this the narrowest budget could not produce any document at all.
+	m := NewMask(vocabFrom("null"))
+	if got := m.Allowed(int32(256), 0); !got {
+		t.Error("the `null` token is refused with a budget of one, though it completes the " +
+			"document by itself")
+	}
+}
+
+// TestStateDescribesTheMasksPosition covers the diagnostic Allowed's failure message prints.
+//
+// State has no production caller and reads 0% in `just coverage`, because its one use is inside a
+// Fatalf that a green run never reaches -- which is exactly the shape a broken diagnostic hides
+// in. The message it produces is what tells a reader whether a verdict was wrong or the setup was,
+// so it is worth one assertion that it says something true about where the mask is.
+func TestStateDescribesTheMasksPosition(t *testing.T) {
+	m := NewMask(vocabFrom())
+	if got := m.State().String(); got != "expecting a value" {
+		t.Errorf("a fresh mask describes itself as %q; the start of a document expects a value", got)
+	}
+	for _, b := range []byte(`{"a":`) {
+		if !m.Accept(int32(b)) {
+			t.Fatalf("setup byte %q refused", b)
+		}
+	}
+	if got := m.State().String(); got != "expecting a value" {
+		t.Errorf("after %q the mask describes itself as %q, but a member value is what is owed",
+			`{"a":`, got)
+	}
+	// The state is the mask's own, not a snapshot taken at construction: Reset has to move it
+	// back, which is the property a caller reporting a failure depends on after a retry.
+	for _, b := range []byte(`1}`) {
+		m.Accept(int32(b))
+	}
+	if !m.State().Complete() {
+		t.Fatalf("the mask is not complete after %q", `{"a":1}`)
+	}
+	if got := m.State().String(); got != "a complete document" {
+		t.Errorf("a complete document describes itself as %q", got)
+	}
+	m.Reset()
+	if got := m.State().String(); got != "expecting a value" {
+		t.Errorf("after Reset the mask describes itself as %q; it did not return to the start", got)
+	}
+}

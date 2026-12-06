@@ -85,32 +85,18 @@ func (m *Mask) Allowed(id int32, after int) bool {
 	//
 	// A negative MinClose means no suffix can leave this state -- half a character, half an
 	// escape -- and it is admitted only when there are still tokens to finish the character in.
-	// The one exception is the last token of all: a token may write several bytes, so `null`
-	// fills the whole document in one step even though the state before it owes four bytes. The
-	// corner that makes this matter is a budget of one: without the exception no token is legal
-	// at the start of a reply, the sequence produces nothing, and the "guaranteed valid JSON"
-	// promise is broken by the empty string rather than by a truncated object.
+	//
+	// The budget-of-one case does not need an exception here: a token may write several bytes, so
+	// `null` fills the whole document in one step and leaves MinClose 0 rather than a negative
+	// number. Only a state a single token cannot recover -- half a rune, or an escape the token
+	// stopped inside of -- reaches the second branch, and with nothing left to spend it is exactly
+	// the step that would end the reply on a partial character.
 	if n := next.MinClose(); n >= 0 && n > after {
 		return false
-	} else if n < 0 && after == 0 && !next.Complete() && !canFinishHere(m.bytes, next, after) {
+	} else if n < 0 && after == 0 {
 		return false
 	}
 	return true
-}
-
-// canFinishHere reports whether the document is already closable from this state, so that the
-// very last token of a reply may be one that spends the remaining budget on content and is
-// finished by Close rather than by another token.
-//
-// It is the exception the budget rule needs, not a relaxation of it: Close appends what Finish
-// returns, and Finish is nil only for the half-emitted states a caller cannot repair. Everything
-// else -- an open brace, an open string, a value still owed -- can be closed afterwards, so a
-// token that reaches one of those with nothing left is still a reply that parses.
-func canFinishHere(bytes [][]byte, st State, after int) bool {
-	if after != 0 {
-		return true
-	}
-	return st.Finish() != nil
 }
 
 // Accept consumes a token that was actually emitted.

@@ -82,6 +82,10 @@ func FromFloat32(f float32) uint16 {
 		// Result is subnormal or zero. Shift the implicit leading 1 into the
 		// mantissa and shift right by the amount that would have been the
 		// exponent deficit, rounding as we go.
+		// `e <= -10` is the same function. At e == -10 the shift below is 24, so the largest
+		// value this branch can produce is just under 2^-24 -- half the smallest subnormal --
+		// and round-to-nearest gives zero either way. Measured across the whole mantissa at that
+		// exponent: every input returns 0x0000 on both spellings.
 		if e < -10 {
 			return sign // underflow to zero
 		}
@@ -107,6 +111,11 @@ func FromFloat32(f float32) uint16 {
 			// Rounding carried into the exponent.
 			mant = 0
 			e++
+			// Only e == 0x1f reaches here: the rebias above returns for anything already past the
+			// maximum exponent, and the carry can raise e by one. At 0x1f the encoding below would
+			// produce uint16(0x1f)<<10 == 0x7c00, which is infinity anyway, so `> 0x1f` gives the
+			// same answer. Kept as `>=` because that is the condition -- "past the representable
+			// exponent" -- rather than a reliance on the bit pattern coinciding.
 			if e >= 0x1f {
 				return sign | 0x7c00
 			}

@@ -239,6 +239,11 @@ func (l *Loader) dataStart(ti gguf.TensorInfo, nbytes int64) (int64, error) {
 // ReadAt is used instead of Seek precisely so concurrent reads share one file
 // descriptor without racing on its position.
 func (l *Loader) Preload(names []string, workers int) (map[string][]float32, error) {
+	// `workers < 0` reaches the same answer for the only value that reaches it: with workers 0
+	// the clamp to len(names) below is skipped and the scheduling loop starts zero goroutines,
+	// so the tensors are read by the caller's goroutine and the result is identical. Measured
+	// with the whole package green on both spellings. Kept as `< 1` because "at least one
+	// worker" is the contract, not "not negative".
 	if workers < 1 {
 		workers = 1
 	}

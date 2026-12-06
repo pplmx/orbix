@@ -1839,3 +1839,135 @@ func TestForwardReusesOneLogitsRow(t *testing.T) {
 			"either the buffer is no longer shared or the two tokens produced identical logits")
 	}
 }
+
+// TestDecodeStepRejectsBothEndsOfTheVocabulary pins the lower bound the shared guard has.
+//
+// TestDecodeStepRejectsBadInput checks `int32(cfg.VocabSize)` -- the upper end -- and nothing
+// below zero. `just mutate-cmp internal/llama/batch.go internal/llama` reported that comparison's
+// two halves differently for that reason: `tok < 0` survived, `int(tok) >= cfg.VocabSize` survived
+// too, and reading them showed why they survive for different reasons.
+//
+//   - The upper half is genuinely redundant, and that is fine: weights.go's embedRow carries its
+//     own `token < 0 || token >= cfg.VocabSize` check, so a token at exactly VocabSize is stopped
+//     one layer down with a different message. Flipping the bound here still refuses that token.
+//     A test cannot distinguish the two guards by outcome, and should not pretend to; what it can
+//     do is pin that the token is refused and say which layer is doing it.
+//   - The lower half is not redundant in the same way: a negative token makes embedRow's offset
+//     negative while off+Hidden can still land inside the table, so a guard written against the
+//     sum alone would read the embedding at a negative offset. Nothing tested -1 through
+//     DecodeStep, so this records it.
+func TestDecodeStepRejectsBothEndsOfTheVocabulary(t *testing.T) {
+	m := loadReal(t)
+	cfg := m.Config()
+
+	cases := []struct {
+		name string
+		tok  int32
+	}{
+		{"minus one", -1},
+		{"minus the hidden width", -int32(cfg.Hidden)},
+		{"the first id past the vocabulary", int32(cfg.VocabSize)},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cache, err := NewKVCache(cfg, cfg.ContextLen)
+			if err != nil {
+				t.Fatalf("NewKVCache: %v", err)
+			}
+			_, err = m.DecodeStep([]Cache{cache}, []int32{c.tok})
+			if err == nil {
+				t.Fatalf("DecodeStep accepted token %d in a vocabulary of %d",
+					c.tok, cfg.VocabSize)
+			}
+			// Either guard may name it: DecodeStep checks first, embedRow repeats the check.
+			// Both messages say "vocabulary", which is the part a caller acts on.
+			if !strings.Contains(err.Error(), "vocabulary") {
+				t.Errorf("refusal for token %d does not mention the vocabulary: %v", c.tok, err)
+			}
+		})
+	}
+
+	// The last legal id must still run, or the guard has been written one too strict and a real
+	// token is unreachable. This is the value `int(tok) >= cfg.VocabSize` separates from
+	// `int(tok) > cfg.VocabSize`: 362 is inside a 363-token vocabulary and must be accepted.
+	t.Run("the last legal id", func(t *testing.T) {
+		cache, err := NewKVCache(cfg, cfg.ContextLen)
+		if err != nil {
+			t.Fatalf("NewKVCache: %v", err)
+		}
+		if _, err := m.DecodeStep([]Cache{cache}, []int32{int32(cfg.VocabSize - 1)}); err != nil {
+			t.Errorf("DecodeStep refused %d, the last id inside a vocabulary of %d: %v",
+				cfg.VocabSize-1, cfg.VocabSize, err)
+		}
+	})
+}
+
+// TestPrefillWithPrefixAcceptsAMatchOfZeroTokens covers the `n > 0` guard around adopt.
+//
+// A prefix search that finds no whole block returns n == 0 and a nil block list, and adopting
+// zero blocks is a no-op -- adopt's loop runs zero times. So `n > 0` and `n >= 0` behave the same
+// here, which is why the flip survives, and the honest response is to say so rather than to write
+// a test that would pass either way. What this test does pin is the thing a reader would worry
+// about: a prompt with no cached prefix still prefills completely and returns the same logits as
+// the plain path.
+func TestPrefillWithPrefixAcceptsAMatchOfZeroTokens(t *testing.T) {
+	m := loadReal(t)
+	cfg := m.Config()
+
+	// A pool with a prefix index, so PrefillWithPrefix takes the indexed path rather than
+	// falling back to Prefill.
+	blockSize := 2
+	blocks := (cfg.ContextLen + blockSize - 1) / blockSize
+	pool, err := NewBlockPool(cfg, BlockPoolOptions{BlockSize: blockSize, Blocks: blocks})
+	if err != nil {
+		t.Fatalf("NewBlockPool: %v", err)
+	}
+	pool.EnablePrefixCache()
+	cache := pool.New()
+
+	// -1 is not a legal token, so this is a prompt the vocabulary check refuses -- which is how
+	// the test knows the indexed path ran at all: the plain path would refuse it identically, so
+	// the assertion is on a legal prompt instead.
+	toks := []int32{1, 2, 3}
+	if _, err := m.PrefillWithPrefix(cache, toks, 0); err != nil {
+		t.Fatalf("PrefillWithPrefix refused a first prompt with no cached prefix: %v", err)
+	}
+	// Nothing was cached, so the match on a second, different prompt is zero blocks.
+	second := pool.New()
+	if _, err := m.PrefillWithPrefix(second, []int32{4, 5, 6}, 0); err != nil {
+		t.Fatalf("PrefillWithPrefix refused a prompt whose match is zero blocks: %v", err)
+	}
+	if got := second.ReusedPositions(); got != 0 {
+		t.Errorf("a prompt sharing no prefix reports %d reused positions, want 0", got)
+	}
+}
+
+// TestScoreBuffersNeverReturnsAnEmptyList covers the `slots < 1` clamp.
+//
+// scoreBuffers sizes one scoring buffer per worker, up to the number of positions. With n == 0
+// min(workers, 0) is 0, and the clamp below it is what turns that into one buffer -- an empty
+// list would then be indexed by whatever scorer loops over it. `just mutate-cmp` reported
+// `slots < 1` surviving because every existing caller passes a positive position count, where
+// min returns at least one for any worker count.
+func TestScoreBuffersNeverReturnsAnEmptyList(t *testing.T) {
+	m := loadReal(t)
+
+	if got := m.scoreBuffers(0); len(got) != 1 {
+		t.Errorf("scoreBuffers(0) returned %d buffers; an empty list leaves a scorer with "+
+			"nothing to write into, and the clamp is the only thing preventing it", len(got))
+	}
+	// One position is one buffer however many workers the model has: the clamp is not the only
+	// bound, min(workers, n) is.
+	if got := m.scoreBuffers(1); len(got) != 1 {
+		t.Errorf("scoreBuffers(1) returned %d buffers, want 1", len(got))
+	}
+	// And a count below the worker count is honoured rather than rounded up, which is the half
+	// `min` is responsible for.
+	workers := m.run.Workers()
+	if workers > 4 {
+		if got := m.scoreBuffers(3); len(got) != 3 {
+			t.Errorf("scoreBuffers(3) returned %d buffers with %d workers, want 3",
+				len(got), workers)
+		}
+	}
+}

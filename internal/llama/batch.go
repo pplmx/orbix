@@ -94,6 +94,9 @@ func (m *Model) PrefillWithPrefix(cache Cache, tokens []int32, startPos int) ([]
 	}
 
 	n, blocks := idx.Match(tokens)
+	// `n >= 0` behaves identically: Match returns 0 with a nil block list on a miss, and
+	// adopt(nil) runs its loops zero times. Kept as `> 0` because it reads as "there is
+	// something to adopt", which is what the caller means.
 	if n > 0 {
 		if err := paged.adopt(blocks); err != nil {
 			return nil, err
@@ -206,6 +209,10 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 		}
 	}
 
+	// `<=` would reallocate when n equals the buffer's size, which is wasted work rather than a
+	// wrong answer: every consumer slices to [:n*...], so a larger buffer reads correctly. No
+	// test can tell the two apart by behaviour, which is why the comparison survives a
+	// mutate-cmp scan; it is ` < ` because equality needs no new allocation.
 	if m.buf == nil || m.buf.n < n {
 		m.buf = newBatch(cfg, n)
 	}
@@ -427,6 +434,12 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 		return nil, fmt.Errorf("llama: %d tokens but %d caches", n, len(caches))
 	}
 	for i, tok := range tokens {
+		// The upper half repeats weights.go's embedRow check, so flipping it to `>` still refuses
+		// a token at exactly VocabSize -- one layer down, with a different message. That makes it
+		// mutation-equivalent by outcome, and TestDecodeStepRejectsBothEndsOfTheVocabulary says
+		// so rather than claiming to distinguish the two guards. The lower half is not redundant
+		// the same way: a negative token makes embedRow's offset negative while off+Hidden can
+		// still land inside the table.
 		if tok < 0 || int(tok) >= cfg.VocabSize {
 			return nil, fmt.Errorf("llama: token %d at index %d outside the vocabulary (%d)", tok, i, cfg.VocabSize)
 		}

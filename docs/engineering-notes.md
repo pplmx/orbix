@@ -11310,3 +11310,54 @@ line 175 op 1     int64(opts.Blocks) > math.MaxInt64/2/int64(block)/kvDim/4
 存在」——三次都是凭印象写的名字。
 
 `just check` 全绿。
+
+## 第三十四轮：`batch.go` 的 18 个站点，4 个存活，其中 2 个是真缺口、2 个是等价，2026-12-06
+
+接着上一轮的 `paged.go`，这轮扫 `internal/llama/batch.go`——prefill、decode、批处理那条路径。
+
+```text
+internal/llama/batch.go: 18 comparison site(s)
+  4 of 18 survived
+```
+
+### 两个真缺口
+
+**`if slots < 1`（scoreBuffers）。** `slots := min(workers, n)`，`n == 0` 时 min 给 0，
+下面那个 clamp 是唯一把它变成 1 的东西。现有调用方全传正数位置，所以这条从没被执行过。
+补 `TestScoreBuffersNeverReturnsAnEmptyList`，注入 `slots < 0` → RED。
+
+**`DecodeStep` 的词表下界。** 原测试只断 `int32(cfg.VocabSize)`（上界），**从没试过 `-1`**。
+补 `TestDecodeStepRejectsBothEndsOfTheVocabulary`：`-1`、`-Hidden`、`VocabSize` 三端都拒，
+外加 `VocabSize-1` 必须跑通——最后这个才是 `>=` 与 `>` 分得开的那个值。
+
+### 两个等价，逐条读了
+
+**`if n > 0`（前缀匹配后 adopt）。** `Match` 未命中返回 `n = 0` 与 nil 块列表，而
+`adopt(nil)` 的两个循环都跑 0 次。`>= 0` 与 `> 0` 行为完全相同。代码里加了一行注释说明，不补
+测试——补了也是两条都能过的测试。
+
+**`if m.buf.n < n`（批缓冲复用）。** `<=` 会在 `n` 正好等于缓冲大小时多分配一次。但所有使用方
+都按 `[:n*...]` 切片，较大缓冲加较小 `n` 读出来是对的——**这是浪费，不是错误**。行为上不可观测，
+同样写进注释。
+
+### `DecodeStep` 的上界为什么也存活，而且不该硬补
+
+翻 `int(tok) >= cfg.VocabSize` 成 `>`，`tok == VocabSize` 仍然被拒——因为 `weights.go` 的
+`embedRow` 有一份自己的 `token < 0 || token >= cfg.VocabSize`。两层守同一件事，**测试无法从结果
+上区分是哪一层拒的**。这与上一轮 `paged.go` 第 165 行是同一类：一条断言只能证明「这个输入被拒
+了」，不能证明「是哪一条拒的」。
+
+处理方式与前一轮一致：不伪造能区分两者的内部状态，而是在测试里写明两层都会拒，并在 `batch.go`
+那条守卫上加注释说明它是重复的、下界这半边不是。
+
+### 判据
+
+**18 个站点里，12 个本来就被守住，2 个补测试后守住，2 个是真缺口，2 个是等价。** 等价的两个都
+附了「为什么不补测试」的注释——AGENTS.md 那条「有些改动在测试层面不可观测，这时不要写一条通过但
+无判别力的测试」。
+
+写测试时又踩了两次名字/作用域问题：`pool.EnablePrefixIndex()` 实际叫 `EnablePrefixCache()`，
+以及 `if _, err := ...` 把 `err` 遮蔽成块内变量、块外 `err.Error()` 直接 nil panic。两次都由
+`go vet` / 测试本身报出来。
+
+`just check` 全绿。

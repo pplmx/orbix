@@ -14568,3 +14568,51 @@ let through」，即：有这条测试之后，移除当然会红。
 所以两者都值得走一遍。
 
 `just check` 全绿。
+
+## 第一百零一轮：三处「看起来漏了校验」的地方，读完都写着为什么，2026-12-06
+
+按上一轮修正后的判据扫 `Measured` 注释，这轮看了三处，都验了，都没有缺陷。
+
+### 一、`RMSNorm` 对 `eps` 不做校验
+
+探针结果：
+
+```text
+eps=-2      -> err=<nil> dst=[NaN NaN]
+eps=-1e30   -> err=<nil> dst=[NaN NaN]
+eps=NaN     -> err=<nil> dst=[NaN NaN]
+```
+
+**NaN 静默传播**，看起来是个缺口。但 `ops.go:181-185` 已经写了：
+
+> This function does not refuse a zero eps -- every caller passes cfg.RMSNormEps, which LoadConfig
+> refuses at or below zero -- so the requirement is stated here rather than enforced twice.
+
+`LoadConfig` 那段（`config.go:653`）不仅拦 `<= 0`，还单独处理 NaN 与 Inf，消息写的是
+"must be a finite positive number"。三个调用点全部传 `cfg.RMSNormEps` 或 `m.W.Config.RMSNormEps`。
+
+**不是缺口**，是「要求只写一次」。
+
+### 二、`RMSNorm` 的大数行为
+
+`ops_test.go` 的注释说 `[3.4e38, 3.4e38]` 在 float64 累加下归一化成 `[1.0000001, 1.0000001]`，
+float32 累加则得 0。实测**逐字吻合**：
+
+```text
+float64 path: dst = [1.0000001 1.0000001]
+float32 sum = +Inf, scale = 0, would give 0
+```
+
+### 三、`gguf` 的内存容量断言
+
+注释说「measured 17.5 MiB」，断言是 `delta > 64<<20` 时失败。**上限被守住，具体数字不是断言**——
+内存分配随 Go 版本变，那条注释是快照。这符合 AGENTS.md「快照不设守卫」的分工。
+
+### 判据
+
+**「代码没有校验」与「这个校验该在这里做」是两个问题。** 三处候选的第一处正是这个形态：
+函数确实不校验，而它的注释写明了为什么不校验、谁校验，以及为什么不在两处各写一遍。
+
+读完注释就够的三次里，有两次的注释还附带可复算的数值——那些都验了。**剩下的是设计与文档都对的那部分。**
+
+`just check` 全绿。

@@ -13029,3 +13029,51 @@ skipped: 24
 测试一增减数字就变，守它会在无关提交上红），但它守的**形状**这次对上了。
 
 `just check` 全绿。
+
+## 第六十七轮：阶梯表多了一个三 gate 的读数，守卫的注释却只认得「六个」，2026-12-06
+
+上一轮把 `MODEL` 一个 gate 设起来，跳过数从 27 降到 24。这轮发现本机还有 Qwen2 与 Gemma 3 的
+真实 checkpoint（`/tmp/qwen2-good.gguf`、`/tmp/gemma-3-270m-it-Q8_0.gguf`），于是三个一起设：
+
+```text
+gates set: 3 of 14
+skipped: 13
+```
+
+两次测量一致。逐条列出剩下跳过的 13 个，与文档那句「三个是 dump 开关、七个需要另外的文件」对得上：
+3 + 10 = 13，其中 10 是我这组少了 `GEMMA2_MODEL`、`QWEN3_MODEL` 等带来的。
+
+### 表加了一行，守卫的措辞就跟不上了
+
+`skipTableRows` 的注释原文写的是「none, the six, all fourteen」，变量叫 `six`：
+
+```go
+six := 0
+for _, r := range rows[1 : len(rows)-1] {
+    six = max(six, r)
+}
+```
+
+新加的行是**三个** gate，这两个名字都在描述一件不再成立的事。检查本身没问题（不变量是「设了
+gate 不能比不设更多」），但**读代码的人会以为中间行必须是六个**。
+
+改成 `worst`，注释改成「中间的每一行是一组测过的 gate，设几个是文档的事，不是这个检查的事」。
+
+顺带修了一处：错误消息里引用了 `six` 这个已删除的变量，改成一个有名字的常量 `sixGateSkips`，
+并让它与句子所解释的那一行（六个 gate、跳过 10）绑定，而不是与「最大的那一行」绑定。
+
+### 注入验证
+
+把三 gate 那行的 13 改成 30（大于 no-gate 的 27）：
+
+```text
+the table says 27 skip with no gates and 30 with some gates; setting gates cannot raise the count
+```
+
+### 判据
+
+**给一个守卫加数据时，先看它的措辞还成不成立。** 这条检查的逻辑对「任意多组 gate」都成立，
+但它的注释、变量名和错误消息都写死了「六个」。不改这些，下一个读到 `six := max(...)` 的人会
+以为中间行必须是六个，从而不敢加第四行。
+
+`just check` 全绿。

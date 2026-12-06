@@ -386,28 +386,27 @@ var skipCall = regexp.MustCompile(`\bt\.Skip(f|Now)?\(`)
 func TestModelsDocSkipTableRowsAreConsistent(t *testing.T) {
 	doc := readDoc(t, "models.md")
 
-	// The three rows of the gates-set table, in order: none, the six, all fourteen.
-	// No gates, one row per measured six-gate set, then all fourteen. Multiple middle rows is
-	// intentional: which six are set changes the reading, and the document records both a set
-	// with QWEN3_MODEL (10) and one with MODEL_Q4_1 (9). The largest is used below, so the
-	// invariant stays "no gates skips more than six do" rather than "these two sixes agree".
+	// The table's first row is no gates and its last is all fourteen; every row between them is
+	// one measured set of gates. How many gates a row sets is the document's business, not this
+	// check's: a three-gate reading was added once a machine had three checkpoints, and the
+	// invariant it has to satisfy is the same one the six-gate rows do.
 	rows := skipTableRows(t, doc)
 	if len(rows) < 3 {
-		t.Fatalf("the gates-set table has %d rows, want at least 3 (none / six-gate sets / "+
+		t.Fatalf("the gates-set table has %d rows, want at least 3 (none / some set of gates / "+
 			"all fourteen); the parser probably stopped matching", len(rows))
 	}
 	none, all := rows[0], rows[len(rows)-1]
-	six := 0
+	worst := 0
 	for _, r := range rows[1 : len(rows)-1] {
-		six = max(six, r)
+		worst = max(worst, r)
 	}
 	if all != 0 {
 		t.Errorf("the table says %d tests skip with every gate set; the documented claim is "+
 			"that nothing does", all)
 	}
-	if none <= six {
-		t.Errorf("the table says %d skip with no gates and %d with six; setting gates cannot "+
-			"raise the count", none, six)
+	if none <= worst {
+		t.Errorf("the table says %d skip with no gates and %d with some gates; setting gates "+
+			"cannot raise the count", none, worst)
 	}
 
 	// The sentence that explains the middle row has to name as many tests as the row counts.
@@ -418,12 +417,13 @@ func TestModelsDocSkipTableRowsAreConsistent(t *testing.T) {
 			"dump switches ... and N need a file\"; restore that phrasing or update this pattern")
 	}
 	dumpSwitch, others := 3, countWord(t, m[1])
-	// The sentence describes the set that counted 10, so it checks against that row rather than
-	// against whichever six-gate row happens to be largest.
-	if dumpSwitch+others != 10 {
-		t.Errorf("the table says %d tests skip with six gates set, but the sentence beneath it "+
-			"accounts for %d (%d dump switches + %d needing another file)", six,
-			dumpSwitch+others, dumpSwitch, others)
+	// The sentence describes the six-gate set it sits under, which skipped ten; it is not a
+	// claim about whichever middle row happens to be largest.
+	const sixGateSkips = 10
+	if dumpSwitch+others != sixGateSkips {
+		t.Errorf("the sentence beneath the table accounts for %d tests (%d dump switches + %d "+
+			"needing another file), but the six-gate row it explains says %d skip",
+			dumpSwitch+others, dumpSwitch, others, sixGateSkips)
 	}
 }
 

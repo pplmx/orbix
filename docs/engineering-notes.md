@@ -13899,3 +13899,58 @@ no request got 503 although the pool cannot hold them all
 这一轮的形状与第十四轮那条「`--timeout 0s` 的空断言」同族：**都是测试本身的问题，而代码是对的。**
 
 `just check` 全绿。
+
+## 第八十六轮：本会话第一次在空闲机器上跑通 `just bench`，以及一次差点写反的结论，2026-12-06
+
+负载从 130–466 掉到 **54.7**（`top` 报 CPU 空闲 94.6%），本会话第一次跑成 `just bench`。
+
+### 跑通的
+
+```text
+BenchmarkMatMul-128     1837978651 ns/op  18694 MB/s
+BenchmarkMatVec-128       17453031 ns/op   7690 MB/s
+BenchmarkRMSNorm-128          5296 ns/op   3094 MB/s
+BenchmarkDecodeQ4_0      13647682 ns/op    691 MB/s
+BenchmarkDecodeQ8_0      18191145 ns/op    980 MB/s
+BenchmarkDecodeKQuants/Q4_K  16692012 ns/op  565 MB/s
+BenchmarkEncode              10016 ns/op    5.19 MB/s   18 allocs/op
+```
+
+`internal/quant` 与 `internal/tokenize` 的 decode/encode benchmark 都是 `0 allocs/op`（tokenize 是 18）。
+
+### 差点写反的结论
+
+`BenchmarkRunnerCrossover` 的注释说它是 `minParallelWork` 阈值的证据：「parallel 在阈值以下会输」。
+我第一遍（单次长跑）读到：
+
+```text
+288x288  serial 73379  parallel 84800    ← parallel 慢 1.24x
+768x288  serial 197312 parallel 204553   ← parallel 慢
+32000x288 serial 8883146 parallel 5265547 ← parallel 快 1.69x
+```
+
+按这个读数，`minParallelWork` 与 `workPerWorker` 都定得偏低——288×288 已经 82944 次乘加，
+`parts()` 算出 5 个 worker，而 5 个 worker 反而更慢。
+
+**换了 `-count=3 -benchtime=0.5s` 重跑，结论反转：**
+
+```text
+288x288  serial ~71000  parallel ~46000   parallel 快 1.5x
+768x288  serial ~190000 parallel ~73000   parallel 快 2.6x
+```
+
+同一个二进制、同一个上游代码，只改了样本量与时长。
+
+### 判据
+
+AGENTS.md 写着「`-benchtime=1x` 的方差可达 6 倍，比较两个实现要用同一 benchtime、重复至少三次
+看方向」。这一轮的形态更隐蔽：**不是 1x，而是一次跑满默认时长**——它看起来很充分（`288x288` 跑了
+16772 次迭代），但每次都落在同一段被干扰的时间窗里，于是稳定地报出同一个错误方向。
+
+**重复三次买到的是「跨时间窗的一致性」，不是更多的迭代次数。** 单次长跑给的是精度，多次短跑给的
+是可信度，两者不能互相替代。
+
+这一轮幸好先看了一遍注释里那句「the sizes above the constant are where the two differ」，否则会去改
+一个没有问题的阈值。
+
+`just check` 全绿。

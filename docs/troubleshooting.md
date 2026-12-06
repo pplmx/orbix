@@ -158,6 +158,32 @@ Two mechanical notes worth knowing before the first run:
   documents against line counts, so a flip that changes a file's length is reported as caught by a
   guard that says nothing about behaviour.
 
+### The third kind of site: arithmetic constants
+
+The two recipes cover boolean returns and comparison operators, and neither sees a constant
+inside an expression. `internal/quant/dequant.go` is almost entirely such constants -- the `-8`
+that puts a Q4_0 code in the range -8..7, the `-16` and `hi<<4` that rebuild a Q5_0 code, the
+`>> 4` that takes a high nibble -- and a wrong one there produces plausible numbers rather than a
+crash, which is the failure mode that hides longest.
+
+There is no recipe for these; do it by hand, one constant at a time, with the same discipline:
+
+```bash
+cp internal/quant/dequant.go /tmp/dq.bak
+# change exactly one constant, then:
+go test ./internal/quant/ -count=1
+cp /tmp/dq.bak internal/quant/dequant.go    # restore in the same breath
+```
+
+A run that changed `-8` to `-7`, `-16` to `-15` and `>> 4` to `>> 3` in turn had the suite fail
+each time, so the decoder's own tests do pin its arithmetic. That is the result to expect from a
+package whose tests compare against ggml's published layouts; the point of the exercise is to
+know it rather than assume it.
+
+**An arithmetic mutation is only convincing if the constant is the only thing changed.** Typing
+two edits into one attempt is the same mistake as an unverified `str.replace` -- the failure then
+belongs to whichever edit mattered, and the one that did not is now recorded as covered.
+
 ## When CI is red and everything is green locally
 
 Check whether the two environments differ in something a test reads, rather than in the code.

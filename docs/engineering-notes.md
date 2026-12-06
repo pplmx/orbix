@@ -12922,3 +12922,44 @@ _ = captureStdout(t, func() {
 判据可以更硬一点：**把被测的那几行删掉，测试还绿吗？** 这一条如果早跑一次，就不用等到今天。
 
 `just check` 全绿。
+
+## 第六十五轮：用「删掉被测代码还绿吗」这条判据扫了一圈，没找到第二处，2026-12-06
+
+上一轮那条 `--timeout 0s` 的空断言，判据是「把被测的那几行删掉，测试还绿吗」。这轮拿它回头查
+同类。
+
+### 查过的三类
+
+**一、断言 `err != nil` 的拒绝测试。** `cmd/orbix` 里有 106 处 `err == nil` 判断、190 处
+`err != nil`，逐个删不现实，所以按「这个调用会不会做 IO」筛：
+
+- **纯函数**（`promptFromStdin`、`validateBenchFlags`、`checkBestOf`）：错误只能来自被测逻辑，
+  `err != nil` 是有效的。这类安全。
+- **会做 IO 的**（`cmdBench`、`chatSession`、`cmdHealthcheck`）：有风险，逐个看。
+
+`TestBenchPropagatesSetupErrors` 与 `TestPromptFromStdinRefusesEmpty` 都是**既断错又断消息**，
+后者甚至在注释里写明了为什么：
+
+> "err was not nil" cannot tell that message apart from the tokenizer's "prompt encoded to no
+> tokens" it was written to replace.
+
+**这个仓库对这一点是有意识的**，上一轮那条是孤立的疏漏，不是通病。
+
+**二、`--block-size` 的边界。** 512 通过、513 拒绝，两侧都断言。注入 `>` → `>=` → RED。
+
+**三、`/v1/embeddings` 的两种 `encoding_format`。** 起服务实测，`base64` 解码后与 `float`
+数组**逐位相同**：
+
+```text
+decoded:  [0.034578, 0.012313, 0.953786, 0.298238]
+expected: [0.034578, 0.012313, 0.953786, 0.298238]
+```
+
+这是外部契约（little-endian float32 的 base64），解错的话客户端拿到的是乱码而不是错误。
+
+### 判据
+
+**「删掉被测代码还绿吗」这条判据要按「错误能不能从别处来」预筛，不是逐个删。** 会做 IO 的调用
+是风险点，纯函数不是——后者没有别的错误来源。这样 296 处断言缩到十几个可疑点。
+
+`just check` 全绿。

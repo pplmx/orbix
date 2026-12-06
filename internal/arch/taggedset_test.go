@@ -13,7 +13,7 @@ import (
 //
 // docs/models.md, docs/cli.md and docs/performance.md each say which releases exist, and each
 // needs the reader to know which of their version markers are history and which are a plan.
-// TestReadmeContainerTagIsARelease checks the one tag the README names, and
+// TestReadmeContainerTagIsTheNewestRelease checks the one tag the README names, and
 // TestCzVersionMatchesTheNewestTag checks the field cz reads; neither looks at these lists, so
 // tagging v0.4.0 would leave all three claiming three releases.
 //

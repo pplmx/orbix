@@ -3360,7 +3360,7 @@ docker run --rm -p 8080:8080 \
 
 `TestDocsExplainTheirVersionMarkers` 守的是 `docs/models.md`、`cli.md`、`performance.md` 三个文档里的版本**标记**，README 不在其中——那三个是表格里的「哪一版引入」，README 这一格是**读者会原样复制的一行命令**。两者过期方式不同：标记写错，读者读到一条错的历史；tag 写错，`docker run` 报 `manifest unknown`，而读者分不清是 tag 错了还是仓库挂了。
 
-新增 `TestReadmeContainerTagIsARelease`：取 README 里的 tag，与 `git tag --list` 取的交集比对。**不拿 `.cz.toml` 的字面量做对照**——那样两边可以一起改、一起错；git tag 是发布时真正推上去的东西，也是 `release.yml` 唯一会产出的依据。
+新增 `TestReadmeContainerTagIsTheNewestRelease`：取 README 里的 tag，与 `git tag --list` 取的交集比对。**不拿 `.cz.toml` 的字面量做对照**——那样两边可以一起改、一起错；git tag 是发布时真正推上去的东西，也是 `release.yml` 唯一会产出的依据。
 
 注入 `0.3.9` → 红，报 `pulls ghcr.io/pplmx/orbix:0.3.9, and no git tag v0.3.9 exists; a reader copying that line gets "manifest unknown". Tags present: [v0.1.0 v0.2.0 v0.3.0]`——把现有 tag 一起打出来，读者不用再查。
 
@@ -4581,7 +4581,7 @@ release.yml builds linux/riscv64, but README does not say so                    
 
 ## 调试时测错了函数
 
-新判据写进了 `TestReleaseWorkflowProducesTheTagsReadmePromises`，而我最初对着 `TestReadmeContainerTagIsARelease` 注入——那是另一个测试，自然一直绿。**「注入不生效」的第二次误判**（第一次是变量遮蔽，前几轮记过）。
+新判据写进了 `TestReleaseWorkflowProducesTheTagsReadmePromises`，而我最初对着 `TestReadmeContainerTagIsTheNewestRelease` 注入——那是另一个测试，自然一直绿。**「注入不生效」的第二次误判**（第一次是变量遮蔽，前几轮记过）。
 
 判据：注入不生效时，先确认 `-run` 的名字指向的是不是刚改的那个函数。`go test -run` 匹配不到时退出 0，和「测试通过」长得一样。
 
@@ -5433,7 +5433,7 @@ increment detected: MINOR
 
 **但没有任何东西核对这一致性。** `.cz.toml` 在 `justscripts_test.go:55` 只是作为「配置文件存在」被检查，`version` 字段本身没有守卫。如果它停在 0.2.0，`cz bump` 会算出 0.3.0 而已有的 tag 就是 v0.3.0——预览和实际发布对不上，而全部测试是绿的。
 
-发布号在三个地方各写一份：`.cz.toml` 的 `version`、`CHANGELOG.md` 的标题、README 的容器示例。后两个已有守卫（`TestChangelogHeaderNamesTheNewestRelease`、`TestReadmeContainerTagIsARelease`），第一个没有。
+发布号在三个地方各写一份：`.cz.toml` 的 `version`、`CHANGELOG.md` 的标题、README 的容器示例。后两个已有守卫（`TestChangelogHeaderNamesTheNewestRelease`、`TestReadmeContainerTagIsTheNewestRelease`），第一个没有。
 
 ## 顺带守住 `major_version_zero`
 
@@ -5467,7 +5467,7 @@ docs/cli.md:52      Three have been tagged (`v0.1.0`, `v0.2.0`, `v0.3.0`)
 docs/performance.md:329  Three of them are tagged -- `v0.1.0`, `v0.2.0`, `v0.3.0` --
 ```
 
-三处都对，但**一处守卫都没有**。README 那一个 tag 有 `TestReadmeContainerTagIsARelease`，`.cz.toml` 的版本号有 `TestCzVersionMatchesTheNewestTag`，这两条都不看这三份清单。打 `v0.4.0` 时三处会同时过期，而全部测试仍然绿。
+三处都对，但**一处守卫都没有**。README 那一个 tag 有 `TestReadmeContainerTagIsTheNewestRelease`，`.cz.toml` 的版本号有 `TestCzVersionMatchesTheNewestTag`，这两条都不看这三份清单。打 `v0.4.0` 时三处会同时过期，而全部测试仍然绿。
 
 `TestDocsAgreeOnWhichReleasesAreTagged` 补上：名字集合与 `git tag --list` 逐字比对，计数词也与实际个数比对。
 

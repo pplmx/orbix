@@ -397,6 +397,24 @@ func archAtoi(t *testing.T, s string) int {
 	return n
 }
 
+// majorMinorOf cuts a version body down to its major and minor parts, "0.4.0" -> "0.4".
+//
+// It fails rather than guessing when there is no patch component, because the caller needs the
+// two `type=semver` patterns release.yml configures: a tag this cannot split into x.y.z is not one
+// of them, and an empty answer would compare against a sentence nobody could have written.
+func majorMinorOf(t *testing.T, version string) string {
+	t.Helper()
+	major, rest, ok := strings.Cut(version, ".")
+	if !ok {
+		t.Fatalf("%q has no major and minor parts; a release tag is x.y.z", version)
+	}
+	minor, _, ok := strings.Cut(rest, ".")
+	if !ok {
+		t.Fatalf("%q has no patch part; a release tag is x.y.z", version)
+	}
+	return major + "." + minor
+}
+
 // cliScaleSentence captures the command count and the line count from the AGENTS.md sentence.
 var cliScaleSentence = regexp.MustCompile(`\*\*(\d+)\*\* 个命令（[^）]*）、\*\*(\d+)\*\* 行非测试代码`)
 
@@ -1098,19 +1116,25 @@ var (
 // TestReleaseWorkflowProducesTheTagsReadmePromises checks the container tags README lists against
 // the tags release.yml actually configures.
 //
-// README says "Tags are 0.3.0, 0.3 and latest; linux/amd64 and linux/arm64 are both in the
-// manifest". Three tags from two `type=semver` lines, because docker/metadata-action adds `latest`
-// for a semver pattern on a tag event -- the workflow's own comment says so, and the action's
-// documentation confirms it ("push tag refs/tags/v1.2.3 -> 1.2.3, 1.2, latest").
+// README's container section says "Tags are <x.y.z>, <x.y> and latest; linux/amd64 and
+// linux/arm64 are both in the manifest". Three tags from two `type=semver` lines, because
+// docker/metadata-action adds `latest` for a semver pattern on a tag event -- the workflow's own
+// comment says so, and the action's documentation confirms it ("push tag
+// refs/tags/v1.2.3 -> 1.2.3, 1.2, latest").
 //
 // That makes `latest` the interesting one: it is produced by neither line in the file. A reader
 // scanning release.yml finds `{{version}}` and `{{major}}.{{minor}}` and would conclude README is
 // wrong about the third tag. The check ties the two together, and it fixes the claim to the
 // action's documented behaviour at the pin the workflow uses.
 //
-// What would break this: dropping to one semver pattern (losing 0.3), adding `{{major}}` (which
-// the workflow explains it does not do for 0.x), or moving off metadata-action. Each makes README
-// wrong about a tag a reader would then type.
+// What would break this: dropping to one semver pattern (losing the x.y tag), adding `{{major}}`
+// (which the workflow explains it does not do for 0.x), or moving off metadata-action. Each makes
+// README wrong about a tag a reader would then type.
+//
+// The versions in README's sentence are checked against the newest git tag rather than against
+// literals here. Literals made this test compare a copy of the release number with itself: it
+// passed for v0.4.0's whole lifetime while README still advertised 0.3.0, and only the two
+// `type=semver` patterns are genuinely fixed by release.yml.
 func TestReleaseWorkflowProducesTheTagsReadmePromises(t *testing.T) {
 	root := repoRoot(t)
 	release, err := os.ReadFile(filepath.Join(root, ".github", "workflows", "release.yml"))
@@ -1156,7 +1180,7 @@ func TestReleaseWorkflowProducesTheTagsReadmePromises(t *testing.T) {
 			"update the pattern or restore the sentence")
 	}
 	var got []string
-	// "0.3.0`, `0.3` and `latest" -- the words are backticked and joined by commas and a final
+	// "0.4.0`, `0.4` and `latest" -- the words are backticked and joined by commas and a final
 	// "and". Reading the backticked spans rather than splitting on separators means the sentence
 	// can be reworded without breaking the parse.
 	for _, m := range readmeBacktickedTag.FindAllStringSubmatch(claim[1], -1) {
@@ -1165,10 +1189,17 @@ func TestReleaseWorkflowProducesTheTagsReadmePromises(t *testing.T) {
 	if len(got) == 0 {
 		t.Fatalf("could not read any backticked tag out of README's sentence %q", claim[1])
 	}
-	for _, want := range []string{"0.3.0", "0.3", "latest"} {
+	// The versions are not literals here. They used to be -- "0.3.0" and "0.3" -- which made this
+	// check compare a copy of the release number against itself: cutting v0.4.0 left README
+	// advertising 0.3.0 and this test green. The sentence's job is to describe what the tags block
+	// above produces from whatever the newest release is, so its first two tags are derived from
+	// the newest tag and only `latest` is a literal.
+	newest := newestTag(t, gitTags(t, root))
+	body, _ := cutVPrefix(newest)
+	for _, want := range []string{body, majorMinorOf(t, body), "latest"} {
 		if !slices.Contains(got, want) {
-			t.Errorf("README.md lists tags %v but not %q, which the release configuration "+
-				"produces", got, want)
+			t.Errorf("README.md lists tags %v but not %q, which the newest tag %s makes the "+
+				"release configuration produce", got, want, newest)
 		}
 	}
 	if len(got) != 3 {

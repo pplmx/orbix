@@ -105,20 +105,24 @@ func TestDocsExplainTheirVersionMarkers(t *testing.T) {
 // "tagged" -- but a document that states one is held to it.
 var statedThreshold = regexp.MustCompile("at or below `?(v0\\.\\d+)`?")
 
-// TestReadmeContainerTagIsARelease checks the image tag README tells a reader to pull.
+// TestReadmeContainerTagIsTheNewestRelease holds README's container example to the newest tag.
 //
-// README's container example is `ghcr.io/pplmx/orbix:0.3.0`, and it is the first thing a reader
-// copies. Nothing read it: `just check-guard` turning 0.3.0 into 0.3.9 left the whole suite
-// green -- TestDocsExplainTheirVersionMarkers covers the version markers in docs/models.md,
-// cli.md and performance.md, and README is not one of the three.
+// README's container example is the first command a reader copies. Nothing read it until
+// `just check-guard` turning its tag into 0.3.9 left the whole suite green --
+// TestDocsExplainTheirVersionMarkers covers the version markers in docs/models.md, cli.md and
+// performance.md, and README is not one of the three.
 //
-// A stale tag here is worse than a stale marker in a table: `docker run ...:0.3.9` fails with
-// "manifest unknown", and the reader has no way to tell that from a broken registry.
+// The first version of this test asked whether the tag exists, which is the weaker half of the
+// claim. A tag that exists but is not the newest is a README that tells a reader the project is
+// one release behind: the example still runs, so nothing is visibly broken, and every release
+// makes it staler by one. That is what happened -- `v0.4.0` was cut without this file being
+// touched, and the example went on pulling 0.3.0 while `TestReleaseWorkflowProducesTheTagsReadme
+// Promises` compared that same literal against itself.
 //
-// The tag has to exist as a git tag, which is the same fact .cz.toml's version records and the
-// release workflow pushes -- so this cannot agree with itself the way comparing against a literal
-// would.
-func TestReadmeContainerTagIsARelease(t *testing.T) {
+// Both halves are now asserted. A tag that does not exist fails with "manifest unknown", which a
+// reader cannot tell from a broken registry; a tag that exists but is old fails silently, which
+// is the worse failure of the two because nobody reports it.
+func TestReadmeContainerTagIsTheNewestRelease(t *testing.T) {
 	root := repoRoot(t)
 	raw, err := os.ReadFile(filepath.Join(root, "README.md"))
 	if err != nil {
@@ -129,12 +133,22 @@ func TestReadmeContainerTagIsARelease(t *testing.T) {
 		t.Fatalf("README.md no longer shows a ghcr.io image tag this test can read; update the " +
 			"pattern or restore the example")
 	}
-	tag := "v" + m[1]
 	tags := gitTags(t, root)
-	if !slices.Contains(tags, tag) {
-		t.Errorf("README.md's container example pulls %s, and no git tag %s exists; a reader "+
-			"copying that line gets \"manifest unknown\". Tags present: %v",
-			"ghcr.io/pplmx/orbix:"+m[1], tag, tags)
+	if len(tags) == 0 {
+		t.Fatalf("no git tags exist; this test's premise is that some do. Restore the " +
+			"\"no release has been tagged yet\" check or delete this test with its paragraph")
+	}
+
+	tag := "v" + m[1]
+	newest := newestTag(t, tags)
+	if tag != newest {
+		// One message for both failures: a tag that is absent and a tag that is merely old are
+		// the same mistake -- the example was not updated when a release was cut -- and naming
+		// the newest tag is what the reader needs either way.
+		t.Errorf("README.md's container example pulls %s, and the newest tag is %s. An old tag "+
+			"still resolves, so a reader gets a working command that is one release behind; "+
+			"update the example and the `Tags are` sentence below it when cutting a release. "+
+			"Tags present: %v", tag, newest, tags)
 	}
 }
 
@@ -218,6 +232,25 @@ var (
 
 // readmeImageTag captures the image reference in README's docker run example.
 var readmeImageTag = regexp.MustCompile(`ghcr\.io/pplmx/orbix:(\d+\.\d+\.\d+)`)
+
+// newestTag returns the highest release tag, and fails when there is none.
+//
+// It sorts the v-prefixed tags semver rather than by string, so v0.10.0 outranks v0.9.0, and
+// reuses compareSemver -- the same ordering .cz.toml's guard uses. Three tests ask "is this the
+// newest release", and a second comparison written here would be a second place for the ordering
+// to be wrong.
+func newestTag(t *testing.T, tags []string) string {
+	t.Helper()
+	releases := slices.DeleteFunc(slices.Clone(tags), func(tag string) bool {
+		_, ok := cutVPrefix(tag)
+		return !ok
+	})
+	if len(releases) == 0 {
+		t.Fatalf("tags %v carry no v-prefixed release this test can read", tags)
+	}
+	slices.SortFunc(releases, compareSemver)
+	return releases[len(releases)-1]
+}
 
 // newestTagMinor returns the minor number of the highest v0.N.0 tag, and fails when there is none.
 //

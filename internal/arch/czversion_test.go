@@ -16,9 +16,9 @@ import (
 // that follows repeats or skips a number -- and nothing in the repository noticed, because the
 // only test naming this file checks that it exists, not what it says.
 //
-// TestReadmeContainerTagIsARelease already holds the container example to a real tag, and
-// TestChangelogHeaderNamesTheNewestRelease holds CHANGELOG's header to the tag list. This is the
-// third place the release number is written down.
+// TestReadmeContainerTagIsTheNewestRelease already holds the container example to the newest
+// tag, and TestChangelogHeaderNamesTheNewestRelease holds CHANGELOG's header to the tag list.
+// This is the third place the release number is written down.
 func TestCzVersionMatchesTheNewestTag(t *testing.T) {
 	root := repoRoot(t)
 	raw, err := os.ReadFile(filepath.Join(root, ".cz.toml"))

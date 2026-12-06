@@ -15,7 +15,7 @@ import (
 // version; v0.2 for bench; v0.3 for chat, serve and healthcheck. Those are stability claims a
 // reader plans around -- "this command exists in the version I am installing" -- and nothing
 // recomputed them. A row naming a release this repository never tagged would promise a download
-// that does not exist, the same failure TestReadmeContainerTagIsARelease prevents for the
+// that does not exist, the same failure TestReadmeContainerTagIsTheNewestRelease prevents for the
 // container example.
 //
 // Only the tags named in the table are checked, not which command belongs to which release: that

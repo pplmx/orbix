@@ -12686,3 +12686,47 @@ README 自己写着这条命令会答 `no such file or directory`，实际一致
 文件或用 `>/dev/null`，不要接管道**。判据是给人看的提醒，而 `>/dev/null` 是改动作本身。
 
 `just check` 全绿。
+
+## 第六十轮：把一件记了五次的事，搬到会被查到的那一页，2026-12-06
+
+「管道吞退出码」在本文件里出现五次，最近一次就在上一轮的笔记里。第五次之后我改的做法是：
+**把判据搬到 `docs/troubleshooting.md` 的「Verifying that a test can tell right from wrong」一节**——
+那是讲验证方法的地方，也是遇到这类问题时会去查的页。
+
+### 为什么是搬家，不是再记一次
+
+本文件是**档案**：它记录每次踩坑的条件与结论，适合回答「这件事以前发生过吗」。而一个人手上的
+命令行读到 `exit=0` 时，他去查的是 troubleshooting，不是 12000 行后的审计记录。
+
+同一件事写两处会分叉，所以这一页写的是**可执行的做法**，历史次数只在其中一句里：
+
+```bash
+orbix serve --model M >/tmp/out.log 2>&1
+echo "exit=$?"        # orbix's own status
+cat /tmp/out.log
+```
+
+并补了两个本节原先没提的形态：`set -o pipefail` 只在子 shell 里生效，且它救不了「生产者被
+SIGPIPE 杀掉而 `head` 正常退出」；`$(cmd | head -1)` 里的 `$?` 同样属于 `head`。
+
+### 验过
+
+```text
+documented form: exit=1    ← 读到真实码
+pipe form:       exit=0    ← 读到 head 的
+```
+
+文档里的写法照抄能跑，且结论与它声称的一致。**一段说「不要这样做」的文档，要能证明另一种做法
+真的不同**，否则它只是偏好。
+
+### 本轮另外三项核对，都没能改
+
+- `release-preview` 的 `0.4.0 → 0.5.0` 与 `feat`/`fix` 提交逐条对得上；差额的 `test`/`docs`
+  提交不进 changelog 是 Conventional Commits 的本意。
+- `.gitignore` 的 `/bin/` 与 `/.cache/` 都真的生效（`git check-ignore -v` 验过）。
+- `just clean` 之后 `bin/` 与 `.cache/` 都不在。
+
+这三项都没有成为改动，因为行为已经是对的。**「查了、对、不需改」也是一种产出**，写在这是为了
+下一轮不再走一遍。
+
+`just check` 全绿。

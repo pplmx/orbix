@@ -105,16 +105,37 @@ A test's discriminating power comes from changing the code and rerunning, not fr
 - **`go build` before `go test`.** An injection that does not compile makes `go test` report the
   previous binary's result. Two rounds once concluded "the test does not catch this" when the
   package had simply failed to build.
+
 - **Confirm the injection hit its target.** `str.replace` without a qualifier hits the first
   occurrence, so a construction that appears twice can be tested in the wrong place. Run
   `git diff` before trusting the result.
+
 - **The injected change must be observable.** `_ = make([]byte, 64)` is removed by the compiler,
   so a green suite means nothing was injected. Writing to a package-level variable was what made
   an allocation assertion fail as intended.
+
 - **Do not assert against the same constant the code uses.** Changing the constant moves both
   sides and the test passes. Write the literal value.
+
 - **Restore immediately**, in the same command, and confirm with `git status --short`. Keep the
   original with `cp file /tmp/file.bak` rather than relying on `git stash`.
+
+- **Never read a command's exit status through a pipe.** `orbix serve ... | head -3; echo $?`
+  prints `head`'s status, not the server's. This has produced a false "the product is broken"
+  conclusion five times in this repository, twice within minutes of writing the warning down, so
+  the rule is mechanical: when a status is wanted, redirect the output instead.
+
+  ```bash
+  orbix serve --model M >/tmp/out.log 2>&1
+  echo "exit=$?"        # orbix's own status
+  cat /tmp/out.log
+  ```
+
+  `>/dev/null` works when the output is not needed at all. `set -o pipefail` inside a subshell
+  also works, but it only helps the commands that failed -- a `head` that exited 0 still wins
+  when the producer was killed by SIGPIPE.
+
+  The same trap hides in `$(...)`: `if out=$(cmd | head -1); then` tests `head`.
 
 `just mutate` automates the first half of this for boolean returns; `just check-guard` does it for
 the document guards. Both are described in [`just --list`](../justfile).

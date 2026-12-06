@@ -12963,3 +12963,69 @@ expected: [0.034578, 0.012313, 0.953786, 0.298238]
 是风险点，纯函数不是——后者没有别的错误来源。这样 296 处断言缩到十几个可疑点。
 
 `just check` 全绿。
+
+## 第六十六轮：一次收尾盘点，以及「还能做什么」的当前答案，2026-12-06
+
+这轮没有产出改动。做的是把「哪些方向已经查过、结论是什么」汇总一次，供后续会话判断从哪继续。
+
+### 已跑过且通过的门槛
+
+| 门槛                                 | 最近一次 | 结果                                     |
+| ------------------------------------ | -------- | ---------------------------------------- |
+| `just check`                         | 本轮     | 绿                                       |
+| `just docs` / `just hooks`           | 本轮     | 绿                                       |
+| `just test-race`                     | 本轮     | 绿                                       |
+| `just isolate`                       | 本轮     | 绿（串行；与 race 并行会互相干扰，见下） |
+| `just fuzz`（10 个 target × 60 s）   | 第 43 轮 | 全 PASS                                  |
+| `just jinja-diff`                    | 第 51 轮 | 1509/1441/32/370，与建表时一致           |
+| `just xcheck-fixture/quant/rope/pre` | 第 44 轮 | 四条全对，数字与守卫一致                 |
+| `just stress`                        | 第 44 轮 | ok，3 cancelled                          |
+| `just cross`（五平台）+ 产物验证     | 第 43 轮 | 全构建，`no dynamic section`             |
+| `just release-preview`               | 第 59 轮 | 0.4.0 → 0.5.0，与提交逐条对得上          |
+
+**没跑成的两条**：`just bench`（本机 load average 长期在 130–460，128 核满载，读数不是内核的性质）；
+`just docker`（这台机器没有 docker）。两者都记在第 43 与 59 轮。
+
+### 已扫过的代码范围
+
+`mutate`（布尔返回）与 `mutate-cmp`（比较运算符）两套配方，覆盖了 `internal/` 下所有 10 个以上
+站点的文件；主要包两套都跑过。第 58 轮那次 `server.go` 的布尔返回扫描是最后一块拼图。
+
+第 45 轮补了第三类——**算术常量变异**，只能手工，`internal/quant/dequant.go` 上验过。
+
+### 覆盖率
+
+`just coverage` 的 0% 清单是 7 项，全部是 `cmd/orbix/main.go` 的 `main` 与 `scripts/count.go` 的
+`main` 加四个辅助函数——**这个清单自第 48 轮以来没有变过**，每一轮补的测试都加在已经有覆盖的
+包上。`internal/` 各包的覆盖率在 93.8% 到 100% 之间。
+
+### 一条操作教训，这轮又验证了一次
+
+`just isolate` 与 `just test-race` **不能并行跑**：两者的递归子进程会各起一整套 `go test ./...`，
+互相读到对方正在改的文件，表现是随机某条读文档的守卫失败。第 31 轮修过 `check-guard` 的同类冲突
+（给文档加 flock），但那条锁只保护配方自己，保护不了两个递归套件。串行跑就没事。
+
+### 当前能想到的下一步
+
+以下几点是这一轮盘点后剩下的、还没人做过的：
+
+1. **`just bench` 需要一台空闲机器**。`docs/performance.md` 里的加速比都是快照，在一台负载 400 的
+   机器上无法复核。这不是代码问题，是环境。
+2. **`just docker` 需要 docker**。镜像的 uid、HEALTHCHECK 端口那些断言在有 docker 时才能端到端验。
+3. **真实 checkpoint 的覆盖**：`just skips` 现在是 `gates set: 0 of 14`。本机 `/tmp` 有
+   `stories15M-q4_0.gguf` 一个，把它设成 `MODEL=` 能多跑出一批被跳过的测试。
+
+第 3 条是这一轮盘点里唯一**现在就能做**的，所以当轮就做了：
+
+```text
+MODEL=/tmp/stories15M-q4_0.gguf just skips
+gates set: 1 of 14
+skipped: 24
+```
+
+27 → 24，三个被 gate 的测试真的跑起来了。其中 `TestRopeMatchesReferenceLogprobs` 是与 llama.cpp
+参考值逐值对拍的（0.24 s），它此前每一轮都是跳过的。`docs/models.md` 的阶梯表把 no-gate 记作
+27，1 个 gate 少三个测试，与这次读数一致——那张表**故意不设数字守卫**（理由写在页面上：gated
+测试一增减数字就变，守它会在无关提交上红），但它守的**形状**这次对上了。
+
+`just check` 全绿。

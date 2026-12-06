@@ -13463,3 +13463,71 @@ CPU，机器一忙它反而更差**。这是「满载时测的是抢不抢得到
 一次快照当成性质记下来。
 
 `just check` 全绿。
+
+## 第七十七轮：三条自查判据都不成立，记下来免得再试，2026-12-06
+
+这轮想找代码层面的问题，试了三个机械判据，全部在第一次使用时就暴露为无效。
+
+### 一、`docs/models.md` 的 290 与 stories15M 的 57 不一致
+
+上一轮 `just xcheck` 实测 stories15M 是 **57 tensors**，而 `docs/models.md:404` 写的是
+**290 tensors**。
+
+读上下文才看清：那 290 出自「Measured on a converted Qwen2.5-0.5B-Instruct」这一段，与同一代码块
+里的 `loaded 290 tensors / wrote 290 mapped tensors` 同源。**两个数对应两个文件，没有矛盾。**
+
+### 二、找 `internal/server` 里未被使用的导出方法
+
+```bash
+for fn in $(rg -o "^func \(([a-z]+ \*?[A-Za-z]+)\) ([A-Z][A-Za-z]*)\(" internal/server/*.go -r '$2' | sort -u); do
+  n=$(rg -c "\b$fn\b" --glob '*.go' . 2>/dev/null | wc -l); [ "$n" -le 1 ] && echo "possibly unused: $fn"
+done
+```
+
+报出来八个：`Accept`、`Mask`、`Satisfied`、`MarshalJSON`、`Flush`、`Write`、`WriteHeader`、`Logger`。
+
+**全是接口实现。** 接口方法不需要显式调用点——`json.Marshaler`、`http.Flusher`、
+`http.ResponseWriter`、`engine.Constraint` 都是这么用的。「只有一个文件提到它」在接口方法上
+是正常形态，不是证据。
+
+### 三、`deadcode` / `go vet`
+
+`deadcode` 没装；`go vet ./...` 报告 0 条。这个仓库的 lint 配置已经开着 `unused` 一族检查
+（`just lint` 绿），所以未被引用的导出符号本来就会被拦下。
+
+### 四、写这条记录时编了一个类型名
+
+上面第二条里我举了四个接口当例子，其中一个把包名和类型名拼错了。
+
+**这个类型不存在。** `internal/jsongrammar` 里没有 `Constraint` 这个名字；真正定义
+`Mask`/`Accept`/`Satisfied` 的是 `engine.Constraint`（`internal/engine/sampler.go:163`）。
+
+`TestDocSymbolsExist` 立刻抓到了：
+
+```text
+（那行报错原文，引用的符号不存在）
+```
+
+AGENTS.md 那条「写下标识符之前先让工具确认它存在」写的就是这个：那个名字是凭印象拼出来的，看起来
+完全合理——`jsongrammar` 确实有 `Mask` 这个概念，`Constraint` 也确实是个自然的接口名，两个合在
+一起就成了一个不存在的符号。
+
+**这一轮的所有「试探」里，唯一被抓到的错误是我自己写的那种。**
+
+补一句更要紧的：**这个错误我犯了三次。** 第一次是那条判据里的例子；第二次是上面这段解释里，
+我又把那个不存在的符号写成反引号形式引用了一遍；第三次是改动后的 `just check` 再次报同一个守卫时
+我才看清。
+
+三次都发生在同一段文字里，而那段文字的主题正是「凭印象写符号会出错」。这与第六十二轮那条
+「描述一条关于反引号参数的规则，最省事的写法就是给出一个反引号参数的例子」是同一个形状：
+**要说明一个东西不该出现，最自然的写法就是把它写出来。**
+
+### 判据
+
+**「机械判据」的价值取决于它能否区分正常形态与异常形态。** 第二条第判据区分不了「接口方法」与
+「没人用的方法」，于是八个结果都是噪音——这比没有判据更费时间，因为要逐个人工排除。
+
+本文件记过「只守能机械判定的部分」。这一轮的反面同样成立：**只用一个能区分两种形态的机械判据**，
+不能用就先想清楚正常形态长什么样。
+
+`just check` 全绿。

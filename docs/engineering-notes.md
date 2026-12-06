@@ -12194,3 +12194,62 @@ nil。**不动它**——改 `omitempty` 会让 `logprobs: 0`（合法的「要 
 README 里那两个数字（19 MB 文件、136 MiB 峰值）也各自复算到了。
 
 `just check` 全绿。
+
+## 第五十轮：实测取消与关停切断，两条 README 承诺都被观察到了，2026-12-06
+
+上一轮走的是常规端点。这轮测两条**只在异常情况下才出现**的行为，都是 README 与
+`docs/usage.md` 写明了的。
+
+### 一、客户端挂断：`reason="cancel"`，生成确实停下
+
+发一个 `max_tokens: 120` 的流，0.3 秒后杀掉 curl：
+
+```text
+before: 161
+disconnected at 0.3s
+  t+1s: 210
+  t+2s: 210
+  t+3s: 210
+```
+
+增长 +49 后在 210 处**停住**。`/metrics` 里 `orbix_requests_active` 回到 0，
+`orbix_requests_finished_by_reason_total{reason="cancel"} 1`。
+
+那 49 个 token 不是泄漏：取消检查发生在**每一轮解码之间**，一轮里的活跃序列会一起推进。
+`docs/usage.md` 对挂断路径的原话是「the engine finishes the sequence with reason `cancel`，
+and nobody is reading」，所以多算几轮是批量解码的固有粒度，不是缺陷。
+
+### 二、关停切断：100 个请求全部 503，且服务说明了原因
+
+单请求跑完只要 0.5 秒（2000 token），撞不上 1 秒的 grace。压到 100 个并发再发 SIGTERM：
+
+```text
+100 个请求，100 个 503
+shutdown: a response was still in flight when the 1s grace expired; it was cut
+status=503 duration=2.989112034s
+```
+
+**这正是 `docs/usage.md` 记的那条**：早前版本在同样情形下「closed the connection with no
+response at all, which a client cannot tell apart from a crash」，测得四个请求全变成
+`curl` exit 52。现在它们拿到 503 与一句说明。
+
+两个细节都对上了：
+
+- 503 的 `duration` 是 **2.99 秒**，不是 1 秒——grace 是「等到这个时间点开始切」，不是「在这个
+  时间点已经切完」；切的动作本身还要走完。
+- 服务在 stderr 上打印了 `shutdown: ... it was cut`，所以运维在日志里能看到这次切断发生过，
+  不需要客户端报告。
+
+### 测试的方法
+
+这两条都不靠测试断言，而是**用真实二进制 + 真实 checkpoint 观察**。理由与上一轮相同：测试覆盖
+的是作者想到的路径；这两条是「客户端不按常理出牌」的路径，只有在进程真的跑起来、信号真的送过去
+时才完整。
+
+### 判据
+
+**「文档写了」与「我看到了」之间的距离，正是这两轮在测量的东西。** 上一轮测的是正常路径，这一轮
+测的是异常路径，两轮都没有找到缺陷——但把它们写成读数，意味着下一个人不必再猜这两条是不是真的
+发生过。
+
+`just check` 全绿。

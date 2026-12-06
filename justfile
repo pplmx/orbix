@@ -568,10 +568,18 @@ mutate-cmp file pkg:
     survived=0
     unbuildable=0
     arch_note=0
+    done_sites=0
     for site in $sites; do
         line=${site%%:*}
         which=${site##*:}
         cp "$backup" "$src"
+        # Progress to stderr, one line per site, so a run that is killed part way says how far it
+        # got. Measured 2026-12-06: a file with 79 sites was stopped by the caller's timeout after
+        # roughly 45 of them, and the output ended mid-list with no way to tell which sites had
+        # been tested -- the survivors it had printed were real, but the absence of a verdict for
+        # the rest read exactly like the absence of a survivor.
+        done_sites=$((done_sites + 1))
+        printf '  [%d/%d] line %s op %s\r' "$done_sites" "$total" "$line" "$which" >&2
         # Exactly one operator per line is flipped, and which one is decided before the edit.
         # Flipping every operator on the line turns `id < 0 || int(id) >= v` into
         # `id <= 0 || int(id) > v` -- two changes at once, so a test that catches either one

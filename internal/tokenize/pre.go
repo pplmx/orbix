@@ -112,6 +112,11 @@ func (t *Tokenizer) preSplit(text string) []string {
 	for _, piece := range pieces {
 		out = append(out, splitByRule(piece, fam)...)
 	}
+	// `>= 0` is the same function, and this guard is an optimisation rather than a correctness
+	// one. splitByRule already cuts digit runs into their own pieces, and splitDigits treats a
+	// max of 0 as "no limit", so running it again over already-separated digits changes nothing
+	// -- measured on "abc123def", both spellings give [abc 123 def]. The check exists so the
+	// nineteen families without a trailing digit rule do not pay for a second pass.
 	if fam.postDigits > 0 {
 		// A trailing \p{N} runs after the main rule, so digits the first pass grouped are cut
 		// again. Only spark2_5 has one.

@@ -424,3 +424,46 @@ func TestEmbeddingsAcceptsTokenZero(t *testing.T) {
 		t.Fatalf("got %d embeddings for one input", len(got.Data))
 	}
 }
+
+// TestEmbeddingsDimensionsAtTheFullWidthNeedsNoTruncation covers the inner half of
+// `dim > 0 && dim < len(v)`.
+//
+// TestEmbeddingsAcceptsDimensionsAtTheHiddenSize already pins checkDimensions' upper bound, so a
+// request for the model's own width is accepted. What no test looked at is what the handler then
+// does with it: the truncation branch is skipped when dim equals the vector's length, which is the
+// value `<` and `<=` differ on.
+//
+// That flip is equivalent and no test can separate it: with `<=` the full-width vector is still cut
+// at its own length and renormalised, and a unit vector renormalises to itself, so the reply is the
+// same numbers. Measured -- changing `<` to `<=` leaves this test and the whole package green. The
+// assertion below is therefore on the property a reader needs rather than on the comparison: asking
+// for the full width returns the same vector as asking for nothing. A handler that cut to dim-1, or
+// that reported a different width, would fail here.
+func TestEmbeddingsDimensionsAtTheFullWidthNeedsNoTruncation(t *testing.T) {
+	srv, _ := newTestServer(t)
+	h := srv.hiddenSize()
+
+	withDim := decodeEmbeddings(t, embedRequest(t, srv,
+		fmt.Sprintf(`{"input": "hello", "dimensions": %d}`, h)))
+	plain := decodeEmbeddings(t, embedRequest(t, srv, `{"input": "hello"}`))
+
+	var a, b []float64
+	if err := json.Unmarshal(withDim.Data[0].Embedding, &a); err != nil {
+		t.Fatalf("embedding: %v", err)
+	}
+	if err := json.Unmarshal(plain.Data[0].Embedding, &b); err != nil {
+		t.Fatalf("plain embedding: %v", err)
+	}
+	if len(a) != h {
+		t.Fatalf("dimensions %d produced %d components, want %d", h, len(a), h)
+	}
+	if len(a) != len(b) {
+		t.Fatalf("asking for the full width changed the length: %d vs %d", len(a), len(b))
+	}
+	for i := range a {
+		if math.Abs(a[i]-b[i]) > 1e-6 {
+			t.Fatalf("component %d is %.9f with dimensions=%d and %.9f without; the full width "+
+				"should take the same path as no dimensions member", i, a[i], h, b[i])
+		}
+	}
+}

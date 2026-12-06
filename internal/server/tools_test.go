@@ -1982,3 +1982,157 @@ func TestTheBytesOfTheEntriesConcatenateToTheContent(t *testing.T) {
 		})
 	}
 }
+
+// TestParseToolCallsSpansSitsOnItsBoundaries covers the six comparisons in the marker scanner.
+//
+// `just mutate-cmp internal/server/tools.go internal/server` reported six of ten sites alive, and
+// five of them are in parseToolCallsSpans or its trim helper -- neither of which had a test of its
+// own. Everything exercising them went through a whole reply, where the interesting values (a
+// marker at offset 0, a marker at the very end, prose with no marker, an unterminated one) were
+// never isolated.
+//
+// Each case below names the comparison it puts on the edge:
+//
+//   - start < 0 is the "no more markers" exit, taken when the reply has no marker at all and when
+//     the last one was consumed.
+//   - len(rest) > 0 decides whether the trailing prose becomes a span; with the guard removed an
+//     empty tail appends a zero-length span, which callers then report as an empty text segment.
+//   - start > 0 decides whether the prose before a marker is a span at all. A marker at offset 0
+//     has no leading prose, and `>= 0` would emit a zero-length one.
+func TestParseToolCallsSpansSitsOnItsBoundaries(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+		want []proseSpan
+	}{
+		{
+			name: "no marker at all",
+			text: "just prose",
+			want: []proseSpan{{0, 10}},
+		},
+		{
+			// start == 0: nothing precedes the marker, so no leading span may be emitted.
+			name: "marker at the very start",
+			text: toolCallOpen + `{"name":"f","arguments":{}}` + toolCallClose + "tail",
+			want: []proseSpan{{50, 54}},
+		},
+		{
+			// The marker ends the text: the tail is empty, so len(rest) > 0 must be false and no
+			// zero-length span may be appended.
+			name: "marker at the very end",
+			text: "lead" + toolCallOpen + `{"name":"f","arguments":{}}` + toolCallClose,
+			want: []proseSpan{{0, 4}},
+		},
+		{
+			name: "marker in the middle",
+			text: "a" + toolCallOpen + `{"name":"f","arguments":{}}` + toolCallClose + "b",
+			want: []proseSpan{{0, 1}, {51, 52}},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			prose, _, spans := parseToolCallsSpans(c.text)
+			if len(spans) != len(c.want) {
+				t.Fatalf("got %d prose spans %v, want %d %v (prose %q)",
+					len(spans), spans, len(c.want), c.want, prose)
+			}
+			for i := range spans {
+				if spans[i] != c.want[i] {
+					t.Errorf("span %d = %v, want %v", i, spans[i], c.want[i])
+				}
+				// A zero-length span is the shape the guards above exist to prevent: it would
+				// reach a caller as an empty content segment.
+				if spans[i].start == spans[i].end {
+					t.Errorf("span %d is empty (%v); no guard should emit one", i, spans[i])
+				}
+			}
+		})
+	}
+}
+
+// TestTrimSpansDropsOnlyTheTrimmedWhitespace covers the left/right byte walk.
+//
+// The two loops share `left` and `right`, and each has a comparison whose boundary is the value
+// that makes the whole span disappear. `left > 0` decides whether a span is touched at all;
+// `start < end` decides whether a span that was entirely trimmed away is emitted. With that second
+// comparison flipped, a fully-trimmed span comes back with start == end, which a caller renders as
+// an empty segment.
+func TestTrimSpansDropsOnlyTheTrimmedWhitespace(t *testing.T) {
+	cases := []struct {
+		name  string
+		prose string
+		spans []proseSpan
+		want  []proseSpan
+	}{
+		{
+			name:  "no trimming, every span kept",
+			prose: "abc",
+			spans: []proseSpan{{0, 3}},
+			want:  []proseSpan{{0, 3}},
+		},
+		{
+			// Leading whitespace shorter than the first span: the span's start moves, it does not
+			// vanish.
+			name:  "leading whitespace inside the first span",
+			prose: " a",
+			spans: []proseSpan{{0, 2}},
+			want:  []proseSpan{{1, 2}},
+		},
+		{
+			// Leading whitespace covering the whole first span: it has to disappear, not come back
+			// as {6, 6}. This is the `start < end` boundary.
+			name:  "leading whitespace swallows a span",
+			prose: "  ab",
+			spans: []proseSpan{{0, 2}, {2, 4}},
+			want:  []proseSpan{{2, 4}},
+		},
+		{
+			name:  "trailing whitespace swallows the last span",
+			prose: "ab  ",
+			spans: []proseSpan{{0, 2}, {2, 4}},
+			want:  []proseSpan{{0, 2}},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, got := trimSpans(c.prose, c.spans)
+			if len(got) != len(c.want) {
+				t.Fatalf("got %d spans %v, want %d %v", len(got), got, len(c.want), c.want)
+			}
+			for i := range got {
+				if got[i] != c.want[i] {
+					t.Errorf("span %d = %v, want %v", i, got[i], c.want[i])
+				}
+			}
+		})
+	}
+}
+
+// TestParseToolCallsTreatsAnEmptyMarkerPairAsText covers the `end < 0` comparison on the edge that
+// is reachable: an opening marker immediately followed by its close.
+//
+// There, strings.Index finds the close at offset 0, so `end == 0` and the "cut off mid-call" branch
+// must not fire -- the pair is complete. Flipping the comparison to `<= 0` sends it down that branch
+// instead, and the result happens to come out the same because an empty body fails decodeToolCall
+// and falls into the "marker pair that is not a call is text" path either way. Two paths, one
+// answer, which is why the flip survives and why the case is pinned here rather than left implicit:
+// an edit that changed the empty-body path would make the two disagree.
+//
+// The property worth holding is the parser's rule, stated in the code: text that merely mentions
+// the markers stays text. A reply that emitted an empty pair must come back whole.
+func TestParseToolCallsTreatsAnEmptyMarkerPairAsText(t *testing.T) {
+	for _, text := range []string{
+		toolCallOpen + toolCallClose,
+		"x" + toolCallOpen + toolCallClose + "y",
+		toolCallOpen + "   " + toolCallClose,
+	} {
+		prose, calls, _ := parseToolCallsSpans(text)
+		if len(calls) != 0 {
+			t.Errorf("%q produced %d calls, want 0: an empty body is not a call", text, len(calls))
+		}
+		if prose != text {
+			t.Errorf("%q came back as prose %q; a marker pair holding no call is text and must be "+
+				"returned unchanged", text, prose)
+		}
+	}
+}

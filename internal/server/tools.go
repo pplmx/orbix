@@ -334,17 +334,30 @@ func parseToolCallsSpans(text string) (string, []toolCall, []proseSpan) {
 		start := strings.Index(rest, open)
 		if start < 0 {
 			prose.WriteString(rest)
+			// `>= 0` here would append a zero-length span when the reply ends on a marker, and
+			// trimSpans' `start < end` drops it again -- the two guards cover the same shape, so
+			// mutating either one alone leaves the spans unchanged. Both are kept because either
+			// caller may one day stop running the other's filter; the test asserts the end result
+			// (no empty span reaches a caller) rather than which guard removed it.
 			if len(rest) > 0 {
 				spans = append(spans, proseSpan{base, len(text)})
 			}
 			break
 		}
 		prose.WriteString(rest[:start])
+		// Same pairing as above, one line earlier: a marker at offset 0 has no leading prose, and
+		// the zero-length span `>= 0` would emit is dropped by trimSpans' `start < end`.
 		if start > 0 {
 			spans = append(spans, proseSpan{base, base + start})
 		}
 		body := rest[start+len(open):]
 		end := strings.Index(body, closeTag)
+		// end == 0 is reachable -- an opening marker followed at once by its close -- and must
+		// take the complete-pair path, not this one. Flipping to `<= 0` still produces the right
+		// answer for it, because a complete pair with an empty body fails decodeToolCall and is
+		// released as text below, which is what this branch does with a cut-off fragment too.
+		// Two paths that agree on this input; TestParseToolCallsTreatsAnEmptyMarkerPairAsText
+		// pins the answer so an edit to either path has to keep them agreeing.
 		if end < 0 {
 			// Cut off mid-call: the fragment cannot be a call, and keeping it as prose would put
 			// a bare "<tool_call>" in front of a caller who asked for text. It is dropped
@@ -675,6 +688,10 @@ func (g *toolCallGate) push(gen string) string {
 		if g.inCall {
 			// Inside a call nothing is released; the close marker ends it, and the call itself
 			// is reported through the response's tool_calls rather than as content.
+			// j is never 0: g.sent only advances past a whole marker pair, so the close marker
+			// cannot sit at the first byte still undecided. The comparison is `< 0` because that
+			// is what Index reports for "not found" -- `<= 0` would treat a hypothetical 0 as
+			// unterminated, and no input reaches it.
 			j := strings.Index(g.text[g.sent:], toolCallClose)
 			if j < 0 {
 				// Unterminated so far. flush and parseToolCalls decide once, from the whole
@@ -713,6 +730,8 @@ func (g *toolCallGate) push(gen string) string {
 			// opening marker -- that is the only way a marker can still be forming across a
 			// chunk boundary.
 			safe := g.safeEnd()
+			// `>= g.sent` is the same function: when safe equals sent there is nothing between
+			// them to write, so the branch appends the empty string and leaves sent where it was.
 			if safe > g.sent {
 				out.WriteString(g.text[g.sent:safe])
 				g.sent = safe

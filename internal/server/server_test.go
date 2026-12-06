@@ -10779,3 +10779,69 @@ func TestUnknownRoutesSayWhatTheServerDoesServe(t *testing.T) {
 		}
 	})
 }
+
+// TestCheckBestOfSitsOnItsBounds checks the four comparisons in checkBestOf at the values they
+// separate.
+//
+// `just mutate-cmp internal/server/bestof.go internal/server` left three of six alive, and two were
+// on this function: the request-level test only sends best_of = maxBestOf+1 (past the cap) and
+// best_of = -1 (negative), so neither the accepted cap itself nor the "no selection" values beside
+// it were ever passed. The function is called directly here so each case names one comparison.
+func TestCheckBestOfSitsOnItsBounds(t *testing.T) {
+	cases := []struct {
+		name      string
+		bestOf, n int
+		wantMsg   bool // a refusal, not necessarily which one
+	}{
+		// The cap is inclusive: a caller asking for exactly the documented maximum is served.
+		// `>` and `>=` differ here and nowhere else, which is why it needs its own case.
+		{"exactly the cap", maxBestOf, 1, false},
+		{"one past the cap", maxBestOf + 1, 1, true},
+		// `bestOf <= 1` is the "no selection" range: 1 is served, 2 with n=1 is refused below.
+		// A `< 1` mistake would send 1 into the relationship check, where 1 <= n refuses it.
+		{"one, which is no selection", 1, 1, false},
+		{"zero, which is also no selection", 0, 1, false},
+		{"negative", -1, 1, true},
+		// The relationship: strictly greater than n. Equal is refused, one more is served.
+		{"equal to n", 3, 3, true},
+		{"one more than n", 3, 2, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			msg, refused := checkBestOf(c.bestOf, c.n)
+			if refused != c.wantMsg {
+				t.Errorf("checkBestOf(%d, %d) refused = %v (%q), want %v",
+					c.bestOf, c.n, refused, msg, c.wantMsg)
+			}
+			if refused && msg == "" {
+				t.Error("a refusal came back with no message")
+			}
+		})
+	}
+}
+
+// TestRankCandidatesClampsKeepToTheCandidates covers `keep > len(order)`.
+//
+// Every existing caller passes a keep that the candidate count already bounds, so the clamp never
+// ran: with it removed, `order[:keep]` panics whenever a caller asks for more choices than were
+// produced. That is reachable rather than theoretical -- best_of candidates can all fail, leaving
+// fewer results than n asks for.
+func TestRankCandidatesClampsKeepToTheCandidates(t *testing.T) {
+	results := []choiceResult{{}, {}}
+	shown := []int{1, 1}
+
+	if got := rankCandidates(results, shown, 2); len(got) != 2 {
+		t.Errorf("keep == len(results) returned %d indices, want 2", len(got))
+	}
+	// Past the end: the clamp has to bring it down to the two that exist rather than slice
+	// beyond them.
+	got := rankCandidates(results, shown, 5)
+	if len(got) != 2 {
+		t.Fatalf("keep = 5 with 2 candidates returned %d indices, want 2", len(got))
+	}
+	for _, i := range got {
+		if i < 0 || i >= len(results) {
+			t.Errorf("returned index %d, which is outside the %d candidates", i, len(results))
+		}
+	}
+}

@@ -69,6 +69,9 @@ func rankCandidates(results []choiceResult, shown []int, keep int) []int {
 		}
 		return a - b
 	})
+	// `keep >= len(order)` is the same function: when keep equals len the clamp assigns the value
+	// it already holds, and the slice is the whole order either way. Kept as `>` because
+	// "strictly more than exist" is the condition being guarded.
 	if keep > len(order) {
 		keep = len(order)
 	}

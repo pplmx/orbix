@@ -475,3 +475,51 @@ func TestStateDescribesTheMasksPosition(t *testing.T) {
 		t.Errorf("after Reset the mask describes itself as %q; it did not return to the start", got)
 	}
 }
+
+// TestTopLevelNumberIsAcceptedAndNeverComplete pins a consequence of the conservative mask.
+//
+// The mask refuses a top-level digit when no budget remains, because `1` may be the whole
+// document or the start of `1.5` and no suffix is certain to be right. With budget left the digit
+// is allowed -- and then Complete stays false for ever: a number ends only when the parser sees
+// the byte after it, and a top-level number has no byte after it. true and "x" do not have this
+// problem, because a literal and a string know they are finished on their own last byte.
+//
+// The state is reachable: jsonConstraint.Satisfied is Mask.Complete, so a reply that begins with
+// a digit leaves the mask unable to report satisfaction and generation runs to max_tokens while
+// the text has been valid JSON for a while. Nothing here changes that; the mask's conservatism is
+// deliberate and this test says what it costs, so a later change to the top-level rule has to
+// decide about this case on purpose rather than discover it.
+func TestTopLevelNumberIsAcceptedAndNeverComplete(t *testing.T) {
+	m := NewMask(vocabFrom())
+	// A digit is allowed while the reply still has budget to spare.
+	if !m.Allowed('1', 20) {
+		t.Fatalf("a top-level digit was refused with budget remaining")
+	}
+	if !m.Accept('1') {
+		t.Fatalf("Accept refused the digit the mask just allowed")
+	}
+	if m.Complete() {
+		t.Errorf("Complete() is true after a single top-level digit; a number cannot be known " +
+			"to have ended without a byte after it")
+	}
+	// MinClose is the observable part: -1 says no suffix can leave this state, which is what
+	// keeps Complete false and what makes the reply run to max_tokens. A change that taught
+	// Finish to accept a top-level number would move this to 0, and that is the change this
+	// assertion is here to make visible.
+	if got := m.State().MinClose(); got != -1 {
+		t.Errorf("MinClose() after a top-level digit = %d, want -1; a non-negative value means "+
+			"the mask now believes it can end here, and the two tests around this one about "+
+			"budget describe the old reading", got)
+	}
+	// And the reply cannot progress out of the number: every non-digit byte is refused.
+	for _, b := range []byte{' ', '\n', '}', ',', '"', 'x'} {
+		if m.Allowed(int32(b), 20) {
+			t.Errorf("byte %q is allowed after a top-level digit; nothing may follow the number, "+
+				"so a reply that starts this way cannot end", b)
+		}
+	}
+	// A digit still is, which is the loop the reply is stuck in.
+	if !m.Allowed('2', 20) {
+		t.Errorf("a second digit is refused, so the deadlock this test describes has changed")
+	}
+}

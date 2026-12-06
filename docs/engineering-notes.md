@@ -13177,3 +13177,46 @@ skipped: 27
 十条守卫的读法写下来了——下一轮如果有人想再扫一遍，会先看到这里的结论。
 
 `just check` 全绿。
+
+## 第七十轮：两条只活在档案里的规则，搬进 troubleshooting，并复现了它的说法，2026-12-06
+
+AGENTS.md 对 `docs/engineering-notes.md` 有一条约束：**它是档案，可以长，但不得成为任何规则的
+唯一出处**。
+
+这轮按这条查了一遍本会话写进档案的规则，找到两条只在档案里的：
+
+1. **「删掉被测代码，测试还绿吗」**（第六十四、六十五轮）。用来判断一条断言是否真的在测那段代码。
+2. **「守卫里的字面量与文档里的词是不是同一个事实」**（第六十八轮）。
+
+两条都搬进了 `docs/troubleshooting.md` 的「Verifying that a test can tell right from wrong」一节——
+那一节讲的是「怎么判断测试有没有判别力」，正是它们该待的地方。
+
+### 复现了文档里的说法
+
+第一条现在写着：
+
+> a `--timeout 0s` case that called the command without `--addr` was really testing whether anything
+> listened on the default port, and stayed green with the whole timeout check deleted.
+
+这不是回忆，是这轮当场重新做出来的：
+
+```text
+旧测试形态（err == nil）+ 删掉 --timeout <= 0 分支  ->  ok（绿）
+新测试形态（断言 "must be positive"）+ 同样删掉    ->  FAIL
+```
+
+两次注入都在同一个包里，唯一差别是断言读不读消息。
+
+### 一个观察
+
+第 64 轮修这条测试时，我并不知道它的旧形态在删掉检查后会绿——那是**推断**（`err != nil` 的理由
+听起来充分）。这轮实测确认了推断成立。**推断与实测在这里给出同一个答案，但只有后者能写进文档当
+证据。**
+
+### 判据
+
+**写进档案的每一条「判据」，问它在其它页有没有位置。** 有就搬过去，档案那处改成指针或只记案例。
+这一轮搬了两条；`troubleshooting.md` 的验证一节因此多了两条，而档案里这两节仍然保留——它们记的是
+发现过程，不是规则本身。
+
+`just check` 全绿。

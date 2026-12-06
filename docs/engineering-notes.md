@@ -14650,3 +14650,63 @@ CGO_ENABLED=0 go test ./...    -> exit 0，14 个包 ok，0 失败，22.9 s wall
 这与第六十六轮那次盘点不同：那次盘的是**跑过哪些门槛**，这次盘的是**改过的代码在无缓存下还站不站得住**。
 
 `just check` 全绿。
+
+## 第一百零三轮：`jsongrammar` 接受顶层数字却永远无法完成它，2026-12-06
+
+这轮用 `encoding/json` 做差分：把 35 组输入同时喂给标准库和 grammar 的 `Step`，比较两者的接受集合。
+
+### 结果
+
+```text
+{}  []  true  false  null  "x"  ""        两边都接受，grammar 的 Complete() 为真
+{"a":1}  [1,2]  嵌套                         同上
+{"a":1,}  [1,]  {,}  [,]  01  1.  .5  ...    两边都拒绝
+1  -1  1.5  1e10  1E+10  0  -0               标准库接受，grammar 的 Complete() 永远是 false
+```
+
+**恰好是全部七个裸数字。**
+
+### 机制
+
+`endNumber` 在**看到下一个字节**时才把 `done` 置真：
+
+```go
+func (s *State) endNumber(b byte) bool {
+	s.num = numStart
+	s.next = classAfter
+	if len(s.stack) == 0 {
+		s.done = true
+		return false     // A complete top-level document takes no further bytes
+	}
+	return s.Step(b)
+}
+```
+
+`true` 没有这个问题：`stepLiteral` 在**最后一个字节上**就知道它结束了。数字不行——`1` 可能是完整值，
+也可能是 `1.5` 的开头，所以它必须等下一个字节。
+
+顶层数字之后没有下一个字节，于是它永远停在 `classNumber`。
+
+### 影响范围
+
+`Complete()` 只有两个生产调用方：`Mask.Complete()` 与 `jsonConstraint.Satisfied()`，后者服务于
+`response_format: json_object`，而那个格式的顶层**必须是对象**。**所以今天没有可达路径。**
+
+但如果哪天有人用它约束「模型只输出一个数字」，`Satisfied()` 永远不返回真，生成会一直跑到
+`max_tokens` 被截断，而输出其实早就是合法的 JSON。
+
+### 记录而不是修改
+
+这条不构成当前 bug，改 `endNumber` 又牵动「顶层文档不再接受字节」那条设计（它在同一段注释里写明）。
+按 AGENTS.md，发现超出范围的问题报告而不静默修改——记在这里，供需要 JSON 标量约束的那一天参考。
+
+`grammar_test.go:464` 有一条测试断言 `1` 之后是 "inside a number"，它记录了这个状态，但没有记录
+「因此 `Complete()` 永远为假」这个后果。
+
+### 判据
+
+**差分测试的价值在于它不问「这个实现对不对」，而问「它和另一份实现对同一份输入是不是同一个答案」。**
+七个 mismatch 全是同一类，机制同一处，原因在设计而非错误——但**如果不是差分，这七个数字不会被
+挑出来**，因为每一条单独看都「工作正常」。
+
+`just check` 全绿。

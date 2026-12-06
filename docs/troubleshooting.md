@@ -195,10 +195,31 @@ There is no recipe for these; do it by hand, one constant at a time, with the sa
 
 ```bash
 cp internal/quant/dequant.go /tmp/dq.bak
+trap 'cp /tmp/dq.bak internal/quant/dequant.go' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 # change exactly one constant, then:
 go test ./internal/quant/ -count=1
-cp /tmp/dq.bak internal/quant/dequant.go    # restore in the same breath
 ```
+
+**The trap is not ceremony.** Without it, interrupting the run -- Ctrl-C, a shell that closes, a
+`kill` from a timeout -- leaves the edited constant in the tree, and the next `go build` compiles
+it. Checked here: a script holding the edit was sent SIGTERM and the file stayed modified,
+with `git status --short` showing it. `just mutate` and `just check-guard` both carry this trap
+for the same reason, and their comments record the same incident from the other direction.
+
+The signal traps turn a signal into `exit`, so the `EXIT` arm runs the same restore. Writing
+`trap ... EXIT INT TERM` in one line looks equivalent and is not: bash defers a handler until the
+running child finishes, so a signal arriving while `go test` is in flight fires it only after that
+child exits. `just mutate` uses the `exit N` form for this reason.
+
+**Bash defers even that, by one child.** Sending `TERM` to the shell's own pid while it waits on
+`go test` runs the handler after that child returns -- which is not an interruption at all.
+Checked here: the edit survived both the one-line form and the `exit N` form when the
+signal went to the pid alone, and was restored immediately when it went to the process group
+(`kill -TERM -$pgid`), because the child died with it. So a run whose timeout targets one process
+can still leave the tree modified; `git status --short` after it is the check that catches that,
+and `kill -9` is a case no trap covers.
 
 A run that changed `-8` to `-7`, `-16` to `-15` and `>> 4` to `>> 3` in turn had the suite fail
 each time, so the decoder's own tests do pin its arithmetic. That is the result to expect from a

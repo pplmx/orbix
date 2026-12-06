@@ -12786,3 +12786,50 @@ pid=$(ss -ltnp 2>/dev/null | grep ":$port " | grep -oE 'pid=[0-9]+' | head -1 | 
 这与本文件记过的另一条同型：**「在我的机器上正确」与「正确」之间，差的是环境里还有别人。**
 
 `just check` 全绿。
+
+## 第六十二轮：手工变异步骤少了 trap，而 trap 的写法本身有两层错，2026-12-06
+
+上一轮修 `troubleshooting.md` 的清理脚本，这轮继续查同一页的其它可执行片段。
+
+### 第 45 轮写的那段手工变异步骤没有 trap
+
+```bash
+cp internal/quant/dequant.go /tmp/dq.bak
+# change exactly one constant, then:
+go test ./internal/quant/ -count=1
+cp /tmp/dq.bak internal/quant/dequant.go    # restore in the same breath
+```
+
+`cp` 恢复在 `go test` 之后。**脚本被信号打断时它就不会执行**，改动留在树里，下一次
+`go build` 直接编译它。实测：给持着改动的脚本发 SIGTERM，`git status --short` 显示文件仍被修改。
+
+`just mutate` 与 `just check-guard` 都有 trap，理由写在它们的注释里（「two source files stayed
+modified, and the next `go build` compiled them」）。**文档教人手工作同样的操作，却没有带那个
+保护**——这是「配方里做对了、文档里漏了」的形态。
+
+### trap 的两种写法，都不够
+
+第一版我写 `trap '...restore...' EXIT INT TERM`。测下来 TERM 到达时**不恢复**。
+
+查原因：bash 把一个 trap 推迟到当前正在跑的子进程结束。`go test` 是子进程，所以信号只送到
+bash 时，handler 要等它跑完才执行——那不是打断。
+
+换成 `just mutate` 用的那种（`trap 'exit 130' INT` + `trap 'exit 143' TERM` + `EXIT` 恢复），
+**仍然不恢复**：同一个推迟规则也适用于这一层，因为 `sleep`/`go test` 还是子进程。
+
+真正让它立刻生效的是**把信号发给进程组**：
+
+```bash
+kill -TERM -$pgid     # 子进程一起收到，bash 才能立刻处理
+```
+
+实测对比：发给单个 pid，两种写法都不恢复；发给进程组，立刻恢复。
+
+### 判据
+
+**「加了 trap 就安全」是错的。** trap 保证的是「进程正常退出或收到它能处理的信号时执行」，而
+bash 处理信号的时机受子进程影响。文档现在写清了三层：要 trap、要 `exit N` 形式、以及信号要发给
+进程组才会立刻生效；并保留 `git status --short` 作为最后一道检查，`kill -9` 不在任何 trap 的
+覆盖范围内。
+
+`just check` 全绿。

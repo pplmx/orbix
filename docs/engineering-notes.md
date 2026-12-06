@@ -14171,3 +14171,45 @@ if dump := filepath.Join(t.TempDir(), "child-output.txt"); os.WriteFile(dump, ou
 清晰度是通用的。
 
 `just check` 全绿。
+
+## 第九十二轮：给最常触发的那条守卫补上修复指令，2026-12-06
+
+`TestArchitectureReviewSizeTableMatchesTheCode` 是本会话触发最多的守卫——任何包加一行测试，它都会
+红。而它的消息只有：
+
+```text
+internal/quant: the document says 5000 test lines, measured 5439
+```
+
+**两个数字，没有一个动作。**
+
+### 改法
+
+三列（代码行、函数数、顶层函数数）从 `count.go` 取，所以消息直接给出那条命令：
+
+```go
+const fix = "run `go run ./scripts/count.go -table` and copy its row"
+```
+
+测试行数那一列 `count.go` 不统计，得手改，所以它的消息不一样：
+
+```text
+internal/arch: the document says 12635 test lines, measured 12646;
+update that cell by hand and recompute the ratio as test lines over code lines
+```
+
+### 改完立刻被它自己抓到
+
+我加注释行让 `internal/arch` 多了 11 行，守卫立刻红，而**第一条消息就把动作说清了**。照它做完，
+`12635 → 12646`、`902.50 → 903.29`，总数 `93516 → 93527`。
+
+### 判据
+
+**一条守卫的触发频率决定了它的消息值多少工。** 每十轮才红一次的守卫，几个数字够了；每改一行代码
+就红一次的守卫，缺一句「跑哪条命令」会让每次都要重新找一次。
+
+这与第十四轮那条「`--timeout 0s` 的空断言」不同：那次是测试**没有判别力**，这次是它有判别力而
+消息没给修法。**两者都属于「测试除了抓错，还该不该负责说清怎么修」的同一族问题**——答案取决于
+它多久被看到一次。
+
+`just check` 全绿。

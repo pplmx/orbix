@@ -285,21 +285,32 @@ func TestArchitectureReviewSizeTableMatchesTheCode(t *testing.T) {
 			t.Errorf("the table names %q but count.go reports nothing for %q", r.pkg, short)
 			continue
 		}
+		// Each message names the fix as well as the numbers. This guard fires on any edit that
+		// adds or removes a line in a package it covers, which makes it the one contributors meet
+		// most often; "the document says X, measured Y" leaves them to find the command that
+		// produces Y, while `go run ./scripts/count.go` is the same computation as the two
+		// figures above.
+		const fix = "run `go run ./scripts/count.go -table` and copy its row"
 		if r.lines != got.lines {
-			t.Errorf("%s: the document says %d code lines, count.go says %d", r.pkg, r.lines, got.lines)
+			t.Errorf("%s: the document says %d code lines, count.go says %d; %s",
+				r.pkg, r.lines, got.lines, fix)
 		}
 		if r.funcs != got.funcs {
-			t.Errorf("%s: the document says %d functions, count.go says %d", r.pkg, r.funcs, got.funcs)
+			t.Errorf("%s: the document says %d functions, count.go says %d; %s",
+				r.pkg, r.funcs, got.funcs, fix)
 		}
 		if r.top != got.top {
-			t.Errorf("%s: the document says %d top-level functions, count.go says %d",
-				r.pkg, r.top, got.top)
+			t.Errorf("%s: the document says %d top-level functions, count.go says %d; %s",
+				r.pkg, r.top, got.top, fix)
 		}
 
 		// Test lines, which count.go does not measure.
 		testLines := packageTestLines(t, filepath.Join(root, r.pkg))
 		if r.testLines != testLines {
-			t.Errorf("%s: the document says %d test lines, measured %d", r.pkg, r.testLines, testLines)
+			// count.go does not count test lines, so the row is edited by hand: the test count
+			// below is what to write, and the ratio is recomputed from the two columns beside it.
+			t.Errorf("%s: the document says %d test lines, measured %d; update that cell by hand "+
+				"and recompute the ratio as test lines over code lines", r.pkg, r.testLines, testLines)
 		}
 		// And the ratio the last column prints, recomputed from the two figures beside it.
 		if want := float64(testLines) / float64(r.lines); math.Abs(want-r.ratio) > 0.005 {

@@ -227,3 +227,37 @@ func TestNewKVCacheRejectsZeroWidthsWithoutPanicking(t *testing.T) {
 		})
 	}
 }
+
+// TestNewKVCacheAcceptsAPoolThatFitsTheBudgetExactly pins the `need > budget` boundary.
+//
+// `just mutate-cmp internal/llama/cache.go internal/llama` reported that comparison surviving, and
+// reading it showed the missing case rather than a redundant guard: every existing test gives a
+// budget either comfortably large (1 GiB against a 512 MiB need) or of zero. A cache whose need
+// equals the budget exactly sits on the value `>` and `>=` disagree about, and it must be accepted
+// -- the estimate is the amount that is available, so a request for exactly that much fits.
+//
+// The same test exists for NewBlockPool, which had the same gap for the same reason.
+func TestNewKVCacheAcceptsAPoolThatFitsTheBudgetExactly(t *testing.T) {
+	cfg := Config{Layers: 2, KVHeads: 2, HeadDim: 8}
+	const nCtx = 8
+	kvDim := int64(cfg.KVHeads) * int64(cfg.HeadDim)
+	need := int64(nCtx) * kvDim * 4 * 2 * int64(cfg.Layers)
+
+	old := availableMemoryHook
+	t.Cleanup(func() { availableMemoryHook = old })
+
+	availableMemoryHook = func() int64 { return need }
+	if _, err := NewKVCache(cfg, nCtx); err != nil {
+		t.Errorf("NewKVCache refused a %d-byte cache against a budget of exactly %d: %v",
+			need, need, err)
+	}
+
+	// And one byte less has to be refused, so the boundary is pinned from both sides rather than
+	// only from the side a `>=` mistake would break.
+	availableMemoryHook = func() int64 { return need - 1 }
+	if _, err := NewKVCache(cfg, nCtx); err == nil {
+		t.Errorf("NewKVCache accepted a %d-byte cache against a budget of %d", need, need-1)
+	} else if !strings.Contains(err.Error(), "GiB is available") {
+		t.Errorf("the refusal does not name the budget: %v", err)
+	}
+}

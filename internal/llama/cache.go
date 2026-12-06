@@ -38,6 +38,10 @@ func NewKVCache(cfg Config, nCtx int) (*KVCache, error) {
 	if nCtx <= 0 {
 		return nil, fmt.Errorf("llama: cache size must be positive, got %d", nCtx)
 	}
+	// Three checks in one line, and `just mutate-cmp` flips one at a time, so weakening any single
+	// field's bound leaves the other two rejecting the same zero Config -- the scan reports those
+	// two as surviving when the refusal is intact. Each field is zeroed on its own in
+	// TestNewKVCacheRejectsBadGeometry, which is what makes the line covered despite the reading.
 	if cfg.Layers <= 0 || cfg.KVHeads <= 0 || cfg.HeadDim <= 0 {
 		return nil, fmt.Errorf("llama: cache needs a valid config, got %s", cfg)
 	}
@@ -49,6 +53,11 @@ func NewKVCache(cfg Config, nCtx int) (*KVCache, error) {
 	// A wrapped negative length does not return an error -- make() panics on it -- so the failure
 	// this prevents is a crash on a corrupt file rather than a message about one.
 	kvDim := int64(cfg.KVHeads) * int64(cfg.HeadDim)
+	// Load-bearing for two distinct reasons, which is why it repeats the line above rather than
+	// trusting it. A factor of zero makes kvDim zero, and the division below would panic on it; a
+	// pair whose product overflows int64 makes it negative, which reaches make() as a length. The
+	// factors are positive-valued ints in both cases, so the three-field check lets them through.
+	// TestNewKVCacheRejectsZeroWidthsWithoutPanicking covers the first.
 	if kvDim <= 0 {
 		return nil, fmt.Errorf("llama: cache needs a valid config, got %s", cfg)
 	}

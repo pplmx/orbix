@@ -11361,3 +11361,45 @@ internal/llama/batch.go: 18 comparison site(s)
 `go vet` / 测试本身报出来。
 
 `just check` 全绿。
+
+## 第三十五轮：`cache.go` 与 `paged.go` 同形，5 个存活只补出 1 个真缺口，2026-12-06
+
+连续版 KV cache，是 `paged.go` 的前身。18 个站点、5 个存活。
+
+```text
+internal/llama/cache.go: 18 comparison site(s)
+  5 of 18 survived
+```
+
+### 唯一的真缺口：预算恰好相等
+
+`if need > budget`。既有两个用例给的预算一个远远宽裕（1 GiB 对 512 MiB）、一个是 0，**没有一个
+落在 `>` 与 `>=` 分得开的那一点上**。补 `TestNewKVCacheAcceptsAPoolThatFitsTheBudgetExactly`：
+预算恰好等于需求必须接受，少一字节必须拒绝。与前一轮 `NewBlockPool` 那条是同形缺口的第二次出现。
+
+### 三个存活是「同一条语句里的兄弟守卫」
+
+`if cfg.Layers <= 0 || cfg.KVHeads <= 0 || cfg.HeadDim <= 0`——`mutate-cmp` 一次只翻一个运算符，
+而 `TestNewKVCacheRejectsBadGeometry` **确实**逐个字段测了（含正负）。所以翻转后：
+
+```text
+KVHeads <= 0 改成 < 0，输入 KVHeads=0
+  -> 这一半放行，但 KVHeads*HeadDim = 0，下面 kvDim <= 0 仍然拒绝
+  -> 套件照旧全绿
+```
+
+这不是缺口，是**两条守卫覆盖同一个输入**。实测把两条都改成 `< 0` 才红（`go test` 直接
+panic 在除零上）——这也说明它们各自承重，只是测不出「是谁拒的」。
+
+`kvDim <= 0` 自身也报存活，原因相同：三个字段的检查先拦住大多数零值，而溢出成负值的组合
+（`KVHeads=3, HeadDim=2^62`）我没有补用例——它与 `paged.go` 那条是同一个防御，那边已有
+`TestNewBlockPoolRefusesAConfigWhoseGeometryOverflows`。
+
+### 判据
+
+**同一份代码族里，同一形态的缺口会重复出现。** 预算相等这一条在 `paged.go` 补过之后，`cache.go`
+里原样还在；如果只在发现它的那一处补，另一处会被下一轮当成「新发现」。这也是为什么这一轮把
+`cache.go` 里两处守卫的承重理由都写进注释——下一个读到 `kvDim <= 0` 以为它冗余的人，会看到它
+防的两件事（除零、溢出成负长度）分别由哪里守着。
+
+`just check` 全绿。

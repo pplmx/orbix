@@ -13699,3 +13699,48 @@ for i in $(seq 1 6); do curl ... & done; sleep 0.5; curl -D- ...
 分支在这台机器的这个配置下真的会被走到。
 
 `just check` 全绿。
+
+## 第八十二轮：`--prefix-cache` 的两种拒绝与一次真的复用，2026-12-06
+
+接着前几轮逐个 flag 跑的做法，这轮是 `--prefix-cache`。
+
+### 两条拒绝路径，消息都可操作
+
+```text
+--prefix-cache --block-size 512（不给 --blocks）
+  orbix: serve: --block-size needs --blocks; without a pool there are no blocks to size,
+  and each request still reserves a whole context
+
+--prefix-cache --blocks 4 --block-size 512（模型窗口 128）
+  orbix: serve: --block-size 512 is larger than this model's 128-position context, so no
+  block ever fills and --prefix-cache could never reuse anything; use --block-size 128 or less
+```
+
+第一条是「a 缺 b」，第二条是「a 超过窗口」。**两条都说了该怎么办**，而不只是说错了。
+
+### 复用本身
+
+```text
+起服务：kv cache: paged, 64 blocks x 16 positions, 13.5 MiB shared
+       prefix cache: on (shared prompt prefixes reuse their KV blocks)
+
+同一段 55 字符的 prompt 连发两次：
+orbix_prefix_positions_reused_total   0 -> 16
+```
+
+16 正好是一个块（`--block-size 16`），说明第一次请求发布的块被第二次整块命中。
+
+### 中间那次「看起来是缺陷」
+
+第一次我只看到一个 0，差点记成「同 prompt 不复用」。查 `requests_finished_total` 发现它一直是 **1**
+——上一个回合我把第二个 curl 写坏了，实际只发了一个请求。补发两个之后立刻变成 16。
+
+**判据：计数为 0 时，先确认制造这个计数的动作真的发生过。** `requests_finished_total` 就在同一个
+`/metrics` 里，读它比怀疑实现便宜得多。
+
+### 一次没收尾
+
+上一回合结束时 18841 端口上的服务没停。这轮开头 `ss -ltnp` 才发现，先停掉再继续。**起服务的命令
+和停服务的命令要写在同一个回合里**，跨回合就容易只剩一半。
+
+`just check` 全绿。

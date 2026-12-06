@@ -13531,3 +13531,48 @@ AGENTS.md 那条「写下标识符之前先让工具确认它存在」写的就�
 不能用就先想清楚正常形态长什么样。
 
 `just check` 全绿。
+
+## 第七十八轮：用一个独立的接收器看 orbix 发出的 OTLP，字段齐全，2026-12-06
+
+`internal/otel` 的 43 个测试都用自己的 Go 代码构造并断言 JSON。这轮换了个方向：起一个**不共享任何
+代码的 Python 接收器**，让它解析 orbix 真的发出去的那份字节。
+
+```python
+# /tmp/collector.py 的要点：解析 resourceSpans → scopeSpans → spans，打印结构
+```
+
+### 收到的
+
+```json
+[{
+  "resource": {
+    "service.name": "orbix",
+    "service.version": "v0.4.0-84-g9c3277e",
+    "orbix.model": "llama"
+  },
+  "scope": "github.com/pplmx/orbix",
+  "nspans": 1,
+  "span_keys": ["attributes", "endTimeUnixNano", "kind", "name",
+                "spanId", "startTimeUnixNano", "status", "traceId"],
+  "kind": 2
+}]
+```
+
+- 三层结构 `resourceSpans` → `scopeSpans` → `spans` 与 OTLP 规范一致，层名拼写正确。
+- span 的八个字段齐全，`kind: 2` 是 `SPAN_KIND_SERVER`，与 `serve` 处理 HTTP 请求的语义相符。
+- resource 带三条属性，`service.version` 直接来自 `-ldflags` 注入的版本串。
+
+### 那个开头的 `[]` 不是 orbix 发的
+
+我是先用 `curl -X POST ... -d '{}'` 探活，接收器把那个空对象解析成了 `[]`。真实的导出是第二条。
+**没有把 `[]` 当成 orbix 的行为** —— 这一点值得记，因为它长得像「orbix 发了空批次」。
+
+### 判据
+
+**用自己的代码断言自己编码的 JSON，和让另一份实现去解析它是两种证据。** 前者能发现「字段拼错了
+吗」，只要测试里那把拼写和实现一致就发现不了；后者才发现 `resourceSpans` 真的叫这个名字、
+`kind` 真的是数字、`startTimeUnixNano` 真的是字符串形式的纳秒。
+
+这与本仓 `xcheck*` 系列是同一个思路，只是对象换成了 OTLP 而不是 GGUF 或量化块。
+
+`just check` 全绿。

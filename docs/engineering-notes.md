@@ -11403,3 +11403,61 @@ panic 在除零上）——这也说明它们各自承重，只是测不出「�
 防的两件事（除零、溢出成负长度）分别由哪里守着。
 
 `just check` 全绿。
+
+## 第三十六轮：转向调度层，`engine.go` 17 个站点 6 → 3，以及一个「你以为在测其实没测」的陷阱，2026-12-06
+
+前四轮都在算子层（`paged.go`、`batch.go`、`cache.go`）。这轮换到调度层：
+`internal/engine/engine.go`，17 个比较站点、6 个存活。
+
+### 两个真缺口
+
+**`applyPenalties` 的越界跳过。** `tok < 0 || int(tok) >= len(logits)` 整个分支从没执行过——
+既有惩罚测试用的 prompt 全是合法 token。但 `engine` 是库，`Request` 是普通 struct，任何调用方
+都能塞进越界 id。补 `TestPenaltiesSkipTokensOutsideTheLogitRow`，两侧边界都断言：越界 id 让
+logits 一字不变、合法 id 仍被惩罚。两个翻转分别报 RED（`>` 那半边直接越界 panic）。
+
+**span 的 `ChoiceCount > 1`。** n=1 是最常见的情形，带上 `choice_index: 0` 什么也没说，守卫就是
+为了不让它出现。而 `policy_test.go` 里已有真实 exporter 抓 span 的写法，只是没人试过 n>1。
+补 `TestSpanCarriesAChoiceIndexOnlyWhenThereIsAChoice`，**两侧都断言**——只断 n≥2 那侧，守卫删掉
+也照样绿。翻转 `>= 1` → RED。
+
+### 三个等价/不可达，各写进注释
+
+| 站点                    | 判断                                                                                                       |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `left < 0`（remaining） | 等价：`left == 0` 时两支都返回 0                                                                           |
+| `len(batch) > 0`        | 等价：空 batch 进 decode 只会被 DecodeStep 拒绝，错误路径要遍历的序列数为 0                                |
+| `EOSID >= 0`            | **不可达**：`gguftest.resolve()` 把同时为 0 的 BOSID/EOSID 改写成 1/2，fixture 表达不了「以 token 0 结束」 |
+
+最后一条是这轮唯一无法补测试的：真实文件可以有 EOSID 0，fixture 造不出来。注释写明「没有测试是
+因为 fixture 表达不了，不是因为这种情况不重要」。
+
+### 一个差点误判的地方
+
+初扫报 `s.pos < len(s.req.Prompt)`（623 行）存活。我手工翻转后跑 `go test ./internal/engine`，
+**50 个测试红了**。同一份文件、同一个包、同一条命令，却说一个红一个绿。
+
+原因是扫描期间我在改文件——`mutate-cmp` 每隔一个站点就 `cp backup src` 覆盖回去，而我并行的编辑
+被它覆盖或它被我覆盖。重跑之后 623 是 **caught**，全部站点 6 → 3。
+
+### `SCOPE=all` 复核：结论不变，也没有多抓到任何一条
+
+`SCOPE=pkg` 只跑 `internal/engine` 自己的测试，而这个包的判断有多处由 `server` 的测试兜着，
+所以按本文件的规矩补跑了一次 `SCOPE=all`：
+
+```text
+17 个站点，3 个存活（与 SCOPE=pkg 完全一致）
+line 249  if left < 0                    -- 等价
+line 623  if ... EOSID; v >= 0           -- fixture 不可达
+line 651  if len(batch) > 0              -- 等价
+```
+
+**九个站点的 "caught" 没有打印包名**（只有 `caught` 而非 `caught by …`），那是 `grep` 读到
+`go test` 输出里的二进制内容就停了（`grep: (standard input): binary file matches`）——配方里那行
+`grep -E '^FAIL\s'` 在拿包名，遇到二进制就退化成匹配不上。这不影响判定（失败就是失败，走的是
+`else` 分支），只是那九条的包名没打印出来。
+
+结论：**这个文件在单个包内就已经测住了**，server 侧没有额外的判别力。与 `paged.go` 那轮不同——
+那里的 `SCOPE=all` 曾把存活误报成"被 arch 抓住"，这次没有出现那种情况。
+
+`just check` 全绿。

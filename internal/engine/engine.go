@@ -243,6 +243,9 @@ type sequence struct {
 // sorts on.
 func (s *sequence) remaining() int {
 	left := s.req.MaxTokens - len(s.out)
+	// `left <= 0` is the same function: when left is 0 the branch returns 0 and so does the
+	// return below it, so no input separates the two spellings. Kept as ` < ` because it says
+	// what the clamp is for -- a negative remainder, which only the over-budget state produces.
 	if left < 0 {
 		return 0
 	}
@@ -611,6 +614,11 @@ func (e *Engine) Pump() int {
 		s.round = round
 	}
 
+	// EOSID is -1 when the file does not define the key, and 0 is a legal id rather than a
+	// sentinel, which is why this is `>= 0`. The 0 case cannot be reached through gguftest: its
+	// resolve() rewrites a zero BOSID and EOSID to 1 and 2 together, so a fixture cannot state
+	// "end on token 0". A real file can, and the comparison above is what honours it -- there is
+	// no test for it because the fixture cannot express it, not because the case is unimportant.
 	eos := int32(-1)
 	if v := e.model.Config().EOSID; v >= 0 {
 		eos = int32(v)
@@ -636,6 +644,10 @@ func (e *Engine) Pump() int {
 		}
 		batch = append(batch, pending{s: s, tok: tok})
 	}
+	// `len(batch) >= 0` is the same function: decode on an empty batch builds empty slices,
+	// DecodeStep refuses them with "empty decode batch", and the error path finishes every
+	// sequence in the batch -- of which there are none. Kept as `> 0` because calling decode to
+	// have it refuse is not the intent.
 	if len(batch) > 0 {
 		e.decode(batch)
 	}

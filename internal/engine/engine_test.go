@@ -4051,3 +4051,46 @@ func TestStatsActiveMinusQueuedIsTheAdvancingCount(t *testing.T) {
 		}
 	}
 }
+
+// TestPenaltiesSkipTokensOutsideTheLogitRow covers the guard in applyPenalties.
+//
+// The request is validated at the server boundary, but engine is a library and Request is a struct
+// any caller can fill: a prompt holding an id past the row, or a negative one, reaches the penalty
+// pass. Both ends of `tok < 0 || int(tok) >= len(logits)` are skipped rather than indexed, which is
+// what keeps a bad prompt out of the logits read.
+//
+// `just mutate-cmp internal/engine/engine.go internal/engine` reported both halves of that
+// comparison surviving, and the reason was that no test ever put an out-of-range token in a prompt
+// with a penalty set. The assertions below are on the logits themselves, because the skip is the
+// behaviour: an out-of-range token must leave the row untouched, and a legal one beside it must
+// still be penalised.
+func TestPenaltiesSkipTokensOutsideTheLogitRow(t *testing.T) {
+	const rowLen = 8
+	penalise := func(prompt []int32) []float32 {
+		t.Helper()
+		logits := make([]float32, rowLen)
+		applyPenalties(logits, &Request{Prompt: prompt, FrequencyPenalty: 1}, nil)
+		return logits
+	}
+
+	// A prompt whose ids are all outside the row: nothing may change. The row starts at zero, and
+	// a penalty written without the guard would index past the end and panic before returning.
+	for _, tok := range []int32{-1, -100, rowLen, rowLen + 5} {
+		logits := penalise([]int32{tok})
+		if !slices.Equal(logits, make([]float32, rowLen)) {
+			t.Errorf("an out-of-range token %d changed the logits: %v", tok, logits)
+		}
+	}
+
+	// The last legal id must still be penalised, which is the value `>=` and `>` differ on: with
+	// `>` the id rowLen-1 falls through untreated.
+	last := penalise([]int32{rowLen - 1})
+	if last[rowLen-1] == 0 {
+		t.Errorf("the last id in the row was not penalised: %v", last)
+	}
+	// And the first, which is what a `<= 0` mistake would drop.
+	first := penalise([]int32{0})
+	if first[0] == 0 {
+		t.Errorf("id 0 was not penalised: %v", first)
+	}
+}

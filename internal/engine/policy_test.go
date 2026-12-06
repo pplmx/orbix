@@ -1927,3 +1927,89 @@ func TestAdmitKeepsOrderWhenEverythingFits(t *testing.T) {
 		})
 	}
 }
+
+// TestSpanCarriesAChoiceIndexOnlyWhenThereIsAChoice covers the `ChoiceCount > 1` guard around the
+// two choice attributes.
+//
+// n=1 is the overwhelmingly common case, and the attributes there would be an index of 0 repeated
+// on every span -- which says nothing about the request. The guard is what keeps them off, and
+// `just mutate-cmp internal/engine/engine.go internal/engine` reported it surviving because no test
+// asked for more than one choice with tracing on.
+//
+// Both sides are asserted, since the interesting property is the difference: n=1 must produce a
+// span without the attributes, n=2 must produce one with them. Asserting only the n=2 side would
+// pass with the guard removed, because the attributes would then appear in every case.
+func TestSpanCarriesAChoiceIndexOnlyWhenThereIsAChoice(t *testing.T) {
+	spanFor := func(t *testing.T, choiceCount, choiceIndex int) string {
+		t.Helper()
+		type captured struct{ body []byte }
+		got := make(chan captured, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			select {
+			case got <- captured{body: body}:
+			default:
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer srv.Close()
+
+		exp, err := otel.NewExporter(otel.ExporterOptions{
+			Endpoint: srv.URL,
+			Interval: time.Hour,
+			Resource: []otel.Attribute{otel.StringAttr("service.name", "orbix-test")},
+		})
+		if err != nil {
+			t.Fatalf("NewExporter: %v", err)
+		}
+		defer func() { _ = exp.Close() }()
+
+		e, tok := loadEngine(t, Options{MaxActive: 1, Workers: 2})
+		ch, err := e.Submit(Request{
+			Prompt:      tok.Encode("hi", true),
+			MaxTokens:   2,
+			Trace:       exp,
+			ChoiceCount: choiceCount,
+			ChoiceIndex: choiceIndex,
+		})
+		if err != nil {
+			t.Fatalf("Submit: %v", err)
+		}
+		for e.Pump() > 0 {
+		}
+		for ev := range ch {
+			if ev.Err != nil {
+				t.Fatalf("event error: %v", ev.Err)
+			}
+		}
+		if err := exp.Flush(context.Background()); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		select {
+		case c := <-got:
+			return string(c.body)
+		case <-time.After(5 * time.Second):
+			t.Fatal("the collector received no trace")
+			return ""
+		}
+	}
+
+	single := spanFor(t, 1, 0)
+	if strings.Contains(single, "orbix.choice_index") || strings.Contains(single, "orbix.choice_count") {
+		t.Errorf("a single-choice request carries choice attributes, which say nothing:\n%s", single)
+	}
+
+	multi := spanFor(t, 3, 2)
+	for _, want := range []string{"orbix.choice_index", "orbix.choice_count"} {
+		if !strings.Contains(multi, want) {
+			t.Errorf("a 3-choice request is missing %s:\n%s", want, multi)
+		}
+	}
+	// The values, in their own slots: 2 and 3 are different numbers, so a swap is visible.
+	for _, want := range []string{`"intValue":"2"`, `"intValue":"3"`} {
+		if !strings.Contains(multi, want) {
+			t.Errorf("the choice attributes do not carry %s:\n%s", want, multi)
+		}
+	}
+}

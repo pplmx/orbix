@@ -14213,3 +14213,45 @@ update that cell by hand and recompute the ratio as test lines over code lines
 它多久被看到一次。
 
 `just check` 全绿。
+
+## 第九十三轮：`just check-guard` 的两条路径都验过了，2026-12-06
+
+上一轮给尺寸表守卫补了修复指令，这轮用 `just check-guard` 这个元工具验证它——顺便把这个工具
+自己的两条路径也走一遍。
+
+### 正常路径：RED
+
+```bash
+just check-guard docs/architecture-review.md '1011      | 28' '1011      | 99' \
+  TestArchitectureReviewSizeTableMatchesTheCode
+```
+
+```text
+RED after breaking it -- TestArchitectureReviewSizeTableMatchesTheCode notices (looked in ./internal/arch)
+```
+
+之后 `git status --short` 是空的，文档被正确恢复。
+
+### 错误路径：拒绝执行空替换
+
+```bash
+just check-guard docs/architecture-review.md 'NONEXISTENT_PATTERN_XYZ' 'replacement' ...
+```
+
+```text
+docs/architecture-review.md does not contain NONEXISTENT_PATTERN_XYZ
+the substitution would be a no-op, so a green result would prove nothing
+error: recipe `check-guard` failed with exit code 2
+```
+
+**这条错误消息说的正是本文件第六十轮记过的坑**：「注入之后先确认它命中了目标」。工具把那条
+判据变成了自己的拒绝条件，所以用它验证守卫时不会退化成「一个什么都没改的绿」。
+
+### 判据
+
+**一个用来验证别的守卫的工具，它自己的失败模式也要被看一次。** 如果 `check-guard` 在 pattern 不匹配
+时安静地报绿，那么每一次「守卫验证通过」都可能什么都没验——而它恰恰是这些验证的唯一证据来源。
+
+这与本文件反复记的「先怀疑检查工具本身」是同一条，这一轮是把它用在了一个仓内工具上。
+
+`just check` 全绿。

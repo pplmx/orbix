@@ -141,16 +141,16 @@ A test's discriminating power comes from changing the code and rerunning, not fr
 
   The same trap hides in `$(...)`: `if out=$(cmd | head -1); then` tests `head`.
 
-- **Delete the code under test and see whether the test is still green.** A test that
-  asserts `err != nil` passes for any error, including one the environment supplies: a
-  `--timeout 0s` case that called the command without `--addr` was really testing whether
-  anything listened on the default port, and stayed green with the whole timeout check
-  deleted.
+- **Delete the code under test and see whether the test is still green.** AGENTS.md states this
+  as the way to settle "there is no test for this"; it applies equally to a test that exists and
+  does not discriminate. A `--timeout 0s` case asserting `err != nil` also passed for the
+  connection failure the missing `--addr` produced, so deleting the whole timeout check left it
+  green -- it was testing whether anything listened on the default port.
 
-  The same reading works backwards. A guard that compares `x != 5`, where the comment above
-  it quotes a number and the 5 is a separate copy of that same fact, will not notice the
-  document being rewritten -- both sides still hold a 5. Read the number out of the document
-  instead, or compare the two spellings against each other.
+  The same reading works backwards on document guards. A test comparing `x != 5`, where the
+  comment above quotes a number and the 5 is a separate copy of that same fact, will not notice
+  the document being rewritten, because both sides still hold a 5. Read the number out of the
+  document instead, or compare the two spellings against each other.
 
 `just mutate` automates the first half of this for boolean returns; `just check-guard` does it for
 the document guards. Both are described in [`just --list`](../justfile).

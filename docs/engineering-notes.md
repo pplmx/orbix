@@ -12877,3 +12877,48 @@ if !strings.HasSuffix(base, "/healthz") {
 一个标志的可用性由**最可能被填进去的那个值**决定，不是由文档示例里的那个值决定。
 
 `just check` 全绿。
+
+## 第六十四轮：一条断言「有错误」的测试，删掉被测代码它还是绿的，2026-12-06
+
+接着上一轮的 `healthcheck`，这轮看它参数校验的测试覆盖。
+
+```go
+_ = captureStdout(t, func() {
+    if err := cmdHealthcheck([]string{"--timeout", "0s"}); err == nil {
+        t.Error("a zero timeout was accepted; every probe would fail without saying why")
+    }
+})
+```
+
+断言是 `err != nil`。而这条命令**没有传 `--addr`**，于是它去探 `http://127.0.0.1:8080`，
+那个端口上没有服务，连接失败，`err` 自然非 nil。
+
+实测：**把整个 `--timeout <= 0` 分支删掉，这条测试照样绿。** 它测的是「本机 8080 上有没有服务」，
+不是「零超时被拒」。
+
+### 改法
+
+两处都改：
+
+1. **断言消息里的数据**而不是错误的存在——`strings.Contains(err.Error(), "must be positive")`。
+2. **给一个必定连不上的 `--addr`**，让连接错误在任何情况下都存在；这样「不是 must be positive」
+   就被唯一地解释为「超时检查没生效」。
+
+补了负数用例：`0s` 与 `-1s` 两侧都查，因为 `<= 0` 翻成 `< 0` 时只有 `0s` 会露出来。
+
+注入验证两条：
+
+- 删掉整个 `--timeout <= 0` 分支 → RED
+- 翻成 `< 0` → RED，报的是
+  `--timeout 0s failed with "...connection refused", which is not the refusal that should have caught it`
+
+第二条正是新断言的用处：它没有说「测试失败」，它说的是**哪个错误顶替了本该出现的那个**。
+
+### 判据
+
+本仓 AGENTS.md 已写着「断言错误消息时断言消息里的数据」，而这条测试违反它已有很久。违反的形态
+很常见：**`err != nil` 在没有服务的机器上永远成立**，所以它看起来一直是绿的、一直在测东西。
+
+判据可以更硬一点：**把被测的那几行删掉，测试还绿吗？** 这一条如果早跑一次，就不用等到今天。
+
+`just check` 全绿。

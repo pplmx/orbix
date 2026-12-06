@@ -162,11 +162,23 @@ func TestHealthcheckFailsOnADegradedServer(t *testing.T) {
 
 // TestHealthcheckRefusesBadArguments covers the two ways the command itself can be wrong.
 func TestHealthcheckRefusesBadArguments(t *testing.T) {
-	_ = captureStdout(t, func() {
-		if err := cmdHealthcheck([]string{"--timeout", "0s"}); err == nil {
-			t.Error("a zero timeout was accepted; every probe would fail without saying why")
-		}
-	})
+	// Both sides of the bound, and the message rather than the fact of an error. Asserting only
+	// `err != nil` was vacuous here: with no --addr the command probed the default port, nothing
+	// listened, and the connection failed -- so the test passed after the timeout check was
+	// deleted outright. Measured before fixing: removing the whole `--timeout <= 0` branch left
+	// this test green.
+	for _, timeout := range []string{"0s", "-1s"} {
+		_ = captureStdout(t, func() {
+			err := cmdHealthcheck([]string{"--addr", "http://127.0.0.1:1", "--timeout", timeout})
+			if err == nil {
+				t.Fatalf("--timeout %s was accepted", timeout)
+			}
+			if !strings.Contains(err.Error(), "must be positive") {
+				t.Errorf("--timeout %s failed with %q, which is not the refusal that should "+
+					"have caught it", timeout, err)
+			}
+		})
+	}
 	_ = captureStdout(t, func() {
 		if err := cmdHealthcheck([]string{"stray"}); err == nil {
 			t.Error("a stray positional argument was accepted")

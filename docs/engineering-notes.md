@@ -392,16 +392,26 @@ table does not list it」；把 `AGENTS.md` 的「十三个 job」改成「十�
 每条命令自己打印当前值，运行日志里那些数字是**快照**。下表是当前值，**由测试复算**，因为
 `docs/architecture-review.md` 是它们唯一被写下的地方：
 
-| 命令                | 当前值                        | 由哪条测试复算                                     |
-| ------------------- | ----------------------------- | -------------------------------------------------- |
-| `just xcheck-rope`  | RoPE 的 8 cases、2560 值      | `TestNotesDocRopeCrossCheckCountMatchesTheCorpus`  |
-| `just xcheck-quant` | quant 14 formats/14750 values | `TestNotesDocQuantCrossCheckCountMatchesTheCorpus` |
+| 命令                  | 当前值                           | 由哪条测试复算                                     |
+| --------------------- | -------------------------------- | -------------------------------------------------- |
+| `just xcheck-rope`    | RoPE 的 8 cases、2560 值         | `TestNotesDocRopeCrossCheckCountMatchesTheCorpus`  |
+| `just xcheck-quant`   | quant 14 formats/14750 values    | `TestNotesDocQuantCrossCheckCountMatchesTheCorpus` |
+| `just xcheck-pre`     | 预分词器 10 families/1200 inputs | `TestPreCorpusMatchesTheDocumentedFigures`         |
+| `just xcheck-fixture` | fixture 18 keys/21 tensors       | `TestFixtureSizeMatchesTheDocumentedFigures`       |
 
-其余几条（jinja 的 1016、预分词器 10 families/1200 inputs、fixture 18 keys/21 tensors）仍是
-**没有守卫的快照**，只在这里记录最近一次实测。2026-11-28 一次复算把三处过期的改了过来——jinja
-的 967 实际 1016、预分词器的「2 families, 104 inputs」实际 10 families 1200 inputs、RoPE 的
-6 cases 实际 8——三处都是「没人跑那条命令」，不是跑错了。值数随用例增长，比 case 数更容易过期，
-因为它也跟着每个 case 的 head_dim 变。
+四条都由测试从产生数字的那张表复算出来，不需要跑脚本。**预分词器与 fixture 这两条是后来补的**
+（2026-12-06）：这一节原先写它们「仍是没有守卫的快照」，而两个数都能从 Go 侧机械得出——
+`predump_test.go` 的 families 与去重后的 inputs，以及 `gguftest` 写完再解析回来的 key 与
+tensor 数。判据是「这个数能不能从产生它的代码推出来」，能推就没理由只记一次。
+
+预分词器那条有个容易写错的细节：语料切片里有 131 个字面量，而去重后是 120 个输入。dump 是
+按输入文本做 key 的 map，重复的串会合并，所以 `len(inputs)` 不是文档里那个数——守卫数的是
+去重后的个数，与 dump 自己一致。
+
+其余几条（jinja 的 1016）仍是**没有守卫的快照**，只在这里记录最近一次实测。2026-11-28 一次
+复算把三处过期的改了过来——jinja 的 967 实际 1016、预分词器的「2 families, 104 inputs」实际
+10 families 1200 inputs、RoPE 的 6 cases 实际 8——三处都是「没人跑那条命令」，不是跑错了。
+值数随用例增长，比 case 数更容易过期，因为它也跟着每个 case 的 head_dim 变。
 
 **"0 differ" 本身不是证据，除非知道脚本会报出差异。** 2026-11-29 对 `quant_xcheck.py` 做了一次注入：
 把 dump 里 Q4_K 的**一个值的最低尾数位**翻掉（`bits[100] ^ 1`，能构造出的最小误差），脚本报
@@ -11134,3 +11144,71 @@ CI 里十三个 job 各自是独立 runner，本来就串行，所以这条竞�
 
 判据：写下被守卫守着的字符串之前，先想 `grep -cF` 会数到几。要引用就换个写法（少一个词、换行、
 或者写「那句原文」），不要整句照抄。
+
+## 第三十二轮：把两条「明说没有守卫」的快照接上守卫，以及两个新守卫第一次都是坏的，2026-12-06
+
+上一轮结束时，复算清单自己写着：预分词器 `10 families/1200 inputs` 与 fixture
+`18 keys/21 tensors`「**仍是没有守卫的快照**」。这一轮把这两条接上。两个数都能从产生它们的代码
+推出来，不需要跑 Python、不需要装依赖、不需要跑脚本：
+
+| 数                        | 从哪推                                                    |
+| ------------------------- | --------------------------------------------------------- |
+| `10 families/1200 inputs` | `predump_test.go` 的 `families` 与 `inputs`（去重后相乘） |
+| `18 keys/21 tensors`      | `gguftest` 写完的字节再解析回来的 key 数与 tensor 数      |
+
+判据是：**这个数能不能从产生它的代码推出来。** 能，就没理由只记一次然后靠人复算。
+
+### 预分词器那条差点数错：131 个字面量，120 个输入
+
+语料切片里有 131 个字面量，而去重后只有 120 个输入。dump 是按输入文本做 key 的 map，重复的串
+会合并。所以：
+
+```text
+len(inputs) * len(families) = 131 * 10 = 1310   ✗ 与文档的 1200 不符
+distinct(inputs) * len(families) = 120 * 10 = 1200   ✓
+```
+
+第一版就是按 `len(inputs)` 写的。如果我没先跑一遍 dump 去确认，这条守卫会在一个**完全正确**的
+语料上报 1310——红得没有道理，然后很可能被人改成「跳过这条断言」。
+
+注入验证时也踩了同一件事：先删了一个 `"1"`，测试**照旧绿**，因为 `"1"` 本来就出现了两次，删一个
+不改变去重后的个数。换成删一个唯一的串（`a\n\nb`）才红。**要注入的东西必须真的改变那个被断言的数。**
+
+### 两个新守卫第一次都是坏的：`regexp` 没锚定
+
+这是本轮真正的收获。写完两个守卫后，我把**文档改写**当成注入去做——也就是问 AGENTS.md 那条
+「守卫要对『文档被改写』本身报错」。两个都绿：
+
+```text
+把表格那一行改成「the corpus, counted beside it」
+TestPreCorpusMatchesTheDocumentedFigures   → ok
+```
+
+原因：`(\d+) families/(\d+) inputs` 在整份文档里不是唯一出现。这张表的历史记录里还有一处
+`10 families/1200 inputs`、`18 keys/21 tensors` 出现了三次。`FindStringSubmatch` 取第一处，改掉
+表格那一行之后，正则从**历史记录**里读到了旧数字，于是：
+
+- 守卫还在跑；
+- 守卫还是绿的；
+- 它已经不再看读者会读到的那一行。
+
+这正是 AGENTS.md 写的「守卫自己会失效，而且失效时不出声」。修法是把正则锚到表格行：
+
+```go
+// Anchored to the `just xcheck-pre` row rather than matched anywhere in the file.
+var preCorpusFigure = regexp.MustCompile(`(?m)^\| ` + "`just xcheck-pre`" + `\s*\|[^|]*?(\d+) families/(\d+) inputs`)
+```
+
+锚定之后再注入文档改写，两个都立刻报「no longer states…」。**四个方向都验过：数字错、文档改写，
+各在两个守卫上。** 只有「数字错」会红是不够的——那样守卫能在文档被重构时静默失明。
+
+### 顺带：这张表原先没有守在别的文档里的第二份
+
+`docs/engineering-notes.md` 的复算清单在别处还被引来引去（`AGENTS.md` 与
+`docs/architecture-review.md` 各自提到「由测试复算」）。新增两行之后，那两处没有跟着过期，因为
+它们只说「见复算清单」而不复述数字——这正是分层索引该有的样子，不用改。
+
+本轮新增两个测试，`internal/tokenize` 与 `internal/gguftest` 的测试行各涨一截，规模表与它下面
+那条「测试密度」观察里的两个比值（`tokenize` 1.56→1.58、`gguftest` 0.54→0.63）一并重算。
+
+`just check` 全绿。

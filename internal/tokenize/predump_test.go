@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -21,6 +24,34 @@ func TestDumpPreSplit(t *testing.T) {
 	if out == "" {
 		t.Skip("set ORBIX_PREDUMP to write a comparison corpus")
 	}
+	families, inputs := preCorpus()
+	got := make(map[string]map[string][]string, len(families))
+	for name, pre := range families {
+		tok := &Tokenizer{pre: pre}
+		per := make(map[string][]string, len(inputs))
+		for _, in := range inputs {
+			per[in] = tok.preSplit(in)
+		}
+		got[name] = per
+	}
+	b, err := json.MarshalIndent(got, "", " ")
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if err := os.WriteFile(out, b, 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	fmt.Printf("wrote %d cases to %s\n", len(inputs), out)
+}
+
+// preCorpus returns the families and inputs scripts/pre_xcheck.py is compared against.
+//
+// It is separated from the dump test so the counts it holds can be checked without writing a file:
+// the two figures engineering-notes.md quotes about this corpus -- "10 families, 1200 inputs" --
+// are the lengths of these two collections, multiplied, and nothing reproduced them until
+// TestPreCorpusMatchesTheDocumentedFigures did. The dump test stays skipped in an ordinary run;
+// this is the part that does not need ORBIX_PREDUMP.
+func preCorpus() (map[string]preType, []string) {
 	// One entry per family the script has a published pattern for. Adding a family here means
 	// adding its pattern there; the script fails on a name it does not know rather than skipping
 	// it, so the two lists cannot drift apart silently.
@@ -84,21 +115,82 @@ func TestDumpPreSplit(t *testing.T) {
 		// Whole runs, so the "+" on each script alternative is exercised rather than a single rune.
 		"\uAC00\uAC01\uAC02", "\u4E00\u4E01", "\u3105\u3106", "\u3042\u3044",
 	}
-	got := make(map[string]map[string][]string, len(families))
-	for name, pre := range families {
-		tok := &Tokenizer{pre: pre}
-		per := make(map[string][]string, len(inputs))
-		for _, in := range inputs {
-			per[in] = tok.preSplit(in)
-		}
-		got[name] = per
+	return families, inputs
+}
+
+// TestPreCorpusMatchesTheDocumentedFigures holds the pre-tokenizer's two published figures to the
+// corpus this package dumps.
+//
+// docs/engineering-notes.md's recompute table lists `just xcheck-pre` as "10 families, 1200
+// inputs" and marks it as one of the numbers "still a snapshot with no guard". The other two
+// rows of that table -- xcheck-rope and xcheck-quant -- have had guards since 2026-11-29, and both
+// derive their figures from the Go table that produces them rather than from a recorded run. This
+// is the same shape for the same reason: both figures follow from preCorpus, so they can be
+// checked without Python, without the regex package, and without running the cross-check at all.
+//
+// The inputs figure is the product, not len(inputs). The dump is a map keyed by the input text, so
+// two entries that spell the same string collapse into one case per family -- and this corpus does
+// repeat strings across the families' sections: "DON'T" and "1234" each appear twice, and there
+// are eleven more. Measured 2026-12-06: the slice holds 131 literals while the dump holds 120 cases
+// per family and 1200 in total. A guard comparing len(inputs)*len(families) against 1200 would
+// have failed on a corpus that was entirely correct, which is the wrong reason to be red; counting
+// the distinct spelling is what the dump itself does.
+func TestPreCorpusMatchesTheDocumentedFigures(t *testing.T) {
+	families, inputs := preCorpus()
+	if len(families) < 4 || len(inputs) < 20 {
+		t.Fatalf("the corpus holds %d families and %d inputs, too few to be the real one; "+
+			"preCorpus has stopped returning what the dump writes", len(families), len(inputs))
 	}
-	b, err := json.MarshalIndent(got, "", " ")
+
+	distinct := make(map[string]struct{}, len(inputs))
+	for _, in := range inputs {
+		distinct[in] = struct{}{}
+	}
+	// The number the dump actually writes per family, which is what the script counts.
+	const wantFamilies, wantCases = 10, 1200
+
+	doc, err := os.ReadFile(filepath.Clean(filepath.Join("..", "..", "docs", "engineering-notes.md")))
 	if err != nil {
-		t.Fatalf("marshal: %v", err)
+		t.Fatalf("reading docs/engineering-notes.md: %v", err)
 	}
-	if err := os.WriteFile(out, b, 0o644); err != nil {
-		t.Fatalf("write: %v", err)
+	m := preCorpusFigure.FindStringSubmatch(string(doc))
+	if m == nil {
+		t.Fatalf("docs/engineering-notes.md no longer states the pre-tokenizer corpus as " +
+			"\"N families/M inputs\"; restore that phrasing or update preCorpusFigure")
 	}
-	fmt.Printf("wrote %d cases to %s\n", len(inputs), out)
+	gotFamilies, gotCases := atoiOrFail(t, m[1]), atoiOrFail(t, m[2])
+
+	if gotFamilies != wantFamilies || len(families) != wantFamilies {
+		t.Errorf("the document says %d families and the corpus holds %d; both should be %d",
+			gotFamilies, len(families), wantFamilies)
+	}
+	wantCasesTotal := len(families) * len(distinct)
+	if gotCases != wantCases || wantCasesTotal != wantCases {
+		t.Errorf("the document says %d inputs and %d families x %d distinct inputs = %d were "+
+			"dumped; run `just xcheck-pre` and use the total it prints",
+			gotCases, len(families), len(distinct), wantCasesTotal)
+	}
+	// The slice's own length is reported rather than asserted: it is not the figure the document
+	// quotes, and the gap between it and the distinct count is the fact that surprises a reader.
+	t.Logf("corpus: %d families, %d literals, %d distinct inputs, %d cases",
+		len(families), len(inputs), len(distinct), wantCasesTotal)
+}
+
+// preCorpusFigure captures "10 families/1200 inputs" from the recompute list's table row.
+//
+// Anchored to the `just xcheck-pre` row rather than matched anywhere in the file. The unanchored
+// version read a second copy of the same phrase out of this document's own history section, so
+// rewriting the table row left the guard green against a sentence that no longer stated the
+// figure where a reader looks for it -- the guard was still running and no longer watching the
+// thing it was written for. Measured 2026-12-06 by replacing the row's figure with prose.
+var preCorpusFigure = regexp.MustCompile(`(?m)^\| ` + "`just xcheck-pre`" + `\s*\|[^|]*?(\d+) families/(\d+) inputs`)
+
+// atoiOrFail parses a number this file read out of a document.
+func atoiOrFail(t *testing.T, s string) int {
+	t.Helper()
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		t.Fatalf("%q is not a number: %v", s, err)
+	}
+	return n
 }

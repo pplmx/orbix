@@ -14474,3 +14474,56 @@ len/2 -> (len-1)/2    TestRepeatScenarioTakesTheUpperMiddleForEvenCounts 红
 「排序后取中间」，但验证不了「取哪一个中间」——而后者在 `--repeat 4` 时是真实的差异。
 
 `just check` 全绿。
+
+## 第九十九轮：`f16` 里一句「实测过」的注释是假的，2026-12-06
+
+上一轮处理了中位数的取法，这轮继续找整数边界，读到 `FromFloat32` 的次正规分支：
+
+```go
+// `e <= -10` is the same function. At e == -10 the shift below is 24, so the largest
+// value this branch can produce is just under 2^-24 -- half the smallest subnormal --
+// and round-to-nearest gives zero either way. Measured across the whole mantissa at that
+// exponent: every input returns 0x0000 on both spellings.
+if e < -10 {
+```
+
+**按注释注入 `<=`，套件全绿**——看起来注释是对的。
+
+### 但注释里的那句话是假的
+
+照注释的说法穷举 e == -10 那个指数的全部 mantissa：
+
+```text
+mant=0x000000  f=2.9802322e-08  -> 0x0000
+mant=0x400000  f=4.4703484e-08  -> 0x0001
+mant=0x7fffff  f=5.9604640e-08  -> 0x0001
+
+穷举结果：只有 mantissa 0 答 0x0000，其余 8388607 个全部答 0x0001
+```
+
+**所以 `e < -10` 与 `e <= -10` 不是同一个函数。** 换成 `<=` 会把那 8388607 个值全部冲成零。
+
+### 为什么注入没红
+
+**没有测试覆盖 e == -10 这个精确指数。** 现有的次正规测试用 `smallestSubnormal`（2^-24）和它的一半
+（2^-25，正好是 mantissa 0 那个点），恰好避开了这个指数上所有会向上舍入的值。
+
+### 加了什么
+
+`TestFromFloat32RoundsAtTheSubnormalBoundary`，三条：2^-25 精确值 → 0x0000、略高于中点 → 0x0001、
+该指数上沿 → 0x0001。注入 `<=` → 后两条红、第一条仍绿（它本来就该绿）。
+
+注释也改成了实测结论。
+
+### 判据
+
+**注释里写「Measured」不等于那句话被验证过。** 这句话写得非常有说服力——给了具体机制（shift 是 24）、
+具体数值（刚好不到 2^-24）、具体范围（whole mantissa），而它的结论是错的。
+
+**验证它的成本是写一个十行程序。** 本文件已经记过「结论对不等于理由对」，这一轮是它的反面：
+**理由听起来对也不等于结论对**。
+
+另外两处自己造成的问题：`exp | 0x000000` 被 staticcheck 报 `SA4016`（无意义运算），以及加行后
+`architecture-review.md` 的 f16 行要同步——后者是第九十二轮那条守卫抓的，它现在的消息直接给出动作。
+
+`just check` 全绿。

@@ -82,10 +82,13 @@ func FromFloat32(f float32) uint16 {
 		// Result is subnormal or zero. Shift the implicit leading 1 into the
 		// mantissa and shift right by the amount that would have been the
 		// exponent deficit, rounding as we go.
-		// `e <= -10` is the same function. At e == -10 the shift below is 24, so the largest
-		// value this branch can produce is just under 2^-24 -- half the smallest subnormal --
-		// and round-to-nearest gives zero either way. Measured across the whole mantissa at that
-		// exponent: every input returns 0x0000 on both spellings.
+		// `e < -10`, not `<= -10`: at e == -10 the top half of the mantissa rounds up to the
+		// smallest subnormal 0x0001, and only the bottom half rounds to zero. 2^-25 exactly ties
+		// with zero and goes there (round half to even), while everything above it is nearer to
+		// 2^-24. Measured across the exponent's whole mantissa: only mantissa 0 answers 0x0000,
+		// every one of the other 8388607 answers 0x0001. A `<=` here would silently flush
+		// them, which
+		// TestFromFloat32RoundsAtTheSubnormalBoundary catches.
 		if e < -10 {
 			return sign // underflow to zero
 		}

@@ -365,3 +365,38 @@ func TestFromFloat32NaNBecomesNaN(t *testing.T) {
 		t.Errorf("FromFloat32(negative NaN) = %#04x, lost the sign bit", got)
 	}
 }
+
+// TestFromFloat32RoundsAtTheSubnormalBoundary covers exponent -10, the one e value where the
+// two spellings of the underflow test disagree.
+//
+// The comment on that branch used to say `e <= -10` was the same function, "measured across the
+// whole mantissa at that exponent: every input returns 0x0000". Measured again: at e == -10 only
+// the low half of the mantissa returns zero. 2^-25 exactly (mantissa zero) converts to 0x0000, but
+// the top of that exponent's range is just under 2^-24 and rounds up to the smallest subnormal
+// 0x0001 -- which is correct, since half of 2^-24 rounding to it is round-half-to-even, and
+// values above the midpoint must round up. Changing the comparison to `<=` silently zeroes them.
+func TestFromFloat32RoundsAtTheSubnormalBoundary(t *testing.T) {
+	// exponent 102 is e == -10 after the rebias to binary16.
+	const exp = uint32(102) << 23
+	cases := []struct {
+		name string
+		bits uint32
+		want uint16
+	}{
+		// 2^-25 exactly: half the smallest subnormal, ties to even, goes to zero.
+		{" 2^-25 exactly", exp, 0x0000},
+		// Just above the midpoint: rounds up to the smallest subnormal.
+		{"just above 2^-25", exp | 0x400000, 0x0001},
+		// The top of the exponent's range, still below 2^-24.
+		{"top of e=-10", exp | 0x7fffff, 0x0001},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := FromFloat32(math.Float32frombits(c.bits))
+			if got != c.want {
+				t.Errorf("FromFloat32(%v) = %#04x, want %#04x; a `<=` in the underflow test "+
+					"would answer 0x0000 here", math.Float32frombits(c.bits), got, c.want)
+			}
+		})
+	}
+}

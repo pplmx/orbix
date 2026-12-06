@@ -12088,3 +12088,48 @@ if i := leadLen(s, fam); i > 0 { ... }
 本节记录。**没有代码改动，因为没找到值得改的。**
 
 `just check` 全绿。
+
+## 第四十八轮：`State.String` 的七个分支补全，其余三个低覆盖函数是已有结论，2026-12-06
+
+变异扫描连着几轮只出等价，这轮换回覆盖率剖面，看低于 70% 的四个函数。
+
+### 补上的那一个：`jsongrammar.State.String` 38.5% → 92.3%
+
+七个分支里没有一个测试。它存在的理由是**让失败消息说出解码器停在哪里**，而第 31 轮我给它补的
+`TestStateDescribesTheMasksPosition` 只覆盖了三种状态（起始、成员值、完成）。
+
+`TestStateStringNamesEveryPosition` 十一个用例逐分支：
+
+```text
+start / object value / array value-or-close / string / number / literal
+       / member name / colon / comma-or-end / complete
+```
+
+写的时候踩了一个坑：先用 `[1` 想触发 `classAfter`，得到「inside a number」。因为 `1` 后面还可能
+跟 `.5` 或 `e3`，解析器不能断定数字结束。换成 `[true` 才到 `classAfter`。**这正是这个函数要
+区分的东西——它描述的是「还能接受什么」，不是「已经读到什么」。**
+
+注入验证：把 `"inside a string"` 改成 `"inside a number"` → RED，报
+`after "\"abc" the state describes itself as "inside a number", want "inside a string"`。
+
+剩下的 7.7% 是 `switch` 之后的兜底 `return`，`class` 的七个常量都有分支，它不可达。
+
+### 其余三个：都是本文件已经写过的结论
+
+- **`otel.StartTrace` 55.6%。** 未覆盖的是 `NewTraceID`/`NewSpanID` 失败时的两条 `noteDropped`
+  臂。本文件 9360 行前后已逐条排除，连「`crypto/rand` 文档说 never return an error 是不是推翻了
+  注释」这个疑问都查过源码（默认 Reader 走 `drbg`，`Read` 自己 `fatal` 再 `panic`，永远不把
+  error 交回调用方）。
+- **`llama.feedForward` 66.7%。** 本文件已记「那 33.3% 是四个 `MatVec`/`kernel` 调用的错误返回，
+  属于算术而不是信息」。
+- **`llama.feedForwardRows` 64.7%。** 同一族。
+
+**三条都不重新验证。** 本文件 1076 行那句「这一轮验证了哪些方向、结论是什么本身是下一轮的起点
+——否则同样的四处会被再验一遍」说的就是现在这种情况：读记录比重跑省半小时，且不会得到新结论。
+
+### 判据
+
+**低覆盖率清单要先减掉已有结论，剩下的才值得补。** 这一轮 4 个候选里 3 个是本文件写过的，
+1 个是真缺口。如果从最高覆盖率往下逐个试，会花掉四倍时间得到同样的结果。
+
+`just check` 全绿。

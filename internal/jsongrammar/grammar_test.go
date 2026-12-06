@@ -438,3 +438,49 @@ func TestRefusedByteDoesNotCount(t *testing.T) {
 		t.Errorf("a refused byte was counted: %d became %d", n, s.Accepted())
 	}
 }
+
+// TestStateStringNamesEveryPosition covers each arm of State.String.
+//
+// The function exists so a failure can say where a decoder stuck rather than only that it did,
+// and `just coverage` reported it at 38.5%: three of its seven answers had no test. A diagnostic
+// with untested arms is the kind that reads plausibly and is wrong -- "inside the literal" with
+// the wrong literal, or "expecting a value" where a colon is actually owed.
+//
+// Each case feeds a prefix that leaves the parser in one class, then asserts the sentence. The
+// prefixes are chosen so the class is the only thing they have in common: `{"a":` is classColon
+// whatever the member name is, and `[` is classValue inside an array rather than inside an object.
+func TestStateStringNamesEveryPosition(t *testing.T) {
+	cases := []struct {
+		name   string
+		prefix string
+		want   string
+	}{
+		{"start of a document", "", "expecting a value"},
+		{"inside an object, a value is owed", `{"a":`, "expecting a value"},
+		// A value is owed inside an array, which is a different sentence because the array may
+		// also close there. `[` alone is enough: nothing has been read since the bracket.
+		{"inside an array, a value or a close", `[`, "expecting a value or ']'"},
+		{"inside a string", `"abc`, "inside a string"},
+		{"inside a number", `1`, "inside a number"},
+		{"inside a literal", `tr`, `inside the literal "true"`},
+		{"expecting a member name", `{`, "expecting an object member name or '}'"},
+		{"expecting a colon", `{"a"`, "expecting ':'"},
+		// A literal, not a digit: `1` leaves the parser inside the number, because `1.5` and
+		// `1e3` are still possible. `true` cannot be extended, so the parser is past the value.
+		{"expecting a comma or the end", `[true`, "expecting ',' or the end of the container"},
+		{"a complete document", `{}`, "a complete document"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var s State
+			for i := range len(c.prefix) {
+				if !s.Step(c.prefix[i]) {
+					t.Fatalf("prefix %q refused at byte %d", c.prefix, i)
+				}
+			}
+			if got := s.String(); got != c.want {
+				t.Errorf("after %q the state describes itself as %q, want %q", c.prefix, got, c.want)
+			}
+		})
+	}
+}

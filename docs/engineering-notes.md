@@ -13327,3 +13327,46 @@ binary16 转换，数学上容易出细微错，所以写了个探针去穷举�
 重复；探针的价值只剩下「确认了现有测试在正确的实现上通过」，而那本来就是 `just check` 说的。
 
 `just check` 全绿。
+
+## 第七十四轮：差一点拿条件不同的两个数去比文档，2026-12-06
+
+负载从 400 降到 148（128 核），于是试了一次 `orbix bench`，想复核 `docs/performance.md` 里的数字。
+
+### 实测
+
+```text
+concurrency=1,  max_tokens=8   58.7 / 62.6 / 57.6 tok/s   （三次，±4%）
+concurrency=1,  max_tokens=32  74.2 tok/s
+concurrency=16, max_tokens=32  144.8 tok/s
+```
+
+三次的 ±4% 比预想的好，说明**这台机器即使负载 148 也能给出可用的相对读数**——这本身修正了我前几轮
+「load > 100 就完全不能测」的印象。
+
+### 然后差点犯的错
+
+文档说：
+
+> The speed comes from parallelism over independent outputs instead, which took decoding on
+> stories15M from 65 to 235 tok/s on a 128-core EPYC.
+
+本机也是 128 核，我的单流是 74.2，于是想「差了 14%，超出波动」。**这是把两个不同的量放在一起比。**
+
+那段紧接着的解释说的是 **`--workers`**——kernel 层面把一次矩阵乘拆到多个 goroutine——而我第一次跑的
+是 `--concurrency`（请求并发）。实测 `--workers 1` 与 `--workers 32` 在 stories15M 上是 63.2 与
+63.7，**几乎相同**，因为帮助文本自己写着：
+
+> a small model does not use a large number
+
+stories15M 太小，workers 没有可拆的东西。文档里 65→235 那一对说的是**大模型**上的效果，不是这个
+19 MB 文件。
+
+### 判据
+
+**比较之前先问「这两个数是在同一个变量上取的么」。** 我把 `--concurrency` 的结果拿去比 `--workers`
+的结论，中间隔着一句「comes from parallelism over independent outputs instead」——那句正是在说
+「不是你可能以为的那个并行」。
+
+AGENTS.md 记过「基线选错比算术错更常见」，这一轮是它的一个具体形态：**不是基线错，是主语错。**
+
+`just check` 全绿。

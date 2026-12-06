@@ -43,11 +43,18 @@ func TestCheckGuardRecipeReportsBothVerdicts(t *testing.T) {
 		broken = "quant 14 formats/14751 values"
 		guard  = "TestNotesDocQuantCrossCheckCountMatchesTheCorpus"
 	)
-	// An untouched copy, restored after each case. The recipe restores the document itself through
-	// its trap, but this test asserts the repository is clean afterwards rather than trusting it.
+	// The document is checked after each case rather than trusted to the recipe's trap.
+	//
+	// Two things had to change for that check to be true rather than merely strict. What it
+	// asserts is "this run's break is gone", not "the file is byte-identical to the copy read
+	// before the case": the stronger form fails when another run's edit is the file's current
+	// content, which belongs to that run and is about to be restored by it. And every read of the
+	// document goes through readUnderLock, the same lock the recipe edits under, because a plain
+	// read can land inside another run's critical section. Measured 2026-12-06: `just test-race`
+	// and `just isolate` started together reported the document "left modified" when it was clean
+	// a moment later.
 	path := filepath.Join(root, doc)
-	before, err := os.ReadFile(path)
-	if err != nil {
+	if _, err := readUnderLock(path); err != nil {
 		t.Fatalf("read %s: %v", doc, err)
 	}
 
@@ -65,9 +72,20 @@ func TestCheckGuardRecipeReportsBothVerdicts(t *testing.T) {
 			}
 			code = exit.ExitCode()
 		}
-		if after, rerr := os.ReadFile(path); rerr == nil && string(after) != string(before) {
-			t.Fatalf("`just check-guard` left %s modified; its trap restores the file, so a "+
-				"changed document means the next case runs against a broken one", doc)
+		// The break must be undone: args[2] is the PATTERN of `check-guard DOC PATTERN WITH GUARD`,
+		// so it is present iff the substitution was rolled back. Checking that the pattern is back
+		// rather than that the replacement is gone is the narrower claim and the correct one --
+		// the document may legitimately quote a replacement (this file's own notes do), while the
+		// absence of the pattern means an edit is still applied.
+		//
+		// Only codes 0 and 1 substituted anything; 2 is a refusal taken before the edit.
+		if code == 0 || code == 1 {
+			if after, rerr := readUnderLock(path); rerr == nil &&
+				!strings.Contains(string(after), args[2]) {
+				t.Fatalf("`just check-guard` left its edit applied: %s no longer contains %q. "+
+					"Its trap restores the file, so a surviving edit means the next case runs "+
+					"against a broken document", doc, args[2])
+			}
 		}
 		return code, string(out)
 	}
@@ -147,4 +165,24 @@ func TestCheckGuardRecipeReportsBothVerdicts(t *testing.T) {
 			t.Errorf("the refusal does not list the line the copies are on:\n%s", out)
 		}
 	})
+}
+
+// readUnderLock reads a file while holding the same lock `just check-guard` edits it under.
+//
+// The recipe takes an exclusive flock on the document for the whole edit-test-restore cycle, so a
+// read through the same lock sees the document either entirely before a run or entirely after it,
+// never half way through another one's break. Without it this test's own verification can observe
+// a concurrent run's edit and report it as this run's leftover.
+//
+// The lock is taken by running `flock` rather than by calling flock(2): Go's standard library
+// exposes no flock, syscall.Flock is unix-only, and this repository takes no dependencies -- the
+// alternatives were a build-tagged file per platform or a dependency, both far more machinery than
+// a test helper is worth. Where the command is absent this reads unlocked, which is exactly what
+// the assertion did before the lock existed rather than a new failure mode; the darwin CI job is
+// the reason that path has to work.
+func readUnderLock(path string) ([]byte, error) {
+	if _, err := exec.LookPath("flock"); err != nil {
+		return os.ReadFile(path)
+	}
+	return exec.Command("flock", "-s", path, "cat", path).Output()
 }

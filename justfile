@@ -723,6 +723,14 @@ mutate file pkg:
 #     pattern lands in, and the copy the guard reads is untouched. Measured 2026-12-02: a sentence
 #     present three times in one document sent the edit to the wrong two.
 #
+# A third is not about the edit at all: two runs of this recipe at the same time edit one document,
+# so each one's baseline and each one's verdict describe the other's half-written file. Measured
+# 2026-12-06 by starting three concurrently: all three failed, one with the GREEN case reporting RED
+# and another with RED reporting GREEN, while the same command run alone passed. A lock serialises
+# them instead. `mutate` and `mutate-cmp` need no lock because they edit a file this test does not
+# read, but the two gates that run the whole suite at once -- `just test-race` and `just isolate` --
+# both reach this recipe, and running those side by side is exactly what a busy developer does.
+#
 # GUARD's package is found by looking for the function, since `go test -run` on a name nothing
 # matches exits 0.
 #
@@ -739,6 +747,16 @@ check-guard doc pattern with guard:
     replacement="$3"
     guard="$4"
     [ -f "$doc" ] || { echo "no such file: $doc" >&2; exit 1; }
+    # One run at a time, because the edit below is applied to the document every run shares. flock
+    # on the document itself rather than a lock file beside it: no stray file to clean up, and the
+    # lock is released when this process exits however it exits. The wait is silent and unbounded
+    # -- these runs take seconds, and a bounded wait would trade a wait for an intermittent failure
+    # to diagnose. Where flock is absent the run proceeds unlocked, which is the behaviour before
+    # this line rather than a new failure mode.
+    if command -v flock >/dev/null 2>&1; then
+        exec 9<"$doc"
+        flock 9
+    fi
     before=$(grep -cF -- "$pattern" "$doc" || true)
     if [ "$before" -eq 0 ]; then
         printf '%s does not contain %s\n' "$doc" "$pattern" >&2

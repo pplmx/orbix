@@ -13576,3 +13576,39 @@ AGENTS.md 那条「写下标识符之前先让工具确认它存在」写的就�
 这与本仓 `xcheck*` 系列是同一个思路，只是对象换成了 OTLP 而不是 GGUF 或量化块。
 
 `just check` 全绿。
+
+## 第七十九轮：collector 不可达时 serve 仍正常，端到端确认了一次，2026-12-06
+
+上一轮验证了 OTLP 的**编码**。这轮验证**可用性**：把 `--otlp-endpoint` 指向一个没人监听的端口
+（`127.0.0.1:19999`），看 `serve` 会不会被拖慢或拖垮。
+
+### 实测
+
+```text
+/healthz           200  {"model":"llama","status":"ok"}
+/v1/completions    200  耗时 47.6 ms
+/metrics           orbix_trace_spans_dropped_total 1
+```
+
+三条都对：服务照常工作，请求耗时没有因为导出失败而拉长，丢弃被计数。
+
+### 这条属性本来就有守卫
+
+- `internal/otel/doc.go:27`：「a collector that is down must not fail a generation request, so an
+  export error is dropped rather than retried」
+- `TestExporterDropsRatherThanBlocks` 的注释：「is the availability property: tracing must never
+  make a request slow」
+- `exporter.go:214` 解释了**为什么不重试**：down 的 collector 重试只会堆队列。
+
+所以这不是缺口。**这轮补的是端到端那一层**：前面三条都是包内断言，没有一条经过真实的
+`serve` 进程、真实的 TCP 连接失败、真实的 `/metrics` 读数。
+
+### 判据
+
+**「包里有测试」与「整条链路通」之间隔着一层装配。** `TestExporterDropsRatherThanBlocks` 证明
+exporter 自己不会阻塞；它不证明 `serve` 给 exporter 的 goroutine 不会在关闭时被漏掉、不证明
+计数器被接到了 `/metrics` 上。
+
+这一轮这三样都在一个真实进程上看到了，代价是起一个服务加一次 curl。
+
+`just check` 全绿。

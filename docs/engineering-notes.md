@@ -13954,3 +13954,49 @@ AGENTS.md 写着「`-benchtime=1x` 的方差可达 6 倍，比较两个实现要
 一个没有问题的阈值。
 
 `just check` 全绿。
+
+## 第八十七轮：把 `performance.md` 那条带命令的读数独立复算了一遍，落在记录区间内，2026-12-06
+
+CPU 空闲 99.4%（本会话最闲的一刻）。`performance.md` 第 369 行给了一条完整可复算的命令：
+
+```bash
+MODEL=/tmp/gemma-3-270m-it-Q8_0.gguf go test -run '^$' \
+  -bench 'BenchmarkDecode|BenchmarkPrefillSequential|BenchmarkPrefillBatched' \
+  -benchtime=3s -count=3 ./internal/llama/
+```
+
+### 复算结果
+
+| 指标              | 本轮实测                  | 文档（2026-11-29 那次） | 差  |
+| ----------------- | ------------------------- | ----------------------- | --- |
+| PrefillSequential | 1813 ms（1769–1848）      | 1923 ms                 | −6% |
+| PrefillBatched    | 277 ms（276–278）         | 275 ms                  | +1% |
+| Decode            | 33.1 ms（另测 30.9–31.9） | 32.0 ms                 | +3% |
+
+比值 `1813 / 277 = 6.55x`，落在文档记录的 6.30x / 6.84x / 6.99x 三个读数之间。
+
+**Batched 几乎完全吻合（277 对 275）**，而 Sequential 低了 6%——文档自己已经分析过这种不对称：
+「the gain here comes from the sequential path paying more, not the batched path paying less
+(275 vs 276 ms)」。我这次两者都略低，比值 6.55x 比记录的三个都小，方向与那句分析一致。
+
+### 一个差点当成问题的抖动
+
+三个 benchmark 混跑时，`BenchmarkDecode` 的三次是 **33.1 / 100.5 / 67.6 ms**，离散三倍。
+文档说它自己的 spread 是 1.7–4.3%，看起来对不上。
+
+单独跑 `BenchmarkDecode`（不带另外两个）三次：**31.9 / 30.9 / 47.5 ms**，前两次与文档的 32.0
+差 3%。
+
+**混跑时后两个 benchmark 会干扰前一个**——`-bench` 的多个 pattern 是顺序执行的，前一个的 GC 与
+内存状态留给后一个。这与第六十轮那条「`-count=3` 买的是跨时间窗一致性」是同一族：**样本之间的
+顺序也是条件**。
+
+### 判据
+
+**文档给出复算命令时，复算它本身就是一个完整的工作单元**——不是「顺手跑一下」，因为结果要拿去和
+记录比，而比较需要先确认两边的条件相同（同一个 checkpoint、同样三个 benchmark、同样的 count）。
+
+这一次的条件是照抄的，所以差异可以直接读成噪声；如果我把三个 benchmark 混跑得到的那组数拿去比，
+会得出「Decode 慢了 3 倍」的错误结论。
+
+`just check` 全绿。

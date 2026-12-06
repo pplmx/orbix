@@ -53,7 +53,9 @@
 //     template writes `content.split('</think>')|last` on a reply that may not contain the
 //     marker at all. selectattr is what Mistral's published templates use to pick the turns they
 //     render, `messages|selectattr("role", "equalto", "user")|list`, and without it those
-//     templates did not parse at all. + adds two integers and joins anything
+//     templates did not parse at all. Its test argument takes boolean, equalto (also spelled eq
+//     or sameas), defined and none -- not the set `is` accepts; the one-argument form tests the
+//     field's truth, which is Jinja2 defaulting the test to boolean. + adds two integers and joins anything
 //     else as text, which is Jinja2's behaviour for the first and a divergence for the second:
 //     {{ 1 + 2 }} is "3" on both, while {{ "a" + 1 }} is "a1" here and a TypeError there. Whether
 //     a value is a number is decided from its text, so {{ "5" + 1 }} is "6" here and a TypeError

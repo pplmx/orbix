@@ -13658,3 +13658,44 @@ access log 走 stdout 是个常见错误，而且**只在管道里才暴露**：
 哪个流里，后者只有真的把两个流分开才看得见。**
 
 `just check` 全绿。
+
+## 第八十一轮：调度与队列的四个 flag 在真实进程上逐个确认，2026-12-06
+
+接着前两轮的做法，把 `configuration.md` 里几个只写过没跑过的 flag 走一遍。
+
+### 四条都符合文档
+
+```text
+--policy shortest            横幅：scheduling: 1 active, 4 queued max, shortest policy
+--max-active 3 --max-queued 0  横幅：scheduling: 3 active, 24 queued max
+                              文档说「0 means 8x max-active」，3 × 8 = 24
+队列满（max-active 1, max-queued 1，12 个并发）  10 个 503、2 个 200
+503 的响应头                                  Retry-After: 1
+503 的响应体                                  "engine: too many requests waiting
+                                              (1 queued for 1 active slots); retrying after
+                                              the Retry-After delay succeeds once the queue
+                                              drains, but a backlog that fills repeatedly
+                                              needs a l…"
+```
+
+最后那条消息带出了几个**只有真实拥塞时才看得到**的东西：排队的数、活跃槽位数、以及「反复填满需要更大
+的池」这句话——它把「重试就好」与「重试也没用」两种情况分开了。
+
+### 找拥塞状态花了几次
+
+前两次想抓 503 都拿到 200：一次是在并发请求全部走完之后才发，一次是单个请求压不满队列。
+
+```bash
+# 起 6 个 2000-token 的请求压满，再发第 7 个
+for i in $(seq 1 6); do curl ... & done; sleep 0.5; curl -D- ...
+```
+
+**「抓一个错误响应」需要一个能维持住那个状态的手段**，不是重发一次就行。
+
+### 判据
+
+**验证错误路径要能先造出那个状态。** 这与本文件记过的「删掉实现看红不红」是同一件事的两面：
+一个要造出**失败**，一个要造出**拥塞**。两者都不能靠读代码确认——代码写着 `503`，不代表那条
+分支在这台机器的这个配置下真的会被走到。
+
+`just check` 全绿。

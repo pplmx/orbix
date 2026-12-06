@@ -1212,3 +1212,266 @@ func TestNegativeBlockSizeFallsBackLikeZero(t *testing.T) {
 			got, want)
 	}
 }
+
+// TestBlockPoolGuardsSitOnTheirBoundaries puts every id and length check in paged.go exactly on the
+// value it exists to separate.
+//
+// `just mutate-cmp internal/llama/paged.go internal/llama` left eleven of twenty-six sites alive,
+// and all eleven were the same shape: a bound whose test used a value far past it. The refcount
+// guard here was exercised with id 99 against a four-block pool, which is out of range under every
+// spelling of the comparison -- `<` and `<=` and `>=` and `>` all reject 99. A flip survives when no
+// test puts the value *on* the boundary, and 99 is not on it.
+//
+// So each case below uses the two values a `<=`-versus-`<` mistake actually separates:
+//
+//   - id == total, the first id past the end. Turning `int(id) >= p.total` into `>` admits it and
+//     indexes p.refs out of range.
+//   - id == -1, which only the `< 0` half rejects.
+//   - n == 0 for a length, where refusing the empty range would be the bug.
+func TestBlockPoolGuardsSitOnTheirBoundaries(t *testing.T) {
+	pool := pagedPool(t, testConfig(), 2)
+	total := pool.total
+	if total < 2 {
+		t.Fatalf("pool holds %d blocks, too few to have a boundary distinct from -1", total)
+	}
+
+	t.Run("an id one past the last block", func(t *testing.T) {
+		// Both refcount paths, because each carries its own copy of the bound.
+		if err := pool.release(int32(total)); err == nil {
+			t.Errorf("release(%d) accepted the first id past a %d-block pool; it indexes "+
+				"p.refs out of range", total, total)
+		} else if !strings.Contains(err.Error(), strconv.Itoa(total)) {
+			t.Errorf("release(%d) error %q does not name the id", total, err)
+		}
+		if err := pool.retain(int32(total)); err == nil {
+			t.Errorf("retain(%d) accepted the first id past a %d-block pool", total, total)
+		}
+		if got := pool.RefCount(int32(total)); got != 0 {
+			t.Errorf("RefCount(%d) = %d, want 0", total, got)
+		}
+		// The last legal id has to answer without panicking: the bound above must reject only
+		// total and beyond, not total-1. An idle pool reports zero holders for it, which is the
+		// expected reading rather than a failure.
+		if got := pool.RefCount(int32(total - 1)); got != 0 {
+			t.Errorf("RefCount(%d) = %d on an idle pool, want 0", total-1, got)
+		}
+	})
+
+	t.Run("an id of -1", func(t *testing.T) {
+		// -1 is in range for a signed comparison against total alone, so the `< 0` half is what
+		// rejects it; a guard written as `id <= 0` would also reject block 0, which is legal.
+		if err := pool.release(-1); err == nil {
+			t.Error("release(-1) accepted a negative id")
+		}
+		if err := pool.retain(-1); err == nil {
+			t.Error("retain(-1) accepted a negative id")
+		}
+		if got := pool.RefCount(-1); got != 0 {
+			t.Errorf("RefCount(-1) = %d, want 0", got)
+		}
+	})
+
+	t.Run("block zero is legal", func(t *testing.T) {
+		// The other half of the same boundary: a `< 0` guard flipped to `<= 0` rejects block 0,
+		// and no other test takes that id directly.
+		id, err := pool.acquire()
+		if err != nil {
+			t.Fatalf("acquire: %v", err)
+		}
+		defer func() { _ = pool.release(id) }()
+		if got := pool.RefCount(id); got == 0 {
+			t.Errorf("block %d has no holders after acquire, so it is either unreachable or the "+
+				"refcount guard rejects it", id)
+		}
+		// Block 0 specifically: acquire hands out the free list in order on a fresh pool, so
+		// this is the id a `id <= 0` mistake would reject.
+		if id != 0 {
+			t.Logf("acquire returned block %d rather than 0, so this case does not cover the "+
+				"first block", id)
+		}
+	})
+}
+
+// TestPagedSpansRefusesOnlyOutsideItsRange covers spans' two length bounds at zero.
+//
+// `n < 0 || n > c.cfg.ContextLen` decides whether a position count is addressable. The surviving
+// flips were `n < 0` -> `n <= 0` (which refuses an empty range that a zero-token pass legitimately
+// asks for) and `n > ContextLen` -> `n >= ContextLen` (which refuses a full-context one). Neither
+// is reachable from a test that only passes ordinary lengths, so both are asserted here at 0, -1
+// and ContextLen -- and the arithmetic that makes ContextLen legal is stated rather than assumed.
+func TestPagedSpansRefusesOnlyOutsideItsRange(t *testing.T) {
+	cfg := testConfig()
+	// A pool with exactly the blocks ContextLen positions need, so the block-count check cannot
+	// fire before the length check this test is about.
+	blockSize := 2
+	blocks := (cfg.ContextLen + blockSize - 1) / blockSize
+	pool, err := NewBlockPool(cfg, BlockPoolOptions{BlockSize: blockSize, Blocks: blocks})
+	if err != nil {
+		t.Fatalf("NewBlockPool: %v", err)
+	}
+	c := pool.New()
+	// Hand the cache every block the pool holds, so spans reaches its own length guards instead
+	// of failing on the block-count check that comes after them.
+	for pos := range cfg.ContextLen {
+		if err := c.ensureBlocks(pos); err != nil {
+			t.Fatalf("ensureBlocks(%d): %v", pos, err)
+		}
+	}
+	if got := c.BlocksHeld(); got != blocks {
+		t.Fatalf("the cache holds %d blocks, want the pool's %d", got, blocks)
+	}
+
+	if _, _, err := c.spans(0, 0, 0); err != nil {
+		t.Errorf("spans(0, 0, 0) refused an empty range: %v\nan empty pass is legal -- a "+
+			"caller with no positions still asks", err)
+	}
+	if _, _, err := c.spans(0, 0, -1); err == nil {
+		t.Error("spans accepted -1 positions")
+	}
+	if _, _, err := c.spans(0, 0, cfg.ContextLen); err != nil {
+		t.Errorf("spans(0, 0, %d) refused a full-context range: %v\nthe length bound is "+
+			"inclusive; a request for the whole window is the case the paged cache exists for",
+			cfg.ContextLen, err)
+	}
+	if _, _, err := c.spans(0, 0, cfg.ContextLen+1); err == nil {
+		t.Errorf("spans accepted %d positions in a %d-position context",
+			cfg.ContextLen+1, cfg.ContextLen)
+	}
+}
+
+// TestNewBlockPoolRefusesEachBadConfigFieldOnItsOwnBoundary covers the three-way Config check and
+// the two derived bounds in NewBlockPool.
+//
+// The existing "an empty config" case passes a zero Config, which trips every field at once and
+// leaves `Layers <= 0`, `KVHeads <= 0` and `HeadDim <= 0` indistinguishable: a flip in any one of
+// them still sees another still true, so the refusal looks caught when nothing tested it. Measured
+// with `just mutate-cmp internal/llama/paged.go internal/llama`: all three halves of that line
+// survived, as did the derived `kvDim <= 0` and the `>` half of the budget comparison.
+//
+// Each case here therefore zeroes exactly one field of an otherwise valid config. `-1` is not
+// needed for these: the fields are counts read from a file, and zero is the boundary that a
+// `<= 0` and a `< 0` disagree about.
+func TestNewBlockPoolRefusesEachBadConfigFieldOnItsOwnBoundary(t *testing.T) {
+	valid := testConfig()
+	if _, err := NewBlockPool(valid, BlockPoolOptions{BlockSize: 2, Blocks: 2}); err != nil {
+		t.Fatalf("the base config was refused, so every case below would describe it: %v", err)
+	}
+
+	cases := []struct {
+		field string
+		cfg   Config
+	}{
+		{"Layers", func() Config { c := valid; c.Layers = 0; return c }()},
+		{"KVHeads", func() Config { c := valid; c.KVHeads = 0; return c }()},
+		{"HeadDim", func() Config { c := valid; c.HeadDim = 0; return c }()},
+	}
+	for _, c := range cases {
+		t.Run(c.field+" of zero", func(t *testing.T) {
+			_, err := NewBlockPool(c.cfg, BlockPoolOptions{BlockSize: 2, Blocks: 2})
+			if err == nil {
+				t.Fatalf("NewBlockPool accepted a config with %s = 0; the pool would size an "+
+					"allocation from it", c.field)
+			}
+			if !strings.Contains(err.Error(), "valid config") {
+				t.Errorf("%s = 0 was refused by a message that does not say the config is the "+
+					"problem: %v", c.field, err)
+			}
+		})
+	}
+}
+
+// TestNewBlockPoolChecksItsBudgetAgainstTheWholeFigure covers the memory guard.
+//
+// NewKVCache has had this test since the budget hook was indirected; NewBlockPool had none, so
+// replacing `total > budget` with `total >= budget` -- which refuses a pool that fits exactly --
+// was invisible. The figure charged is deliberately the whole cache: every layer, both k and v,
+// four bytes, plus the free list and the refcounts. A guard over one layer's share would let a
+// multi-layer pool through, so the assertion below is on the arithmetic as much as on the refusal.
+func TestNewBlockPoolChecksItsBudgetAgainstTheWholeFigure(t *testing.T) {
+	t.Run("a pool larger than the reported budget", func(t *testing.T) {
+		old := availableMemoryHook
+		t.Cleanup(func() { availableMemoryHook = old })
+		availableMemoryHook = func() int64 { return 1 << 20 } // 1 MiB
+
+		// 64 blocks x 16 positions x (2 kv heads x 4 values) x 4 bytes x 2 x 2 layers is
+		// 64*16*8*4*4 = 131072 bytes plus a little bookkeeping, well past 1 MiB when the block
+		// count grows; the small pool below is chosen to cross it.
+		cfg := testConfig()
+		if _, err := NewBlockPool(cfg, BlockPoolOptions{BlockSize: 16, Blocks: 2048}); err == nil {
+			t.Fatal("NewBlockPool allocated past the reported available memory")
+		} else if !strings.Contains(err.Error(), "GiB is available") {
+			t.Errorf("the refusal does not name the budget: %v", err)
+		}
+	})
+
+	t.Run("a budget of zero skips the check", func(t *testing.T) {
+		// Same rule as NewKVCache: refusing a legitimate pool because the kernel could not say
+		// how much memory exists would be the worse mistake.
+		old := availableMemoryHook
+		t.Cleanup(func() { availableMemoryHook = old })
+		availableMemoryHook = func() int64 { return 0 }
+
+		cfg := testConfig()
+		if _, err := NewBlockPool(cfg, BlockPoolOptions{BlockSize: 2, Blocks: 4}); err != nil {
+			t.Errorf("NewBlockPool refused a small pool when the budget was unknown: %v", err)
+		}
+	})
+
+	t.Run("a pool that fits the budget exactly is accepted", func(t *testing.T) {
+		// The `>` half of the comparison. A budget equal to the total is the last value that must
+		// be admitted; `total >= budget` would refuse it.
+		cfg := testConfig()
+		const blocks, blockSize = 4, 2
+		kvDim := int64(cfg.KVHeads) * int64(cfg.HeadDim)
+		positions := int64(blocks) * blockSize
+		perLayer := positions * kvDim
+		total := int64(cfg.Layers)*2*perLayer*4 + 2*8*blocks
+
+		old := availableMemoryHook
+		t.Cleanup(func() { availableMemoryHook = old })
+		availableMemoryHook = func() int64 { return total }
+
+		if _, err := NewBlockPool(cfg, BlockPoolOptions{BlockSize: blockSize, Blocks: blocks}); err != nil {
+			t.Errorf("NewBlockPool refused a pool needing exactly %d bytes against a budget of "+
+				"the same size: %v", total, err)
+		}
+		// And one byte less must be refused, so the boundary is pinned from both sides.
+		availableMemoryHook = func() int64 { return total - 1 }
+		if _, err := NewBlockPool(cfg, BlockPoolOptions{BlockSize: blockSize, Blocks: blocks}); err == nil {
+			t.Errorf("NewBlockPool accepted a pool needing %d bytes against a budget of %d",
+				total, total-1)
+		}
+	})
+}
+
+// TestNewBlockPoolRefusesAConfigWhoseGeometryOverflows covers the `kvDim <= 0` guard.
+//
+// It looks redundant beside the three-field check above -- kvDim is KVHeads*HeadDim, and both are
+// positive by then -- but it is reachable: the product is computed in int64, and two positive ints
+// whose product exceeds MaxInt64 wrap to a negative value. A Config with HeadDim = 2^62 and
+// KVHeads = 3 gives kvDim = -2^62, which reaches the sizing arithmetic as a negative length and
+// makes the allocation panic instead of returning an error.
+//
+// `just mutate-cmp` reported this comparison surviving twice, and the reason is the same as for the
+// three-field line: the only test reaching it passed a zero Config, where the earlier check fires
+// first. Neither guard needs the other removed to be right, but a reader is entitled to know which
+// one catches what, and that is what this test states.
+func TestNewBlockPoolRefusesAConfigWhoseGeometryOverflows(t *testing.T) {
+	cfg := testConfig()
+	cfg.KVHeads = 3
+	cfg.HeadDim = 1 << 62
+	if kvDim := int64(cfg.KVHeads) * int64(cfg.HeadDim); kvDim >= 0 {
+		t.Fatalf("the premise is wrong: %d*%d = %d, not negative; pick a pair that overflows",
+			cfg.KVHeads, cfg.HeadDim, kvDim)
+	}
+	// Every field is positive, so the three-field check above passes this config and the guard
+	// under test is the one that has to refuse it.
+	_, err := NewBlockPool(cfg, BlockPoolOptions{BlockSize: 2, Blocks: 2})
+	if err == nil {
+		t.Fatal("NewBlockPool accepted a config whose KV geometry overflows int64; the " +
+			"negative product reaches the allocation as a length and panics rather than erroring")
+	}
+	if !strings.Contains(err.Error(), "valid config") {
+		t.Errorf("the refusal does not say the config is the problem: %v", err)
+	}
+}

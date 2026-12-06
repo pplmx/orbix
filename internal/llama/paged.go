@@ -159,11 +159,19 @@ func NewBlockPool(cfg Config, opts BlockPoolOptions) (*BlockPool, error) {
 	// wraps to a negative length, which make() panics on, and a large-but-addressable length is
 	// granted as virtual memory the caller then cannot touch.
 	kvDim := int64(cfg.KVHeads) * int64(cfg.HeadDim)
+	// Reachable with every field above positive: both operands are ints, so a pair whose product
+	// exceeds MaxInt64 wraps. HeadDim = 2^62 with KVHeads = 3 gives a negative product that would
+	// otherwise reach make() as a length. TestNewBlockPoolRefusesAConfigWhoseGeometryOverflows.
 	if kvDim <= 0 {
 		return nil, fmt.Errorf("llama: block pool needs a valid config, got %s", cfg)
 	}
 	positions := int64(opts.Blocks) * int64(block)
 	perLayer := positions * kvDim
+	// The boundary here is 2^56 blocks at the smallest legal geometry, which is 268 million GiB of
+	// free list alone -- far past what any machine can hand out. So neither `>` nor `>=` is
+	// distinguishable by a test that allocates a pool: the earlier make refuses first. It stays
+	// because it is the check that turns an address-space overflow into an error instead of a
+	// panic, and a flip there changes nothing a caller can reach.
 	if int64(opts.Blocks) > math.MaxInt64/2/int64(block)/kvDim/4 {
 		return nil, fmt.Errorf("llama: a pool of %d blocks of %d positions at %d values per"+
 			" position is too large to address", opts.Blocks, block, kvDim)

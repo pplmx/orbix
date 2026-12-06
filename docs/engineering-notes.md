@@ -13799,3 +13799,48 @@ temp 0,   seed 1 与 2     ppo was a big  / ppo was a big        相同（被忽
 无效果，在 `--temp 0.8` 下必须有；只测一边证明不了这句话。
 
 `just check` 全绿。
+
+## 第八十四轮：`--top-k` / `--top-p` 的「只在 temp > 0 时生效」，两半都测了，2026-12-06
+
+上一轮测 `--seed` 时立的判据是「验证一个『没有效果』的声明，要同时测有它和无它两种」。这轮把它
+套到另外两个采样 flag 上。
+
+### `--top-k`
+
+```text
+temp 0,   top-k 1 与 1000   ppo was a big and / ppo was a big and    相同 → 无影响
+temp 0.9, top-k 1 与 1000   ppo was a big and / Emma was very excited 不同 → 有影响
+```
+
+### `--top-p`
+
+```text
+temp 0,   top-p 0.1 与 1.0  ppo was a big and / ppo was a big and      相同 → 无影响
+temp 0.9, top-p 0.1 与 1.0  ppo was a big and / ers were very big today 不同 → 有影响
+```
+
+两条都成立。**`--top-k 1` 在 temp 0.9 下连跑两次给出同一段文本**，也是对的：只留一个候选时
+采样退化成贪心。
+
+### `--top-p` 的三个边界
+
+```text
+--top-p 0    接受（文档：0 disables it）
+--top-p 1.0  接受（是 (0,1] 的上界）
+--top-p 1.5  拒绝：--top-p must be between 0 and 1 (0 disables it)
+```
+
+注意 `0` 是被**接受**的那个边界——文档写的是 `(0,1]`，但这个区间描述的是**生效范围**，不是
+可接受范围。可接受范围是 `[0,1]`，其中 `0` 表示关闭。**两个集合差一个端点，而消息里那句
+「0 disables it」正是为此存在。**
+
+### 判据
+
+**「A 只在 B 时生效」这类声明，两个方向都要一个能区分的输入。** 上面的每一行都选了会让两个
+配置给出**不同**输出的输入——`top-k 1` 与 `top-k 1000` 在 temp 0.9 下必然分岔（一个只留一个
+候选，一个留一千个），所以「相同」只可能是 top-k 没被读。
+
+选 `top-k 5` 与 `top-k 10` 就可能因为两者都留住了正确 token 而看不出差别，那会得到一个
+**看起来通过、实际什么都没测**的结论。
+
+`just check` 全绿。

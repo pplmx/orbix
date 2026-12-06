@@ -12833,3 +12833,47 @@ bash 处理信号的时机受子进程影响。文档现在写清了三层：要
 覆盖范围内。
 
 `just check` 全绿。
+
+## 第六十三轮：`healthcheck --addr` 传完整路径会拼成 `/healthz/healthz`，2026-12-06
+
+继续查 `usage.md` 的可执行片段时发现的。
+
+### 缺陷
+
+`docs/usage.md` 的示例用的是 `--addr http://127.0.0.1:8080`（基础 URL），而 `cmdHealthcheck` 是
+`trimTrailingSlash(addr) + "/healthz"`。传 `--addr http://host:8080/healthz`——**也就是一个人从
+`curl` 里复制出来的那个 URL**——得到：
+
+```text
+orbix: healthcheck: http://127.0.0.1:18899/healthz/healthz answered 404, want 200
+```
+
+代码此前已经处理了「只有 `host:port`、没有 scheme」的情况并给出清楚的修法，但没处理「已经带了
+探测路径」。而后者更常见：标志名是 `--addr`，帮助文本写 "base URL of the server to probe"，读者
+很难从这两处推断出「不要带路径」。
+
+### 改法：接受两种写法
+
+```go
+base := trimTrailingSlash(*addr)
+url := base
+if !strings.HasSuffix(base, "/healthz") {
+    url = base + "/healthz"
+}
+```
+
+实测三种写法都通：`http://h:p`、`http://h:p/`、`http://h:p/healthz`。回归注入（去掉
+`HasSuffix` 判断）→ `TestHealthcheckReportsSuccessAndFailure` 红。
+
+文档也补了一句：两种拼法探测同一个端点，第二种被接受是因为它是从 `curl` 复制出来的形态。
+
+### 判据
+
+**错误消息说清了「拿到了什么」，不等于说清了「该怎么办」。** 原来那条 404 消息把
+`/healthz/healthz` 原样打印出来——信息是完整的，但读者要自己看出是拼接造成的。这与本文件记过的
+「`serve` 收到裸 `host:port` 时报告 parser 看到的东西」是同一类：那条代码特意把它改成了可操作的
+提示，而这条没有。
+
+一个标志的可用性由**最可能被填进去的那个值**决定，不是由文档示例里的那个值决定。
+
+`just check` 全绿。

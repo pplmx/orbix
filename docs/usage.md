@@ -1028,6 +1028,11 @@ orbix healthcheck --addr http://127.0.0.1:8080          # prints ok and the mode
 orbix healthcheck --addr http://127.0.0.1:8080 --quiet  # exit status only
 ```
 
+`--addr` is the server's base URL, and the probe path may be in it or not: both
+`http://host:8080` and `http://host:8080/healthz` probe the same endpoint. The second spelling is
+accepted because it is the URL a reader copies out of `curl`, and appending the path to it once
+produced a request to `/healthz/healthz`.
+
 The port is the one the `HEALTHCHECK` line uses, and it is not read from the server's own
 `--addr`: the two are separate commands. Changing the server's port therefore means changing
 the probe's, or the container reports unhealthy while serving correctly -- the probe fails with

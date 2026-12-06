@@ -54,6 +54,15 @@ func TestHealthcheckReportsSuccessAndFailure(t *testing.T) {
 			t.Errorf("--quiet with %q appended printed %q", suffix, slashed)
 		}
 	}
+
+	// The probe's own path, which is the URL a reader copies out of curl. Appending it a second
+	// time produced /healthz/healthz and a 404 -- measured before this was accepted, and the
+	// message named the concatenation rather than saying the flag may already carry the path.
+	for _, addr := range []string{ok.URL + "/healthz", ok.URL + "/healthz/"} {
+		if err := cmdHealthcheck([]string{"--addr", addr, "--quiet"}); err != nil {
+			t.Errorf("healthcheck with the probe path already in --addr (%q): %v", addr, err)
+		}
+	}
 }
 
 // TestHealthcheckQuietStillFails covers the one pairing the container's health probe depends on.

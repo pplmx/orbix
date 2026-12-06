@@ -38,7 +38,15 @@ func cmdHealthcheck(args []string) error {
 		return fmt.Errorf("healthcheck: --timeout must be positive, got %v", *timeout)
 	}
 
-	url := trimTrailingSlash(*addr) + "/healthz"
+	// The value may already end with the path this command probes. Accepting both spellings is
+	// what a reader expects from a flag documented as "the server to probe": passing
+	// http://host:8080/healthz -- the URL they would type into curl -- used to produce
+	// /healthz/healthz and a 404 that names the concatenation rather than the mistake.
+	base := trimTrailingSlash(*addr)
+	url := base
+	if !strings.HasSuffix(base, "/healthz") {
+		url = base + "/healthz"
+	}
 	// A base URL needs a scheme, and the flag is named --addr like serve's, whose value is a bare
 	// host:port. Passing that form here reaches client.Get as "127.0.0.1:8080/healthz" and fails
 	// with `parse "127.0.0.1:8080/healthz": first path segment in URL cannot contain colon`, which

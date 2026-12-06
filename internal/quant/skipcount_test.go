@@ -78,7 +78,14 @@ func runSuiteWithNoGates(t *testing.T) int {
 	if err != nil {
 		// The child's failure is reported rather than counted: a suite with a failing test also
 		// prints fewer SKIP lines, which would make this guard pass on a broken tree.
-		t.Fatalf("running the suite with no gates set: %v\n%s", err, lastLines(string(out), 40))
+		//
+		// The failure lines lead. `lastLines` alone showed the tail of the output, which after a
+		// failing package is whatever printed last -- usually a fuzz target's PASS -- so the
+		// report said the child exited 1 and named nothing. Measured 2026-12-06 on a `-shuffle`
+		// run: the message was "exit status 1" followed by forty lines of FuzzPreSplit subtests,
+		// and the failing test was nowhere in it.
+		t.Fatalf("running the suite with no gates set: %v\n%s", err,
+			failureLines(string(out), 40))
 	}
 	// This test's own child instance skips by design, and counting it would make the row compare
 	// against itself plus one. Every other skip is what the row is about -- with one exclusion,
@@ -157,6 +164,39 @@ func cutAssign(kv string) (name, value string, ok bool) {
 
 // lastLines returns at most the last n lines of s, so a failing child's message stays readable
 // without printing a thousand lines of test output.
+// failureLines returns the lines that identify what went wrong in a child run, falling back to
+// the tail when the output names no failure.
+//
+// Go's test output puts the useful line at "--- FAIL: TestName" and the reason on the lines under
+// it. Everything after the last failing package is other packages reporting PASS, which is why
+// the tail alone was uninformative.
+func failureLines(s string, n int) string {
+	// A failure is its own line followed by indented lines: subtests, the assertion message, and
+	// their own output. Everything at column zero after that belongs to another test, so the run
+	// of indented lines is where the reason is and where it ends.
+	var out []string
+	inFailure := false
+	for line := range strings.SplitSeq(s, "\n") {
+		switch {
+		case strings.HasPrefix(line, "--- FAIL"), strings.HasPrefix(line, "panic:"):
+			inFailure = true
+		case inFailure && line != "" && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t"):
+			inFailure = false
+		}
+		if !inFailure {
+			continue
+		}
+		out = append(out, line)
+		if len(out) >= n {
+			return strings.Join(out, "\n")
+		}
+	}
+	if len(out) == 0 {
+		return "the child exited non-zero but printed no FAIL line; tail follows:\n" + lastLines(s, n)
+	}
+	return strings.Join(out, "\n")
+}
+
 func lastLines(s string, n int) string {
 	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
 	if len(lines) <= n {

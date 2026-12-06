@@ -511,14 +511,16 @@ Measured 2026-11:
 
 The "none" figure moves every time a gated test is added or un-gated -- it is re-measured
 2026-12-03 with `go test -v ./...`, which is what `TestModelsDocStatesTheNoGateSkipCount` runs; the "all fourteen" figure was last measured
-2026-11 with the same command, on a machine holding every checkpoint, and the middle row the same
-way on 2026-11-25 with six of them downloaded from ModelScope and set. The ten it leaves are
-worth naming because they show what the remaining gates buy: three are the `ORBIX_*` dump switches
-(`TestDumpRope`, `TestDumpDequant`, `TestDumpPreSplit`), which read no checkpoint at all, and seven
-need a file those six do not cover -- Gemma 1, a MoE checkpoint, a Llama v2 file, a FIM/code model,
-one of the four 32-weight quantizations, `TestRopeMatchesReferenceLogprobs`, and
-`TestGenerateReferenceInputs`, which writes a corpus rather than reading one. A machine that has six
-of the fourteen is therefore closer to covered than the ratio suggests.
+2026-11 with the same command, on a machine holding every checkpoint. Each row between those two
+is one measured set of checkpoints, and the row's own first cell names which ones.
+
+The ten left by the 2026-11-25 six-gate row are worth naming because they show what the remaining
+gates buy: three are the `ORBIX_*` dump switches (`TestDumpRope`, `TestDumpDequant`,
+`TestDumpPreSplit`), which read no checkpoint at all, and seven need a file that set does not cover
+-- Gemma 1, a MoE checkpoint, a Llama v2 file, a FIM/code model, one of the four 32-weight
+quantizations, `TestRopeMatchesReferenceLogprobs`, and `TestGenerateReferenceInputs`, which writes a
+corpus rather than reading one. A machine holding those six checkpoints is therefore closer to
+covered than the ratio suggests.
 
 This row said nine, and the sentence beneath it listed three plus six -- an arithmetic that added
 up while the run it described did not. Measured with the six set here: ten skips, named above. The

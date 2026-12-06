@@ -13077,3 +13077,55 @@ the table says 27 skip with no gates and 30 with some gates; setting gates canno
 以为中间行必须是六个，从而不敢加第四行。
 
 `just check` 全绿。
+
+## 第六十八轮：句子说「three」然后点名三个测试，那个 three 是写死的，2026-12-06
+
+上一轮给阶梯表加了三 gate 的行，顺带发现「the middle row」这句话在表里有两行中间行之后不再唯一，
+改成「Each row between those two is one measured set of checkpoints」。
+
+改的时候注意到同一段里还有一句更值得查：
+
+> three are the `ORBIX_*` dump switches (`TestDumpRope`, `TestDumpDequant`, `TestDumpPreSplit`),
+> which read no checkpoint at all
+
+守卫里读它的是 `dumpSwitch, others := 3, countWord(t, m[1])`——**那个 3 是字面量**。
+
+### 实测：把 three 改成 four，守卫不变红
+
+```text
+three -> four  ->  ok（绿）
+```
+
+因为守卫从来不读这个词，它自己有一个 3，而 `3 + 7 = 10` 与行上的 10 对得上。文档说四个、列了三个
+测试名，守卫照样绿。
+
+### 改法：两个数分别读出来，互相比较
+
+- `dumpSwitchSentence` 抓「N are the `ORBIX_*` dump switches (A, B, C)」里的**两个**部分；
+- `claimed` 是那个数词（复用已有的 `countWord`，认得 `three`/`four` 这类）；
+- `listed` 是括号里按逗号数出来的个数；
+- **两者不等就失败**，再用 `listed` 参与 `3 + 7 = 10` 那个求和。
+
+名字本身真不真，由既有的 `TestDocsCiteRealTestNames` 负责——这里只数个数。
+
+### 注入
+
+```text
+three -> four:
+the sentence says 4 dump switches and then lists 3 tests; the count and the list have to agree,
+and only the list is checkable against the tree
+```
+
+### 一个附带修：错误消息曾经打印整篇文档
+
+第一版把 `doc` 整个塞进 `%q`，反向验证时终端刷出了 800 行 Markdown。改掉：错误消息说清两个数不
+一致即可，读者要看全文自己会去开文件。
+
+这是本文件记过的「`lastLines` 打 40 行 fuzz PASS」的同一类——**失败消息的长度也是一种设计**。
+
+### 判据
+
+**守卫里出现的字面量，问一句「它和文档里的哪个词是同一个事实」。** 是同一个事实就得从文档读，
+不能各存一份。`3` 与文档里的 "three" 正是这种关系，而它藏在一个二元赋值里，看起来像代码而不是数据。
+
+`just check` 全绿。

@@ -416,7 +416,16 @@ func TestModelsDocSkipTableRowsAreConsistent(t *testing.T) {
 		t.Fatalf("docs/models.md no longer explains the middle row as \"three are the ORBIX_* " +
 			"dump switches ... and N need a file\"; restore that phrasing or update this pattern")
 	}
-	dumpSwitch, others := 3, countWord(t, m[1])
+	// The dump-switch count comes from the list in the sentence, not from a literal here: the
+	// sentence says "three are the ... dump switches" and then names them, and a fourth dump test
+	// would make the number wrong without a check noticing. The names themselves are verified by
+	// TestDocsCiteRealTestNames, which fails when a cited test does not exist.
+	claimed, listed := dumpSwitchCounts(t, doc)
+	if claimed != listed {
+		t.Errorf("the sentence says %d dump switches and then lists %d tests; the count and the "+
+			"list have to agree, and only the list is checkable against the tree", claimed, listed)
+	}
+	dumpSwitch, others := listed, countWord(t, m[1])
 	// The sentence describes the six-gate set it sits under, which skipped ten; it is not a
 	// claim about whichever middle row happens to be largest.
 	const sixGateSkips = 10
@@ -461,8 +470,35 @@ func skipTableRows(t *testing.T, doc string) []int {
 	return out
 }
 
-// skipExplanation captures the count from "and N need a file those six do not cover".
+// skipExplanation captures the count from "and N need a file that set does not cover".
 var skipExplanation = regexp.MustCompile(`and (\d+|[a-z]+)\s+need a file`)
+
+// dumpSwitchSentence captures both halves of "three are the ORBIX_* dump switches (TestA,
+// TestB, TestC), which read no checkpoint at all": the count word and the names.
+var dumpSwitchSentence = regexp.MustCompile(
+	"(\\d+|[a-z]+) are the `ORBIX_\\*` dump switches\\s*\\(([^)]*)\\)")
+
+// dumpSwitchCounts returns the number the sentence claims and the number of tests it names, and
+// fails when the sentence has been rewritten out of the shape this can read.
+//
+// Two numbers rather than one because they can disagree: the sentence says a word and then lists
+// the tests, and only the list is checkable against the tree. Comparing them here is what catches
+// a fourth dump test being added -- the word would still say three.
+func dumpSwitchCounts(t *testing.T, doc string) (claimed, listed int) {
+	t.Helper()
+	m := dumpSwitchSentence.FindStringSubmatch(doc)
+	if m == nil {
+		t.Fatalf("docs/models.md no longer says \"N are the ORBIX_* dump switches (TestA, ...), " +
+			"which read no checkpoint at all\"; restore that phrasing or update this pattern")
+	}
+	claimed = countWord(t, m[1])
+	for _, name := range strings.Split(m[2], ",") {
+		if strings.TrimSpace(name) != "" {
+			listed++
+		}
+	}
+	return claimed, listed
+}
 
 // countWord reads a small count written as digits or as an English word.
 //

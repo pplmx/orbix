@@ -1101,8 +1101,9 @@ func evalFilter(f filterExpr, sc *scope) (value, error) {
 // The three-argument form is the one published templates use --
 // `messages|selectattr("role", "equalto", "user")|list` is how Mistral v0.3 and Nemo pick the
 // turns they render -- and the one-argument form tests the field's truth instead, because Jinja2
-// defaults the missing test to `boolean`. The two-argument form takes any test this package
-// already implements, which is the same set `is` accepts.
+// defaults the missing test to `boolean`. The two-argument form names a test from
+// applyNamedTest's set, which is not the set `is` accepts: see that function for both lists and
+// why they differ.
 //
 // A field the item does not have is a refusal rather than a skip: Jinja2 raises there, and a
 // template asking about a field it did not set is a template whose branching this package cannot

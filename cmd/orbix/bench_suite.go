@@ -250,6 +250,10 @@ func repeatScenario(sc scenario, o suiteOptions, n int, first result) result {
 	}
 	slices.Sort(elapsed)
 	out := first
+	// The upper middle for an even sample count: four runs of 100/200/300/400 give 300, not the
+	// 250 a midpoint would. Either is a defensible summary, and the choice only has to be the
+	// same one every time so two runs of the same scenario can be compared -- which it is, since
+	// the index depends on n alone.
 	out.elapsed = elapsed[len(elapsed)/2]
 	// The clause names what the median covers, which is one column rather than the row. FIRST
 	// and TOKENS stay whatever the first run produced, and FIRST is by far the noisier of the

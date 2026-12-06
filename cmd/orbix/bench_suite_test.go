@@ -1533,3 +1533,43 @@ func TestRunSequentialRejectsAnEmptyPrompt(t *testing.T) {
 		t.Fatal("runSequential did not return; the widen loop is spinning")
 	}
 }
+
+// TestRepeatScenarioTakesTheUpperMiddleForEvenCounts pins which of the two middles four samples
+// give.
+//
+// The three-sample test above cannot see the choice: with 100/500/900 there is one middle, and any
+// implementation that sorts and indexes lands on it. Four samples have two, and the code takes the
+// upper one -- 300 out of 100/200/300/400, not the 250 a midpoint would give. Either is defensible;
+// what matters is that it is fixed, because two runs of the same scenario are compared against
+// each other and a summary that changed with the sample count would make that comparison depend on
+// `--repeat` rather than on the machine.
+func TestRepeatScenarioTakesTheUpperMiddleForEvenCounts(t *testing.T) {
+	times := []time.Duration{
+		100 * time.Millisecond, 200 * time.Millisecond,
+		300 * time.Millisecond, 400 * time.Millisecond,
+	}
+	var calls int
+	sc := scenario{
+		name: "synthetic even count",
+		run: func(suiteOptions) (result, error) {
+			d := times[calls]
+			calls++
+			return result{elapsed: d}, nil
+		},
+	}
+	first, err := sc.run(suiteOptions{})
+	if err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+	got := repeatScenario(sc, suiteOptions{}, 4, first)
+	if want := 300 * time.Millisecond; got.elapsed != want {
+		t.Errorf("elapsed = %v, want %v (the upper middle of 100/200/300/400, not the 250 midpoint)",
+			got.elapsed, want)
+	}
+	if calls != 4 {
+		t.Errorf("scenario ran %d times, want 4", calls)
+	}
+	if !strings.Contains(got.spread, "median of 4 runs") {
+		t.Errorf("spread %q does not say how many runs it summarised", got.spread)
+	}
+}

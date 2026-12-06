@@ -1500,3 +1500,64 @@ func TestMatMulTransposedIsBitIdenticalAcrossItsPaths(t *testing.T) {
 		})
 	}
 }
+
+// TestSiLUClampBoundaryIsExclusive pins that -88 itself takes the formula.
+//
+// The clamp exists so a very negative input cannot overflow the exponent, and it is written `v < -88`
+// -- strictly less -- so -88 goes through the formula and comes out as -5.3e-37, a denormal. The
+// existing saturation test puts -88 in its input but only asserts the result is neither NaN nor Inf,
+// which both branches satisfy, so `just mutate-cmp internal/kernel/ops.go internal/kernel` reported
+// this comparison surviving.
+//
+// Both branches are defensible: `<=` would return a clean zero and lose nothing anyone would notice.
+// The test therefore pins the current choice rather than arguing for it, so moving the threshold has
+// to be a deliberate edit with this assertion updated. The value is asserted by magnitude rather than
+// by bits, because the exact denormal depends on the libm behind math.Exp, but "nonzero and tiny" is
+// what distinguishes the formula from the clamp on every platform.
+func TestSiLUClampBoundaryIsExclusive(t *testing.T) {
+	atBoundary := []float32{-88}
+	SiLU(atBoundary)
+	if atBoundary[0] == 0 {
+		t.Errorf("SiLU(-88) = 0, so the clamp covered its own boundary; it is written `v < -88`, " +
+			"which leaves -88 on the formula side")
+	}
+	if got := math.Abs(float64(atBoundary[0])); got > 1e-30 {
+		t.Errorf("SiLU(-88) = %v, want a denormal-sized magnitude", atBoundary[0])
+	}
+
+	// Below the boundary the clamp fires and the answer is exactly zero, which is the branch the
+	// comparison above distinguishes from.
+	below := []float32{-88.5, -1000, float32(math.Inf(-1))}
+	for i, v := range []float32{-88.5, -1000, float32(math.Inf(-1))} {
+		x := []float32{v}
+		SiLU(x)
+		if x[0] != 0 {
+			t.Errorf("SiLU(%v) = %v, want exactly 0: %v is below the clamp", v, x[0], below[i])
+		}
+	}
+}
+
+// TestAddBiasAcceptsAZeroWidth pins the `width > 0` half of the overflow guard.
+//
+// The comparison divides by width, so a zero width would panic rather than return. Zero is a legal
+// shape -- a matrix with no columns has nothing to add bias to -- and the guard's own `width > 0`
+// is what keeps the division from happening. `just mutate-cmp internal/kernel/ops.go internal/kernel`
+// reported it surviving because no test passed a zero width with a non-empty bias, which is the
+// only combination that reaches this line: an empty bias returns above it.
+func TestAddBiasAcceptsAZeroWidth(t *testing.T) {
+	// rows and width both zero, with a bias present so the early return does not fire first.
+	if err := AddBias(nil, []float32{1, 2}, 0, 0); err != nil {
+		t.Errorf("AddBias(nil, bias of 2, 0 rows, 0 wide) = %v, want nil: a zero-width shape has "+
+			"no elements to add to", err)
+	}
+	// Several rows and no columns: still nothing to do, and still not a division by zero.
+	if err := AddBias(nil, []float32{1}, 3, 0); err != nil {
+		t.Errorf("AddBias(nil, bias of 1, 3 rows, 0 wide) = %v, want nil", err)
+	}
+	// The control: a zero width with a non-empty dst is still a shape mismatch, because dst holds
+	// rows*width = 0 values... which it does. What is rejected here is a bias shorter than a
+	// positive width, so the two guards stay distinguishable.
+	if err := AddBias(make([]float32, 3), []float32{1}, 1, 3); err == nil {
+		t.Error("AddBias accepted a bias of 1 value for a width of 3")
+	}
+}

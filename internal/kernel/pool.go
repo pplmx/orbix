@@ -198,6 +198,9 @@ func (r *Runner) parts(work int) int {
 // output and reads only the cache. The caller owns the disjointness of the output; this
 // only owns the distinctness of the slots.
 func (r *Runner) Parallel(count int, fn func(i, slot int)) {
+	// `count < 0` reaches the same answer: a negative count makes parts negative, and the
+	// `parts <= 1` branch below then runs `range count`, which is empty for a negative count.
+	// Written as `<= 0` because "nothing to do" is the question, not "a negative count".
 	if count <= 0 {
 		return
 	}
@@ -205,6 +208,9 @@ func (r *Runner) Parallel(count int, fn func(i, slot int)) {
 	if r != nil {
 		workers = r.workers
 	}
+	// `parts < 1` is the same function: parts is min(workers, count) with count > 0 above,
+	// and workers is at least 1, so 0 is unreachable here. The branch handles 1 (serial) and
+	// the empty case cannot arise.
 	parts := min(workers, count)
 	if parts <= 1 {
 		for i := range count {
@@ -257,6 +263,8 @@ func (r *Runner) splitCols(parts, n int, fn func(lo, hi int)) error {
 // the row ranges are then fixed and visible, and the work per chunk is uniform
 // because every row of a kernel costs the same.
 func (r *Runner) split(parts, n int, fn func(lo, hi int)) error {
+	// `parts < 1` is the same function: splitRows clamps parts to n and callers pass at least 1,
+	// so 0 does not reach here; and at 1 both branches run fn once over the whole range.
 	if parts <= 1 {
 		fn(0, n)
 		return nil
@@ -284,6 +292,8 @@ func checkMatVec(dst, a, v []float32, n, k int) error {
 	// cannot wrap in a call that gets past that line. Kept because the two checks are one
 	// property -- a dimension whose product does not fit an int -- and a reader comparing this
 	// function with checkMatMul should not have to work out which one relies on ordering.
+	// `n > 0` is the same test: the guard above refused negative shapes, so zero is the only
+	// non-positive n left.
 	if n != 0 && k > math.MaxInt/n {
 		return fmt.Errorf("kernel: %dx%d exceeds what an int can count, so its buffers "+
 			"cannot have been allocated", n, k)

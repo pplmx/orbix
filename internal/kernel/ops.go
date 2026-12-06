@@ -390,6 +390,9 @@ func checkMatMul(dst, a, b []float32, m, n, k int) error {
 	// Checked as division rather than by computing the product and looking at it: once the
 	// multiplication has wrapped, the information is gone.
 	for _, d := range [][2]int{{m, n}, {m, k}, {k, n}} {
+		// `d[0] > 0` is the same test: the guard above refused every negative dimension, so zero is
+		// the only non-positive value left and `!= 0` says that. Written as `!=` because the point is
+		// "this division is safe", not "this dimension is positive".
 		if d[0] != 0 && d[1] > math.MaxInt/d[0] {
 			return fmt.Errorf("kernel: %dx%d exceeds what an int can count, so its buffers "+
 				"cannot have been allocated", d[0], d[1])

@@ -14394,3 +14394,42 @@ point」这类自然语言，以及故意举的反例（`chek`、`skips-typo`、
 就开始追，会花掉整轮时间。自然语言里的 just、以及文档里特意举的反例，都会匹配同一条正则。
 
 `just check` 全绿。
+
+## 第九十七轮：`model inspect --json` 的两个承诺都验了，2026-12-06
+
+上一轮扫的是文档与 justfile 的一致性，这轮扫文档与 CLI 的一致性。
+
+### 八个子命令都在
+
+```text
+orbix serve 38   run 23   healthcheck 14   bench 14
+      help 8     model 4      chat 4       version 3
+```
+
+八个与 README 承诺的一致，都有守卫（`TestAgentsDocCLISizeFiguresMatchTheTree` 一族）。
+
+### `--json` 的两条承诺
+
+`docs/cli.md:69` 说 `--json` 输出「Machine-readable output instead of the tables. Non-finite floats
+become strings」。两条都验：
+
+- **能被解析**：`orbix model inspect --json` 的输出过 `json.load`，五个顶层键
+  （`alignment` / `metadata` / `tensor_data_offset` / `tensors` / `version`）。
+- **非有限值**：注入禁用 `math.IsNaN || math.IsInf` 那个判断后，**两个测试红**——
+  `TestInspectJSONSurvivesNonFiniteFloats` 与 `TestJSONValueKeepsTheDeclaredWidth`。
+
+### 一次注入没编译
+
+第一次注入把整个 `if` 换成 `if false`，`go build` 报 `"math" imported and not used`。改成
+`math.IsNaN(...) && false || math.IsInf(...) && false` 保留引用才编过。
+
+**编译失败的注入不产生任何测试结果**——这正是第五十五轮那条「注入之后先 `go build` 再跑测试」记
+的事。这一轮是它的具体形态：不是忘了 build，而是 build 了自己没看输出就往下走。
+
+### 判据
+
+**「这个功能有测试」与「这个功能被注入验证过」之间差一次注入。** `inspect_test.go:523` 的注释写着
+「the three non-finite values JSON cannot spell」，读起来像已经验过；只有把实现挖掉再看它红，
+才知道那条注释描述的是真事。
+
+`just check` 全绿。

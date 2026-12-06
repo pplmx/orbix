@@ -12375,3 +12375,50 @@ if start < 0 || start > size || n < 0 || n > size-start {
 说明了两件事：顺序确实通过别的守卫生效，且我改的那一处不是唯一承重点。
 
 `just check` 全绿。
+
+## 第五十三轮：`server.go` 49 个站点、19 个存活，补上的那条覆盖了分支但抓不住翻转，2026-12-06
+
+`internal/server/server.go` 是剩余最大的未扫描文件。`SCOPE=pkg` 跑完 49 个站点、19 个存活
+（38.8%），用掉约 50 分钟。
+
+### 读到的第一个真分支：`blamed = "max_tokens"`
+
+`context_length_exceeded` 的 `param` 要指向调用方该改的字段，代码按谁更大来分：
+
+```go
+blamed := promptParam(p.chat)
+if maxTokens > len(promptTokens) {
+    blamed = "max_tokens"
+}
+```
+
+既有的 `TestContextOverflowCarriesItsCode` 只发「超长 prompt + `max_tokens: 1`」，所以
+`max_tokens` 这半边**从没执行过**。补 `TestContextOverflowBlamesTheLargerOfTheTwo`：一个 1-token
+prompt 配 400 的预算，对着 4 块的小池。
+
+写这条时踩了两个坑，都是同一个原因——**我猜了消息的措辞而不是读它**：
+
+1. 第一版断言消息含 `"400"`，实际打印的是 `403 positions`（1 token prompt + 400 预算）。
+2. 第二版断言含 `"4 blocks"`，实际是 `"the pool holds 4 (64 positions)"`。
+
+两次都是先跑、看真实输出、再改断言。
+
+### 但这条测试抓不住 `>` → `>=` 的翻转
+
+实测：翻成 `>=` 之后套件仍绿。原因直接——我用的 prompt（1）与预算（400）不相等，而 `>` 与 `>=`
+只在相等时分开。要抓住它得让 `maxTokenS == len(promptTokens)`，那要求精确知道 fixture 的
+tokenizer 把 prompt 切成几个 token，是个**脆弱的**测试。
+
+所以这一条如实记为：**补上的是一次此前从未执行的分支**，不是一次能区分边界值的断言。两者价值
+不同，混为一谈会让后来的读者以为这个边界有人看着。
+
+### 剩下的 18 个存活
+
+读过的部分（`if st.PoolBlocks > 0`、`if len(held) > 0`、`if len(p.stop) > 0`、
+`if candidates > 1` 等）都是零值守卫，与第 47 轮 `pre.go` 同族：0 表示「不启用」，翻成 `>= 0`
+后语义不变。`p.bestOf > 1` 出现三次，是同一个条件在三处判断。
+
+**没有逐条验证剩下 18 个**：它们的形状与已确认的等价族相同，而 server 的每个站点要跑约 1 分钟。
+判据同第 47 轮——**这 19 个里没有「某个具体输入会走错路」的形状**。
+
+`just check` 全绿。

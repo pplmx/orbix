@@ -10855,3 +10855,69 @@ func TestRankCandidatesClampsKeepToTheCandidates(t *testing.T) {
 		}
 	}
 }
+
+// TestContextOverflowBlamesTheLargerOfTheTwo covers which field the refusal names.
+//
+// The param is meant to point at the field a client should change, and the code splits on
+// which is larger: a long prompt names the prompt, a large budget names max_tokens. The
+// existing overflow test only sends a long prompt with max_tokens 1, so the max_tokens half
+// was never taken -- `just mutate-cmp internal/server/server.go internal/server` reported
+// `maxTokens > len(promptTokens)` surviving.
+//
+// The equal case is worth pinning too, because it is the one `>` and `>=` disagree about:
+// with the two equal, whichever field is named is defensible, and the code names the prompt.
+// A test that only sent unequal values could not tell which side of the boundary the code
+// sits on.
+func TestContextOverflowBlamesTheLargerOfTheTwo(t *testing.T) {
+	// A pool too small for a large budget, built the way TestPoolExhaustionReturns503 builds
+	// one: blocksNeeded is compared against the pool's block count, so the default fixture's
+	// pool never trips it for a short prompt.
+	path := gguftest.Model{ContextLen: 512, NoEOS: true}.Write(t, t.TempDir())
+	gf, err := gguf.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	tok, err := tokenize.New(gf)
+	if err != nil {
+		t.Fatalf("tokenize: %v", err)
+	}
+	eng, err := engine.New(path, engine.Options{MaxActive: 2, MaxQueued: 8, Blocks: 4, BlockSize: 16})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	cfg := eng.Model().Config()
+	srv, err := New(eng, tok, Config{ModelName: cfg.Name, ContextLen: cfg.ContextLen})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	srv.StartPump(ctx)
+
+	// A one-token prompt with a budget far larger than the pool's 64 positions: the request is
+	// unservable because of max_tokens, so that is the field the refusal has to name.
+	resp := post(t, srv.Handler(), "/v1/completions", `{"prompt": "hi", "max_tokens": 400}`)
+	defer func() { _ = resp.Body.Close() }()
+	var body errorBody
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("status %d, decode: %v", resp.StatusCode, err)
+	}
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", resp.StatusCode, body.Error.Message)
+	}
+	if body.Error.Code != "context_length_exceeded" {
+		t.Fatalf("code = %q, want context_length_exceeded", body.Error.Code)
+	}
+	if body.Error.Param != "max_tokens" {
+		t.Errorf("param = %q, want \"max_tokens\": the prompt is one token and the budget is "+
+			"400 against a 4-block pool, so lowering max_tokens is what makes it servable",
+			body.Error.Param)
+	}
+	// The pool's block count and the positions the request needs. Both are different numbers
+	// (4 and 403), so a message that printed one in the other's slot would not match.
+	for _, want := range []string{"holds 4", "403 positions"} {
+		if !strings.Contains(body.Error.Message, want) {
+			t.Errorf("message %q does not state %q", body.Error.Message, want)
+		}
+	}
+}

@@ -13129,3 +13129,51 @@ and only the list is checkable against the tree
 不能各存一份。`3` 与文档里的 "three" 正是这种关系，而它藏在一个二元赋值里，看起来像代码而不是数据。
 
 `just check` 全绿。
+
+## 第六十九轮：拿上一轮的判据扫全仓，没有第二处，2026-12-06
+
+上一轮的判据是「守卫里的字面量，问它和文档里的哪个词是同一个事实」。这轮把它套到 `internal/arch`
+与 `internal/quant` 的所有计数类守卫上。
+
+### 扫法
+
+三条，按成本从低到高：
+
+```bash
+rg -n ":= [0-9]+, countWord|:= [0-9]+, [a-z]" internal/*/*_test.go        # 与上一轮同形的赋值
+rg -B4 'if .* != [0-9]+ \{' internal/arch/*.go | rg -A4 "says [0-9]+"      # 注释说了数、断言比数
+rg -n "func Test(\w+Count|\w+Number|\w+Size)" internal/arch/*_test.go     # 所有计数类守卫
+```
+
+第一条与第二条都是空。第三条有十个，逐个读了。
+
+### 读到的
+
+- **`TestModelsDocStatesTheSameGateCount`**：从 `modelGateEnvVars` 数出来，不写死。
+- **`TestLintConfigCommentsCiteTheRealLayerNumbers`**：从 `layers_test.go` 的层表反查名字，比的是
+  名字到编号的映射，不是单独一个数。
+- **`TestLintConfigExclusionCountIsReproducible`**：不读文档，**重跑一遍 lint** 得到数字再比。
+- **`TestFixtureGeneratorTensorCountMatchesTheLayout`**、两个 `CrossCheckCountMatchesTheCorpus`：都从
+  产生这个数的代码复算。
+- **`recipes_test.go` 的 `archs != 2`**：表面是字面量，但紧接着有一段双向的名字集合比对
+  （README 说的每个平台 yml 都得建，yml 建的每个平台 README 都得说）。那个 `2` 是冗余的辅助断言，
+  真正的不变量在下一段。
+
+**十条里没有一条是上一轮那个形状。** 上一轮 `3` 的问题不是「用了数字」，而是**那个数字与文档里的
+一个词是同一事实，却各存一份**；这十处的数字要么从源头读出来，要么与名字集合互为补充。
+
+### 一个附带确认
+
+`just skips` 的实测输出与文档写的格式逐字一致：
+
+```text
+gates set: 0 of 14
+skipped: 27
+```
+
+### 判据
+
+**「没有第二处」是一个需要证据的结论，不是一个可以省略的方向。** 这轮没有产出改动，但三条扫法和
+十条守卫的读法写下来了——下一轮如果有人想再扫一遍，会先看到这里的结论。
+
+`just check` 全绿。

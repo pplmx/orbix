@@ -3881,3 +3881,42 @@ func TestSplitAsianRunsNeverEmitsAnEmptyPiece(t *testing.T) {
 		}
 	}
 }
+
+// TestPunctLetterRunLen pins one of the table's matchers directly.
+//
+// `punctLetterRunLen` implements "[!-/:-@\\[-`{-~][A-Za-z]+" for the families that list it: one
+// ASCII punctuation character then at least one ASCII letter. It had no test of its own; the
+// pre-tokenizer corpus reaches it through whole-family comparisons, where a wrong answer for
+// one input shows up as a diff in a list rather than as a named failure.
+//
+// The three guards on its first line are what this pins. `"!"` alone is 0 because the expression
+// requires at least one letter after the punctuation. `"a!b"` is 0 because the first character
+// has to be punctuation, not merely present -- a matcher that scanned for punctuation anywhere
+// would return something here. A non-ASCII first byte is 0 because the class below is written in
+// ASCII ranges.
+func TestPunctLetterRunLen(t *testing.T) {
+	cases := []struct {
+		in   string
+		want int
+		why  string
+	}{
+		{"!abc", 4, "punctuation then a letter run"},
+		{"-x", 2, "the hyphen range"},
+		{"{a", 2, "the brace range"},
+		{"!a", 2, "the shortest match: one of each"},
+		{"!", 0, "punctuation alone does not match; the expression needs a letter"},
+		{"!1", 0, "a digit is not a letter"},
+		{"a!b", 0, "the first character must be the punctuation"},
+		{"abc", 0, "a letter run with no leading punctuation"},
+		{"", 0, "an empty string"},
+		{"\x80abc", 0, "a non-ASCII first byte is outside the class"},
+		{"éa", 0, "a multi-byte character is not one ASCII punctuation byte"},
+	}
+	for _, c := range cases {
+		t.Run(c.in, func(t *testing.T) {
+			if got := punctLetterRunLen(c.in); got != c.want {
+				t.Errorf("punctLetterRunLen(%q) = %d, want %d: %s", c.in, got, c.want, c.why)
+			}
+		})
+	}
+}

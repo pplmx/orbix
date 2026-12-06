@@ -14758,3 +14758,21 @@ believes it can end here, and the two tests around this one about budget describ
 这比「写一条会过的测试」难一点：得先想清楚，如果这段代码被改成正确的那样，哪一行会先动。
 
 `just check` 全绿。
+
+## 第一百零五轮：同一文件里两处注释对同一问题给了相反答案，2026-12-07
+
+`internal/chat/eval.go` 里相隔四十行的两处注释互相矛盾。`evalSelectAttr` 上方说
+「takes any test this package already implements, which is the same set `is` accepts」；
+`applyNamedTest` 上方说「The set is not the same one the `is` operator accepts, and the two
+overlap only on defined and none」，并把混淆两者称为 the mistake to avoid。
+
+第二段是对的。`is` 接受 defined、none、mapping、iterable、string、true、false；`selectattr`
+的 test 参数接受 boolean、equalto/eq/sameas、defined、none。两边只在 defined 与 none 上重合。
+
+第一段已改成指向 `applyNamedTest` 的指针。原来那句是同一事实的副本，而且抄错了。
+
+判据：**两处注释描述同一件事时，它们之间没有守卫。** 这一对相隔四十行、都在同一文件里，一处对
+一处错，而编译器、linter 与测试都不会说话——`selectattr` 的行为本身是对的，错的只是描述它的那句话。
+可用的信号是「两段话都在解释同一件事，措辞却不一样」，遇到就去找第三处（代码）判谁对。
+
+`just check` 全绿。

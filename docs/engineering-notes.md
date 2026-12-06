@@ -14710,3 +14710,51 @@ func (s *State) endNumber(b byte) bool {
 挑出来**，因为每一条单独看都「工作正常」。
 
 `just check` 全绿。
+
+## 第一百零四轮：把上一轮回滚掉的那个行为写成测试，而不是改掉它，2026-12-07
+
+上一轮确认了 `jsongrammar` 的一处死锁：顶层数字被接受之后 `Complete()` 永远为假。我试过修，
+`TestMaskRefusesAStepThatCannotBeClosed` 立刻红——那条规则是有意的保守设计，于是回滚。
+
+这轮做的是另一件事：**把那个后果写成一条测试，不改实现。**
+
+### 测试断言什么
+
+```go
+m := NewMask(vocabFrom())
+m.Allowed('1', 20)   // 有预算时允许
+m.Accept('1')
+m.Complete()         // 仍为 false
+m.State().MinClose() // -1
+// 此后每个非数字字节都被拒绝，只有数字还能接
+```
+
+覆盖了「接受 → 完成不了 → 也退不出来」三步。
+
+### 第一版断言没有判别力
+
+初版只断言 `Complete() == false` 和「非数字字节被拒」。注入那个「修好」的 `Finish`（顶层数字返回
+空切片而非 nil）之后——**测试仍然绿**。
+
+因为修好之后 `Complete()` 依旧是 false（`done` 没被置位），非数字字节依旧被拒（`classNumber` 状态
+没变）。**我断言的两个量都不随那个改动变化。**
+
+### 改断 `MinClose`
+
+`MinClose()` 是唯一会动的：修好前 -1，修好后 0。加上这条之后重新注入：
+
+```text
+MinClose() after a top-level digit = 0, want -1; a non-negative value means the mask now
+believes it can end here, and the two tests around this one about budget describe the old reading
+```
+
+红。
+
+### 判据
+
+**一条「记录当前行为」的测试，必须断言那个行为改变时会变的量。** 「行为」听起来是一个整体，但
+死锁的三步里只有一步是可观测的开关——`Complete()` 与「拒绝非数字」在两个实现里都一样。
+
+这比「写一条会过的测试」难一点：得先想清楚，如果这段代码被改成正确的那样，哪一行会先动。
+
+`just check` 全绿。

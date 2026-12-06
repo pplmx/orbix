@@ -14088,3 +14088,42 @@ n=512  9.180 / 7.012 / 7.164      文档 3.34 / 3.31 / 3.28    差 2–2.7 倍
 有问题」的证据。**
 
 `just check` 全绿。
+
+## 第九十轮：追那条间歇失败的测试，排除了三个假说，没有定论，2026-12-06
+
+`TestModelsDocStatesTheNoGateSkipCount` 在 `isolate` 下反复失败（第 57、62 轮各一次，加上更早的
+记录），每次都是它起的**递归子进程**在 `TestNotesDocQuantCrossCheckCountMatchesTheCorpus` 上失败。
+按 AGENTS.md 的要求查根因，这一轮查到的与没查到的都记下来。
+
+### 已排除的
+
+1. **不是我编辑文档造成的。** 第 62 轮那次，`isolate` 启动前我已经提交，运行期间没有写文件。
+2. **不是并发读写。** 那个测试只读 `docs/engineering-notes.md` 与 `internal/quant/qdump_test.go`，
+   两个都只读不写；父进程与子进程同时读同一份文件不会互相影响。
+3. **不是耗时超限。** 单跑这条测试 18.8 秒，`go test` 默认超时 10 分钟；子进程跑的是一套
+   `-skip` 掉 check-guard 的套件，此前实测四十余秒。
+
+### 复现尝试的读数
+
+```text
+单单跑 internal/arch + internal/quant，-count=2 -shuffle=on   3 次，0 失败
+全量 ./... ，-count=2 -shuffle=on                             6 次，0 失败
+```
+
+而它历史上大约每三四次全量里失败一次。**这一轮没抓到。**
+
+### 剩下的可疑点
+
+子进程失败时 `failureLines` 报的就是那一条测试名（`TestNotesDocQuantCrossCheckCountMatchesTheCorpus`），
+所以**不是报告说不清，是它真的红了**。而它单独跑永远绿。
+
+两者之间唯一已知的差别是**子进程带着一份全量套件在跑**。如果某个包（`internal/quant` 自己）在
+`-count=2` 的第二遍里改了 `qdump_test.go` 依赖的某个全局状态，或者子进程的 `go test` 并发编译
+让文件读取撞上编译中间态，就会是这个形状。**我没有证据支持其中任何一个。**
+
+### 这一轮的产出
+
+**没有产出代码改动，也没有结论。** 三次复现尝试、三个假说被排除、一份失败率估计——这些是本轮
+能给的。下一轮若再遇到，从这里开始，不要重走上面三条。
+
+`just check` 全绿。

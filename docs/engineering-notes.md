@@ -12133,3 +12133,64 @@ start / object value / array value-or-close / string / number / literal
 1 个是真缺口。如果从最高覆盖率往下逐个试，会花掉四倍时间得到同样的结果。
 
 `just check` 全绿。
+
+## 第四十九轮：用真实 checkpoint 跑一遍主路径，四处都对，2026-12-06
+
+前几轮都在测试与文档之间找缺口。这轮换了**实际运行**：用 README 推荐的那个 checkpoint
+（`stories15M-q4_0.gguf`，19 MB）起服务，把 README 承诺的路径逐个走一遍。
+
+### 起服务与端点
+
+```text
+orbix serving llama: 6 layers, 288 hidden, 6 heads, head dim 48, ctx 128, vocab 32000
+scheduling: 8 active, 64 queued max, fifo policy
+weights:    93.1 MiB resident
+kv cache:   contiguous, about 1.7 MiB per request, 121.5 MiB for 8 active + 64 queued
+```
+
+四个端点全部正常：
+
+| 端点              | 响应                                                                                        |
+| ----------------- | ------------------------------------------------------------------------------------------- |
+| `/healthz`        | `{"model":"llama","status":"ok"}`                                                           |
+| `/v1/models`      | `{"data":[{"created":0,"id":"llama","object":"model","owned_by":"orbix"}],"object":"list"}` |
+| `/v1/completions` | `{"choices":[{"finish_reason":"length",...,"text":", there was a little"}]}`                |
+| `/v1/embeddings`  | 正常返回 288 维向量                                                                         |
+| `/metrics`        | 计数器齐全，含 `orbix_requests_finished_by_reason_total`                                    |
+
+### 一处看着可疑但**不是**缺陷的
+
+`/v1/completions` 的响应里 `"logprobs": null` 在**未请求 logprobs 时也出现**。OpenAI 的 schema
+里该字段 optional，多数实现是省略。
+
+查了：`Logprobs *int \`json:"logprobs"\`` 没有 `omitempty`。但**对客户端而言两者等价**——
+`json.loads('{"a":1}').get("logprobs")` 与 `json.loads('{"a":1,"logprobs":null}').get("logprobs")`
+都是 `None`。实测确认过。
+
+**这不是缺陷**：省略与显式 null 在 JSON 语义下都是「没有值」，SDK 反序列化到指针/可选类型都得到
+nil。**不动它**——改 `omitempty` 会让 `logprobs: 0`（合法的「要 0 个替代项」）变成省略，那是真错。
+
+### 内存读数：README 的 136 MiB 复算到了
+
+实测 `ps -o rss=` 得到 **138.2 MiB**，横幅说权重 93.1 MiB、KV 121.5 MiB（8 active + 64 queued）。
+
+`docs/configuration.md:428` 已经记着「`--max-tokens 1` 三次给出 134/137/138 MiB，表里的 136 MiB
+坐在中间」。**我测到的 138.2 落在那个区间内**，文档的测量记录是准确的。
+
+顺带确认了该页的一句设计说明是真的：**常驻内存跟参数量走（4 字节/参数），不跟文件大小走**。
+19 MB 的文件 → 93.1 MiB 权重，因为 load 时全部展宽成 float32。
+
+### 操作细节
+
+- **端口被占用时 `serve` 报 `bind: address already in use` 就退出**，不会挂在那里。第一次我用了
+  18099，撞上别的进程，横幅只留一行错误。
+- 停止服务按端口找 pid（`ss -ltnp`），不用 `pkill -f`——那正是 `docs/troubleshooting.md` 写的
+  坑，模式会匹配到执行它的 shell 自己。
+
+### 判据
+
+**这一轮没有找到缺陷，但「没找到」与「没跑过」是两件事。** 前面几轮的结论都建立在测试上，
+而测试覆盖的是作者想到的路径；这次是拿真实文件把 README 承诺的四个端点走了一遍，四条都通。
+README 里那两个数字（19 MB 文件、136 MiB 峰值）也各自复算到了。
+
+`just check` 全绿。

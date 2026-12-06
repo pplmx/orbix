@@ -14347,3 +14347,50 @@ if m.KVHeads <= 0 {
 本仓的注释规则是「删掉它，读者会做错什么」。删掉这条注释，读者会做错的事是：把两行按字母序重排。
 
 `just check` 全绿。
+
+## 第九十六轮：把文档里的 just 配方名全对了一遍，两个已有守卫都验了，2026-12-06
+
+上一轮加了 `resolve()` 的顺序注释，这轮换到别处：文档里提到的 `just <recipe>` 是否都真的存在。
+
+### 扫法与结果
+
+```bash
+rg -o --no-filename 'just [a-z][a-z-]+' docs/*.md CONTRIBUTING.md README.md AGENTS.md |
+  sed 's/^just //' | sort -u > /tmp/dr.txt
+just --list | sed -n 's/^    \([a-z][a-z-]*\).*/\1/p' | sort -u > /tmp/real.txt
+comm -23 /tmp/dr.txt /tmp/real.txt
+```
+
+四十个里十个不在配方表上，逐个看上下文：**全是噪音**——「only just beat 16」「just is the entry
+point」这类自然语言，以及故意举的反例（`chek`、`skips-typo`、`xxx` 都出自记录守卫失效的段落）。
+
+### CI 那一侧的两个守卫都在，且都验过
+
+文档里那两个「本来没人管」的事实，现在都有测试：
+
+- **配方名拼错**：`TestCIInvokesOnlyRecipesThatExist`。注入
+  `report="$(just skips)"` → `skips-typo`：
+
+  ```text
+  ci.yml calls `just skips-typo`, which the justfile does not define; the job would fail on
+  the runner with "Justfile does not contain recipe" and nothing here notices
+  ```
+
+  红。文件已还原。
+
+- **文档里的配方引用**：没有专门守卫，但它们全在 `docs/` 里、不参与执行，与 CI 那条不是一件事。
+
+### 一次注入没生效
+
+第一次我用 `sed 's/just skips$/just skips-typo/'`，测试仍绿。查下来那一行是
+`report="$(just skips)"`，`$` 锚点对不上 `)"`。
+
+**这次没把「测试不红」当成「守卫坏了」**——先去看 `grep -n "just skips"` 的输出，确认替换没命中。
+这与本文件第五十五轮那条「注入之后先确认它命中了目标」是同一条。
+
+### 判据
+
+**「扫一遍」得到的可疑项，先按上下文分类再下判断。** 十个可疑项里零个是缺陷，如果我从第一条
+就开始追，会花掉整轮时间。自然语言里的 just、以及文档里特意举的反例，都会匹配同一条正则。
+
+`just check` 全绿。

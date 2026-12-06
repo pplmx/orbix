@@ -155,6 +155,19 @@ A test's discriminating power comes from changing the code and rerunning, not fr
 `just mutate` automates the first half of this for boolean returns; `just check-guard` does it for
 the document guards. Both are described in [`just --list`](../justfile).
 
+`just check-guard <doc> <pattern> <replacement> <test>` edits the document, runs one named test,
+and restores the file on the way out. It refuses three inputs rather than reporting a verdict:
+
+- **A pattern that does not occur** -- "the substitution would be a no-op, so a green result would
+  prove nothing", exit 2. This is the confirmation step above, built in.
+- **A pattern that occurs more than once** -- it prints the line numbers and stops, because the
+  edit and the guard may be reading different copies. Narrow the pattern until it matches once.
+- **A test name no `_test.go` file defines** -- it names the search it ran.
+
+A verdict of `RED after breaking it` means the guard noticed. `GREEN` on a real edit means it did
+not, and that is the finding. Where `flock` is absent the run proceeds unlocked rather than
+failing, so two concurrent runs can still interleave on the document.
+
 `just mutate` takes the file and the package, and the package has to be the full import path
 rather than its last element. Passing `llama` makes the recipe build `./llama`, which does not
 exist, so every site reports `build failed after the flip` and the summary still ends

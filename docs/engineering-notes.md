@@ -14255,3 +14255,55 @@ error: recipe `check-guard` failed with exit code 2
 这与本文件反复记的「先怀疑检查工具本身」是同一条，这一轮是把它用在了一个仓内工具上。
 
 `just check` 全绿。
+
+## 第九十四轮：把 `check-guard` 的用法写下来，三条拒绝路径逐一实测，2026-12-06
+
+上一轮验证了 `check-guard` 的正常路径与一条错误路径。这轮把另外两条也跑了一遍，然后写进
+`troubleshooting.md`——那一页原本只有一句「Both are described in `just --list`」，而 just 的配方
+清单只给一行描述，讲不清三条防护。
+
+### 三条拒绝，都实测过
+
+```text
+pattern 不存在    docs/... does not contain NONEXISTENT_PATTERN_XYZ
+                 the substitution would be a no-op, so a green result would prove nothing
+
+pattern 命中多次  docs/... contains internal in 1125 places:
+                 1125: ... 1126: ...
+                 Edit the copy the guard reads: narrow the pattern until it matches once
+
+测试名不存在      go test -run on a name nothing matches exits 0, so any verdict here would
+                 describe a test that never ran; check the name
+```
+
+**三条都说明了为什么拒绝**，而且说的都是「若不拒绝，这个结论会是假的」：
+空替换证明不了任何事、多匹配可能改的不是守卫读的那份、`-run` 不匹配时退出码是 0。
+
+### 还有一处降级
+
+`flock` 不存在时**不失败、直接不加锁跑**：
+
+> Where flock is absent the run proceeds unlocked, which is the behaviour before this line rather
+> than a new failure mode.
+
+这句话进了文档，因为它是 macOS 上的实际行为——第 44 轮记过 macOS CI 没有 `flock`。
+
+### 第七次踩同一个 flag 名守卫
+
+这一节的正文里我写了「just 的配方清单只给一行描述」，而初稿是把它写成反引号包住的一个
+`--` 开头的串——`TestConfigurationDocNamesOnlyRealFlags` 第七次报出来。
+
+前六次的判据是「搜工具名而非结论」或「描述形状而非引用字符串」。这一次的形态又不同：那个串
+**是 just 自己的 flag**，只是不属 orbix。写的时候我在讲 just，所以完全没觉得它是「别的程序的」。
+
+更准的判据：**只要反引号里出现以两横线开头的东西，就问它是不是 orbix 的某个命令能接受的。**
+不是就别用反引号，改用一句话描述它。
+
+### 判据
+
+**一个防护工具拒绝什么，比它接受什么更能说明它的可靠性。** 这三条拒绝的共同点是「如果不拒绝，
+调用者会得到一个看起来有效的结论」——这正是本文件反复记的那类坑，工具把判据变成了自己的退出码。
+
+写下来之后，下一个用它验证守卫的人不必再花三轮去试它拒绝什么。
+
+`just check` 全绿。

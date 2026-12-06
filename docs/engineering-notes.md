@@ -11499,9 +11499,48 @@ trimSpans:            if start < end        -> 丢弃零长度 span
 **这一轮的判据是：存活数不降，不等于没测住。** 前几轮存活一个个降下来，是因为那些是缺用例；
 这一轮的六处是设计上的冗余，把它们逐个翻掉才会看到测试在起作用。
 
-处理方式与前面几轮一致：写进注释说明「哪两个守卫配对、为什么单翻一个不变」，测试断言**最终属性**
-（调用方拿不到零长度 span），而不是断言哪一层删掉了它。第二个`end < 0` 那边更绕：`end == 0`
-（空 marker 对）确实可达，翻成 `<= 0` 会因为空 body decode 失败而走到另一条分支、**结果恰好相同**。
-补 `TestParseToolCallsTreatsAnEmptyMarkerPairAsText` 把那个答案钉住，让任何一边改动都必须保持两边一致。
+### 顺带修掉一个真的并发缺陷：三个 channel 被当成一个用
 
-`just check` 全绿。
+提交后跑 `just isolate` 报 `TestPoolExhaustionReturns503` 失败。单独跑这个测试五次全绿，
+`./internal/server` 两次也是绿的——**只有全量 `./...` 下才偶发**。
+
+第一反应是「负载下的时序抖动」。读了实现才发现不是：
+
+```go
+codes := make(chan int, 16)
+retryAfter := make(chan string, 16)
+refusals := make(chan string, 16)
+for range 16 {
+    go func() {
+        resp := post(...)
+        retryAfter <- resp.Header.Get("Retry-After")   // 每个请求都写
+        refusals <- got.Error.Message                  // 每个请求都写
+        codes <- resp.StatusCode                       // 每个请求都写
+    }()
+}
+for range 16 {
+    switch code := <-codes {
+    case code == 503:
+        if got := <-retryAfter; got != "1" { ... }     // 只在这里读
+    }
+}
+```
+
+**三条 channel 各自 FIFO，但它们之间的对应关系不成立。** 主循环按 `codes` 的到达顺序读，读到一个
+503 就无条件从 `retryAfter` 取下一个——而那可能是某个**成功请求**写的空字符串。同一个缺陷也在
+`refusals` 上：16 次读取与 503 的个数无关。
+
+平时之所以过，是因为所有 503 的 header 都是同一个 `"1"`、成功请求的空串又恰好排在后面。全量
+`./...` 时 CPU 吃紧，goroutine 完成的顺序变了，错位就露出来。
+
+修法是把三个值绑成一条记录：
+
+```go
+results := make(chan struct{ code int; retryAfter, refusal string }, 16)
+```
+
+**这条值得记：偶发失败不一定是环境。** 判据是「这个测试依赖的对应关系，是由语言保证的还是碰巧
+成立的」——三条独立 channel 之间没有任何顺序保证，所以那次失败是缺陷的第一声，不是噪音。
+区分办法是**让失败自己说话**：跑一次全量能复现、单包不能，说明依赖的是跨包并发下的调度顺序。
+
+`just check` 全绿，`just isolate` 连跑两次 0 失败。

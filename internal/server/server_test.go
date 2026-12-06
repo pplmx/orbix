@@ -1860,15 +1860,21 @@ func TestPoolExhaustionReturns503(t *testing.T) {
 	prompt := strings.Repeat("Once upon a time there was ", 4)
 	body := `{"prompt": ` + quoteJSON(prompt) + `, "max_tokens": 4}`
 
-	codes := make(chan int, 16)
-	// The refusal messages are collected from the same requests rather than a second batch:
-	// doubling the concurrent requests changed the timing enough that no request succeeded, so
-	// the test could no longer tell a refusal from a broken setup.
-	refusals := make(chan string, 16)
-	// The header on this path too. A pool refusal and a queue refusal both answer 503, and the
-	// document tells a client to back off on either -- so both have to carry the advice. Only the
-	// queue path's value was asserted before.
-	retryAfter := make(chan string, 16)
+	// One record per request, not three parallel channels.
+	//
+	// The three were separate channels and every goroutine wrote to all three, while the loop
+	// below read a code and then unblocked a Retry-After and a message from the other two. Those
+	// reads are not tied to the request whose code was just read: the channels are FIFO, so a 503
+	// read took whichever header happened to be first, and a successful request's empty header
+	// could be checked against a refusal's code. Measured 2026-12-06 -- one full `just isolate`
+	// run failed here while the package alone passed three times, which is the shape a
+	// correspondence bug takes under load.
+	type result struct {
+		code       int
+		retryAfter string
+		refusal    string
+	}
+	results := make(chan result, 16)
 	for range 16 {
 		go func() {
 			resp := post(t, srv.Handler(), "/v1/completions", body)
@@ -1876,24 +1882,29 @@ func TestPoolExhaustionReturns503(t *testing.T) {
 			if resp.StatusCode == http.StatusServiceUnavailable {
 				_ = json.NewDecoder(resp.Body).Decode(&got)
 			}
-			retryAfter <- resp.Header.Get("Retry-After")
-			refusals <- got.Error.Message
-			codes <- resp.StatusCode
+			results <- result{
+				code:       resp.StatusCode,
+				retryAfter: resp.Header.Get("Retry-After"),
+				refusal:    got.Error.Message,
+			}
 			_ = resp.Body.Close()
 		}()
 	}
 	var sawOK, sawUnavailable, sawServerError bool
 	var badRetryAfter []string
+	var refusalMsgs []string
 	for range 16 {
-		switch code := <-codes; {
-		case code == http.StatusOK:
+		res := <-results
+		switch {
+		case res.code == http.StatusOK:
 			sawOK = true
-		case code == http.StatusServiceUnavailable:
+		case res.code == http.StatusServiceUnavailable:
 			sawUnavailable = true
-			if got := <-retryAfter; got != "1" {
-				badRetryAfter = append(badRetryAfter, got)
+			if res.retryAfter != "1" {
+				badRetryAfter = append(badRetryAfter, res.retryAfter)
 			}
-		case code >= 500:
+			refusalMsgs = append(refusalMsgs, res.refusal)
+		case res.code >= 500:
 			sawServerError = true
 		}
 	}
@@ -1918,8 +1929,7 @@ func TestPoolExhaustionReturns503(t *testing.T) {
 	// second batch of requests, because doubling the concurrency changed the timing enough
 	// that nothing succeeded and the test stopped measuring refusals at all.
 	checked := 0
-	for range 16 {
-		msg := <-refusals
+	for _, msg := range refusalMsgs {
 		if msg == "" {
 			continue
 		}

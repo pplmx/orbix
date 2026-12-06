@@ -13612,3 +13612,49 @@ exporter 自己不会阻塞；它不证明 `serve` 给 exporter 的 goroutine �
 这一轮这三样都在一个真实进程上看到了，代价是起一个服务加一次 curl。
 
 `just check` 全绿。
+
+## 第八十轮：`--log-format` 三种取值加一条流向，四条都在真实进程上确认了，2026-12-06
+
+按上一轮的做法，验证另一个「写在文档里、测试在包内」的东西。
+
+### 三种取值
+
+各起一个 `serve`，各发一个 completion：
+
+```text
+text  time=2026-12-06T22:54:34.114+08:00 level=INFO msg=request method=POST \
+      path=/v1/completions status=200 duration=17.222381ms bytes=249
+
+json  {"time":"2026-12-06T22:54:34.142225285+08:00","level":"INFO","msg":"request", \
+      "method":"POST","path":"/v1/completions","status":200,"duration":16160389,"bytes":249}
+
+off   （只有启动横幅，没有 access 行）
+```
+
+`json` 那条里的 `duration` 是**纳秒整数** `16160389`，不是 `"16.16ms"` 这样的字符串——按数字给
+能机器读，按字符串给要自己解析单位。
+
+### 流向
+
+`docs/cli.md:273` 写着：「`serve --log-format json` writes one record per request to **stderr**,
+not stdout」。把两个流分开重定向后：
+
+```text
+stdout access lines: 0
+stderr access lines: 1
+```
+
+一致。
+
+### 为什么这条值得单独查
+
+access log 走 stdout 是个常见错误，而且**只在管道里才暴露**：`serve | tee app.log` 会把 access
+行混进应用输出，`serve > /dev/null` 会把它丢掉。单看屏幕上的输出分不出是哪个流。
+
+### 判据
+
+**「这一条能不能被一个管道搞坏」。** 上一轮查的是「collector 挂了会不会拖慢请求」，这一轮是
+「access log 会不会污染 stdout」——都属于同一类：**包内测试断言的是值，而这里断言的是这个值出现在
+哪个流里，后者只有真的把两个流分开才看得见。**
+
+`just check` 全绿。

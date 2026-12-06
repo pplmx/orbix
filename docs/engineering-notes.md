@@ -12422,3 +12422,47 @@ tokenizer 把 prompt 切成几个 token，是个**脆弱的**测试。
 判据同第 47 轮——**这 19 个里没有「某个具体输入会走错路」的形状**。
 
 `just check` 全绿。
+
+## 第五十四轮：上一轮说「脆弱所以不做」的那条边界，做出来了，2026-12-06
+
+上一轮我给 `maxTokens > len(promptTokens)` 补了覆盖 `max_tokens` 分支的测试，但明确记下：**它
+抓不住 `>` → `>=` 的翻转**，要抓住得让两值相等，而「那要求精确知道 fixture 的 tokenizer 把
+prompt 切成几个 token，是个脆弱的测试」。
+
+第二天回来复核这个判断，发现它错了——**不需要知道，可以让程序自己算**：
+
+```go
+n := len(tok.Encode(prompt, true))
+fmt.Sprintf(`{"prompt": %q, "max_tokens": %d}`, prompt, n)   // 两值必然相等
+```
+
+「脆弱」的来源是**把数字写死**，而写死完全不必。`tok.Encode` 是同一个 tokenizer，返回的就是
+服务端会看到的那个数。
+
+### 构造时的第二个坑
+
+第一版用 `prompt := "a"`（2 token），`max_tokens: 2`。两值确实相等，但 `2+2=4` 个位置**小于**
+池的 64 个位置，请求正常完成，返回 200。
+
+等式只是必要条件，还得让总量超过池。换成 37 token 的 prompt 配 `max_tokens: 37`，`74 > 64`，
+才走到拒绝分支。
+
+### 注入验证
+
+```text
+param = "max_tokens" with prompt and budget both 37 tokens, want "prompt": the split keeps
+equality on the prompt side
+```
+
+`>` 翻成 `>=` → RED。
+
+### 判据
+
+**「这个测试会脆弱」是一个可以被推翻的判断，而推翻它的成本通常比绕开它低。** 上一轮我跳过了
+这条，理由是「要精确知道 tokenizer 的切分」——那是把一个可以计算的量当成了必须写死的量。半小时
+之后回来做，实际只多写了三行。
+
+要区分的是：**脆弱**来自「依赖一个会变的外部值」，而 `tok.Encode` 不依赖外部，它用的是被测系统
+自己的那一份。真正脆弱的写法是 `max_tokens: 37` 里那个 37。
+
+`just check` 全绿。

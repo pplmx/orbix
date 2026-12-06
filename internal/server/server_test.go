@@ -10921,3 +10921,62 @@ func TestContextOverflowBlamesTheLargerOfTheTwo(t *testing.T) {
 		}
 	}
 }
+
+// TestContextOverflowBlamedWhenBothAreEqual covers the value `>` and `>=` disagree on.
+//
+// The split above names the larger side, and both spellings agree whenever the two differ.
+// Only an equality separates them, so the test has to build a request whose prompt and budget
+// are the same number of tokens -- which is why it reads the count out of the tokenizer rather
+// than hardcoding one: a literal would silently stop being equal if the fixture's vocabulary
+// changed, and the test would keep passing while no longer testing anything.
+func TestContextOverflowBlamedWhenBothAreEqual(t *testing.T) {
+	path := gguftest.Model{ContextLen: 512, NoEOS: true}.Write(t, t.TempDir())
+	gf, err := gguf.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	tok, err := tokenize.New(gf)
+	if err != nil {
+		t.Fatalf("tokenize: %v", err)
+	}
+	eng, err := engine.New(path, engine.Options{MaxActive: 2, MaxQueued: 8, Blocks: 4, BlockSize: 16})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	cfg := eng.Model().Config()
+	srv, err := New(eng, tok, Config{ModelName: cfg.Name, ContextLen: cfg.ContextLen})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	srv.StartPump(ctx)
+
+	// A prompt long enough that doubling it overflows the pool's 64 positions, and a budget
+	// equal to the prompt's own token count. Both halves are read from the tokenizer rather
+	// than written down, so the equality holds whatever the vocabulary does.
+	prompt := "Once upon a time there was a little girl named Lucy"
+	n := len(tok.Encode(prompt, true))
+	if 2*n <= 64 {
+		t.Fatalf("prompt %q encodes to %d tokens; its sum with an equal budget must exceed the "+
+			"pool's 64 positions", prompt, n)
+	}
+
+	resp := post(t, srv.Handler(), "/v1/completions",
+		fmt.Sprintf(`{"prompt": %q, "max_tokens": %d}`, prompt, n))
+	defer func() { _ = resp.Body.Close() }()
+	var body errorBody
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("status %d, decode: %v", resp.StatusCode, err)
+	}
+	if body.Error.Code != "context_length_exceeded" {
+		t.Fatalf("code = %q, want context_length_exceeded (status %d): %s",
+			body.Error.Code, resp.StatusCode, body.Error.Message)
+	}
+	// With the two equal the code names the prompt, because its split is `maxTokens > len`.
+	// A `>=` mistake would name max_tokens here, and this is the only input that shows it.
+	if body.Error.Param != "prompt" {
+		t.Errorf("param = %q with prompt and budget both %d tokens, want \"prompt\": the split "+
+			"keeps equality on the prompt side", body.Error.Param, n)
+	}
+}

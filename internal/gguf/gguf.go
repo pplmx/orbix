@@ -359,6 +359,13 @@ func (f *File) TensorData(path, name string) (io.ReadCloser, error) {
 	//
 	// The checks are ordered so that nothing is added before both addends are known to be
 	// non-negative, which is what makes the sum's overflow impossible rather than unlikely.
+	//
+	// Of the four comparisons below, `n < 0` cannot fire: QuantType.Size reports an
+	// overflowing byte count as (0, false) and the caller returns above, so a negative n never
+	// reaches here. It stays as a statement of the invariant this line relies on -- that `size
+	// - start` is a subtraction of two non-negative values -- rather than as a check with a
+	// reachable input. mutating it therefore leaves the suite green, which is the correct
+	// answer for a guard with no input.
 	if ti.Offset > math.MaxInt64 {
 		return nil, fmt.Errorf("gguf: tensor %q offset %d is too large", name, ti.Offset)
 	}

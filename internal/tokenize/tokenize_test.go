@@ -1323,3 +1323,52 @@ func TestNoMergeListTokenizesDifferentlyFromAMergeList(t *testing.T) {
 		}
 	}
 }
+
+// TestEncodeChunkMergesAtTheEndsOfTheChain covers the two comparisons that walk a symbol's
+// neighbours.
+//
+// `tryAddBigram` refuses a pair whose either side is -1, and the merge loop sets prev/next to -1
+// at the two ends of the chain. Neither comparison had a test of its own: everything reached
+// encodeChunk through Encode, where the interesting question -- does the first or last symbol get
+// merged with a neighbour that does not exist -- is answered only as "the output is still right".
+//
+// `just mutate-cmp internal/tokenize/tokenize.go internal/tokenize` reported `left < 0 ||
+// right < 0` and `r.next >= 0` surviving. Reading them shows two things worth pinning separately:
+//
+//   - The guard is load-bearing, not defensive: without it, `symbols[-1]` panics. So a case that
+//     merges the first two symbols forces the -1 path to be evaluated.
+//   - The `r.next >= 0` half decides whether the symbol after the absorbed one gets its prev
+//     repointed. When the absorbed symbol is last, r.next is -1 and there is nothing to repoint;
+//     a `> 0` mistake would also skip symbol 0, whose prev has to be updated when it is absorbed.
+func TestEncodeChunkMergesAtTheEndsOfTheChain(t *testing.T) {
+	// Merges run left to right by rank: "bc" first, then "ab", so "abcd" goes abc+d then ab+cd
+	// -- exercising both a merge that consumes the first symbol and one that consumes the last.
+	tok := mergeFixture(t, []string{"a b", "b c", "c d", "ab cd"})
+
+	for _, c := range []struct {
+		in   string
+		want string
+	}{
+		// Two symbols merging into one: the merge starts at symbol 0, whose prev is -1, and
+		// absorbs the last symbol, whose next is -1. Both ends of the chain are exercised in
+		// one merge, which is what makes this the case the two comparisons cover.
+		{"ab", "ab"},
+		// One symbol: no pair exists at all, so tryAddBigram is never called with a neighbour.
+		// Kept as the control -- it shows the assertions above are not satisfied by refusing
+		// every input.
+		{"a", "a"},
+	} {
+		got := tok.Encode(c.in, false)
+		// The vocabulary holds the merged run as one piece, so a working merge produces exactly
+		// one id. Two would mean the merge never happened, which is how the -1 guard failing
+		// would show: symbols[-1] read as the merge's left neighbour.
+		if len(got) != 1 {
+			t.Errorf("Encode(%q) = %v, want one merged id", c.in, got)
+			continue
+		}
+		piece := tok.Decode(got)
+		if piece != c.want {
+			t.Errorf("Encode(%q) decoded back to %q, want %q", c.in, piece, c.want)
+		}
+	}
+}

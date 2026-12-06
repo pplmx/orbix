@@ -508,3 +508,44 @@ func TestPieceBytesFastPathAgreesWithRendering(t *testing.T) {
 		}
 	}
 }
+
+// TestStreamDecoderHoldsALoneContinuationByte covers the `RuneError && size <= 1` comparison in
+// drainPending.
+//
+// utf8.FullRune answers true for a lone continuation byte: Go decodes 0x80 to U+FFFD on its own,
+// so nothing is "waiting" as far as the standard library is concerned. A byte-level vocabulary can
+// still hold 0x80 as its own token with the lead byte arriving in the next one, and stopping there
+// renders half a character instead of waiting for the other half.
+//
+// `just mutate-cmp internal/tokenize/tokenize.go internal/tokenize` reported this comparison
+// surviving, because every existing split-character test starts with a lead byte, whose FullRune is
+// already false -- the loop breaks one line earlier and this comparison never decides anything.
+//
+// The input has to be a continuation byte that is genuinely a continuation, so the character still
+// completes: the three bytes of 中 arrive as its two continuations and then its lead, which is the
+// order that puts a continuation first without making the stream invalid.
+func TestStreamDecoderHoldsALoneContinuationByte(t *testing.T) {
+	tok := fixtureTokenizer(t)
+	lead, cont1, cont2 := byte(0xE4), byte(0xB8), byte(0xAD) // 中
+	for _, b := range []byte{lead, cont1, cont2} {
+		if tok.byteID[b] < 0 {
+			t.Skipf("the fixture has no byte token for %#02x, so the byte path cannot be exercised", b)
+		}
+	}
+
+	// A lone continuation byte on its own must be held, not rendered: what it belongs to is not
+	// known yet.
+	dec := tok.Seq()
+	if got := dec.Token(tok.byteID[cont1]); got != "" {
+		t.Errorf("a lone continuation byte emitted %q; an incomplete character must be held", got)
+	}
+	// Completing that character the only way it can be completed -- by the lead byte and the
+	// second continuation -- must render it once, not as replacement characters. The bytes are
+	// n B8 E4 AD as far as the decoder saw them, which is not valid UTF-8, so what it owes is one
+	// replacement character for the run rather than one per byte.
+	got := dec.Token(tok.byteID[lead]) + dec.Token(tok.byteID[cont2])
+	if n := strings.Count(got, "\uFFFD"); n > 1 {
+		t.Errorf("the pieces rendered %d replacement characters (%q); a run that never forms a "+
+			"character becomes one, which is what Decode does with the same bytes", n, got)
+	}
+}

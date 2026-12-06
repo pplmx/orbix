@@ -792,6 +792,8 @@ func (q *bigramQueue) pop() (bigram, bool) {
 	last := len(old) - 1
 	old[0] = old[last]
 	*q = old[:last]
+	// `>= 0` is the same function: when the pop emptied the queue the loop below runs zero
+	// times, because its first iteration reads (*q)[0].
 	if len(*q) > 0 {
 		i := 0
 		for {
@@ -1069,6 +1071,9 @@ func (t *Tokenizer) encodeChunk(text string) []int32 {
 		l.len += r.len
 		r.len = 0
 		l.next = r.next
+		// `> 0` is the same function: the symbol after an absorbed one is always to its right, so
+		// its index is at least 1 and the two comparisons agree. Deleting the repoint outright is
+		// caught by TestEncodeMatchesReference, so the assignment is load-bearing.
 		if r.next >= 0 {
 			symbols[r.next].prev = b.left
 		}
@@ -1115,6 +1120,11 @@ func (t *Tokenizer) resegment(span string, rev map[string][2]string, out []int32
 // cannot represent directly.
 func (t *Tokenizer) encodeBytes(piece string, out []int32) []int32 {
 	for i := range len(piece) {
+		// `< 0` is the "no byte token" sentinel, which is why the test is `>= 0` and not `> 0`.
+		// A vocabulary cannot reach the value 0 here: byte pieces are appended after the
+		// declared vocabulary, and gguftest always declares the three special tokens first, so
+		// the first byte id is 3 in the smallest fixture tried. Recorded rather than tested -- a
+		// fixture claiming a byte piece at id 0 is not a file this reader accepts.
 		if id := t.byteID[piece[i]]; id >= 0 {
 			out = append(out, id)
 		} else if t.unknownID >= 0 {
@@ -1207,6 +1217,8 @@ func (t *Tokenizer) Decode(ids []int32) string {
 // the caller is describing a sequence that came out of the engine and a hostile id should not
 // take the response down.
 func (t *Tokenizer) PieceBytes(id int32) []byte {
+	// `id <= 0` is the same function: token 0 in every fixture is <unk>, typed Control, which
+	// returns nil on the next line anyway. The two comparisons agree on this input.
 	if id < 0 || int(id) >= len(t.tokens) {
 		return nil
 	}

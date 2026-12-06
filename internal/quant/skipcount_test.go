@@ -1,6 +1,7 @@
 package quant
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -212,3 +213,99 @@ const childEnv = "ORBIX_SKIPCOUNT_CHILD"
 // skipPrefix is how `go test -v` reports a top-level test that declined to run. The pass and fail
 // lines use the same shape, which is why this is a prefix rather than a substring search.
 const skipPrefix = "--- SKIP: "
+
+// TestFailureLinesFindsTheFailure covers the report a failing child run produces.
+//
+// The function exists because `lastLines` alone named nothing: after a failing package come
+// other packages' PASS lines, so the tail held forty lines of proof that something else worked.
+// Its own behaviour therefore needs pinning -- it is the code that decides what a reader sees
+// when this guard fails, and a green suite never reaches it.
+//
+// The cases are the shapes Go's test output actually takes: a failure with an indented reason, a
+// failure whose subtests are indented further, two failures in different packages, a panic, and
+// output with no failure line at all.
+func TestFailureLinesFindsTheFailure(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want []string // each must appear
+		deny []string // none may appear
+	}{
+		{
+			name: "a failure and its reason",
+			in: "--- PASS: TestA (0.1s)\n" +
+				"--- FAIL: TestB (0.2s)\n" +
+				"    b_test.go:12: want 3, got 4\n" +
+				"--- PASS: TestC (0.1s)\n" +
+				"ok  pkg\n",
+			want: []string{"--- FAIL: TestB", "want 3, got 4"},
+			// The stop rule: a line back at column zero ends the failure block.
+			deny: []string{"TestC", "ok  pkg"},
+		},
+		{
+			name: "a failure whose subtest carries the reason",
+			in: "--- FAIL: TestB (0.2s)\n" +
+				"    --- FAIL: TestB/case_two (0.0s)\n" +
+				"        b_test.go:20: got \"x\"\n" +
+				"--- PASS: TestC (0.1s)\n",
+			want: []string{"TestB/case_two", "got \"x\""},
+			deny: []string{"TestC"},
+		},
+		{
+			name: "two failures in different packages",
+			in: "--- FAIL: TestOne (0.1s)\n" +
+				"    one_test.go:1: first\n" +
+				"ok  other/pkg  0.2s\n" +
+				"--- FAIL: TestTwo (0.1s)\n" +
+				"    two_test.go:2: second\n",
+			want: []string{"TestOne", "first", "TestTwo", "second"},
+		},
+		{
+			// A panic has to be reachable through its own arm, not only through the fallback.
+			// With no FAIL line in the input, dropping the panic arm still passes -- the output
+			// falls back to the tail, which happens to contain the panic text. Measured: that
+			// injection left this case green until a FAIL line was added ahead of the panic.
+			name: "a panic after another package's failure",
+			in: "--- FAIL: TestFirst (0.1s)\n" +
+				"    first_test.go:1: first reason\n" +
+				"ok  other/pkg  0.2s\n" +
+				"=== RUN   TestBoom\n" +
+				"panic: index out of range\n" +
+				"\ngoroutine 1 [running]:\n",
+			want: []string{"TestFirst", "first reason", "panic: index out of range"},
+		},
+		{
+			name: "no failure line at all falls back to the tail",
+			in:   "--- PASS: TestA (0.1s)\nok  pkg\n",
+			want: []string{"printed no FAIL line", "--- PASS: TestA"},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := failureLines(c.in, 40)
+			for _, want := range c.want {
+				if !strings.Contains(got, want) {
+					t.Errorf("failureLines output does not contain %q:\n%s", want, got)
+				}
+			}
+			for _, deny := range c.deny {
+				if strings.Contains(got, deny) {
+					t.Errorf("failureLines output contains %q, which belongs to another test:\n%s",
+						deny, got)
+				}
+			}
+		})
+	}
+
+	// The bound still applies, so a package that fails a hundred tests does not bury the caller.
+	// Counted rather than eyeballed: the limit is on lines, and a message with two lines is
+	// indistinguishable from one with two hundred without counting.
+	var many strings.Builder
+	for i := range 100 {
+		fmt.Fprintf(&many, "--- FAIL: Test%d (0.0s)\n    x_test.go:%d: reason\n", i, i)
+	}
+	if got := failureLines(many.String(), 6); strings.Count(got, "\n")+1 > 6 {
+		t.Errorf("failureLines returned %d lines with a limit of 6:\n%s",
+			strings.Count(got, "\n")+1, got)
+	}
+}

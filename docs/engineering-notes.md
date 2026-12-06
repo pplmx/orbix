@@ -12296,3 +12296,48 @@ flag。
 （「那个离线开关」）。这一节现在就是这么写的。
 
 `just check` 全绿。
+
+## 第五十一轮：`otel/exporter.go` 9 个站点，一个真缺口在「剥路径」的长度边界上，2026-12-06
+
+追踪导出层此前只做过布尔返回扫描。这轮扫比较运算符：9 个站点、2 个存活。
+
+### 真缺口：`normalizeEndpoint` 的 `len(s) >= len(tracesPath)`
+
+`--otlp-endpoint` 接受两种写法：带 `/v1/traces` 与不带。归一化要把已经带上的路径剥掉，判据是
+「后缀恰好是它」。
+
+翻成 `>` 之后，**长度恰好等于路径本身**的输入不再被剥：
+
+```text
+normalizeEndpoint("/v1/traces")  -> ""            （正确，剥掉后为空，调用方再拼一次）
+                                 -> "/v1/traces"  （翻成 > 之后，调用方拼出 /v1/traces/v1/traces）
+```
+
+既有测试六种输入全部长于 `/v1/traces`（最小是 `"http://host:4318"`），所以两种写法在它们上面
+结果相同。**缺的就是长度相等的那个**。
+
+补进 `TestExporterToleratesEndpointWithPath` 之后，注入 `>` → RED，报的是整个函数的意图：
+
+```text
+"/v1/traces" normalizes to "/v1/traces/v1/traces", which has the path twice
+```
+
+注意第二句来自既有测试里那条**属性断言**（「拼上路径后它恰好出现一次」）。我补的期望值断言只说
+`want ""`，而属性断言直接说出了后果。**两条一起才完整**：期望值说明函数该怎么答，属性说明答错
+时世界会怎样。
+
+### 另一个存活是等价的
+
+`if rejected := partialSuccessRejected(ack); rejected > 0` 翻成 `>= 0` 不红：没有拒绝时
+`e.dropped += 0`，无副作用。与前面几轮记的零值守卫同族。
+
+### 顺带：`just jinja-diff` 重跑一次，读数一字不差
+
+```text
+1509 cases compared, 1441 agree, 32 diverge by design, 370 refused by both
+```
+
+与第 32 轮建立「实跑史表」时那一行完全相同。**结构决定的读数应当稳定**——那次我记下这条判据时
+只有一个读数，现在有了第二个。
+
+`just check` 全绿。

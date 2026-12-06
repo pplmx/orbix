@@ -487,10 +487,19 @@ func TestExporterToleratesEndpointWithPath(t *testing.T) {
 		"http://host:4318//",
 		// A collector mounted under a prefix keeps it.
 		"http://host:4318/otlp/",
+		// The path on its own. `len(s) >= len(tracesPath)` is the comparison that decides
+		// whether the suffix is stripped, and every case above is longer than the path, so
+		// `>` and `>=` agree on all of them. This one is the length where they differ: the
+		// whole string is the path, so it strips to empty and the caller re-appends it once.
+		// Measured: with `>` the string is left alone and the caller appends a second copy.
+		"/v1/traces",
 	} {
 		want := "http://host:4318"
 		if strings.Contains(in, "/otlp") {
 			want = "http://host:4318/otlp"
+		}
+		if in == tracesPath {
+			want = ""
 		}
 		if got := normalizeEndpoint(in); got != want {
 			t.Errorf("normalizeEndpoint(%q) = %q, want %q", in, got, want)

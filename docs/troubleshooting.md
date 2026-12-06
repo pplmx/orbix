@@ -36,16 +36,20 @@ has the pattern in its own command line — `bin/orbix serve`, and even `bin/orb
 contains the literal `serve` that bash passes to `-c`. The pattern matches itself and kills the
 shell before any later command runs.
 
-Find the pid by listening port instead:
+Find the pid by listening port instead, and match the port rather than the process name:
 
 ```bash
-ss -ltnp 2>/dev/null | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u |
-while read p; do
-    case "$(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null)" in
-        *orbix*) kill "$p" ;;
-    esac
-done
+port=8080
+pid=$(ss -ltnp 2>/dev/null | grep ":$port " | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)
+[ -n "$pid" ] && kill "$pid"
 ```
+
+**The port has to be in the pattern.** An earlier version of this snippet matched every
+`pid=` line and then filtered by `cmdline` containing `orbix` -- which selects every orbix server
+on the machine, not the one being cleaned up. On a host running two other servers it selected
+all three, and killing them would have taken down somebody else's work. Filtering by program
+name answers "which of these is an orbix", while the question is "which of these owns the port I
+started".
 
 Or record the pid when starting (`nohup ... & echo $! > /tmp/orbix.pid`) and
 `kill "$(cat /tmp/orbix.pid)"`.

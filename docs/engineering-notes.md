@@ -12730,3 +12730,59 @@ pipe form:       exit=0    ← 读到 head 的
 下一轮不再走一遍。
 
 `just check` 全绿。
+
+## 第六十一轮：`troubleshooting.md` 给的清理脚本会杀掉别人的服务器，2026-12-06
+
+上一轮把这个文档的一节改了，这轮顺手验证它别的段落里的可执行片段。**发现一处真缺陷。**
+
+### 原片段
+
+```bash
+ss -ltnp 2>/dev/null | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u |
+while read p; do
+    case "$(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null)" in
+        *orbix*) kill "$p" ;;
+    esac
+done
+```
+
+它先取出**所有**监听端口的进程，再按 cmdline 里是否含 `orbix` 过滤。问题是：**它筛的是
+「这是不是一个 orbix 服务器」，而要做的是「哪一个占着我刚起的端口」。**
+
+实测（本机当时有三个 orbix 在跑，两个是更早会话留下的，分别监听另外两个端口）：
+
+```text
+would kill <pid>   /tmp/orbix serve --addr 127.0.0.1:18100
+would kill <pid>   /tmp/orbix serve --addr 127.0.0.1:18101
+would kill <pid>   ./bin/orbix serve --addr 127.0.0.1:18999   ← 只有这个是本轮的
+```
+
+**照抄这段脚本会杀掉别人的服务器**，而它出现在标题为「Stopping a server you started」的一节里。
+
+### 改成按端口精确匹配
+
+```bash
+port=8080
+pid=$(ss -ltnp 2>/dev/null | grep ":$port " | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)
+[ -n "$pid" ] && kill "$pid"
+```
+
+实测：起两个服务（18997、18996），只杀 18997，18996 仍在。
+
+### 顺带修正上一轮的一个错判
+
+上一轮我写「`troubleshooting.md` 没有被任何守卫读取」。**错。** 我当时只 grep 了文件名，没找
+「哪个测试读了这份文档」。这轮改完立刻被 `TestDocsWithMeasuredFiguresDeclareThemSnapshots` 抓到：
+它要求任何带测量数字的文档声明这些数字是快照、说明为什么不设守卫、并给出复现方法。
+
+我的新段落里写了三个进程号，被它当成测量值数了进去。**这正好演示了这条守卫的用途**——它也顺便
+说明「没有守卫」这个结论必须先找过引用，不能靠文件名 grep。
+
+### 这一处为什么之前没被发现
+
+它是**一个能跑通的片段**——在一个只有你自己一个 orbix 的机器上，它清得干净，行为完全正确。
+缺陷只在「同机还有别的 orbix」时出现，而那正是真实开发机上的常态（本机就有两个更早的会话留下的）。
+
+这与本文件记过的另一条同型：**「在我的机器上正确」与「正确」之间，差的是环境里还有别人。**
+
+`just check` 全绿。

@@ -1874,6 +1874,19 @@ func TestPoolExhaustionReturns503(t *testing.T) {
 		retryAfter string
 		refusal    string
 	}
+	// One request is sent and finished before the burst, so that "at least one succeeded" is a
+	// property of the setup rather than of the scheduler's timing. Without it the sixteen arrive
+	// together, the pool fills before any of them can finish, and every request is refused -- the
+	// test then fails on "no request succeeded" while the code under test is correct. Measured
+	// 2026-12-06 in a full `just isolate` run.
+	if resp := post(t, srv.Handler(), "/v1/completions", body); resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		t.Fatalf("the solo warm-up request answered %d, so the pool cannot hold even one "+
+			"request and the burst below would measure nothing", resp.StatusCode)
+	} else {
+		_ = resp.Body.Close()
+	}
+
 	results := make(chan result, 16)
 	for range 16 {
 		go func() {

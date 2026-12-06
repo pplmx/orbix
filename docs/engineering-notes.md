@@ -13844,3 +13844,58 @@ temp 0.9, top-p 0.1 与 1.0  ppo was a big and / ers were very big today 不同 
 **看起来通过、实际什么都没测**的结论。
 
 `just check` 全绿。
+
+## 第八十五轮：上一轮判为「偶发」的那条测试，其实是测试自己的竞态，2026-12-06
+
+上一轮 `isolate` 首跑失败在 `TestPoolExhaustionReturns503`，我单独跑三次、带 `-count=2 -shuffle=on`
+跑三次都绿，于是写成「判为偶发」。**AGENTS.md 写着「失败时查根因再重跑，不把失败归为环境问题了事」**，
+而那一轮我没做这一步。这轮补上。
+
+### 根因：16 个请求同时到达，池里没有一个能先完成
+
+失败消息自己说着：
+
+```text
+no request succeeded; the pool was too small to test anything
+```
+
+96 块 × 4 位置 = 384 位置，16 个并发请求各要一段 prompt 加 4 个生成 token。**它们一起进来时，
+池被占满的顺序由调度决定**；如果没有任何一个先完成，就一个都成功不了。测试同时要求
+「至少一个成功」和「至少一个 503」——后者必然成立，前者是碰运气。
+
+注释里甚至记着作者遇到过同形的事：
+
+> doubling the concurrency changed the timing enough that nothing succeeded and the test stopped
+> measuring refusals at all
+
+**绕开了它，没有修它。**
+
+### 改法：先发一个，等它完成
+
+```go
+if resp := post(t, srv.Handler(), "/v1/completions", body); resp.StatusCode != http.StatusOK {
+    t.Fatalf("the solo warm-up request answered %d, so the pool cannot hold even one request", ...)
+}
+```
+
+这样「至少一个成功」变成**setup 的性质**，不再依赖调度时序。跑十次全绿。
+
+### 注入验证：503 改成 500
+
+第一次注入改错了地方（三处 `StatusServiceUnavailable` 里选了「请求被放弃」那处），**不红**。按行
+找对第 1815 行那处再注入：
+
+```text
+no request got 503 although the pool cannot hold them all
+```
+
+红。**测试仍有判别力**，warm-up 没有把它变成一条只会通过的测试。
+
+### 判据
+
+**「单独跑三次都绿」不是让一条失败变偶发的理由。** 单跑通过的测试可能是靠更宽松的时序，而全量跑
+时那个时序不存在——两者的差别不是运气，是条件。
+
+这一轮的形状与第十四轮那条「`--timeout 0s` 的空断言」同族：**都是测试本身的问题，而代码是对的。**
+
+`just check` 全绿。

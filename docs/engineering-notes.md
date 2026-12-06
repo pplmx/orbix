@@ -13744,3 +13744,58 @@ orbix_prefix_positions_reused_total   0 -> 16
 和停服务的命令要写在同一个回合里**，跨回合就容易只剩一半。
 
 `just check` 全绿。
+
+## 第八十三轮：`run` 的五个 flag，两种边界，一条可判定的随机性，2026-12-06
+
+前几轮逐个跑 `serve` 的 flag，这轮换到 `run`。
+
+### `--ctx` 的三个取值
+
+```text
+--ctx 0    正常生成（用模型自己的窗口）
+--ctx 128  正常生成（128 是这个模型的窗口）
+--ctx 200  orbix: run: --ctx 200 is past this model's trained context of 128; going beyond
+           it needs rope scaling in the model file, and this one does not carry it
+```
+
+128 被接受、200 被拒，**边界本身是开着的那一侧**。拒绝消息不只说「太大」，还说了为什么不能更大
+（需要模型文件里的 rope scaling），所以读者知道这不是一个可以靠调大重试的上限。
+
+### `--seed` 的三条都测了
+
+文档说「no effect without `--temp`」。这句话可以判成三问，三问都验了：
+
+```text
+temp 0.8, seed 42 两次    ppo and a rabb / ppo and a rabb      相同
+temp 0.8, seed 1 与 999   ppo was a big  / ppo was very big     不同
+temp 0,   seed 1 与 2     ppo was a big  / ppo was a big        相同（被忽略）
+```
+
+**「没有效果」这一半最容易只测到反例**：如果只测「不同 seed 得到不同输出」，那么一个完全忽略
+`--temp` 的实现也会通过前两条里的后一条、却过不了第三条。
+
+### `--stats`、`--echo`、`--stdin`
+
+`--echo` 把 `hi` 印在生成结果之前；`--stats` 输出 `model` / `params` / `load` / `prompt` 四行；
+`--stdin` 从管道读到了 prompt（`echo "from stdin" | orbix run --stdin` 有输出）。
+
+### 一次参数猜错
+
+第一次试 `--ctx` 时我写的是 `orbix run --prompt hi`，报 `flag provided but not defined: -prompt`。
+**`run` 的 prompt 是位置参数**，不是 flag。这与 `healthcheck`、`serve` 都以 `--` 开头不同，是
+`run` 自己的约定——先看它的帮助再跑，比试错快。
+
+### 同一段里还踩了一次老坑
+
+上面「先看它的帮助再跑」那句，我原本写的是反引号包住双横线开头的一个**所有程序都有**的 flag 名。
+`TestConfigurationDocNamesOnlyRealFlags` 立刻报出来——它不属于 orbix 的任何命令。
+
+这是这个守卫第六次抓到我，而这一回的触发词最容易被忽略：那个 flag 名在写的时候完全不像一个
+「别的程序的开关」，它就是帮助。
+
+### 判据
+
+**验证一个「没有效果」的声明，要同时测有它和无它两种。** 这一轮的 `--seed` 在 `--temp 0` 下必须
+无效果，在 `--temp 0.8` 下必须有；只测一边证明不了这句话。
+
+`just check` 全绿。

@@ -12596,3 +12596,45 @@ panic 前面放一个别的包的 `--- FAIL`，兜底路径就不再包含它。
 「我见过它工作」与「它的每条路径都被区分过」之间差着这些构造用例。
 
 `just check` 全绿。
+
+## 第五十八轮：`server.go` 的布尔返回扫描，20 个里 2 个存活，都是已记录的不可达，2026-12-06
+
+`server.go` 做过 `mutate-cmp`（第 53 轮，49 个站点），但**布尔返回从没扫过**——两套配方查的是
+不同的东西：一个翻 `>` 与 `>=`，一个翻 `return true` 与 `return false`。
+
+```text
+internal/server/server.go: 20 candidate site(s)
+2 of 20 survived
+```
+
+### 两个存活
+
+**line 2114**（`writeItem` 的 `<-done` 分支）的注释早就写了：
+
+> Unreachable through this function, and kept anyway... Measured -- this line has 0 executions over
+> the whole package's tests, and flipping it to `true` leaves every test green.
+
+**line 3652**（`json.Marshal` 失败）同样有注释：
+
+> Unreachable with the payloads built here -- maps of strings, ints, nils and nested maps of the
+> same, none of which can fail to encode.
+
+### 一次差点写错的核对
+
+我第一次读第 3652 行时，`sed -n '3650,3670p'` 打印的窗口落在 `send` 的 `Fprintf` 分支上，于是我
+以为它指的是「写失败返回 false」，并去验证那条路径——**那条路径是有测试的**
+（`TestStreamStopsWhenWritesFail`，翻成 `true` 立刻红）。
+
+按行号精确翻转（`sed -n '3652p'` 得到 `return false`，正是 `json.Marshal` 那个）才看清：
+**不红，因为不可达。**
+
+差一点把「我读错了行」记成「mutate 漏判」。判据：**读注释时先读 `sed -n "<line>p"` 给出的那一行
+本身**，不要用它的上下文反推它说的是哪一句。
+
+### 判据
+
+**两套变异配方各查一半。** 一个文件扫过 `mutate-cmp` 不等于它的布尔返回被查过，反之亦然。
+`server.go` 是最后一个同时需要两遍的大文件；至此 `internal/` 下所有 10 个以上站点的文件都至少
+被一套覆盖过，其中主要包两套都跑过。
+
+`just check` 全绿。

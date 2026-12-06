@@ -125,6 +125,39 @@ exist, so every site reports `build failed after the flip` and the summary still
 `0 of 6 survived` -- a clean sweep that swept nothing. The form that works is
 `SCOPE=pkg just mutate internal/llama/prefix.go internal/llama`.
 
+### Reading a survivor, and the three shapes it takes
+
+A survivor is a question, not a gap. Three answers cover every one seen in this repository, and
+telling them apart changes what you do next:
+
+- **Missing case.** No test passes the value the comparison separates. The refcount bound was
+  exercised with id 99 against a four-block pool, which every spelling of `<`, `<=`, `>` and `>=`
+  rejects; the boundary is `total` and `-1`, and neither was passed. Fix: add the case.
+- **Paired guard.** Two places prevent the same outcome, so flipping either alone changes nothing
+  a caller sees. A zero-length span is dropped twice -- once where it is built, once where spans
+  are trimmed -- and flipping both is what turns the suite red. Fix: nothing; say in a comment
+  which two guards pair up, and assert the end property rather than which one acted.
+- **Unreachable or equivalent.** Locally it is `left < 0` where `left == 0` returns the same value
+  either way, or an id one past the end that a fixture's own normalisation can never produce. Fix:
+  a comment saying why, because a test here would pass without judging anything.
+
+**A scan that stays at the same survivor count after new tests is not evidence those tests failed
+to help.** The paired-guard shape above produces exactly that: the count does not move because the
+second guard is still doing the work. Read the site before concluding the test is toothless, and
+read it by weakening *both* guards rather than one. The round that found this is in
+[engineering notes](engineering-notes.md), which is where per-run counts belong.
+
+Two mechanical notes worth knowing before the first run:
+
+- **The tree has to be still.** `mutate` and `mutate-cmp` copy a backup over the file between
+  sites, so editing anything in the scanned package mid-run makes the two overwrite each other.
+  Measured: a scan reported a site surviving while flipping it by hand failed fifty tests. Re-run
+  on a clean, quiet tree before believing a survivor.
+- **`SCOPE=pkg` only sees one package's tests.** Prefer `SCOPE=all` for a package other packages
+  build on, but read the package names in the output: with `all`, `internal/arch` guards compare
+  documents against line counts, so a flip that changes a file's length is reported as caught by a
+  guard that says nothing about behaviour.
+
 ## When CI is red and everything is green locally
 
 Check whether the two environments differ in something a test reads, rather than in the code.

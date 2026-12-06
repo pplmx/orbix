@@ -127,6 +127,9 @@ func (s *Server) describeStreamedToken(id int32, shown string, logprob float32, 
 		text = strings.ToValidUTF8(string(raw), "\uFFFD")
 	}
 	out := []logprobText{{text: text, raw: raw, logprob: logprob}}
+	// `>= 0` is the same function: with no alternatives the loop runs zero times and the
+	// allocation below it is a zero-length slice, which is what the nil field already says.
+	// `mutate-cmp` reports this surviving, and this is why rather than a missing case.
 	if len(top) > 0 {
 		out[0].top = make([]logprobText, len(top))
 		for j, a := range top {
@@ -402,6 +405,9 @@ func shownLogprobTokens(described []logprobText, text string, calls []toolCall, 
 	// each token's bytes render on their own as a replacement character. Passing the content length
 	// through cut the list short -- measured on "\u4e2d\u6587", 3 of 7 entries survived a reply that
 	// was never truncated.
+	// `<= len(described)` is the same function: when keep equals the length, `described[:keep]`
+	// is the whole slice, which is what the return below hands back. The comparison is `<`
+	// because "the budget cut something" is the question being asked.
 	if keep, _ := keptTokens(described, renderedCovering(described, len(text))); keep < len(described) {
 		return described[:keep]
 	}

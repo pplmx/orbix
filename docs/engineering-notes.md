@@ -14307,3 +14307,43 @@ pattern 命中多次  docs/... contains internal in 1125 places:
 写下来之后，下一个用它验证守卫的人不必再花三轮去试它拒绝什么。
 
 `just check` 全绿。
+
+## 第九十五轮：`resolve()` 里一处没有注释的顺序依赖，2026-12-06
+
+`internal/gguftest` 的测试/代码比是全仓最低的 0.63（868 行实现 / 547 行测试）。上一轮看过它的
+10 个测试，覆盖解析、分词、运行、确定性。这轮读到 `resolve()` 的默认值填充，发现一处顺序依赖：
+
+```go
+if m.Heads <= 0 {
+    m.Heads = 2
+}
+if m.KVHeads <= 0 {
+    m.KVHeads = m.Heads     // ← 读的是上一行刚设定的值
+}
+```
+
+**两行必须按这个顺序**：模型两个都不设时，`KVHeads` 要跟着被默认成 2 的 `Heads` 走，得到 2/2；
+换了顺序就是 0/2。
+
+### 实测
+
+- 把两行对调 → 套件红（**说明有测试守着**，不是无人区）
+- 但**一行注释都没有**：谁按字母序重排这段默认值，编译器不报错、多数测试也未必拦得住
+
+### 加的东西
+
+```go
+// After Heads, not before: the default for KVHeads is the defaulted Heads, so a model that
+// sets neither must get 2/2 rather than 0/2. Reordering these two lines compiles and leaves
+// multi-query fixtures silently reading a zero-width KV, which is why the pair stays adjacent
+// and in this order.
+```
+
+### 判据
+
+**「测试抓得到」与「读代码的人看得出来」是两件事。** 这处依赖有测试守护，所以它不是缺口；但它
+**只对跑测试的人可见**，对读代码、重排格式、提取常量的人不可见——而那几类改动都发生在测试之前。
+
+本仓的注释规则是「删掉它，读者会做错什么」。删掉这条注释，读者会做错的事是：把两行按字母序重排。
+
+`just check` 全绿。

@@ -206,6 +206,10 @@ func (m Model) resolve() Model {
 	if m.Heads <= 0 {
 		m.Heads = 2
 	}
+	// After Heads, not before: the default for KVHeads is the defaulted Heads, so a model that
+	// sets neither must get 2/2 rather than 0/2. Reordering these two lines compiles and leaves
+	// multi-query fixtures silently reading a zero-width KV, which is why the pair stays adjacent
+	// and in this order.
 	if m.KVHeads <= 0 {
 		m.KVHeads = m.Heads
 	}

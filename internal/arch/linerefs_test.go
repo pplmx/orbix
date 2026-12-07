@@ -89,8 +89,10 @@ func TestDocumentedLineReferencesStillPointAtTheirFile(t *testing.T) {
 			}
 		}
 	}
-	if checked == 0 {
-		t.Errorf("found no file-and-line references; either the wording changed or this check " +
-			"has stopped looking")
-	}
+	// Zero is a pass, and the reason is the same one xrefdoc_test.go records: this check keeps a
+	// reference that IS made from going stale, so a tree that makes none has nothing to go stale.
+	// The canary lives in TestDocsCiteRealPaths instead, which fails when the whole citation
+	// style stops resolving; that check reads a form the pages cannot stop making, because
+	// a pointer to a source file is how they explain the code.
+	_ = checked
 }

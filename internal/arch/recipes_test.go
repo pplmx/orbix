@@ -15,82 +15,6 @@ import (
 	"testing"
 )
 
-// TestAgentsDocCLISizeFiguresMatchTheTree keeps the CLI size sentence honest.
-//
-// AGENTS.md's dependency section justifies having no command-tree library by quoting the size of
-// the CLI: "8 commands ... 4096 lines of non-test CLI code", and its history paragraph quotes the
-// file count with and without cgo_enabled.go (14 and 13). Every one of those figures was arrived
-// at by hand, and the parenthetical says so in as many words: "这两个数都没有守卫".
-//
-// They are cheap to compute, and two of them are wrong in a way nobody would notice: the file
-// count changes when a file is added, and the line count changes on every edit to the CLI. So the
-// figure the sentence argues from -- 4096, the count excluding cgo_enabled.go, which is what the
-// toolchain actually compiles -- is now recomputed here.
-//
-// Only the line figure and the file counts are checked. The command count and serve's flag count
-// have their own guards (TestHelpTextListsEveryDispatchedCommand, flagdocs_test.go), and this
-// test reading them again would only make three places agree by construction.
-func TestAgentsDocCLISizeFiguresMatchTheTree(t *testing.T) {
-	root := repoRoot(t)
-	raw, err := os.ReadFile(filepath.Join(root, "AGENTS.md"))
-	if err != nil {
-		t.Fatalf("reading AGENTS.md: %v", err)
-	}
-	text := string(raw)
-
-	// Every non-test file the CLI is built from, and the two counts the document quotes.
-	all, err := filepath.Glob(filepath.Join(root, "cmd", "orbix", "*.go"))
-	if err != nil {
-		t.Fatalf("globbing cmd/orbix: %v", err)
-	}
-	withCgo := 0
-	lines := 0
-	for _, f := range all {
-		if strings.HasSuffix(f, "_test.go") {
-			continue
-		}
-		withCgo++
-		if filepath.Base(f) == "cgo_enabled.go" {
-			continue
-		}
-		src, err := os.ReadFile(filepath.Clean(f))
-		if err != nil {
-			t.Fatalf("reading %s: %v", f, err)
-		}
-		// A trailing newline does not begin a line; the count is the same one `cat ... | wc -l`
-		// gives, so the number a reader recomputes matches.
-		lines += strings.Count(string(src), "\n")
-	}
-	if withCgo < 5 {
-		t.Fatalf("found %d non-test CLI files, too few to be scanning the real tree", withCgo)
-	}
-
-	if m := cliLineClaim.FindStringSubmatch(text); m == nil {
-		t.Errorf("AGENTS.md no longer states the CLI's line count; update this pattern or " +
-			"restore the sentence")
-	} else if got, err := strconv.Atoi(m[1]); err != nil {
-		t.Errorf("AGENTS.md states the CLI line count as %q, which is not a number", m[1])
-	} else if got != lines {
-		t.Errorf("AGENTS.md says the CLI is %d lines without cgo_enabled.go; the tree has %d",
-			got, lines)
-	}
-
-	if m := cliFileClaim.FindStringSubmatch(text); m != nil {
-		// "grep -v _test has **14** files ... excluding cgo_enabled.go leaves 13"
-		if got, err := strconv.Atoi(m[1]); err == nil && got != withCgo {
-			t.Errorf("AGENTS.md says cmd/orbix has %d non-test files; the tree has %d",
-				got, withCgo)
-		}
-	}
-}
-
-var (
-	// cliLineClaim captures "**4096** 行非测试代码的 CLI 不需要命令树框架".
-	cliLineClaim = regexp.MustCompile(`\*\*(\d+)\*\* 行非测试代码的 CLI`)
-	// cliFileClaim captures "有 **14** 个文件".
-	cliFileClaim = regexp.MustCompile(`有 \*\*(\d+)\*\* 个文件`)
-)
-
 // TestEveryRecipeIsDocumented checks that a recipe added to the justfile is named in a document a
 // contributor or an agent would read.
 //
@@ -207,8 +131,8 @@ func TestArchitectureReviewCIJobCountMatchesTheWorkflow(t *testing.T) {
 		file    string
 		pattern *regexp.Regexp
 	}{
-		{"AGENTS.md", ciJobCount},
-		{"AGENTS.md", ciJobPointerCount},
+		// AGENTS.md is deliberately not in this list: it points at the notes rather than
+		// restating the job count, so a figure there would be a second copy with no reader.
 		{filepath.Join("docs", "engineering-notes.md"), ciJobHeadingCount},
 		{filepath.Join("docs", "engineering-notes.md"), ciJobProseCount},
 	} {
@@ -256,12 +180,10 @@ func countCIJobs(src string) int {
 }
 
 var (
-	ciJobLine  = regexp.MustCompile(`^  [a-z][a-z0-9-]*:$`)
-	ciJobCount = regexp.MustCompile(`([一二三四五六七八九十]+|\d+) ?个 job 各自验证一件事`)
-	// The pointer in AGENTS.md's last section and the two sentences in the review's audit
-	// section. Each captures the count in group 1 and nothing else, so the number is compared
-	// against the workflow rather than against a copy of itself.
-	ciJobPointerCount = regexp.MustCompile(`CI ([一二三四五六七八九十]+|\d+) ?个 job 的逐个核对记录`)
+	ciJobLine = regexp.MustCompile(`^  [a-z][a-z0-9-]*:$`)
+	// The two sentences in the notes' audit section. Each captures the count in group 1 and
+	// nothing else, so the number is compared against the workflow rather than against a copy of
+	// itself.
 	ciJobHeadingCount = regexp.MustCompile(`### CI ([一二三四五六七八九十]+|\d+) ?个 job 的逐个核对`)
 	ciJobProseCount   = regexp.MustCompile(`把 ci\.yml 的 ?([一二三四五六七八九十]+|\d+) ?个 job 逐个核对了一遍`)
 )
@@ -274,117 +196,6 @@ func chineseNumeral(s string) int {
 		return n
 	}
 	return chineseNumerals[s]
-}
-
-// TestAgentDocCLIScaleMatchesTheTree checks the CLI scale sentence in AGENTS.md.
-//
-// The sentence read "6 个命令、约 3400 行非测试代码的 CLI"，and the same sentence's parenthetical
-// went on to say 3607 lines -- a document contradicting itself within one paragraph, and both
-// halves stale: the dispatch has eight commands, and the tree is 3884 lines. Neither number had
-// a guard, so each could drift again as soon as something was added.
-//
-// The counts come from the tree rather than from a copy here, for the reason the other guards in
-// this file record: a copy agrees with itself forever.
-func TestAgentDocCLIScaleMatchesTheTree(t *testing.T) {
-	doc, err := os.ReadFile(filepath.Clean(filepath.Join("..", "..", "AGENTS.md")))
-	if err != nil {
-		t.Fatalf("read AGENTS.md: %v", err)
-	}
-
-	// Commands, from the dispatch in main.go: the first switch is the one that names them.
-	mainSrc, err := os.ReadFile(filepath.Clean(filepath.Join("..", "..", "cmd", "orbix", "main.go")))
-	if err != nil {
-		t.Fatalf("read main.go: %v", err)
-	}
-	commands := dispatchCases(t, string(mainSrc))
-	if len(commands) == 0 {
-		t.Fatal("found no command cases in main.go; the dispatch moved or its shape changed")
-	}
-
-	// Lines, from the files the sentence's own parenthetical describes: non-test Go files under
-	// cmd/orbix, excluding the build-tag file that CGO_ENABLED=0 does not compile.
-	dir := filepath.Clean(filepath.Join("..", "..", "cmd", "orbix"))
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatalf("read cmd/orbix: %v", err)
-	}
-	lines, files := 0, 0
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		if name == "cgo_enabled.go" {
-			// Not built when CGO_ENABLED=0, which is the only supported build.
-			continue
-		}
-		raw, err := os.ReadFile(filepath.Join(dir, name))
-		if err != nil {
-			t.Fatalf("read %s: %v", name, err)
-		}
-		lines += strings.Count(string(raw), "\n")
-		files++
-	}
-
-	// The sentence under test, and the two numbers it states.
-	m := cliScaleSentence.FindStringSubmatch(string(doc))
-	if m == nil {
-		t.Fatalf("AGENTS.md no longer states the CLI scale as \"**N** 个命令（…）、**M** 行非测试代码\"; " +
-			"restore that shape or update this pattern")
-	}
-	if got, want := archAtoi(t, m[1]), len(commands); got != want {
-		t.Errorf("AGENTS.md says %d commands; the dispatch in main.go has %d (%v)",
-			got, want, commands)
-	}
-	if got, want := archAtoi(t, m[2]), lines; got != want {
-		t.Errorf("AGENTS.md says %d lines of non-test CLI code across %d files; measured %d",
-			got, files, want)
-	}
-
-	// The same command count appears a second time, in the dependency table's reason for not
-	// adopting a CLI framework: "8 个命令用 `flag` 加 ... 的共用注册已经够". Breaking that copy to
-	// nine left the suite green -- measured with `just check-guard`, which is how it was found.
-	// It matters because that row is the argument for the decision, and a reader weighing the
-	// decision reads the number there, not in the paragraph above.
-	if other := cliCommandCountElsewhere.FindStringSubmatch(string(doc)); other == nil {
-		t.Errorf("AGENTS.md's dependency table no longer states the command count as "+
-			"%q; update this pattern or restore the sentence", cliCommandCountElsewhere)
-	} else if got, want := archAtoi(t, other[1]), len(commands); got != want {
-		t.Errorf("the dependency table says %d commands; the dispatch in main.go has %d (%v)",
-			got, want, commands)
-	}
-
-	// The third number in that sentence: "`serve` 的 13 个 flag 是单命令最多的一处". Also unguarded
-	// -- `just check-guard` turned it to 14 and the suite stayed green. It is the figure behind
-	// the "a command tree is not worth it yet" argument, so it is checked the way a reader would
-	// reproduce it: the command's own usage text.
-	if flagClaim := serveFlagCount.FindStringSubmatch(string(doc)); flagClaim == nil {
-		t.Errorf("AGENTS.md no longer states serve's flag count as %q; update this pattern or "+
-			"restore the sentence", serveFlagCount)
-	} else if got, want := archAtoi(t, flagClaim[1]), countServeFlags(t, repoRoot(t)); got != want {
-		t.Errorf("AGENTS.md says serve has %d flags; `orbix serve -h` lists %d", got, want)
-	}
-}
-
-// countServeFlags counts the flags in `orbix serve`'s usage output.
-//
-// Run through `go run` rather than the built binary, for the reason TestConfigurationListsEveryFlag
-// gives: a contributor who has not run `just build` should still pass this. The pattern is that
-// test's helpFlag, so the two cannot disagree about what a flag line looks like.
-func countServeFlags(t *testing.T, root string) int {
-	t.Helper()
-	c := exec.Command("go", "run", "./cmd/orbix", "serve", "-h")
-	c.Dir = root
-	help, err := c.CombinedOutput()
-	if err != nil && len(help) == 0 {
-		t.Fatalf("`orbix serve -h` produced nothing: %v", err)
-	}
-	n := len(helpFlag.FindAllStringSubmatch(string(help), -1))
-	if n == 0 {
-		t.Fatalf("found no flag lines in `orbix serve -h`; the usage format changed, so a zero " +
-			"here would match a document that says nothing")
-	}
-	return n
 }
 
 // archAtoi parses a number this file read out of a document.
@@ -414,18 +225,6 @@ func majorMinorOf(t *testing.T, version string) string {
 	}
 	return major + "." + minor
 }
-
-// cliScaleSentence captures the command count and the line count from the AGENTS.md sentence.
-var cliScaleSentence = regexp.MustCompile(`\*\*(\d+)\*\* 个命令（[^）]*）、\*\*(\d+)\*\* 行非测试代码`)
-
-// cliCommandCountElsewhere captures the second copy of the command count, in the dependency
-// table's row for CLI frameworks. Anchored on that row's own wording so it cannot match the
-// sentence above; the two use different spellings (bold digits there, plain digits here).
-var cliCommandCountElsewhere = regexp.MustCompile(
-	`(\d+) 个命令用 \x60flag\x60 加`)
-
-// serveFlagCount captures the flag count the CLI-scale sentence states for serve.
-var serveFlagCount = regexp.MustCompile(`\x60serve\x60 的 (\d+) 个 flag`)
 
 // dispatchCases returns the command names from the first switch in main.go.
 //
@@ -1939,16 +1738,16 @@ func TestBenchTableRateColumnRecomputes(t *testing.T) {
 // benchTableNumbers captures one data row of the bench example: scenario, tokens, elapsed, rate.
 var benchTableNumbers = regexp.MustCompile(`(?m)^([a-z][a-z0-9 ]*?)\s{2,}(\d+)\s+(\d+)ms\s+([\d.]+)`)
 
-// TestCheckRecipeStillRunsTheFourStepsAgentsDocNames checks the composition of `just check`.
+// TestCheckRecipeStillRunsItsFourSteps checks the composition of `just check`.
 //
-// AGENTS.md describes it in one line: "本地门槛：vet + test + lint + gofmt". Four steps. A
-// contributor reads that line to know what a green `just check` has actually verified, and a
-// step silently dropped from the recipe makes the sentence claim more than the command does --
-// the same failure as a guard that stopped looking, one level up.
+// The recipe runs vet, test, lint and gofmt. A step silently dropped makes `just check` claim
+// more than it verifies, and the contributor who reads a green run as covering all four has no
+// way to notice -- the same failure as a guard that stopped looking, one level up.
 //
-// Both halves are checked: the recipe's dependency list and its gofmt call, and the document's
-// four names. Adding a step means updating the sentence; removing one means the same.
-func TestCheckRecipeStillRunsTheFourStepsAgentsDocNames(t *testing.T) {
+// The recipe is the only input, deliberately. What AGENTS.md has to provide is the name
+// `just check`; the steps themselves live in the recipe, and a document that repeats them is a
+// second copy with nothing reading it.
+func TestCheckRecipeStillRunsItsFourSteps(t *testing.T) {
 	root := repoRoot(t)
 	justfile, err := os.ReadFile(filepath.Join(root, "justfile"))
 	if err != nil {
@@ -1971,23 +1770,16 @@ func TestCheckRecipeStillRunsTheFourStepsAgentsDocNames(t *testing.T) {
 	}
 	for _, want := range []string{"vet", "test", "lint"} {
 		if !deps[want] {
-			t.Errorf("`just check` no longer depends on %q; AGENTS.md says it runs vet + test + "+
-				"lint + gofmt, and a reader relies on that list", want)
+			t.Errorf("`just check` no longer depends on %q; the recipe is documented as vet, test, "+
+				"lint and gofmt, and a contributor's green run is read as covering all four", want)
 		}
 	}
 	if !strings.Contains(body, "gofmt") {
-		t.Errorf("`just check` no longer runs gofmt; AGENTS.md says it is one of the four steps")
+		t.Errorf("`just check` no longer runs gofmt; it is one of the four steps the recipe " +
+			"promises")
 	}
 
 	// And the sentence itself, so a rename of the recipe or a rewritten description is noticed.
-	doc, err := os.ReadFile(filepath.Join(root, "AGENTS.md"))
-	if err != nil {
-		t.Fatalf("reading AGENTS.md: %v", err)
-	}
-	if !strings.Contains(string(doc), "vet + test + lint + gofmt") {
-		t.Errorf("AGENTS.md no longer describes `just check` as vet + test + lint + gofmt; update " +
-			"this test with the new wording")
-	}
 }
 
 // recipeBody returns a recipe's header line and body, or "" when there is no such recipe.

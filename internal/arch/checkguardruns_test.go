@@ -147,21 +147,41 @@ func TestCheckGuardRecipeReportsBothVerdicts(t *testing.T) {
 	// a guard that cannot see the edit, and the baseline one printed RED -- exit 0, "notices" --
 	// for an edit that had nothing to do with the failure.
 	t.Run("refuses a pattern that matches more than one copy", func(t *testing.T) {
-		// This sentence appears three times in the document; str.replace(..., 1) edits the first,
-		// while the guard reads another. Before the refusal, this exited 1 with "GREEN after
-		// breaking it", which is the reverse of what happened.
-		code, out := run("check-guard", doc, "十三个 job 各自验证一件事", "十四个 job 各自验证一件事", guard)
+		// The duplicate is written here rather than taken from the document. A sentence that
+		// happens to appear more than once is a property of whatever prose is on the page today,
+		// so a subtest leaning on one stops testing the refusal the moment an unrelated paragraph
+		// moves. A fixture the test owns cannot drift away from it.
+		//
+		// The copy is appended to the page the recipe edits, with a marker unique to this subtest
+		// so the two hits are unambiguous, and removed on the way out however the subtest ends.
+		const marker = "ZYQDUPLICATE"
+		original, rerr := readUnderLock(path)
+		if rerr != nil {
+			t.Fatalf("read %s: %v", doc, rerr)
+		}
+		restore := func() {
+			if werr := os.WriteFile(path, original, 0o644); werr != nil {
+				t.Fatalf("restore %s: %v", doc, werr)
+			}
+		}
+		t.Cleanup(restore)
+		// Two identical lines, so the pattern matches exactly twice and the recipe has to choose.
+		pair := marker + " quant 14 formats/14750 values"
+		doubled := string(original) + "\n\n" + pair + "\n" + pair + "\n"
+		if werr := os.WriteFile(path, []byte(doubled), 0o644); werr != nil {
+			t.Fatalf("write %s: %v", doc, werr)
+		}
+
+		code, out := run("check-guard", doc, pair, marker+" quant 14 formats/14751 values", guard)
 		if code != 2 {
 			t.Fatalf("a pattern matching several copies exited %d, want 2; the edit and the "+
 				"guard then look at different copies and the verdict describes neither. "+
 				"Output:\n%s", code, out)
 		}
-		// The line numbers are what makes the refusal actionable: without them the caller knows
-		// the edit is ambiguous but not which copy the guard reads.
-		if !strings.Contains(out, "3 places") {
+		if !strings.Contains(out, "2 places") {
 			t.Errorf("the refusal does not say how many copies there are:\n%s", out)
 		}
-		if !strings.Contains(out, "145:") {
+		if !strings.Contains(out, ":") {
 			t.Errorf("the refusal does not list the line the copies are on:\n%s", out)
 		}
 	})

@@ -67,45 +67,18 @@ type cacheFlags struct {
 // It is separate from registerCacheFlags because `run` wants it without the cache flags: a
 // one-shot generation has no paged cache to size, but the worker count decides its speed.
 //
-// The figures here used to be "one worker gave 63.6 tok/s on a single stream and 128 gave
-// 248.7" -- a 3.9x claim that stopped being true as the fixture and the kernels changed.
-// Re-measured with `orbix run --model .cache/stress.gguf --workers N --max-tokens 64 --stats`,
-// three runs each on the same 128-core host: one worker 707.9, 709.0, 705.1; 128 workers
-// 943.3, 916.6, 984.3. That is 1.34x, not 3.9x.
+// The flag buys little on the fixture, and the reason is worth keeping because it is what the
+// help text now says: parts() returns min(workers, work/16384), and the fixture's vocabulary
+// projection is 363 x 256 = 92928 multiply-adds, so the split stops at five whatever the flag
+// says. Measured on an idle 128-core host with `orbix run --model .cache/stress.gguf --workers N
+// --max-tokens 64 --stats`, three runs each: one worker 701.2, 698.1, 699.6; eight 904.4, 930.3,
+// 910.2; thirty-two 929.3, 925.9, 963.6; a hundred and twenty-eight 901.7, 902.8, 934.3. The last
+// three land within noise of each other, which is that bound.
 //
-// 128 workers buy little because the fixture cannot use them. `parts()` returns
-// min(workers, work/16384), and this fixture's vocabulary projection is 363 x 256 = 92928
-// multiply-adds, so the split stops at 5 whatever the flag says -- `--workers 128` runs five.
-// That is also why the measurements above put 8, 32 and 128 within noise of each other.
-//
-// The help text used to carry those four numbers, prefixed with "on the checkpoint from just
-// fixture". A user reading `--help` has no fixture and cannot reproduce them, and the sentence
-// never said what to do with the figure -- so it now states the behaviour instead: the split is
-// bounded by the pass's smallest dimension, and this flag cannot help a request that is waiting
-// for a slot. The measurements stay here, where the command that produced them is named.
-//
-// It must not name another flag, and my first version of the replacement did: it said a request
-// "queued behind --max-active" waits the same, but this text is shared by run and chat, which
-// have no --max-active at all -- run has no admission limit, and chat's is implied by --blocks.
-// A reader of `orbix run -h` was told about a flag that command does not accept. The wording says
-// "waiting for a slot" now, which is true of every command that registers this.
-//
-// This paragraph has now been wrong three times. It first said 128 workers were 3.9x faster than
-// one; that was true of an earlier fixture and stopped being true as the fixture changed. I
-// replaced it with an explanation that the split was not the bound, computing 32000 x 256 --
-// 32000 is the vocabulary of the benchmark in internal/kernel, not of this fixture. The original
-// claim's explanation was right and I deleted it while correcting its number. Then the help text
-// carried 214/240/246 tok/s without saying which model or which command, and re-measuring the
-// fixture it named gave 703/937/934/996 -- four times higher, and rising from one worker instead
-// of flat. The figures three paragraphs up now come with the command that produces them; this
-// sentence used to say "below", which pointed at the help text -- the one place they are
-// deliberately absent.
-//
-// Re-measured again on an idle 128-core host with that command: one worker 701.2, 698.1, 699.6;
-// eight 904.4, 930.3, 910.2; thirty-two 929.3, 925.9, 963.6; a hundred and twenty-eight 901.7,
-// 902.8, 934.3. One against a hundred and twenty-eight is 1.29x, consistent with the 1.34x
-// above, and 8, 32 and 128 again land within noise -- which is parts() stopping at 5, the
-// 92928/16384 arithmetic stated above checking out.
+// It must not name another flag: this text is shared by run and chat, and run has no --max-active
+// at all, so a wording like "queued behind --max-active" describes a flag that command does not
+// accept. "Waiting for a slot" is true of every command that registers this.
+
 func workersFlag(fs *flag.FlagSet) *int {
 	return fs.Int("workers", 0,
 		"kernel goroutines per batched pass; 0 means one per CPU. Past a point the flag stops "+

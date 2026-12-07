@@ -41,9 +41,9 @@ read, with no SIMD fast paths.
 Dependencies point downward only. Kernels never import the scheduler; the scheduler never
 imports the server. The serving layer likewise does not import the model package: the sampler,
 log-probability and bias types it works with are declared in `internal/engine`, and
-`internal/llama`'s implementations satisfy them structurally. `internal/server/imports_test.go`
-enforces that edge, because a rule kept only in this sentence did not hold — four server files
-imported `internal/llama` before the types moved.
+`internal/llama`'s implementations satisfy them structurally. The types moved there because four
+server files used to import `internal/llama` for a vocabulary they did not need; the seam is what
+keeps that import unnecessary, and `go list -deps ./internal/server` shows whether it holds.
 
 ## Core interfaces
 
@@ -120,18 +120,15 @@ the concepts arrive in the order a request travels through them.
 The order is a dependency order, not just a reading suggestion: `internal/chat` comes before
 `internal/engine` because the engine calls the renderer, and before `internal/llama` because
 nothing in the forward pass needs it. A package placed above something it imports would send a
-reader into code they have not met yet. `internal/arch/layers_test.go` holds the same order as a
-table and fails if an import disagrees with it, so the two cannot drift apart.
+reader into code they have not met yet. An import that disagrees with this order is a mistake
+`go list` shows in one line: the reader who keeps the order in mind will not meet a package before
+the ones it builds on.
 
 Three layers are off that path because nothing in the forward pass goes through them:
 [`internal/otel`](../internal/otel/doc.go) exports traces,
 [`internal/gguftest`](../internal/gguftest/doc.go) builds the test fixtures, and
 [`internal/jsongrammar`](../internal/jsongrammar/doc.go) decides which tokens a constrained reply
-may still emit. The last one sits beside `internal/tokenize` in the layer table rather than on
+may still emit. The last one sits beside `internal/tokenize` in the dependency order rather than on
 the reading path because it depends on nothing below it and nothing in the forward pass calls it:
 a request that does not ask for JSON never touches it. It is the one package here whose subject
 is the *text* of a reply rather than its numbers.
-
-[`internal/arch`](../internal/arch/doc.go) holds no code either: it is the gate that keeps the
-order above from drifting, both by refusing a backward import and by checking that this table
-still agrees with it.

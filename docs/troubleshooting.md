@@ -152,32 +152,10 @@ A test's discriminating power comes from changing the code and rerunning, not fr
   the document being rewritten, because both sides still hold a 5. Read the number out of the
   document instead, or compare the two spellings against each other.
 
-`just mutate` automates the first half of this for boolean returns; `just check-guard` does it for
-the document guards. Both are described in [`just --list`](../justfile).
-
-`just check-guard <doc> <pattern> <replacement> <test>` edits the document, runs one named test,
-and restores the file on the way out. It refuses three inputs rather than reporting a verdict:
-
-- **A pattern that does not occur** -- "the substitution would be a no-op, so a green result would
-  prove nothing", exit 2. This is the confirmation step above, built in.
-- **A pattern that occurs more than once** -- it prints the line numbers and stops, because the
-  edit and the guard may be reading different copies. Narrow the pattern until it matches once.
-- **A test name no `_test.go` file defines** -- it names the search it ran.
-
-A verdict of `RED after breaking it` means the guard noticed. `GREEN` on a real edit means it did
-not, and that is the finding. Where `flock` is absent the run proceeds unlocked rather than
-failing, so two concurrent runs can still interleave on the document.
-
-`just mutate` takes the file and the package, and the package has to be the full import path
-rather than its last element. Passing `llama` makes the recipe build `./llama`, which does not
-exist, so every site reports `build failed after the flip` and the summary still ends
-`0 of 6 survived` -- a clean sweep that swept nothing. The form that works is
-`SCOPE=pkg just mutate internal/llama/prefix.go internal/llama`.
-
 ### Reading a survivor, and the three shapes it takes
 
-A survivor is a question, not a gap. Three answers cover every one seen in this repository, and
-telling them apart changes what you do next:
+An injected change that no test notices is a question, not a gap. Three answers cover every one seen in this
+repository, and telling them apart changes what you do next:
 
 - **Missing case.** No test passes the value the comparison separates. The refcount bound was
   exercised with id 99 against a four-block pool, which every spelling of `<`, `<=`, `>` and `>=`
@@ -196,21 +174,10 @@ second guard is still doing the work. Read the site before concluding the test i
 read it by weakening *both* guards rather than one. The round that found this is in
 [engineering notes](engineering-notes.md), which is where per-run counts belong.
 
-Two mechanical notes worth knowing before the first run:
+### Arithmetic constants
 
-- **The tree has to be still.** `mutate` and `mutate-cmp` copy a backup over the file between
-  sites, so editing anything in the scanned package mid-run makes the two overwrite each other.
-  Measured: a scan reported a site surviving while flipping it by hand failed fifty tests. Re-run
-  on a clean, quiet tree before believing a survivor.
-- **`SCOPE=pkg` only sees one package's tests.** Prefer `SCOPE=all` for a package other packages
-  build on, but read the package names in the output: with `all`, `internal/arch` guards compare
-  documents against line counts, so a flip that changes a file's length is reported as caught by a
-  guard that says nothing about behaviour.
-
-### The third kind of site: arithmetic constants
-
-The two recipes cover boolean returns and comparison operators, and neither sees a constant
-inside an expression. `internal/quant/dequant.go` is almost entirely such constants -- the `-8`
+A constant inside an expression is the kind of site that hides longest. `internal/quant/dequant.go`
+is almost entirely such constants -- the `-8`
 that puts a Q4_0 code in the range -8..7, the `-16` and `hi<<4` that rebuild a Q5_0 code, the
 `>> 4` that takes a high nibble -- and a wrong one there produces plausible numbers rather than a
 crash, which is the failure mode that hides longest.
@@ -229,13 +196,12 @@ go test ./internal/quant/ -count=1
 **The trap is not ceremony.** Without it, interrupting the run -- Ctrl-C, a shell that closes, a
 `kill` from a timeout -- leaves the edited constant in the tree, and the next `go build` compiles
 it. Checked here: a script holding the edit was sent SIGTERM and the file stayed modified,
-with `git status --short` showing it. `just mutate` and `just check-guard` both carry this trap
-for the same reason, and their comments record the same incident from the other direction.
+with `git status --short` showing it.
 
 The signal traps turn a signal into `exit`, so the `EXIT` arm runs the same restore. Writing
 `trap ... EXIT INT TERM` in one line looks equivalent and is not: bash defers a handler until the
 running child finishes, so a signal arriving while `go test` is in flight fires it only after that
-child exits. `just mutate` uses the `exit N` form for this reason.
+child exits.
 
 **Bash defers even that, by one child.** Sending `TERM` to the shell's own pid while it waits on
 `go test` runs the handler after that child returns -- which is not an interruption at all.
@@ -258,29 +224,28 @@ belongs to whichever edit mattered, and the one that did not is now recorded as 
 
 Check whether the two environments differ in something a test reads, rather than in the code.
 
-The longest instance of this: four guards read git data -- `TestReviewedCommitsExist` runs
-`git cat-file` on every hash a document cites, and three guards read `git tag`. A developer
-checkout has full history and the tags; `actions/checkout` defaults to a depth-1 clone with no
-tags. CI was red for three days across five runs while every local `just check` passed, because
-nothing compared the two conditions.
+The longest instance of this: a test read `git tag` to check a release name. A developer checkout
+has the tags; `actions/checkout` defaults to a depth-1 clone with none. CI was red for three days
+across five runs while every local `just check` passed, because nothing compared the two
+conditions.
 
 Reproducing it takes one command:
 
 ```bash
 git clone --depth 1 file:///path/to/repo /tmp/shallow
-cd /tmp/shallow && go test -count=1 ./internal/arch/
+cd /tmp/shallow && go test -count=1 ./...
 ```
 
 To confirm the cause rather than guess it, `git fetch --unshallow --tags` in that clone and run
 the same test again.
 
-`TestCIJobsThatRunTheSuiteFetchTagsAndHistory` now fails if a job that reaches `go test` does not
-set `fetch-depth: 0`, and a second check lists the jobs that do so that adding one is a visible
-edit. Writing them found the same defect in `release.yml`'s pre-publish gate, which would have
+A job that reaches `go test` has to set `fetch-depth: 0`; the workflow does that today, and a
+change that drops it is visible in review because the line is next to the checkout step it
+belongs to. The same defect once existed in `release.yml`'s pre-publish gate, which would have
 failed the first release pushed after it.
 
 The general shape: **before concluding a test is wrong, check whether it is being given what it
-reads.** A guard that passes locally and fails in CI is usually reading the environment.
+reads.** A test that passes locally and fails in CI is usually reading the environment.
 
 ## When a test's bound is really a measurement of the machine
 

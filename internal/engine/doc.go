@@ -43,7 +43,7 @@
 // Alternative and TokenBias are the log-probability and bias shapes a request carries. They
 // moved here from llama after four files in internal/server imported that package purely to
 // name them, which put a KV-cache package on the HTTP layer's import path for a vocabulary it
-// did not need. internal/server/imports_test.go holds that edge shut.
+// did not need. The types living here is what keeps that import unnecessary.
 //
 // ErrPoolExhausted is the same idea for errors: the storage layer's "block pool exhausted"
 // is translated at this boundary into a sentinel the scheduler owns, because whether it is

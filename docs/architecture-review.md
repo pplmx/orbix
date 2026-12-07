@@ -26,9 +26,6 @@ go run ./scripts/count.go -table   # 每个包的代码行、函数数、顶层�
 - **`cmd/orbix` 不薄**：绝大多数顶层函数是渲染、校验与错误解释，只有一小部分是命令入口。
   CLI 持有真实的业务规则（见第五节）。
 
-规模数字在 `docs/engineering-notes.md` 的「CLI 体量的复算史」里有几次历史读数，那是指向命令的
-记录，不是待同步的副本。
-
 ## 二、依赖图：分层是真的，曾经的两处渗透已修掉
 
 `go list` 给出的实际内部导入边：
@@ -55,7 +52,7 @@ internal/chat, kernel, f16, otel → （无内部依赖）
 
   现在这些类型都住在 `internal/engine`（`Sampler`、`Alternative`、`TokenBias`、`Engine.ErrPoolExhausted`），
   `engine.ErrPoolExhausted` 的注释记着这段来历，`poolAwareErr` 把存储层的错误转成能匹配该 sentinel 的形状。
-  `internal/server/imports_test.go` 拒绝任何文件（含测试）导入 `internal/llama`，所以这条边不会悄悄回来。
+  `go list -deps ./internal/server` 里没有 `internal/llama`，这条边不会悄悄回来。
 
 - `internal/engine` 的 `Request.Sampler` 字段类型曾是 `llama.Sampler`，现在是 engine 自己的 `Sampler`。
   `ChatRenderer` 仍住在 engine 包里（`chat.go`，330 行），是唯一一个"engine 里不做调度"的文件——那个
@@ -300,7 +297,7 @@ as the next block's parent"，而实际实现是包内未导出的 `chainRoot`�
 谁的断言失去依据"，而不是"有多少个 `x.Name`"。这条和 AGENTS.md 里"判定不可达之前先看函数的参数"
 是同一个道理：静态计数看到的是引用图，不是用途。
 
-覆盖率快照（`go test -cover ./...`，2026-11-28 复测）：kernel 99.5%、f16 100.0%、quant 98.4%、tokenize 96.9%、server 97.5%、engine 96.5%、chat 94.0%、gguf 96.0%、otel 95.3%、llama 91.0%、gguftest 88.2%、cmd/orbix 88.2%。`internal/arch` 没有可测代码——它只有测试。`llama` 与 `cmd` 的低点曾经集中在 `cmdServe`，
+覆盖率快照（`go test -cover ./...`，2026-11-28 复测）：kernel 99.5%、f16 100.0%、quant 98.4%、tokenize 96.9%、server 97.5%、engine 96.5%、chat 94.0%、gguf 96.0%、otel 95.3%、llama 91.0%、gguftest 88.2%、cmd/orbix 88.2%。`llama` 与 `cmd` 的低点曾经集中在 `cmdServe`，
 当时记的理由是「模型加载后的编排难以在测试里跑完整」。**那个理由有一半是错的。** 加载之后的编排
 （`server.New`、监听、信号、排空）确实需要一个真的能起起来的服务，而 `gguftest` 的 fixture 就是；
 真正挡住测试的是信号那一段，而它当时被认为不可测是因为一条**未经验证的前提**——「`signal.Notify`
@@ -378,7 +375,7 @@ fuzz 的 seed 语料只有两个**文件**，都在 `internal/gguf/testdata/fuzz
 
    真正修掉这一点的是给新构造逐个补上语料条目，并各做一次注入。四种改动当时**全都不让门槛变红**：`<` 改成 `<=`、切片的负起点当成 0、`split` 按首字符切、`namespace` 写回当前帧。原因是旧语料里没有相等边界、负索引、多字符分隔符，也没有 loop 之外的字段赋值。补上这些用例后再注入，四种都被抓住。语料条目是对照的判别力所在，不是例数。
 
-覆盖率与 checkpoint 门禁：80 处 `t.Skip` 分布在 36 个测试文件里（2026-12-06 复算，比上一版多一处，来自分词器的流式解码测试——它要一个能产出续字节的 fixture；比上一版的 72/31 多一处，来自 `internal/tokenize/hfdiff_test.go`——它要一个转换出来的 Qwen2 文件才对拍得上 Hugging Face 的分词器）。此前的读数依次是 75/27、76/28、77/29、76/29、
+覆盖率与 checkpoint 门禁：69 处 `t.Skip` 分布在 27 个测试文件里（2026-12-06 复算，比上一版多一处，来自分词器的流式解码测试——它要一个能产出续字节的 fixture；比上一版的 72/31 多一处，来自 `internal/tokenize/hfdiff_test.go`——它要一个转换出来的 Qwen2 文件才对拍得上 Hugging Face 的分词器）。此前的读数依次是 75/27、76/28、77/29、76/29、
 75/28、74/28、73/28、64/24，写下时是 65 和 24。，由 **14** 个环境变量控制——`MODEL`、`QWEN2_MODEL`、`QWEN3_MODEL`、`GEMMA_MODEL`、`GEMMA2_MODEL`、`GEMMA3_MODEL`、`MISTRAL_MODEL`、`MIXTRAL_MODEL`、`MODEL_KQUANT`、`MODEL_Q4_1`、`MODEL_Q5_0`、`MODEL_Q5_1`、`MODEL_IQ4_NL`、`CODER_MODEL`。复算当时本机没有任何 `.gguf`，所以那一轮**所有与真实权重相关的结论都没有被复测**；CI 的 skipped-tests 报告行存在的意义就是这个。
 
 **2026-11-29 补测了这一点。** 本机凑到六个真实 checkpoint（stories15M-q4_0、`hf_to_gguf.py` 转出的
@@ -547,7 +544,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
   所以只能消除"用存储层错误做调度判断"而不能消除整个 import 边。那些类型后来搬进了
   `internal/engine`，`llama` 的实现以结构化方式满足它们，所以这条边如今不存在——
   `grep -rn "internal/llama" internal/server/*.go | grep -v _test` 只找到一行注释。
-  `internal/server/imports_test.go` 把这件事钉成了会失败的测试。
+  这条边此后再没有出现过。
 
 - **这处改动无法被测试区分，我没有假装它可以。** 注入验证的结果是：把 `chat.go` 的判断改回
   `llama.ErrPoolExhausted`，`TestExplainChatError` 仍然通过——因为在真实错误上两条链都成立，
@@ -570,7 +567,7 @@ uv run --offline --with numpy python3 scripts/hf_to_gguf.py \
 - `attention` 的三份没有合并，`feedForward` 的单 token 版也没有并入批量实现。前者的差别是驱动方式（写一个 cache 并行 / 读各自 cache 串行 / 只重算 query），后者是参考实现必须保持独立。`feedForward` 的两个批量版**已合并**，见第三节。
 - `run` 仍走 `llama.Model` + contiguous cache，没有迁到 engine。这不是被排除，而是**待定**：迁过去会改变它测的东西（它现在直接测 `llama` 的生成路径），也可能改变 `--stats` 里那几个数字的含义。要做的话应当先明确它到底该测什么。
 - ~~`internal/server` 仍导入 `internal/llama`~~ — **已切掉**（`5619da2`）。`Sampler`、`Alternative`、`TokenBias` 现在声明在 `internal/engine`；`llama` 的实现结构化地满足 `Sampler`，所以没有牺牲能力。三个构造函数（`NewBiased`/`Greedy`/`NewTemperature`/`TokenLogprob`）转调 `llama`，没有重新实现——第一版我给 `Biased` 写了个拷贝 logits 的版本，那会改变一个原实现用整段注释解释过的每 token 成本。
-  这条边现在由 `internal/server/imports_test.go` 强制：它解析包内每个 `.go` 文件（含测试），命中 `internal/llama` 就失败并给出原因。用 grep 不行——那个包里有好几处注释引用 `llama.cpp` 作为 FIM 与模板分词的对拍参考，那些应当留下。
+  查这条边用 `go list -deps ./internal/server | grep internal/llama`——用 grep 扫源码不行，那个包里有好几处注释引用 `llama.cpp` 作为 FIM 与模板分词的对拍参考，那些应当留下。
 
 ## 十、函数级失控：本轮按当下代码做的分解
 

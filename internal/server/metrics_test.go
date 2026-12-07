@@ -1380,7 +1380,7 @@ func submatchNumber(m []string) string {
 
 // docNumber reads a numeral or one of the written-out English numbers this paragraph uses.
 //
-// Chinese numerals are not handled: internal/arch owns that table for the documents written in
+// Chinese numerals are not handled: this file owns the table for the documents written in
 // Chinese, and docs/cli.md writes its counts in English, so a shared table here would be a
 // dependency in the wrong direction for no benefit.
 func docNumber(s string) (int, bool) {

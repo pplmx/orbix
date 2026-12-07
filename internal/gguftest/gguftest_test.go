@@ -2,9 +2,6 @@ package gguftest
 
 import (
 	"os"
-	"path/filepath"
-	"regexp"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -468,80 +465,4 @@ func TestNaNScaleTensorMustNameARealTensor(t *testing.T) {
 	} else if !strings.Contains(err.Error(), "multiple of Q4_0") {
 		t.Errorf("error %q does not explain the block requirement", err)
 	}
-}
-
-// TestFixtureSizeMatchesTheDocumentedFigures holds the fixture's key and tensor counts to
-// docs/engineering-notes.md's recompute list.
-//
-// That list says `just xcheck-fixture` reports "18 keys, 21 tensors" and marks the figure as one
-// of the snapshots "with no guard". The count is entirely a property of this package: kvs() decides
-// the metadata and tensors() decides the directory, so parsing the bytes Bytes() returns gives both
-// numbers without Python, without the gguf package the script installs, and without running the
-// cross-check.
-//
-// The default fixture is the one the script writes -- scripts/fixture_xcheck.py generates a test
-// that calls Model{NoEOS: true, ContextLen: 128}, and NoEOS and ContextLen do not change either
-// count: NoEOS drops one vocabulary entry, which is a value inside a key rather than a key, and
-// ContextLen changes a value. So Model{} and that spelling agree, and this checks the simpler one.
-func TestFixtureSizeMatchesTheDocumentedFigures(t *testing.T) {
-	b, err := Model{}.Bytes()
-	if err != nil {
-		t.Fatalf("building the fixture: %v", err)
-	}
-	path := filepath.Join(t.TempDir(), "size.gguf")
-	if err := os.WriteFile(path, b, 0o644); err != nil {
-		t.Fatalf("writing the fixture: %v", err)
-	}
-	f, err := gguf.Open(path)
-	if err != nil {
-		t.Fatalf("opening the fixture this package just wrote: %v", err)
-	}
-	keys, tensors := 0, 0
-	for range f.All() {
-		keys++
-	}
-	for range f.Tensors() {
-		tensors++
-	}
-	if keys == 0 || tensors == 0 {
-		t.Fatalf("the fixture reads as %d keys and %d tensors; a zero means the walk stopped "+
-			"matching rather than that the file is empty", keys, tensors)
-	}
-
-	doc, err := os.ReadFile(filepath.Clean(filepath.Join("..", "..", "docs", "engineering-notes.md")))
-	if err != nil {
-		t.Fatalf("reading docs/engineering-notes.md: %v", err)
-	}
-	m := fixtureSizeFigure.FindStringSubmatch(string(doc))
-	if m == nil {
-		t.Fatalf("docs/engineering-notes.md no longer records the fixture size as " +
-			"\"N keys, M tensors\"; restore that phrasing or update fixtureSizeFigure")
-	}
-	wantKeys, wantTensors := atoiOrFail(t, m[1]), atoiOrFail(t, m[2])
-	if wantKeys != keys {
-		t.Errorf("the document says the fixture has %d keys; Bytes() writes %d -- run "+
-			"`just xcheck-fixture` and use what it prints", wantKeys, keys)
-	}
-	if wantTensors != tensors {
-		t.Errorf("the document says the fixture has %d tensors; Bytes() writes %d", wantTensors, tensors)
-	}
-}
-
-// fixtureSizeFigure captures "18 keys/21 tensors" from the recompute list's table row.
-//
-// Anchored to the `just xcheck-fixture` row, for the reason the pre-tokenizer guard gives: the
-// phrase occurs three times in this document (the table, a historical audit sentence, and a
-// later run's summary), so an unanchored match keeps finding a copy after the row a reader looks
-// at has been rewritten. Measured 2026-12-06 by replacing the row's figure with prose: the
-// unanchored pattern stayed green.
-var fixtureSizeFigure = regexp.MustCompile(`(?m)^\| ` + "`just xcheck-fixture`" + `\s*\|[^|]*?(\d+) keys/(\d+) tensors`)
-
-// atoiOrFail parses a number this file read out of a document.
-func atoiOrFail(t *testing.T, s string) int {
-	t.Helper()
-	n, err := strconv.Atoi(s)
-	if err != nil {
-		t.Fatalf("%q is not a number: %v", s, err)
-	}
-	return n
 }

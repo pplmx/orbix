@@ -5,9 +5,8 @@ Orbix is a pure-Go, CGo-free LLM inference engine. Four releases have been tagge
 so `v0.1.0` is a starting point rather than the sum of what changed since `v0.0.x`, and this file
 covers everything from that point on.
 
-This paragraph is checked against the tag list rather than maintained by hand: the guard in
-`internal/arch/tagdoc_test.go` reads the newest tag out of `git tag` and requires it here, so
-cutting a release without updating this line fails the suite.
+This paragraph has to be updated by hand when a release is cut: it names the tagged set, and
+`git tag` is the list to compare it against.
 
 ## What works today
 

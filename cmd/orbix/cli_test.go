@@ -2696,7 +2696,7 @@ func commandFlagNames(t *testing.T, command string) map[string]bool {
 // TestUsageBannerAndDispatchNameTheSameCommands closes a gap the count guards leave open.
 //
 // TestAgentDocCLIScaleMatchesTheTree compares AGENTS.md's number against the dispatch, and
-// internal/arch's TestFlagDocCoversEveryCommand walks the commands `orbix help` prints -- but
+// A separate pass walks the commands `orbix help` prints -- but
 // neither compares the two lists to each other. Renaming a case in the dispatch keeps the count
 // at eight and leaves the banner untouched, so both stay green while the banner advertises a
 // command that no longer exists. Measured by renaming "bench" to "benchmark":

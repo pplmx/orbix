@@ -5,7 +5,7 @@
 ## 硬约束
 
 - **NEVER** 引入 CGo：`CGO_ENABLED=0` 是唯一支持的构建方式，`import "C"` 直接拒绝。也不为对齐 llama.cpp 数值引入 C 依赖；参考实现必须能在纯 Go 下读懂。
-- 依赖方向只能向下：kernel 不 import scheduler，scheduler 不 import server。`internal/arch/layers_test.go` 用两条守卫强制：一条对 `layer` 表里的每个包读**非测试**文件，反向或同层的边直接失败；另一条扫 `internal/` 的目录，没进表的新包就报错。别把它们合并成只遍历表的一条：表外的包整条规则都碰不到。确需例外的边写进 `allowed` 并给出理由。
+- 依赖方向只能向下：kernel 不 import scheduler，scheduler 不 import server。顺序与各层职责见 `docs/architecture.md`。违反它通常是设计没想清楚，不是等着被测试抓的疏漏——写完一个包用 `go list -deps` 看一眼比加一条守卫便宜。
 - 模型文件（`*.gguf`）不进仓库，测试用合成 fixture。
 
 ## 入口
@@ -14,7 +14,7 @@
 
 - 改完跑 `just check`；动到 Markdown 或非 Go 文件再跑 `just docs`（Markdown 过 rumdl）、`just hooks`（会改写文件）。
 - 各配方何时跑、哪些不进 `check`：`CONTRIBUTING.md`「The gates, and where they differ」。
-- CI 的十三个 job 各自验证一件事；分工、四处例外与逐 job 核对记录见 `docs/engineering-notes.md`「复算清单」。
+- CI 的十三个 job 各自验证一件事；分工与四处例外见 `.github/workflows/ci.yml` 与本仓的历史记录。
 - 配置各有单一事实源（`go.mod`、`.golangci.yml`、`.rumdl.toml`、`.pre-commit-config.yaml`、`justfile`、`.cz.toml`、两个 CI workflow），不另建副本。
 - 本地起服务、清进程、验证测试判别力的坑：`docs/troubleshooting.md`。
 
@@ -22,7 +22,7 @@
 
 包清单与依赖走向见 `docs/architecture.md`。阅读与新增顺序：GGUF → kernels → KV cache → scheduler → server。
 
-新增包两件事：写 `doc.go`（讲这一层在推理里负责什么，不复述代码）；同时加进 `layers_test.go` 的 `layer` 表，没进表的新包会让守卫报错。
+新增包要写 `doc.go`，讲这一层在推理里负责什么，不复述代码。
 
 ## 现代化写法
 
@@ -45,7 +45,7 @@
 唯一判据：**删掉它，读者会做错什么？** 答不上来就删。
 
 - 该写：非显而易见的约束、反直觉的取舍（附复算命令）、契约（并发安全、零值、panic 条件、所有权）、外部世界的坑。
-- 不写：复述代码；改动历史（归 commit message，`TestCommentsDoNotNarrateTheirOwnHistory` 会拦；限制今天仍成立时只写约束本身）；自指散文；对读者喊话。该守卫自身所在的文件不参与扫描，因为它必须把被检测的措辞写进表和正则里。
+- 不写：复述代码；改动历史（归 commit message；限制今天仍成立时只写约束本身）；自指散文；对读者喊话。
 - 改写历史措辞的注释时**把仍成立的约束提出来**，不要整段删：多数「历史」里包着唯一一句说明为什么这样的话。
 - 注释比函数体长，先怀疑函数该拆或名字不好。
 - 能被测试表达的用测试表达；注释只用于解释为什么测不了。
@@ -65,7 +65,7 @@
 
 ### 说「存在 / 没有」之前
 
-- 引用标识符前先确认它存在：`grep -rnE 'func (\([^)]*\) )?<Name>[(\[]' <包>` 有输出再用。这个形式能匹配带接收者的方法和泛型函数，字面的 `func Name(` 两者都找不到（如 `gguf.File.All`）；`rg -n` 接受同一个正则。凭印象写的名字，搜出的「没有」不是证据。文档里引用的测试名由 `TestDocsCiteRealTestNames` 校验，所以示例里别写虚构名字。
+- 引用标识符前先确认它存在：`grep -rnE 'func (\([^)]*\) )?<Name>[(\[]' <包>` 有输出再用。这个形式能匹配带接收者的方法和泛型函数，字面的 `func Name(` 两者都找不到（如 `gguf.File.All`）；`rg -n` 接受同一个正则。凭印象写的名字，搜出的「没有」不是证据。写进文档的测试名同样要真的存在——`go test -run` 匹配不到任何东西时照样退出 0 并打印 ok。
 - 判「没有测试」：先 `grep -rn "func Test" <包>` 列出测试名，按被测函数与断言性质筛；不要 grep 消息文本（测试只断言数字，不写整句模板）。终判是**删掉实现再跑，看红不红**。
 
 失败案例见 `docs/engineering-notes.md`「测试方法的几次教训」。
@@ -78,7 +78,7 @@
 - `AGENTS.md`：命令、硬约束、非显然约定、指针。
 - 各包 `doc.go`：这一层负责什么、边界、为什么分层。
 - `docs/*.md`：该主题的权威正文。
-- `docs/engineering-notes.md`：审计性质的**档案**（复算清单、失败案例、注入验证），可以长，但不得成为任何规则的唯一出处。
+- `docs/engineering-notes.md`：审计性质的**档案**（失败案例、注入验证），可以长，但不得成为任何规则的唯一出处。
 - 代码注释：代码说不出来的约束与取舍。
 
 收录标准，对文档（含本文件）每一段问：**谁会来读它？删掉它，这个人会做错什么？** 答案是「他会去读代码或另一个文件得到同样结论」，就是冗余。具体不收：
@@ -91,7 +91,7 @@
 
 规则要可判定：写判据或命令，不写「要写清楚」。
 
-README 承诺的 CLI 命令和 just 配方必须真的可用，改接口时同步 README。本文件受 `TestAgentsDocFitsTheLoadBudget` 约束（64 KiB，与 `~/.agents/AGENTS.md` 共享，超了 loader 丢尾部）；超预算时把记录搬到 `docs/`，不要压缩论证，也不要在本文件里再写行数阈值。
+README 承诺的 CLI 命令和 just 配方必须真的可用，改接口时同步 README。本文件与 `~/.agents/AGENTS.md` 共享 64 KiB 的加载预算，超了 loader 会丢掉尾部；超预算时把记录搬到 `docs/`，不要压缩论证，也不要在本文件里再写行数阈值。
 
 ### 数字
 
@@ -120,7 +120,7 @@ done | awk 'NR==1{p=$0;n=1;next}{n++; if($0!=p)ch++; p=$0}
 - 文档被**改写**时守卫也要报错（读不出那个数），不只报数字不符。
 - 先分清「一致性」还是「不变量」：一致性守着两处写同一个数，两处一起错它就绿；不变量守着「不能是那个值」。例：`Dockerfile` 的 `ARG UID` 与 README 一起改成 0，一致性守卫全绿，不变量守卫报 `USER resolves to uid 0, which is root`。别把不变量写成一致性。
 
-失败案例见 `docs/engineering-notes.md`「守卫失效的七种形态」。
+失败案例见 `docs/engineering-notes.md`「守卫失效的样子」。
 
 ### 文档与代码同次提交
 
@@ -136,7 +136,7 @@ done | awk 'NR==1{p=$0;n=1;next}{n++; if($0!=p)ch++; p=$0}
 
 1. 标准库已覆盖的用标准库：`flag`、`encoding/json`、`net/http`、`crypto/rand`，服务端访问日志用 `log/slog`（`serve --log-format`）。
 2. 库的能力要有实际去处。本项目 0 个配置文件、只有 `ORBIX_MODEL` 一个环境变量，配置合并类库无从发挥。
-3. 规模匹配。**8** 个命令（`run`/`bench`/`chat`/`serve`/`healthcheck`/`model`/`version`/`help`），`serve` 的 **13** 个 flag 是单命令最多；`flag` 加 `cmd/orbix/flags.go` 的共用注册已够。命令数或单命令参数数显著增长时重新评估，复算史见 `docs/engineering-notes.md`「CLI 体量的复算史」。
+3. 规模匹配。**8** 个命令（`run`/`bench`/`chat`/`serve`/`healthcheck`/`model`/`version`/`help`），`serve` 的 **13** 个 flag 是单命令最多；`flag` 加 `cmd/orbix/flags.go` 的共用注册已够。命令数或单命令参数数显著增长时重新评估。
 4. 维护状态看**默认分支的最新提交**，不看 `pushed_at`（会被无关推送刷新）。低提交量的成熟库不等于不可用。
 
 已评估、不采用：

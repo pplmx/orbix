@@ -441,9 +441,10 @@ stories row, `--max-tokens 1` gave 134/137/138 MiB over three runs (the table's 
 that range) while `--max-tokens 200` gave 143 MiB. The second reading is not 200 tokens: this
 checkpoint's window is 128 positions, so the run says "200 exceeded the 126 positions left, so at
 most 126 tokens will be generated" and generates 126. The cache is therefore bounded by the window
-and not by the budget, which is what caps the difference at 5 MiB here -- a larger window would
-show a larger one. A reader planning resident memory for long generations should add the KV figure
-from the section above rather than reuse this column.
+and not by the budget, which is what caps the difference here at 5 MiB -- 143 against the highest
+of the three short runs, 138; against the table's 136 the gap reads 7. A larger window would show
+a larger one. A reader planning resident memory for long generations should add the KV figure from
+the section above rather than reuse this column.
 
 Do not try to derive one from the other by a single ratio. Radically compressed files grow more (TinyLlama 1.1B
 Q2_K is 3.5 bits per weight over the whole file and expands 9.5x) and lightly compressed ones

@@ -86,14 +86,18 @@ g := Gopher{Name: "Gopher", Burrow: "Burrow #42"}
 
 实跑通过，`g.Burrow` 得到 `Burrow #42`。1.27 之前必须写成 `Gopher{Name: "Gopher", Habitat: Habitat{Burrow: "Burrow #42"}}`。
 
-**本仓库用不上。** 全仓的非测试文件里只有五处嵌入，且都不是这个场景：
+**本仓库用不上。** 全仓只有五处嵌入：非测试文件一处，测试替身四处。
 
-| 位置                                                                                              | 嵌入的东西       | 为什么不需要                     |
-| ------------------------------------------------------------------------------------------------- | ---------------- | -------------------------------- |
-| `internal/server/log.go`                                                                          | `statusRecorder` | 一个方法包装，字面量只设一个字段 |
-| `cmd/orbix/chat_test.go`、`internal/llama/batch_test.go`、`internal/server/server_test.go` 的三处 | 测试替身         | 测试里没有对应的嵌套字面量       |
+| 位置                                       | 嵌入的东西             | 为什么不需要                                 |
+| ------------------------------------------ | ---------------------- | -------------------------------------------- |
+| `internal/server/log.go`                   | `http.ResponseWriter`  | 一个方法包装，字面量只设两个具名字段         |
+| `cmd/orbix/chat_test.go`                   | `io.Writer`            | 构造时写 `Writer:` 键，不是提升字段          |
+| `internal/llama/batch_test.go`             | `Cache`                | 构造时写 `Cache:` 键                         |
+| `internal/server/server_test.go`（两处）   | `http.ResponseWriter`  | 一个写 `ResponseWriter:` 键，一个只补方法    |
 
-用 AST 扫过所有非测试复合字面量，没有一处出现非标识符 key（只命中两处 map 字面量的数字 key）。也就是说：**这个特性对本仓库是零收益**，不需要为了用它而改造结构。
+用 AST 扫过所有非测试复合字面量：带 key 的结构体字面量 11 处，key 全是标识符；map 字面量
+323 处，key 全是字符串常量（261 个字符串 key，数字 key 一处也没有）。也就是说：**这个特性对
+本仓库是零收益**，不需要为了用它而改造结构。
 
 ### 泛型函数类型推断推广到所有赋值语境
 

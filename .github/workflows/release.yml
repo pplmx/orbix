@@ -52,7 +52,7 @@ jobs:
       - name: Install golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
-          version: v2.15.0
+          version: v2.16.0
 
       # A tag can be pushed at any commit. Publishing artifacts for a tree that does not pass
       # its own gate would put a broken build where people look first.

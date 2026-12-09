@@ -65,7 +65,7 @@ jobs:
         with:
           # Pinned exactly. A linter that changes its mind between runs turns a green
           # branch red without a code change, which is worse than a missed finding.
-          version: v2.15.0
+          version: v2.16.0
 
       - name: just check
         run: just check

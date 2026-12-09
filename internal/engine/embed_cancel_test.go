@@ -198,4 +198,11 @@ func TestEmbedRefusesWhenItsQueueIsFull(t *testing.T) {
 	if got := e.queuedEmbeds(); got != 1 {
 		t.Errorf("queue holds %d jobs after a refusal, want 1: a refused call must not be enqueued", got)
 	}
+
+	// The first Embed is still blocked on its result, which only a pump can deliver. Draining
+	// the queue lets it return instead of leaving a goroutine parked on a channel forever --
+	// `goroutineleak` counted that one, and a package-level leak assertion cannot tell it from
+	// a real one.
+	for e.Pump() > 0 {
+	}
 }

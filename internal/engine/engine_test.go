@@ -1667,6 +1667,14 @@ func TestQueueFullHoldsUnderConcurrentSubmit(t *testing.T) {
 	if got := e.Stats().Active; got != accepted {
 		t.Errorf("engine reports %d active after %d accepted", got, accepted)
 	}
+
+	// Nothing has pumped, so the accepted requests are still in flight and the drain
+	// goroutines above are blocked on channels only the engine can close. Leaving them that
+	// way leaked three goroutines per run -- `goroutineleak` counted them, and docs/modern-go.md
+	// used to blame the testing framework for what these were. Run the queue to the end so the
+	// package's leak baseline is the leak itself and not this test's leftovers.
+	for e.Pump() > 0 {
+	}
 }
 
 // TestQueueFullMessageNamesTheCapacityOnce checks the text a client actually reads.
@@ -3222,6 +3230,13 @@ func TestStatsConserveRequestsUnderRandomInterleaving(t *testing.T) {
 			t.Fatalf("step %d: finished %d + active %d + queued %d = %d, want submitted %d",
 				step, st.RequestsFinished, st.Active, st.Queued, got, st.RequestsSubmitted)
 		}
+	}
+
+	// The loop stops wherever the random schedule left the queue, so the drain goroutine
+	// above is typically still blocked on a channel that now has no producer -- one goroutine
+	// per run that `goroutineleak` counts. Pump until the queue is empty so the package's
+	// leak baseline reflects leaks rather than this test's unfinished work.
+	for e.Pump() > 0 {
 	}
 }
 

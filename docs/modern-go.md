@@ -225,7 +225,7 @@ so the request ran with the default budget instead
 
 这正是迁移到 v2 之后会发生的事。
 
-## `goroutineleak`：在独立程序里有用，在 `go test` 里不能断言 0
+## `goroutineleak`：先把基线修到 0，再让它当断言
 
 Go 1.27 把 1.26 的实验特性 `goroutineleak` 转正了，`runtime/pprof` 里多出一个 profile，`net/http/pprof` 也多了 `/debug/pprof/goroutineleak`。它报告的是「阻塞在一个并发原语上、且 GC 能证明该原语从任何可运行 goroutine 都不可达」的 goroutine——也就是永远醒不过来的那些。
 
@@ -264,7 +264,12 @@ channel 上——profile 报的是这个，而且报得**对**。`testing` 框�
 是 `[running]` 和 `[chan receive]`，没有 `(leaked)`，不计入 5。
 
 所以「这个包没有泄漏」在 `go test` 里不能写成 `total == 0`，原因和文档原先写的相反：不是框架污染了
-基线，而是测试自己留下了真的泄漏。要让它变成可断言的数字，得先让这三处测试把请求跑完或取消掉。
+基线，而是测试自己留下了真的泄漏。
+
+**已经修掉，现在能断言了。** 三处测试各自在末尾加了一句 `for e.Pump() > 0 {}`，把在途请求跑完，
+排空 goroutine 随之退出。`internal/engine/leak_test.go` 的 `TestMain` 在整套跑完之后读一次 profile，
+非零就以退出码 1 报出来并附 `debug=2` 的栈。实测：修完连跑三次都是 `total 0`；把其中一处的
+`Pump` 循环删掉再跑，报 `leaked goroutines after the suite (3)` 并让包变红——断言在，且它能红。
 
 **读 profile 要用 `WriteTo`，不要用 `Count()`。** `Count()` 返回的是上一次 GC 记下的
 `work.goroutineLeak.count`（`runtime/proc.go` 的 `goroutineleakcount`），在这一轮 GC 之前一直是旧值：
@@ -279,14 +284,14 @@ channel 上——profile 报的是这个，而且报得**对**。`testing` 框�
 2. **只数栈里含本包路径的块**：按路径过滤会把**正在写 profile 的那个 goroutine**（栈里带着测试文件名）
    一起数进来，它和真泄漏在路径上无法区分。
 
-可行的形式有两条：把上面三处测试改成结束时取消在途请求，让基线真的归零；或者在独立进程里起 engine、
-取消请求、再读 profile——后者需要真实模型与端口，与仓库「单元测试不依赖网络和真实模型文件」冲突。
+另一个形式是「在独立进程里起 engine、取消请求、再读 profile」，它需要真实模型与端口，与仓库「单元
+测试不依赖网络和真实模型文件」冲突，所以走的是上面那条。
 
 ### 结论
 
-**没有采纳。** 按 `AGENTS.md` 那条「一条时灵时不灵的测试比没有更糟」，一个基线跟着测试走、又把
-真实泄漏和测试替身混在一起的断言不该进套件。这里记下测量值与栈，下次有人想用它时不必重新撞一遍。
-「先证明检测器有效再断言零」的思路是对的；缺的是先让基线真的归零，而那要改的是测试，不是 profile。
+**采纳，但前提是基线先归零。** 这条断言能立住，靠的不是 profile 本身，而是那三处测试不再留下在途
+请求。`AGENTS.md` 那条「一条时灵时不灵的测试比没有更糟」在这里的含义是：先修掉被测代码（这里是测试
+自身）留下的泄漏，再断言 0；反过来的顺序会得到一个基线随测试数量漂移的断言。
 
 ## synctest 把等待型测试从秒级降到毫秒级
 

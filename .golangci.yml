@@ -62,22 +62,28 @@ linters:
 
   settings:
     depguard:
-      # The dependency direction AGENTS.md calls a hard constraint: "dependencies point
-      # downward only". Only one class of violation needs a linter: a dependency between two
-      # packages at the same level. Everything else -- llama importing the server, the engine
-      # importing the server -- closes a cycle through the reverse edge and the compiler
-      # rejects it before lint runs.
+      # AGENTS.md calls "dependencies point downward only" a hard constraint. An import that
+      # closes a cycle is refused by the compiler before lint runs, so the only edges a linter
+      # can add anything on are the acyclic ones -- a leaf importing a leaf.
       #
-      # Two leaves have no reverse edge to close, so an import between them compiles, passes
-      # every test, and quietly couples two layers that were meant to be independent. Those
-      # are the two denied below: tokenize and quant. Until 2026-11-29 this comment said
-      # "two leaves" beside a `files` list of five, which reads as if chat, kernel, gguf, f16
-      # and otel were all forbidden something; they are listed because they are the packages
-      # from which a sibling leaf must not be reached, not because each needs its own rule.
+      # The rule below covers 7 of the 42 ways one leaf can import another. That is the whole
+      # of what is enforced. Measured 2026-12-09 by adding each of the 42 imports in turn and
+      # running `go build` then `golangci-lint run`: 3 are refused by the compiler, because they
+      # close a cycle (gguf -> tokenize, gguf -> quant, f16 -> quant); 7 by this rule, which is
+      # the five packages in `files` importing tokenize or quant, less the three the compiler
+      # already refuses; and the remaining 32 build and lint clean. Every edge between gguf,
+      # f16, kernel, chat and otel is among the 32 -- gguf importing chat, kernel importing
+      # otel, and the rest.
       #
-      # chat and otel do already sit in layers_test.go's table (chat at 6, otel at 0), so an
-      # upward import into either is caught there. depguard adds the same-level case that
-      # table cannot express.
+      # Nothing replaced that. Until 766c9e0 an import-direction table in internal/arch's
+      # layers_test.go caught those 32 edges, and this comment cited it -- including a claim
+      # that an upward import into chat or otel was caught there, which was not true even then:
+      # chat and otel appear in `files` because a depguard rule must name the package it
+      # forbids imports from, not because anything watched them. The table went with the rest of
+      # the self-built guards, on the argument that `go list -deps` answers the question in one
+      # line for a reader. That is a fair choice for a constraint a reader applies, and the
+      # reason for these figures is that "the linter enforces the layer rule" is the summary
+      # this file used to imply.
       rules:
         leaves-stay-independent:
           files:

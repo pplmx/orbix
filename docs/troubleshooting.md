@@ -239,10 +239,12 @@ cd /tmp/shallow && go test -count=1 ./...
 To confirm the cause rather than guess it, `git fetch --unshallow --tags` in that clone and run
 the same test again.
 
-A job that reaches `go test` has to set `fetch-depth: 0`; the workflow does that today, and a
-change that drops it is visible in review because the line is next to the checkout step it
-belongs to. The same defect once existed in `release.yml`'s pre-publish gate, which would have
-failed the first release pushed after it.
+That test is gone -- it went with the rest of the self-built guards in 766c9e0 -- so no job sets
+`fetch-depth: 0` for its sake any more. `release.yml`'s `publish` job still does, and its reason
+is different: `git describe` reads the tags to produce the released version. The rule that
+survives is the one the reproduction above demonstrates: **run the suite in a shallow clone
+before blaming the code**, and if a test needs history or tags, say so in a comment beside that
+job's checkout step.
 
 The general shape: **before concluding a test is wrong, check whether it is being given what it
 reads.** A test that passes locally and fails in CI is usually reading the environment.

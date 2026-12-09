@@ -32,11 +32,10 @@ jobs:
     name: gate before publishing
     runs-on: ubuntu-latest
     steps:
+      # No fetch-depth: `just check` reads no history. The `publish` job below does, because
+      # `git describe` is where the released version comes from -- that is the one job that
+      # needs the tags, and it says so there.
       - uses: actions/checkout@v7
-        with:
-          # Tags and full history: the guards that read `git tag` and `git cat-file` find
-          # neither in a depth-1 checkout, and this job runs the whole suite.
-          fetch-depth: 0
 
       - uses: extractions/setup-just@v4
 

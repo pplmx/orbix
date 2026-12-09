@@ -39,11 +39,11 @@ jobs:
     name: gate
     runs-on: ubuntu-latest
     steps:
+      # No fetch-depth: nothing in `just check` reads the history. It was left at 0 when the
+      # tests that read `git tag` and `git cat-file` were deleted, and a depth-1 clone passes
+      # the whole gate -- measured 2026-12-09 in `git clone --depth 1 file://$PWD`, which has
+      # no tags, then `go test ./...` and `just check`, both green.
       - uses: actions/checkout@v7
-        with:
-          # Tags and full history: the guards that read `git tag` and
-          # `git cat-file` find neither in a depth-1 checkout.
-          fetch-depth: 0
 
       # just is the entry point for every command in this repository, so each job that runs
       # one installs it. Pinned to the major version the local justfile is developed against.
@@ -155,17 +155,10 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
-        with:
-          # Tags and full history: the guards that read `git tag` and
-          # `git cat-file` find neither in a depth-1 checkout.
-          fetch-depth: 0
 
-      # just, because the suite needs it. TestEveryRecipeHasASummary shells out to
-      # `just --list`, and it used to skip when that failed -- so this job ran green having
-      # verified nothing about the justfile. It fails now, which is the point of a guard, and
-      # this step is what keeps that failure from being a macOS-only red.
-      - uses: extractions/setup-just@v4
-
+      # No just: this job runs `go test` directly rather than a recipe. The step that installed
+      # it was for a test that shelled out to `just --list`, and that went with the rest of the
+      # self-built checks in 766c9e0.
       - uses: actions/setup-go@v7
         with:
           go-version: "1.27"
@@ -179,10 +172,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-        with:
-          # Tags and full history: the guards that read `git tag` and
-          # `git cat-file` find neither in a depth-1 checkout.
-          fetch-depth: 0
 
       - uses: extractions/setup-just@v4
 
@@ -207,10 +196,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-        with:
-          # Tags and full history: the guards that read `git tag` and
-          # `git cat-file` find neither in a depth-1 checkout.
-          fetch-depth: 0
 
       - uses: extractions/setup-just@v4
 

@@ -304,27 +304,31 @@ bench:
 # before a release rather than on every save.
 #
 # FUZZTIME is a wall-clock budget per target, and the same budget buys very different amounts of
-# searching. Two effects, measured 2026-12-10:
+# searching. Two things make the printed exec count mean less than it looks like it does.
 #
-# Targets differ by orders of magnitude. In three back-to-back pairs at 6s each, quant's FuzzDecode
+# Targets differ by orders of magnitude: in three back-to-back pairs at 6s each, quant's FuzzDecode
 # ran 8.08-8.23M executions and tokenize's ran 24,270-24,583 -- 328-339x apart, because one decodes
-# a block of bytes and the other tokenizes a string. The exec count this recipe prints is how you
-# tell which targets a given budget actually exercised; raising FUZZTIME pays off on the slow ones
-# first.
+# a block of bytes and the other tokenizes a string. So raising FUZZTIME pays off on the slow ones
+# first, and the per-target lines are how you tell which ones a given budget actually exercised.
 #
-# -parallel buys work up to 8 and then stops buying anything, and the stop is the host rather than
-# the target. tokenize's FuzzDecode, three runs each at 3s: 39,754-41,436 executions at -parallel 1,
-# 323,198-325,808 at 8. That is 8.1x for 8x the workers -- per-worker throughput unchanged, which is
-# what linear scaling looks like and rules out a per-execution cost that would not shrink. At
-# -parallel 128 (one per CPU, Go's default on this 128-core host under load average 60-145) the same
-# command came out bimodal: thirty runs split into a cluster near 11K and a cluster near 3.4M,
-# with the same "now fuzzing with 128 workers" line every time and no way to tell from the output
-# which one a run would be. Both clusters fit 128 workers contending for cores the rest of the host
-# is also using; which of the two a given run lands on was not established.
+# A run also spends its budget re-running what the fuzz cache already holds, so the same command
+# gets slower the more it has found, and sometimes by two orders of magnitude. Measured 2026-12-10
+# with `-fuzztime 3s -test.fuzzcachedir <one scratch dir>` and
+# `go test ./internal/tokenize -run '^$' -fuzz '^FuzzDecode$'` run six times in a row: the first
+# run always did 1.2-1.4M execs and the later ones fell to 20K-290K, with one of them at 11K in
+# every trial. Pointing the cache directory at a fresh temp dir per run instead gives 1.0-1.6M
+# every time. Two trials put the collapse at 29 and at 34 cached entries, so the count does not
+# predict it -- what does is whether the directory has been accumulating.
 #
-# So read the p=1-versus-8 comparison, which repeated to within 5%, and treat a single -parallel 128
-# figure as a coin flip rather than a fact about the target. Every number above was taken on a host
-# at load average 60-145, which is not idle and is why the ranges are ranges.
+# That is the whole of the bimodality: a shared ~/.cache/go-build/fuzz turns a short run into
+# mostly a baseline replay, and the state that decides it lives in the cache, not in the target.
+# `just fuzz` itself is unaffected in the sense that it still runs every target; the exec counts it
+# prints are what to read with this in mind.
+#
+# -parallel scales the search itself linearly, which is why the recipe leaves it at the default:
+# three runs each with a fresh cache directory gave 105,730 / 40,662 / 20,914 at -parallel 8 and
+# 1,344,607 / 815,934 / 299,821 at 128 -- same falling shape, ~13x the work. So read the direction
+# across runs, not one run's absolute count.
 #
 # run every fuzz target for a short time
 fuzz:

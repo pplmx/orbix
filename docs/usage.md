@@ -823,10 +823,12 @@ and what the client receives depends on the endpoint:
 - **A stream** ends mid-token and **without a `[DONE]` sentinel**. That is the signal: every SSE
   client already treats a stream that stops before `[DONE]` as incomplete, and it is the one
   honest thing this server can say, because the OpenAI schema has no `finish_reason` for "the
-  server went away". Measured on Llama 3.2 1B with `max_tokens: 4000` and a 1-second grace: 50
-  delta chunks, a final chunk with `finish_reason: "length"`, and then the connection closes
-  with no sentinel. The same request with no shutdown was still streaming after 120 seconds with
-  994 chunks.
+  server went away". Measured on Llama 3.2 1B with `max_tokens: 4000`: the stream is cut after
+  the grace with a final chunk carrying `finish_reason: "length"` and no sentinel, while the same
+  request with no shutdown was still streaming after 120 seconds with 994 chunks -- 8.3 tok/s, in
+  the neighbourhood of the 12.3 the same checkpoint gives over 128 tokens on the same page. The
+  chunk count of the cut response is not quoted: it depends on how long the request had already
+  been streaming when the signal arrived, which is not a condition the page records.
 
   The finish chunk still carries `"length"`, and that part is not a claim about the token budget:
   the cut comes from the server cancelling the request, the engine finishes the sequence with

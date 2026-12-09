@@ -524,6 +524,11 @@ func TestAddMulDot(t *testing.T) {
 	// Each message names its own function and both lengths. Three checks share one shape, so a
 	// copy-paste that left one of them reporting the wrong name would still fail -- the test
 	// has to say which one was meant to speak.
+	//
+	// The whole message is asserted, not the three substrings it contains: the two lengths are
+	// what distinguishes "a is short" from "b is short", and a substring check cannot tell them
+	// apart. Swapping the two %d arguments left this test green until it compared the sentence --
+	// measured, with `len(b), len(a)` in AddInPlace, MulInPlace and Dot all three.
 	for _, c := range []struct {
 		name string
 		call func() error
@@ -537,11 +542,10 @@ func TestAddMulDot(t *testing.T) {
 			t.Errorf("%s with mismatched lengths succeeded", c.name)
 			continue
 		}
-		// len(a) is 3 in this fixture; the second operand is 1.
-		for _, want := range []string{c.name, "3", "1"} {
-			if !strings.Contains(err.Error(), want) {
-				t.Errorf("%s error = %q, want it to name %q", c.name, err, want)
-			}
+		// len(a) is 3 in this fixture and the second operand is 1, so the two numbers differ and
+		// the order they are printed in is observable.
+		if want := "kernel: " + c.name + " lengths differ: 3 and 1"; err.Error() != want {
+			t.Errorf("%s error = %q, want %q", c.name, err, want)
 		}
 	}
 }

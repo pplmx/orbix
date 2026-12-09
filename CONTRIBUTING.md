@@ -78,8 +78,11 @@ golangci-lint **v2**, because `.golangci.yml` is a v2 configuration and a v1 bin
 read one. The recipe checks the version and says so, rather than letting the linter's own
 message about the config stand in for it.
 
-`just docs` runs `rumdl check .` over the repository's Markdown, and needs rumdl. `just hooks`
-runs the pre-commit hooks through prek. Both are separate targets rather than part of `check`
+`just docs` runs `rumdl check .` over the repository's Markdown, and needs rumdl at the version
+`.pre-commit-config.yaml` pins -- a newer one has rules the pinned CI run does not, so the recipe
+refuses a mismatch rather than answering differently from CI. `just hooks` runs the pre-commit
+hooks through prek, which fetches its own rumdl from the `rev` in that file, so the two agree by
+construction once the recipe's check passes. Both are separate targets rather than part of `check`
 because neither tool is in the Go toolchain, and `check` should stay runnable with Go and
 golangci-lint alone.
 

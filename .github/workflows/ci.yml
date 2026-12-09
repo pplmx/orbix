@@ -391,7 +391,13 @@ jobs:
 
   # Documentation is code here: the README is the entry page, docs/ carries the body and
   # the pull-request template shapes every contribution, so a broken link or a malformed
-  # table is a defect like any other. This job runs the same `just docs` a contributor runs.
+  # table is a defect like any other.
+  #
+  # This is one of the four docs/engineering-notes.md exceptions to "Go jobs call the just
+  # recipes": the step below is rumdl's own action rather than `just docs`, because installing
+  # the linter is what that action does and reimplementing the download here is what used to
+  # 404. What it runs is the same `rumdl check .` the recipe ends with, at the same pinned
+  # version the recipe verifies -- so the two still answer together, they just get there two ways.
   #
   # It does not lint the package doc.go files -- those are Go, and rumdl refuses them.
   # Their prose is checked by review, which is why it lives in the diff.
@@ -411,6 +417,11 @@ jobs:
       # The version is pinned rather than left at `latest`: a new upstream rule must not
       # turn a green branch red without a change here, and bumping it should be a commit
       # someone can review.
+      #
+      # This is one of the two places the version is written. The other is .pre-commit-config.yaml's
+      # rumdl-pre-commit rev, and `just docs` reads its expected version out of that file and
+      # refuses to run under a different one -- a contributor whose PATH has a newer rumdl would
+      # otherwise get a different answer from the one this job gives. Bump both together.
       - uses: rvben/rumdl@v0
         with:
           version: "0.3.4"

@@ -383,6 +383,32 @@ docs:
         echo "rumdl not found: install it (https://rumdl.dev) or run CI's docs job"; \
         exit 1; \
     }
+    @# The version is checked, not assumed, because rumdl's rules grow between releases and a
+    @# contributor's PATH is not the pinned one. Measured 2026-12-10: a paragraph indented
+    @# under a list item trips MD076 on 0.3.11 and is clean on 0.3.4, so the same file passed
+    @# the pre-commit hook (rev v0.3.4) and failed this recipe (0.3.11 on PATH) -- a hook that
+    @# says Passed while the gate says no is worse than either alone.
+    @#
+    @# The expected version is read out of .pre-commit-config.yaml rather than written here: that
+    @# file and CI's rumdl action are the two pins, and a third copy is a third thing to rotate.
+    @# Nothing compares the two pins to each other -- CI runs the action, not this recipe, so a
+    @# divergence here would go unsaid. They are at the same version today; bump them together.
+    @want=$(sed -n '/rumdl-pre-commit/{n;s/.*rev: v\?\([0-9.]*\).*/\1/p;}' .pre-commit-config.yaml); \
+    if [ -z "$want" ]; then \
+        echo "cannot read the pinned rumdl version from .pre-commit-config.yaml" >&2; \
+        echo "  expected a 'rev: vX.Y.Z' line under the rumdl-pre-commit entry; this recipe" >&2; \
+        echo "  checks the version because rumdl's rules differ between releases, so it will not" >&2; \
+        echo "  guess which one to run under" >&2; \
+        exit 1; \
+    fi; \
+    got=$(rumdl --version 2>/dev/null | sed -n 's/.* \([0-9][0-9.]*\)$/\1/p'); \
+    if [ "${got:-}" != "$want" ]; then \
+        echo "rumdl ${got:-<unknown>} on PATH, but this repository pins $want (.pre-commit-config.yaml);" >&2; \
+        echo "  rules differ between releases: MD076 exists in 0.3.11 and not 0.3.4, so the" >&2; \
+        echo "  answer here would not be the answer CI gives. Install $want, or run" >&2; \
+        echo "  uvx --from 'rumdl==$want' rumdl check ." >&2; \
+        exit 1; \
+    fi
     rumdl check .
 
 # run the pre-commit hooks over every tracked file

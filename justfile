@@ -317,7 +317,7 @@ bench:
 # 323,198-325,808 at 8. That is 8.1x for 8x the workers -- per-worker throughput unchanged, which is
 # what linear scaling looks like and rules out a per-execution cost that would not shrink. At
 # -parallel 128 (one per CPU, Go's default on this 128-core host under load average 60-145) the same
-# command came out bimodal: twenty-four runs split into a cluster near 11K and a cluster near 3.4M,
+# command came out bimodal: thirty runs split into a cluster near 11K and a cluster near 3.4M,
 # with the same "now fuzzing with 128 workers" line every time and no way to tell from the output
 # which one a run would be. Both clusters fit 128 workers contending for cores the rest of the host
 # is also using; which of the two a given run lands on was not established.

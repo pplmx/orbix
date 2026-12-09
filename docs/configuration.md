@@ -232,10 +232,14 @@ three identical:
 | `shortest` | `19, 10, 5, 2`     |
 | `fair`     | `5, 6, 7, 8`       |
 
-Those are one round earlier than the table above at every position except the third, which matches,
-and the same three runs on this host give the same numbers each time rather than drifting. What
-changed between the two measurements is not recorded -- a different host, or an engine change since
--- so treat the offset as a reminder that these are counts of rounds rather than a figure to match.
+Those are one round earlier in nine of the twelve positions the two tables share, against that
+table's first run: `fair`'s third request is two rounds earlier, and `fifo`'s third and
+`shortest`'s fourth match exactly. Against its second run the differences are one round in ten of
+twelve, with two exact matches and nothing two apart. The same three runs on this host give the
+same numbers each time rather than drifting, so the offset is a shift in the level rather than a
+rule about it. What changed between the two measurements is not recorded -- a different host, or an
+engine change since -- so treat the offset as a reminder that these are counts of rounds rather
+than a figure to match.
 
 What the table is for holds either way. `fifo` increases, `shortest` reverses that order so the
 two-token request moves from round 33 to round 2, and `fair` gives each request exactly one turn

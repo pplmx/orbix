@@ -267,9 +267,16 @@ channel 上——profile 报的是这个，而且报得**对**。`testing` 框�
 基线，而是测试自己留下了真的泄漏。
 
 **已经修掉，现在能断言了。** 三处测试各自在末尾加了一句 `for e.Pump() > 0 {}`，把在途请求跑完，
-排空 goroutine 随之退出。`internal/engine/leak_test.go` 的 `TestMain` 在整套跑完之后读一次 profile，
-非零就以退出码 1 报出来并附 `debug=2` 的栈。实测：修完连跑三次都是 `total 0`；把其中一处的
-`Pump` 循环删掉再跑，报 `leaked goroutines after the suite (3)` 并让包变红——断言在，且它能红。
+排空 goroutine 随之退出。此后每个有测试的包都从 `TestMain` 调
+`leakcheck.Run(m)`（`internal/leakcheck`）：整套跑完之后读一次 profile，非零就以退出码 1 报出来并附
+`debug=2` 的栈。实测：修完连跑三次都是 `total 0`；把其中一处的 `Pump` 循环删掉再跑，报
+`leaked goroutines after the suite (3)` 并让包变红——断言在，且它能红。往十三个包各注入一个永久
+阻塞的 goroutine，十三个全部变红。
+
+**接线之前每个包的基线都量过是 0**，包括 `just isolate` 的 `-count=2`。这条顺序不能反：先接线再
+发现基线非零，看到的是上一个测试留下的泄漏，而不是新写的那个。`leakcheck` 自己的测试就是例子——
+其中一条要故意留一个泄漏来验证报告，第一版把它留在同一个二进制里，`-count=2` 时污染了同包的
+「干净基线」断言，`just isolate` 抓到之后才改成在重新执行的子进程里泄漏。
 
 **读 profile 要用 `WriteTo`，不要用 `Count()`。** `Count()` 返回的是上一次 GC 记下的
 `work.goroutineLeak.count`（`runtime/proc.go` 的 `goroutineleakcount`），在这一轮 GC 之前一直是旧值：

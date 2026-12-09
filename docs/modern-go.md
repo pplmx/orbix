@@ -248,36 +248,45 @@ goroutineleak profile: total 1
 
 只有那个真泄漏的被计入。独立二进制的基线是 **0**。
 
-### 在 `go test` 里它把测试框架自己算进去
+### 在 `go test` 里它报的是测试留下的 goroutine，不是框架
 
-完整跑一遍 `internal/engine` 的套件之后，同一个 profile 报 **4**。用 `debug=2` 把栈打出来看到：
+完整跑一遍 `internal/engine` 的套件之后，同一个 profile 报 **5**（同一棵树连跑三次都是 5）。这 5
+个的 dump 里每一块都带 `(leaked)` 标记，而且每一块的栈都落在本包的某个测试上，不是一个：
 
-```text
-goroutine 8 [running]:
-runtime/pprof.writeGoroutineStacks(...)
-github.com/pplmx/orbix/internal/engine.<the probe that wrote the profile>(...)
+| 来源测试                                           | 泄漏块数 | 栈顶                                         |
+| -------------------------------------------------- | -------- | -------------------------------------------- |
+| `TestQueueFullHoldsUnderConcurrentSubmit`          | 3        | `chan receive`（排空 `ch` 的匿名 goroutine） |
+| `TestStatsConserveRequestsUnderRandomInterleaving` | 1        | 同上                                         |
+| `TestEmbedRefusesWhenItsQueueIsFull`               | 1        | `select`，在 `(*Engine).Embed` 里            |
 
-goroutine 1 [chan receive]:
-testing.(*T).Run(...)
-testing.runTests(...)
-testing.(*M).Run(...)
-main.main()
-```
+这些测试结束时引擎里还有没跑完的请求，它们起的排空 goroutine 就永远等在一个再也不会有人发送的
+channel 上——profile 报的是这个，而且报得**对**。`testing` 框架自己的 goroutine 在同一份 dump 里
+是 `[running]` 和 `[chan receive]`，没有 `(leaked)`，不计入 5。
 
-`testing` 框架自己的 goroutine 被算成了泄漏——它们阻塞在 `chan receive` 上，从「可运行 goroutine」的角度看确实不可达。单独的 `-run` 跑一个测试时基线是 0，跑完整套件时是 4：**基线随跑了多少测试而变**。
+所以「这个包没有泄漏」在 `go test` 里不能写成 `total == 0`，原因和文档原先写的相反：不是框架污染了
+基线，而是测试自己留下了真的泄漏。要让它变成可断言的数字，得先让这三处测试把请求跑完或取消掉。
 
-所以「这个包没有泄漏」在 `go test` 里不能写成 `total == 0`。
+**读 profile 要用 `WriteTo`，不要用 `Count()`。** `Count()` 返回的是上一次 GC 记下的
+`work.goroutineLeak.count`（`runtime/proc.go` 的 `goroutineleakcount`），在这一轮 GC 之前一直是旧值：
+同一段代码里 `Count()` 读到 0 而紧接着的 `WriteTo` 报 `total 1`。用 `Count()` 写的探针会把真有泄漏
+的包报成干净。
 
 ### 试过但不可行的两条路
 
-1. **控制组 + 断言组放同一个二进制**：控制组故意留下一个永久阻塞的 goroutine，它此后一直计入（实测 GC 两次也不减），断言组的绝对值就被污染。改用 delta 可以让控制组自身正确，但断言组仍是绝对值。
-2. **只数栈里含本包路径的块**：dump 出来的块里，唯一含 `pplmx/orbix/internal/engine.` 的正是**正在写 profile 的那个 goroutine**（栈里带着测试文件名），不是泄漏。按路径过滤抓不到真泄漏。
+1. **控制组 + 断言组放同一个二进制**：控制组故意留下一个永久阻塞的 goroutine，它此后一直计入（实测
+   加一次泄漏后报 1，再 GC 两次仍是 1），断言组的绝对值就被污染。改用 delta 可以让控制组自身正确，
+   但断言组仍是绝对值。
+2. **只数栈里含本包路径的块**：按路径过滤会把**正在写 profile 的那个 goroutine**（栈里带着测试文件名）
+   一起数进来，它和真泄漏在路径上无法区分。
 
-可用的形式只剩「在一个独立进程里起 engine、取消请求、然后读 profile」，那需要真实模型与端口，与仓库「单元测试不依赖网络和真实模型文件」冲突，不是这一轮该做的事。
+可行的形式有两条：把上面三处测试改成结束时取消在途请求，让基线真的归零；或者在独立进程里起 engine、
+取消请求、再读 profile——后者需要真实模型与端口，与仓库「单元测试不依赖网络和真实模型文件」冲突。
 
 ### 结论
 
-**没有采纳。** 按 `AGENTS.md` 那条「一条时灵时不灵的测试比没有更糟」，一个基线随测试数量变化的断言不该进套件。这里记下测量值与栈，下次有人想用它时不必重新撞一遍。`kind` 这一类「先证明检测器有效再断言零」的思路是对的，只是这个 profile 的作用域是进程而不是测试。
+**没有采纳。** 按 `AGENTS.md` 那条「一条时灵时不灵的测试比没有更糟」，一个基线跟着测试走、又把
+真实泄漏和测试替身混在一起的断言不该进套件。这里记下测量值与栈，下次有人想用它时不必重新撞一遍。
+「先证明检测器有效再断言零」的思路是对的；缺的是先让基线真的归零，而那要改的是测试，不是 profile。
 
 ## synctest 把等待型测试从秒级降到毫秒级
 

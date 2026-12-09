@@ -3,16 +3,17 @@
 Orbix targets the GGUF ecosystem. The Status column names the release each family ships in. Four
 have been tagged -- `v0.1.0`, `v0.2.0`, `v0.3.0` and `v0.4.0` -- so a marker at or below `v0.4`
 names a release that exists, and `v0.5` is the next one planned. The marker says when a family
-arrived rather than whether it works: `done` means implemented and cross-checked against a real checkpoint,
+arrived rather than whether it works: `done` means implemented and cross-checked against a real
+checkpoint, which is a different claim from having shipped.
 
 **Figures marked "measured" in this document are snapshots, not thresholds.** They came from one
 machine at one time with one checkpoint on disk, and move with the host's load and with which
 files happen to be present. What does not move -- a gate variable, a bound, a format the decoder
-knows, the shape of the skip ladder -- is stated as such and has a test; the snapshots do not, and
-deliberately so: a guard that reddened when a timing or a memory figure moved would redden on
-unrelated commits and then be skipped out of habit. To reproduce one, run the command the paragraph
-names; the ladder and the gate table both name theirs.
-which is a different claim from having shipped.
+knows -- is stated as such; the numbers are measurements, and the paragraphs that quote one name
+the command that reproduces it. No number here is held by a test: a guard that reddened when a
+timing or a memory figure moved would redden on unrelated commits and then be skipped out of
+habit. To reproduce one, run the command the paragraph names; the ladder and the gate table both
+name theirs.
 
 | Family                  | Architectures        | Status        |
 | ----------------------- | -------------------- | ------------- |
@@ -42,16 +43,27 @@ a block size in the size table and no codec, so a file carrying one is refused a
 `Q8_1`, `Q8_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`,
 `TQ1_0`, `TQ2_0`, `Q1_0`, `MXFP4`, `NVFP4`.
 
-**That list is computed, not remembered.** `TestModelsDocStatesTheUndecodedTypes` derives it from
-the two tables in the code -- the types `gguf` sizes and the ones `internal/quant` has a codec for
--- and requires this paragraph's names to be exactly the quantized members of the difference. It
-fails in both directions: decoding one of these without deleting it here, or adding a sized type
-without adding it.
+**That list is a difference between two code tables, not a remembered one.** It holds exactly the
+quantized types `gguf` gives a block size and `internal/quant` has no codec for, so it moves in
+both directions: implementing one of these means deleting it here, and sizing a new one means
+adding it. Nothing checks it against the code -- recompute it with
+
+```bash
+# Sized types minus the ones with a codec, scalars dropped; then the types that do decode.
+sized=$(awk '/^var quantSizes/,/^}$/' internal/gguf/types.go |
+        grep -oE '^[[:space:]]+[A-Z][A-Z0-9_]+:' | tr -d ' \t:' | sort -u)
+codec=$(awk '/^var codecs = map\[gguf\.QuantType\]codec\{/,/^}$/' internal/quant/dequant.go |
+        grep -oE '^[[:space:]]+gguf\.[A-Z][A-Z0-9_]+:' | sed -E 's/^[[:space:]]+gguf\.//; s/:$//' | sort -u)
+comm -23 <(echo "$sized") <(echo "$codec") | grep -vE '^(F|I)[0-9]+$'
+echo "$codec"
+```
 
 `Q8_1` and `Q8_K` are conversion-tool intermediates rather than formats a released checkpoint
 uses; the rest are the newer low-bit and microscaling families. A file carrying any of them is
-refused with `cannot decode <type>` at load, the same way an unrecognised type is, and
-`TestModelsDocListsEveryDecodableFormat` keeps the table above this paragraph honest.
+refused with `cannot decode <type>` at load, the same way an unrecognised type is. The quantization
+table above is the other half of that difference: the `echo "$codec"` line at the end of the
+command prints the formats the table is supposed to list, and a format moves into it when
+`internal/quant` gains a codec.
 
 Six architectures are checked against real checkpoints, in two places. `internal/llama/
 reference_real_test.go` holds six files covering five of them: `llama` (through the version 2
@@ -478,21 +490,16 @@ Every gate taken together leaves no test skipped, so a machine holding the check
 check every claim the project makes. `go test ./... -v | grep -c '^--- SKIP'` is the count, and
 it is worth re-measuring rather than trusting these figures -- adding a gated test raises it.
 
-**The exact figures have no guard, deliberately; the shape does.** The numbers move whenever a
-gated test is added or un-gated, so pinning one would redden on unrelated commits and then be
-skipped out of habit. What is checked is the invariant: `TestModelsDocSkipTableRowsAreConsistent`
-requires at least three rows, `all fourteen` to be 0, and no row to skip more than the six-gate
-rows do. `TestModelsDocStatesTheSameGateCount` checks the `gates set: N of 14` quotation against
-the module, and `TestSkipsRecipeScansEveryGateVariable` checks the recipe's variable list against
-the gates the tests actually read. None of the three reads a skip total.
+**No figure in the table below is guarded by a test.** A skip total exists only in the output of
+a run, so checking one means running the whole suite again from inside the suite. The repository
+did that for a while and dropped it along with its other documentation guards: each kept a copy of
+a fact that drifted from the original. The rows are therefore hand-maintained measurements --
+correct as of the dates in them -- and `just skips` is how you take the current value.
 
-Measured 2026-11-29: changing the `none` row from 26 to 99 left the whole suite green, because
-99 is still above the six-gate rows -- the consistency check holds and the figure was free. It is
-not free any more: `TestModelsDocStatesTheNoGateSkipCount` runs the suite with no gate set and
-compares this row with the count that came out, which is the only way to check a number that can
-otherwise only be produced by running the thing that reads it. That test is slow by nature and is
-marked with `testing.Short`, so `go test -short ./...` skips it rather than the row going stale
-unnoticed.
+What the table keeps is a shape rather than any one number: at least three rows, descending from
+`none` at the top to `all fourteen` at 0, so that more checkpoints on hand never means more skips.
+That is what makes the ladder readable, but it is a property of how the figures were measured, not
+something a test enforces. Nothing compares these rows to each other or to a run.
 
 `just skips` runs the same count and prints the gate count beside it (`gates set: N of 14` before
 `skipped: M`), because a skip total without the gate total cannot be read: 13 means one thing on a
@@ -509,10 +516,12 @@ Measured 2026-11:
 | six on hand 2026-11-29 (`MODEL`, `QWEN2_MODEL`, `GEMMA2_MODEL`, `GEMMA3_MODEL`, `MODEL_KQUANT`, `MODEL_Q4_1`)  | 9       |
 | all fourteen                                                                                                   | 0       |
 
-The "none" figure moves every time a gated test is added or un-gated -- it is re-measured
-2026-12-03 with `go test -v ./...`, which is what `TestModelsDocStatesTheNoGateSkipCount` runs; the "all fourteen" figure was last measured
+The "none" figure moves every time a gated test is added or un-gated -- it was last measured
+2026-12-03 with `go test -v ./...` and no gate set; the "all fourteen" figure was last measured
 2026-11 with the same command, on a machine holding every checkpoint. Each row between those two
-is one measured set of checkpoints, and the row's own first cell names which ones.
+is one measured set of checkpoints, and the row's own first cell names which ones. To refresh a
+row, set that row's variables, run `just skips`, and write down both numbers it prints; the raw
+equivalent is `go test -v ./... | grep -c '^--- SKIP'`.
 
 The ten left by the 2026-11-25 six-gate row are worth naming because they show what the remaining
 gates buy: three are the `ORBIX_*` dump switches (`TestDumpRope`, `TestDumpDequant`,

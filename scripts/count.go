@@ -124,12 +124,11 @@ func main() {
 	}
 }
 
-// printTable writes the table docs/architecture-review.md carries, so the document can be
-// regenerated rather than retyped.
+// printTable writes the per-package sizes as a table, rather than the ranked list above.
 //
-// The ranking output above is what the analysis was originally run for; this mode exists because a
-// reader comparing the document against the code had to translate between two layouts before they
-// could tell whether a figure had drifted.
+// The ranking is what the analysis was originally run for; the table exists because a reader
+// comparing a figure against the code had to translate between two layouts first. No document
+// carries a copy of this output: run the command instead.
 func printTable(rows []row) {
 	var totalLines, totalFuncs, totalTop, totalTestLines int
 	sorted := make([]row, len(rows))

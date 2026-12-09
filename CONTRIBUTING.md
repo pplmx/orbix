@@ -115,6 +115,14 @@ fixtures and the converter that wrote them share every assumption, so a wrong on
 to all three: a dimension order reversed, a block layout misread, or an offset measured from the
 wrong base all produce plausible numbers rather than an error. A second reader is what notices.
 
+Measured on four checkpoints -- 33, 57, 201 and 290 tensors -- every tensor agreed. The script's
+own failure modes were checked by breaking them: shifting the reported offset by one byte fails
+every tensor with a neighbour, and reversing the reported dimensions fails every non-square one.
+The second is worth knowing about because it is the mistake to make while writing such a
+comparison: `gguf`'s `shape` is already in the file's stored order, the same order orbix prints
+as `dims`, and reversing one side to "match" turns 112 of TinyLlama's 201 tensors into reported
+disagreements.
+
 ## Cross-checking the layers below the server
 
 Four more checks are the same idea applied to the parts that feed the model, and none of them
@@ -167,14 +175,6 @@ The weights are random, so the generated text is meaningless. That is fine: the 
 whether a disconnect is handled, not what the model said. It fails on a DATA RACE, a 5xx, an
 active gauge that did not return to zero, or a run in which nothing was cancelled -- the last
 condition is what keeps it from reporting ok after testing nothing.
-
-Measured on four checkpoints -- 33, 57, 201 and 290 tensors -- every tensor agreed. The script's
-own failure modes were checked by breaking them: shifting the reported offset by one byte fails
-every tensor with a neighbour, and reversing the reported dimensions fails every non-square one.
-The second is worth knowing about because it is the mistake to make while writing such a
-comparison: `gguf`'s `shape` is already in the file's stored order, the same order orbix prints
-as `dims`, and reversing one side to "match" turns 112 of TinyLlama's 201 tensors into reported
-disagreements.
 
 ## Constraints CI enforces
 

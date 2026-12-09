@@ -62,10 +62,9 @@ names it. [Usage](docs/usage.md) has the reasoning for each refusal.
   quoted back rather than dropped, because an image part answered from its text alone is a reply to
   a question nobody asked.
 
-This list is checked rather than remembered: `TestReadmeCompatibilityListNamesRealFields` reads it
-out of the README and requires every member to be a `json` tag on the request struct the endpoint
-decodes, so renaming or dropping a field makes the paragraph fail rather than quietly overstate what
-the server accepts.
+This list is a claim about the request structs, and nothing reads it back: renaming or dropping a
+`json` tag in `internal/server` means editing this paragraph in the same commit, or it quietly
+overstates what the server accepts.
 
 ## Container
 
@@ -123,14 +122,11 @@ read to do something, what you look things up in, and what records how a decisio
 
 **Record**
 
-| Document                                           | What it covers                                             |
-| -------------------------------------------------- | ---------------------------------------------------------- |
-| [Architecture review](docs/architecture-review.md) | A structural audit of the codebase, with its measurements  |
-| [Engineering notes](docs/engineering-notes.md)     | Method lessons: what misled a measurement, and why         |
-| [Contributing](CONTRIBUTING.md)                    | Build commands, the gates, and the constraints CI enforces |
-| [Changelog](CHANGELOG.md)                          | What changed in each release                               |
-
-`docs/history/` holds one-off reports kept for their evidence rather than as reference.
+| Document                                       | What it covers                                             |
+| ---------------------------------------------- | ---------------------------------------------------------- |
+| [Engineering notes](docs/engineering-notes.md) | Method lessons: what misled a measurement, and why         |
+| [Contributing](CONTRIBUTING.md)                | Build commands, the gates, and the constraints CI enforces |
+| [Changelog](CHANGELOG.md)                      | What changed in each release                               |
 
 ## At a glance
 

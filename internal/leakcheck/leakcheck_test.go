@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestCheckIsCleanOnAQuietPackage pins the baseline: a test binary with nothing blocked reports
@@ -85,13 +86,33 @@ func TestLeakHelper(t *testing.T) {
 	if os.Getenv(leakHelperEnv) == "" {
 		t.Skipf("%s is not set, so this is a normal run; runLeakHelper sets it", leakHelperEnv)
 	}
-	// A closure so no live reference to the channel survives: without that the channel stays
-	// reachable from this frame and the GC cannot prove the goroutine can never wake up.
+
+	// The leaked goroutine blocks on a channel created in a closure, so the channel stays
+	// unreachable from this frame and the GC can prove the goroutine can never wake up.
 	func() {
 		abandoned := make(chan int)
 		go func() { <-abandoned }()
 	}()
-	// verdict, not check: this child is also what proves a report becomes an exit code.
+
+	// Reading the profile immediately was an intermittent failure: about one run in six came
+	// back empty when the whole module's test binaries competed for cores. The goroutine had been
+	// started but not yet parked, so the GC classified it as maybe-runnable rather than leaked.
+	// A blocked goroutine cannot send a signal, so this polls: each WriteTo spins a
+	// leak-detection GC, and the goroutine starts on its own schedule.
+	//
+	// The child's exit status is what the parent reads, so the poll has to happen before verdict
+	// runs, and verdict then re-reads the profile. That second read is not redundant work to
+	// avoid: verdict is the code under test in TestVerdictTurnsAReportIntoAnExitCode, and this
+	// helper is its subject. The poll only guarantees the goroutine is parked by the time verdict
+	// looks, which is what the fixed delay could not do.
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		var sink strings.Builder
+		if check(&sink) != "" {
+			break
+		}
+		runtime.Gosched()
+	}
 	os.Exit(verdict(func() int { return 0 }, os.Stdout))
 }
 

@@ -304,16 +304,27 @@ bench:
 # before a release rather than on every save.
 #
 # FUZZTIME is a wall-clock budget per target, and the same budget buys very different amounts of
-# searching. Measured 2026-12-10, three back-to-back pairs at 6s each: internal/quant's FuzzDecode
-# ran 8.08-8.23M executions and internal/tokenize's FuzzDecode 24,270-24,583 -- a ratio of
-# 328-339x, because one decodes a block of bytes and the other tokenizes a string. So the exec
-# count the recipe prints is how you tell which targets a given budget actually exercised, and
-# raising FUZZTIME pays off on the slow ones first.
+# searching. Two effects, measured 2026-12-10:
 #
-# Quote the ratio, not a single absolute count. The same tokenize target reported ~7.1M execs on
-# some runs and ~24.6K on others with no difference in command, worker count or output, and no
-# failure either way; ten consecutive runs then landed at 24,308-24,951. An absolute count from
-# one run is not reproducible, which is why the figures above are a range from paired runs.
+# Targets differ by orders of magnitude. In three back-to-back pairs at 6s each, quant's FuzzDecode
+# ran 8.08-8.23M executions and tokenize's ran 24,270-24,583 -- 328-339x apart, because one decodes
+# a block of bytes and the other tokenizes a string. The exec count this recipe prints is how you
+# tell which targets a given budget actually exercised; raising FUZZTIME pays off on the slow ones
+# first.
+#
+# -parallel buys work up to 8 and then stops buying anything, and the stop is the host rather than
+# the target. tokenize's FuzzDecode, three runs each at 3s: 39,754-41,436 executions at -parallel 1,
+# 323,198-325,808 at 8. That is 8.1x for 8x the workers -- per-worker throughput unchanged, which is
+# what linear scaling looks like and rules out a per-execution cost that would not shrink. At
+# -parallel 128 (one per CPU, Go's default on this 128-core host under load average 60-145) the same
+# command came out bimodal: twenty-four runs split into a cluster near 11K and a cluster near 3.4M,
+# with the same "now fuzzing with 128 workers" line every time and no way to tell from the output
+# which one a run would be. Both clusters fit 128 workers contending for cores the rest of the host
+# is also using; which of the two a given run lands on was not established.
+#
+# So read the p=1-versus-8 comparison, which repeated to within 5%, and treat a single -parallel 128
+# figure as a coin flip rather than a fact about the target. Every number above was taken on a host
+# at load average 60-145, which is not idle and is why the ranges are ranges.
 #
 # run every fuzz target for a short time
 fuzz:

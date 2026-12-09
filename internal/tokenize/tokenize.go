@@ -530,9 +530,9 @@ func loadPreTokenization(f *gguf.File, t *Tokenizer) error {
 		switch name {
 		case "qwen2", "deepseek-r1-qwen", "kormo", "f2llmv2", "hunyuan", "solar-open",
 			"megrez",
-			// llama.cpp puts stablelm2 in the Qwen2 branch: same expression, so the
-			// only difference from the names above is the spelling.
-			"stablelm2":
+			// llama.cpp puts stablelm2 and domyn-edge in the Qwen2 branch: same
+			// expression, so the only difference from the names above is the spelling.
+			"stablelm2", "domyn-edge":
 			t.pre = preQwen2
 		case "gpt-2", "phi-2", "jina-es", "jina-de", "gigachat", "jina-v2-es",
 			"jina-v2-de", "a.x-4.0", "mellum", "modern-bert", "olmo", "mpt", "jais",
@@ -613,7 +613,7 @@ func loadPreTokenization(f *gguf.File, t *Tokenizer) error {
 			t.pre = preMiniCPM5
 		case "seed-coder":
 			t.pre = preSeedCoder
-		case "qwen35":
+		case "qwen35", "qwen4":
 			t.pre = preQwen35
 		case "ufakzeka":
 			t.pre = preUfakzeka

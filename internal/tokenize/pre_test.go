@@ -3920,3 +3920,50 @@ func TestPunctLetterRunLen(t *testing.T) {
 		})
 	}
 }
+
+// TestPreNameAliasesMatchUpstreamsBranches pins the aliases that share an implemented family
+// with another name.
+//
+// The name switch exists so that a file declaring an alias gets the family it names rather
+// than falling through to "nothing implemented". A name missing from it does not fail -- it
+// tokenizes as one chunk and reports itself as an unknown family, which is indistinguishable
+// from a typo in the file. Measured 2026-12-10 against llama.cpp's llama-vocab.cpp: domyn-edge
+// is in its Qwen2 branch (with qwen2, deepseek-r1-qwen, kormo, f2llmv2 and stablelm2) and
+// qwen4 shares the QWEN35 branch with qwen35. Both were absent here, so a file declaring
+// either reported itself as an unknown pre-tokenizer while this package could have reproduced
+// it exactly.
+//
+// This does not pin the whole upstream list. knownPreNames holds the names this package
+// implements, and TestEveryKnownNameResolves requires each to reach a rule; a family upstream
+// has added and this package has not written (raon, as of the same date) belongs in neither
+// place until the rule exists, and the `PreKnown` branch of model inspect stays unreachable
+// until one is left unwritten. What this test covers is the cheaper failure: an alias of a
+// family that is already implemented.
+func TestPreNameAliasesMatchUpstreamsBranches(t *testing.T) {
+	cases := []struct {
+		name string
+		fam  preType
+	}{
+		{"qwen2", preQwen2}, {"domyn-edge", preQwen2}, {"stablelm2", preQwen2},
+		{"qwen35", preQwen35}, {"qwen4", preQwen35},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path := gguftest.Model{Pre: c.name, NoEOS: true, ContextLen: 64}.Write(t, t.TempDir())
+			f, err := gguf.Open(path)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			tok, err := New(f)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if tok.pre != c.fam {
+				t.Errorf("%q got family %v, want %v", c.name, tok.pre, c.fam)
+			}
+			if !tok.PreImplemented() {
+				t.Errorf("%q is reported as unimplemented", c.name)
+			}
+		})
+	}
+}

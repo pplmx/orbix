@@ -37,9 +37,9 @@ and read the second.
   | 256           | 3.51, 3.55, 3.56          |
   | 512           | 3.34, 3.31, 3.28          |
 
-  Monotone in all three runs. The spread within one length is 0.03 to 0.33 ms and the sweep
-  spans 1.2 ms, so the direction is larger than the noise -- which is the condition for stating
-  a trend at all.
+  Monotone in all three runs. The spread within one length is 0.05 to 0.40 ms and the sweep spans
+  2.1 ms end to end (5.43 to 3.31, the means of three runs), so the direction is larger than the
+  noise -- which is the condition for stating a trend at all.
 
   Re-measured 2026-11-29 on the same host at load average 0.66, `-count=5`:
 
@@ -53,21 +53,26 @@ and read the second.
 
   These hold under load, which is worth knowing because the long-prompt sweep below does not.
   Re-run 2026-12-03 at load average 18.98, `-count=1`: 5.68, 4.37, 3.98, 3.83, 3.31 ms/token at
-  32/64/128/256/512. Every one lands inside the five-run spread above, at thirty times the load.
-  The difference from the sweep below is what dominates each figure: here a fixed per-call cost
-  (the last-token projection, measured at 10.6 ms in situ) spreads over the tokens, so the host
-  has little to say; there the growing term is the work itself.
+  32/64/128/256/512, which is within 8.2% of the five-run median at every length and inside its
+  range at two of the five -- 32 and 64 -- at thirty times the load. That is the reading to take
+  rather than "every one lands inside": the high-load run is 0.2% to 8.2% above the medians with
+  one sign, not scattered across them. The difference from the sweep below is what dominates each
+  figure: here a fixed per-call cost (the last-token projection, measured at 10.6 ms in situ)
+  spreads over the tokens, so the host has little to say; there the growing term is the work
+  itself.
 
   32 is the only row that moves, and its spread is ten to thirty times the others'. That is not
   noise around a steady value. Measured directly rather than inferred -- the same loop over
   prompts of 1, 2, 4, 8, 16 and 32 tokens gives 31.1, 33.8, 47.0, 67.1, 100.7 and 160.8 ms.
   Least squares over all six is `29.3 ms + 4.20 ms/token`, with residuals of -2.41, -3.91, +0.89,
   +4.18, +4.18 and -2.93 ms in order of n. They are not random and they are not a parabola:
-  the middle four are monotone up then flat, and the last turns down. Adding an `n^2` term fits
-  no better and gives it a negative coefficient (-0.034). Over this range the cost is linear in
-  n to within 4.2 ms, which is the useful part -- attention's quadratic term is not what separates
-  these rows.
-  At n=32 the whole constant is 0.90 ms/token of the 5.03 measured (29.3/32), so both the level
+  the middle four are monotone up then flat, and the last turns down. Adding an `n^2` term does
+  fit better -- the worst residual halves, 4.18 ms to 1.99 ms -- but it comes in at -0.034 with a
+  t of -4.6 on three degrees of freedom, the opposite sign to the one attention would give. Over
+  this range the cost is linear in n to within 4.2 ms, which is the useful part: attention's
+  quadratic term is not what separates these rows, and the curvature that is measurable there
+  bends the other way.
+  At n=32 the whole constant is 0.92 ms/token of the 5.03 measured (29.3/32), so both the level
   and its spread are a per-call cost divided by 32 instead of by 512.
 
   Much of that 29.3 ms is the last-token projection. `finishBatch` runs one
@@ -80,12 +85,12 @@ and read the second.
       cold output weight; in the loop the preceding layers have already streamed it.
 
   10.6 ms of a 29.3 ms constant is 36%. Divided by 32 that part alone is 0.33 ms/token, against
-  the 0.90 above for the constant as a whole.
+  the 0.92 above for the constant as a whole.
   The same ablation at n=32 came out too noisy to use (148.9-166.4 ms across three runs against
   a 160.8 baseline, 12% spread), so only the n=1 figure is quoted.
 
   A projection that costs the same whatever n is also why this table flattens: 10.6 ms outweighs
-  the entire layer stack at n=1 (4.2 ms) and is 8% of it at n=32.
+  the entire layer stack at n=1 (4.2 ms) and is 6.6% of the 160.8 ms at n=32.
 
   The constant is not `cache.Reset`: benchmarking only the reset gives 0.3 ns/op at both n=32 and
   n=512, about 1e-8 of the effect. The remaining 18.7 ms (29.3 minus the projection) is spread

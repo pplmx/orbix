@@ -187,12 +187,12 @@ AGENTS.md 的「测试」一节只留判据，每条判据背后的失败案例�
 
 **用模型输出验证功能之前，先确认那个模型有能力展示它。** 2026-11-28 手工验 `orbix chat` 的多轮记忆，
 用 gemma-3-270m 问「记住 BANANA」再问「我刚才让你记什么」，它答「我不记得你要我记的词」。读起来像
-历史没传过去。读代码是相反的：`chat.go:373` 每轮都用 `chatTurns(system, history, user)` 从整个历史
+历史没传过去。读代码是相反的：`cmd/orbix/chat.go` 的 `chatTurns(system, history, user)` 每轮都从整个历史
 重建 prompt，顺序也是 system → history → 新 user，全对。换成 gemma-2-2b 问同样的问题，它答「4271」。
 所以缺陷在模型不在代码。
 
 **判定「这里没有测试」之前，先搜完所有测试文件。** 曾加过一条「warm prefill 与 cold 结果相同」的测试，
-理由是 `prefix_test.go` 只测了跳过工作。`batch_test.go:1381` 的
+理由是 `prefix_test.go` 只测了跳过工作。`internal/llama/batch_test.go` 的
 `TestLogitsForCachedMatchesAFreshPrefill` 早就在测同一件事，而且更强——用带 attention bias 的 Qwen2。
 两个证据确认重复：加上和删掉它，`logitsForCached` 的覆盖率都是 71.4%；同一个注入两条都能抓住。
 

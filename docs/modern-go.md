@@ -62,10 +62,12 @@ func (f *File) GetArray[T Scalar](key string) ([]T, bool)
 
 ```text
 $ sed -i 's/go 1.27.0/go 1.26.0/' go.mod && go build ./...
-./a.go:5:20: generic method requires go1.27 or later (-lang was set to go1.26; check go.mod)
+internal/gguf/gguf.go:546:20: generic method requires go1.27 or later (-lang was set to go1.26; check go.mod)
+internal/gguf/gguf.go:560:25: generic method requires go1.27 or later (-lang was set to go1.26; check go.mod)
 ```
 
-所以 `go.mod` 那行 `go 1.27.0` 无法下调——删掉这两个方法才能支持 1.26，而那正是这个包的主要接口。
+两个方法各报一条，都是这个原因；行号会随上方编辑漂移，`File.Get` 与 `File.GetArray` 不会。所以
+`go.mod` 那行 `go 1.27.0` 无法下调——删掉这两个方法才能支持 1.26，而那正是这个包的主要接口。
 
 ### 结构体字面量的 key 可以是提升字段
 

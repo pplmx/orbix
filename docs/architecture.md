@@ -43,7 +43,19 @@ imports the server. The serving layer likewise does not import the model package
 log-probability and bias types it works with are declared in `internal/engine`, and
 `internal/llama`'s implementations satisfy them structurally. The types moved there because four
 server files used to import `internal/llama` for a vocabulary they did not need; the seam is what
-keeps that import unnecessary, and `go list -deps ./internal/server` shows whether it holds.
+keeps that import unnecessary.
+
+The command that shows whether it holds is `.Imports`, not `-deps`:
+
+```bash
+go list -f '{{join .Imports "\n"}}' ./internal/server | grep internal/llama
+```
+
+`-deps` answers a different question and gives a misleading one here. It prints the transitive
+closure, and `internal/server` reaches `internal/llama` through `internal/engine` by design -- the
+layer above builds the model and hands it down -- so `go list -deps ./internal/server | grep llama`
+matches today, on a tree where the rule holds. Measured 2026-12-09: `-deps` matches one line,
+`.Imports` matches none.
 
 ## Core interfaces
 

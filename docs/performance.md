@@ -265,8 +265,8 @@ and read the second.
   Re-run 2026-11-29 with `orbix bench --concurrency 1|16 --max-tokens 32 --requests 16`, three
   pairs: sixteen streams held at 657.4/661.1/659.2 tok/s, so that end reproduces, while one
   stream read 258.5/253.6/255.8 -- 6 to 8% above the recorded 239. Read the pair for its
-  direction (roughly 2.5x either way); the single-stream figure is the one that moves, which is
-  also the one that most depends on what else the host is doing.
+  direction (2.74x recorded, 2.54x in this re-run); the single-stream figure is the one that
+  moves, which is also the one that most depends on what else the host is doing.
 
 - **The same shape holds on a real checkpoint, not only on the tiny one.** Measured on
   gemma-3-270m-it-Q8_0 with a 4-token prompt and 30 generated tokens, one process, four load
@@ -282,7 +282,9 @@ and read the second.
   Every request in a burst finishes at the same time -- at concurrency 4 the four latencies were
   1724, 1724, 1724 and 1725 ms -- because a round advances all active sequences together. That
   is why throughput gains and per-request latency loses: the model is one shared resource, and
-  more streams divide it.
+  more streams divide it. The mean of those four is 1724, which is 0.4% above the 1717 the table
+  records for the same row; the page does not explain that difference, and it is small enough
+  that the round-together reading above is what the four numbers are here to show.
 
   **The sentence above does not say how the load was applied**, and that is the part a reader
   needs to reproduce it. Re-run on 2026-11-29 over HTTP -- `orbix serve --blocks 512
@@ -315,9 +317,10 @@ and read the second.
   **The 15% gap is the HTTP path, not a different run.** Driving the same four load levels
   through `engine.Submit` directly -- same checkpoint, same 4-token prompt, same 30 tokens,
   `MaxActive` equal to the concurrency, and the pool the bench suite uses
-  (`Blocks: 4096, BlockSize: 16`) -- gives 32.1, 44.4, 67.4 and 77.6 tok/s over three runs
-  (32.3/50.1/66.4/77.9 and 33.1/42.6/64.7/80.8), against 32.2, 47.9, 58-61 and 68-71 over HTTP.
-  At eight streams the in-process path is 8-14% faster; at one and two they are the same.
+  (`Blocks: 4096, BlockSize: 16`) -- gives three runs, 32.1/44.4/67.4/77.6 tok/s at one, two,
+  four and eight streams, then 32.3/50.1/66.4/77.9 and 33.1/42.6/64.7/80.8, against 32.2, 47.9,
+  58-61 and 68-71 over HTTP. At eight streams the in-process path is 9-14% faster; at one and
+  two the three runs straddle the HTTP figure rather than sitting on one side of it.
 
   So the recorded table is consistent with an in-process measurement, and the HTTP numbers in
   the re-run above are what the same load costs over the wire.
@@ -350,10 +353,10 @@ and read the second.
   says what that comes to. The old figure matched no configuration, which is the failure this kind
   of arithmetic is easy to produce and hard to notice.
 
-  Three orders of magnitude, for a request that uses 34 positions. That is why four contiguous
-  streams measured slower than two: each held a full window. The paged pool the suite configures
-  (4096 blocks of 16) is 65536 positions in total, shared by every sequence, which is what makes
-  the 4- and 8-stream rows exist at all.
+  Almost three orders of magnitude, for a request that uses 34 positions: 1.21 GB against
+  1.77 MB is 683x. That is why four contiguous streams measured slower than two: each held a
+  full window. The paged pool the suite configures (4096 blocks of 16) is 65536 positions in
+  total, shared by every sequence, which is what makes the 4- and 8-stream rows exist at all.
 
   **This section used to say the reverse**: "latency per request fell from 1493 ms to 496 ms
   across that range and then flattened between four and eight". A shared model cannot make each

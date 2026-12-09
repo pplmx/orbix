@@ -230,11 +230,10 @@ func TestNewKVCacheRejectsZeroWidthsWithoutPanicking(t *testing.T) {
 
 // TestNewKVCacheAcceptsAPoolThatFitsTheBudgetExactly pins the `need > budget` boundary.
 //
-// `just mutate-cmp internal/llama/cache.go internal/llama` reported that comparison surviving, and
-// reading it showed the missing case rather than a redundant guard: every existing test gives a
-// budget either comfortably large (1 GiB against a 512 MiB need) or of zero. A cache whose need
-// equals the budget exactly sits on the value `>` and `>=` disagree about, and it must be accepted
-// -- the estimate is the amount that is available, so a request for exactly that much fits.
+// Every existing test gives a budget either comfortably large (1 GiB against a 512 MiB need) or
+// of zero, so `>` and `>=` cannot be told apart by any of them. A cache whose need equals the
+// budget exactly sits on the value they disagree about, and it must be accepted -- the estimate is
+// the amount that is available, so a request for exactly that much fits.
 //
 // The same test exists for NewBlockPool, which had the same gap for the same reason.
 func TestNewKVCacheAcceptsAPoolThatFitsTheBudgetExactly(t *testing.T) {

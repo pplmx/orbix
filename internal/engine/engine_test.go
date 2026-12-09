@@ -3978,10 +3978,9 @@ func TestStatsActiveMinusQueuedIsTheAdvancingCount(t *testing.T) {
 // pass. Both ends of `tok < 0 || int(tok) >= len(logits)` are skipped rather than indexed, which is
 // what keeps a bad prompt out of the logits read.
 //
-// `just mutate-cmp internal/engine/engine.go internal/engine` reported both halves of that
-// comparison surviving, and the reason was that no test ever put an out-of-range token in a prompt
-// with a penalty set. The assertions below are on the logits themselves, because the skip is the
-// behaviour: an out-of-range token must leave the row untouched, and a legal one beside it must
+// No other test put an out-of-range token in a prompt with a penalty set, so neither half of the
+// guard was decided by one. The assertions below are on the logits themselves, because the skip is
+// the behaviour: an out-of-range token must leave the row untouched, and a legal one beside it must
 // still be penalised.
 func TestPenaltiesSkipTokensOutsideTheLogitRow(t *testing.T) {
 	const rowLen = 8

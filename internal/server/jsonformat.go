@@ -131,8 +131,7 @@ func checkJSONObjectResponse(raw json.RawMessage) error {
 // The two false returns cannot be reached from a request. Both handlers run
 // checkJSONObjectResponse first, and that rejects a response_format which is absent-but-nonempty,
 // not an object, or missing a string type -- so by the time this runs, raw is either empty or
-// decodes. `just mutate` reports the unmarshal-error return in this function as SURVIVED for
-// exactly that reason: flipping it changes nothing any request can observe.
+// decodes, and flipping either return changes nothing a request can observe.
 //
 // They stay because this function is also called from tests and could be called from a future
 // path that skips the check; a version that assumed valid input would panic on `"type":123`.

@@ -1843,9 +1843,8 @@ func TestForwardReusesOneLogitsRow(t *testing.T) {
 // TestDecodeStepRejectsBothEndsOfTheVocabulary pins the lower bound the shared guard has.
 //
 // TestDecodeStepRejectsBadInput checks `int32(cfg.VocabSize)` -- the upper end -- and nothing
-// below zero. `just mutate-cmp internal/llama/batch.go internal/llama` reported that comparison's
-// two halves differently for that reason: `tok < 0` survived, `int(tok) >= cfg.VocabSize` survived
-// too, and reading them showed why they survive for different reasons.
+// below zero, and the two halves of that guard need different treatment for a reason worth
+// stating separately.
 //
 //   - The upper half is genuinely redundant, and that is fine: weights.go's embedRow carries its
 //     own `token < 0 || token >= cfg.VocabSize` check, so a token at exactly VocabSize is stopped
@@ -1946,9 +1945,9 @@ func TestPrefillWithPrefixAcceptsAMatchOfZeroTokens(t *testing.T) {
 //
 // scoreBuffers sizes one scoring buffer per worker, up to the number of positions. With n == 0
 // min(workers, 0) is 0, and the clamp below it is what turns that into one buffer -- an empty
-// list would then be indexed by whatever scorer loops over it. `just mutate-cmp` reported
-// `slots < 1` surviving because every existing caller passes a positive position count, where
-// min returns at least one for any worker count.
+// list would then be indexed by whatever scorer loops over it. No other caller reaches the clamp:
+// every other one passes a positive position count, where min returns at least one for any worker
+// count.
 func TestScoreBuffersNeverReturnsAnEmptyList(t *testing.T) {
 	m := loadReal(t)
 

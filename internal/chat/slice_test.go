@@ -6,10 +6,9 @@ import "testing"
 // directly.
 //
 // clampIndex implements Python's slice.indices for one bound: a negative bound counts from the
-// end, and the clamp that follows depends on the direction of travel. `just mutate-cmp
-// internal/chat/eval.go internal/chat` reported `max(-1, min(i, n-1))` surviving -- replacing -1
-// with 0 left every test green, because no template in the corpus asks for a reverse slice that
-// starts before the beginning.
+// end, and the clamp that follows depends on the direction of travel. Replacing the -1 in
+// `max(-1, min(i, n-1))` with 0 leaves every other test green, because no template in the corpus
+// asks for a reverse slice that starts before the beginning.
 //
 // The two directions disagree on exactly one value, and that is what makes -1 load-bearing. A
 // forward walk may not go below 0, because index 0 is the first element. A backward walk may not
@@ -53,11 +52,9 @@ func TestClampIndexSitsOnItsBounds(t *testing.T) {
 // TestElementsAtStopsAtTheDepthBound pins what a value nested past maxValueDepth counts as.
 //
 // The guard returns 1 rather than recursing, so a structure deeper than the bound contributes a
-// fixed amount and the walk terminates. `just mutate-cmp internal/chat/eval.go internal/chat`
-// reported `depth > maxValueDepth` surviving, and the reason is worth stating rather than chasing:
-// at depth == maxValueDepth the walk still recurses once and its child immediately hits the bound,
-// so both spellings of the comparison produce the same count one level later. The flip is
-// equivalent, not a gap.
+// fixed amount and the walk terminates. `>` and `>=` cannot be told apart here: at depth ==
+// maxValueDepth the walk still recurses once and its child immediately hits the bound, so both
+// spellings produce the same count one level later -- equivalent, not a gap.
 //
 // What is pinned is the property a caller depends on: a deeply nested value terminates and reports
 // a bounded count rather than exhausting the stack.

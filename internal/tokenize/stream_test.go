@@ -517,9 +517,9 @@ func TestPieceBytesFastPathAgreesWithRendering(t *testing.T) {
 // still hold 0x80 as its own token with the lead byte arriving in the next one, and stopping there
 // renders half a character instead of waiting for the other half.
 //
-// `just mutate-cmp internal/tokenize/tokenize.go internal/tokenize` reported this comparison
-// surviving, because every existing split-character test starts with a lead byte, whose FullRune is
-// already false -- the loop breaks one line earlier and this comparison never decides anything.
+// No existing test decided this comparison: every split-character case starts with a lead byte,
+// whose FullRune is already false -- the loop breaks one line earlier and the comparison never
+// gets a verdict from it.
 //
 // The input has to be a continuation byte that is genuinely a continuation, so the character still
 // completes: the three bytes of 中 arrive as its two continuations and then its lead, which is the

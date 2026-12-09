@@ -2442,9 +2442,9 @@ func TestMaxArrayElementsIsTheDocumentedBound(t *testing.T) {
 			maxMetadataBytes)
 	}
 
-	// And doc.go's own two figures, which nothing read. `just check-guard` turning its "64 Mi
-	// elements" to 65 Mi, or its "64 MiB" string bound to 32, stayed green -- the assertion
-	// above compares two constants to literals, which says nothing about the prose.
+	// And doc.go's own two figures, which nothing else reads. The assertions above compare two
+	// constants to literals, which says nothing about the prose: turning its "64 Mi elements" to
+	// 65 Mi, or its "64 MiB" string bound to 32, left every test green.
 	//
 	// The 6144 MiB figure is a record of a measurement taken before these bounds existed, and
 	// doc.go now says so ("measured before the bounds existed"). It is asserted as a figure

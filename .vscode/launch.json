@@ -11,8 +11,7 @@
       "args": ["run", "--max-tokens", "16", "Once upon a time"],
       "env": {
         "CGO_ENABLED": "0"
-      },
-      "preLaunchTask": "build"
+      }
     },
     {
       "name": "orbix serve (needs ORBIX_MODEL)",
@@ -23,8 +22,7 @@
       "args": ["serve", "--addr", "127.0.0.1:8080", "--max-active", "2"],
       "env": {
         "CGO_ENABLED": "0"
-      },
-      "preLaunchTask": "build"
+      }
     },
     {
       "name": "orbix model inspect (needs ORBIX_MODEL)",

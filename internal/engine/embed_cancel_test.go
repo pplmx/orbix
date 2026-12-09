@@ -152,9 +152,8 @@ func TestWithdrawEmbedRemovesOnlyItsOwnJob(t *testing.T) {
 // wait at once.
 //
 // The limit is MaxActive, the same one a generation request meets, and it is checked before the
-// job is appended. Nothing tested it: `just mutate` flipped `>=` to `>` in that guard and the
-// whole suite stayed green, because filling the queue needs a pump that is not running and a
-// sequence of calls that the existing tests never make.
+// job is appended. No other test told `>=` from `>` there: filling the queue needs a pump that is
+// not running and a sequence of calls that the existing tests never make.
 //
 // The queue is filled by calling Embed on a goroutine rather than by writing the field, so the
 // test exercises the same path a caller does.

@@ -1505,9 +1505,9 @@ func TestMatMulTransposedIsBitIdenticalAcrossItsPaths(t *testing.T) {
 //
 // The clamp exists so a very negative input cannot overflow the exponent, and it is written `v < -88`
 // -- strictly less -- so -88 goes through the formula and comes out as -5.3e-37, a denormal. The
-// existing saturation test puts -88 in its input but only asserts the result is neither NaN nor Inf,
-// which both branches satisfy, so `just mutate-cmp internal/kernel/ops.go internal/kernel` reported
-// this comparison surviving.
+// saturation test puts -88 in its input but only asserts the result is neither NaN nor Inf, which
+// both branches satisfy, so it cannot separate the spellings; this test asserts the boundary
+// itself.
 //
 // Both branches are defensible: `<=` would return a clean zero and lose nothing anyone would notice.
 // The test therefore pins the current choice rather than arguing for it, so moving the threshold has
@@ -1541,9 +1541,9 @@ func TestSiLUClampBoundaryIsExclusive(t *testing.T) {
 //
 // The comparison divides by width, so a zero width would panic rather than return. Zero is a legal
 // shape -- a matrix with no columns has nothing to add bias to -- and the guard's own `width > 0`
-// is what keeps the division from happening. `just mutate-cmp internal/kernel/ops.go internal/kernel`
-// reported it surviving because no test passed a zero width with a non-empty bias, which is the
-// only combination that reaches this line: an empty bias returns above it.
+// is what keeps the division from happening. A zero width only reaches this line with a non-empty
+// bias, because an empty bias returns above it, and that is the combination the existing cases did
+// not construct.
 func TestAddBiasAcceptsAZeroWidth(t *testing.T) {
 	// rows and width both zero, with a bias present so the early return does not fire first.
 	if err := AddBias(nil, []float32{1, 2}, 0, 0); err != nil {

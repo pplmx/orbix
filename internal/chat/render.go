@@ -761,8 +761,7 @@ func collectReads(nodes []node, into map[string]bool) {
 // three -- measured, FormatFloat gives "1.5", "7", "1e+20", "NaN" and "+Inf", never "1." or "1e".
 // They stay because the function is a grammar rather than a summary of its callers: trimming them
 // would make the contract depend on an audit of every caller, and the audit is the part that goes
-// stale. just mutate reports exactly these three as surviving, which is what a grammar looks like
-// to a caller-driven test.
+// stale. A caller's json.Number can carry one of them even when this package's own numbers cannot.
 func jsonNumberLiteral(text string) bool {
 	if text == "" {
 		return false

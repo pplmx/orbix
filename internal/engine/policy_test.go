@@ -1932,9 +1932,8 @@ func TestAdmitKeepsOrderWhenEverythingFits(t *testing.T) {
 // two choice attributes.
 //
 // n=1 is the overwhelmingly common case, and the attributes there would be an index of 0 repeated
-// on every span -- which says nothing about the request. The guard is what keeps them off, and
-// `just mutate-cmp internal/engine/engine.go internal/engine` reported it surviving because no test
-// asked for more than one choice with tracing on.
+// on every span -- which says nothing about the request. The guard is what keeps them off, and no
+// other test asked for more than one choice with tracing on, so it went unexercised.
 //
 // Both sides are asserted, since the interesting property is the difference: n=1 must produce a
 // span without the attributes, n=2 must produce one with them. Asserting only the n=2 side would

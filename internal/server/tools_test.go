@@ -1985,11 +1985,9 @@ func TestTheBytesOfTheEntriesConcatenateToTheContent(t *testing.T) {
 
 // TestParseToolCallsSpansSitsOnItsBoundaries covers the six comparisons in the marker scanner.
 //
-// `just mutate-cmp internal/server/tools.go internal/server` reported six of ten sites alive, and
-// five of them are in parseToolCallsSpans or its trim helper -- neither of which had a test of its
-// own. Everything exercising them went through a whole reply, where the interesting values (a
-// marker at offset 0, a marker at the very end, prose with no marker, an unterminated one) were
-// never isolated.
+// parseToolCallsSpans and its trim helper had no test of their own. Everything exercising them
+// went through a whole reply, where the interesting values (a marker at offset 0, a marker at the
+// very end, prose with no marker, an unterminated one) were never isolated.
 //
 // Each case below names the comparison it puts on the edge:
 //

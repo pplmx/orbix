@@ -10806,10 +10806,10 @@ func TestUnknownRoutesSayWhatTheServerDoesServe(t *testing.T) {
 // TestCheckBestOfSitsOnItsBounds checks the four comparisons in checkBestOf at the values they
 // separate.
 //
-// `just mutate-cmp internal/server/bestof.go internal/server` left three of six alive, and two were
-// on this function: the request-level test only sends best_of = maxBestOf+1 (past the cap) and
-// best_of = -1 (negative), so neither the accepted cap itself nor the "no selection" values beside
-// it were ever passed. The function is called directly here so each case names one comparison.
+// Two of them were untested from the request level: it only sends best_of = maxBestOf+1 (past the
+// cap) and best_of = -1 (negative), so neither the accepted cap itself nor the "no selection"
+// values beside it were ever passed. The function is called directly here so each case names one
+// comparison.
 func TestCheckBestOfSitsOnItsBounds(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -10874,8 +10874,7 @@ func TestRankCandidatesClampsKeepToTheCandidates(t *testing.T) {
 // The param is meant to point at the field a client should change, and the code splits on
 // which is larger: a long prompt names the prompt, a large budget names max_tokens. The
 // existing overflow test only sends a long prompt with max_tokens 1, so the max_tokens half
-// was never taken -- `just mutate-cmp internal/server/server.go internal/server` reported
-// `maxTokens > len(promptTokens)` surviving.
+// was never taken and `maxTokens > len(promptTokens)` went undecided.
 //
 // The equal case is worth pinning too, because it is the one `>` and `>=` disagree about:
 // with the two equal, whichever field is named is defensible, and the code names the prompt.

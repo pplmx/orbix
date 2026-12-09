@@ -1331,9 +1331,7 @@ func TestNoMergeListTokenizesDifferentlyFromAMergeList(t *testing.T) {
 // at the two ends of the chain. Neither comparison had a test of its own: everything reached
 // encodeChunk through Encode, where the interesting question -- does the first or last symbol get
 // merged with a neighbour that does not exist -- is answered only as "the output is still right".
-//
-// `just mutate-cmp internal/tokenize/tokenize.go internal/tokenize` reported `left < 0 ||
-// right < 0` and `r.next >= 0` surviving. Reading them shows two things worth pinning separately:
+// Two things are worth pinning separately:
 //
 //   - The guard is load-bearing, not defensive: without it, `symbols[-1]` panics. So a case that
 //     merges the first two symbols forces the -1 path to be evaluated.

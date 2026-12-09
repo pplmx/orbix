@@ -82,15 +82,14 @@ func TestEmitTakesTheCancelArmBeforeTheDeadline(t *testing.T) {
 }
 
 // TestEmitDeliversOnceTheBufferDrains covers the arm between the two that TestEmitTakesThe
-// CancelArmBeforeTheDeadline exercises -- the one `just mutate` reports as surviving.
+// CancelArmBeforeTheDeadline exercises.
 //
 // emit's bounded wait has three exits: a cancel, the grace deadline, and the send succeeding
-// once the reader catches up. The first two were tested; the third was not. Flipping its
-// `return true` to `return false` left the whole engine suite green, because every existing
-// case is at a fixed end of the range: a reader that keeps up never fills the buffer (so the
-// wait is never entered), and a reader that never reads never drains it (so the deadline is
-// the only exit). The middle -- full now, room shortly -- is the one the grace exists for, and
-// nothing constructed it.
+// once the reader catches up. Only the first two were tested. Flipping its `return true` to
+// `return false` leaves the rest of the engine suite green, because every other case is at a
+// fixed end of the range: a reader that keeps up never fills the buffer (so the wait is never
+// entered), and a reader that never reads never drains it (so the deadline is the only exit).
+// The middle -- full now, room shortly -- is the one the grace exists for.
 //
 // Under synctest that middle is exact rather than racy: a sender durably blocked in the select
 // and a receiver that runs one step later are deterministic, and time only advances when every

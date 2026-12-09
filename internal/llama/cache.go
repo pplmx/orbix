@@ -38,10 +38,9 @@ func NewKVCache(cfg Config, nCtx int) (*KVCache, error) {
 	if nCtx <= 0 {
 		return nil, fmt.Errorf("llama: cache size must be positive, got %d", nCtx)
 	}
-	// Three checks in one line, and `just mutate-cmp` flips one at a time, so weakening any single
-	// field's bound leaves the other two rejecting the same zero Config -- the scan reports those
-	// two as surviving when the refusal is intact. Each field is zeroed on its own in
-	// TestNewKVCacheRejectsBadGeometry, which is what makes the line covered despite the reading.
+	// Three checks on one line: a zero Config trips all three, so weakening any single field's
+	// bound leaves the other two still rejecting it and the refusal looks intact. Each field is
+	// zeroed on its own in TestNewKVCacheRejectsBadGeometry, which is what pins all three.
 	if cfg.Layers <= 0 || cfg.KVHeads <= 0 || cfg.HeadDim <= 0 {
 		return nil, fmt.Errorf("llama: cache needs a valid config, got %s", cfg)
 	}

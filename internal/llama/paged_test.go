@@ -1216,11 +1216,10 @@ func TestNegativeBlockSizeFallsBackLikeZero(t *testing.T) {
 // TestBlockPoolGuardsSitOnTheirBoundaries puts every id and length check in paged.go exactly on the
 // value it exists to separate.
 //
-// `just mutate-cmp internal/llama/paged.go internal/llama` left eleven of twenty-six sites alive,
-// and all eleven were the same shape: a bound whose test used a value far past it. The refcount
-// guard here was exercised with id 99 against a four-block pool, which is out of range under every
-// spelling of the comparison -- `<` and `<=` and `>=` and `>` all reject 99. A flip survives when no
-// test puts the value *on* the boundary, and 99 is not on it.
+// A bound only gets tested when a case puts the value *on* it. The refcount guard here was
+// exercised with id 99 against a four-block pool, which is out of range under every spelling of
+// the comparison -- `<` and `<=` and `>=` and `>` all reject 99 -- so the case said nothing about
+// which one the code uses.
 //
 // So each case below uses the two values a `<=`-versus-`<` mistake actually separates:
 //
@@ -1344,9 +1343,8 @@ func TestPagedSpansRefusesOnlyOutsideItsRange(t *testing.T) {
 //
 // The existing "an empty config" case passes a zero Config, which trips every field at once and
 // leaves `Layers <= 0`, `KVHeads <= 0` and `HeadDim <= 0` indistinguishable: a flip in any one of
-// them still sees another still true, so the refusal looks caught when nothing tested it. Measured
-// with `just mutate-cmp internal/llama/paged.go internal/llama`: all three halves of that line
-// survived, as did the derived `kvDim <= 0` and the `>` half of the budget comparison.
+// them still sees another still true, so the refusal looks caught when nothing tested it. The same
+// goes for the derived `kvDim <= 0` and the `>` half of the budget comparison.
 //
 // Each case here therefore zeroes exactly one field of an otherwise valid config. `-1` is not
 // needed for these: the fields are counts read from a file, and zero is the boundary that a
@@ -1452,10 +1450,9 @@ func TestNewBlockPoolChecksItsBudgetAgainstTheWholeFigure(t *testing.T) {
 // KVHeads = 3 gives kvDim = -2^62, which reaches the sizing arithmetic as a negative length and
 // makes the allocation panic instead of returning an error.
 //
-// `just mutate-cmp` reported this comparison surviving twice, and the reason is the same as for the
-// three-field line: the only test reaching it passed a zero Config, where the earlier check fires
-// first. Neither guard needs the other removed to be right, but a reader is entitled to know which
-// one catches what, and that is what this test states.
+// No other test reaches this comparison: the only one that did passed a zero Config, where the
+// three-field check fires first. Neither guard needs the other removed to be right, but a reader is
+// entitled to know which one catches what, and that is what this test states.
 func TestNewBlockPoolRefusesAConfigWhoseGeometryOverflows(t *testing.T) {
 	cfg := testConfig()
 	cfg.KVHeads = 3

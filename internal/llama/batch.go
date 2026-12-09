@@ -209,10 +209,10 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 		}
 	}
 
-	// `<=` would reallocate when n equals the buffer's size, which is wasted work rather than a
-	// wrong answer: every consumer slices to [:n*...], so a larger buffer reads correctly. No
-	// test can tell the two apart by behaviour, which is why the comparison survives a
-	// mutate-cmp scan; it is ` < ` because equality needs no new allocation.
+	// `<=` would reallocate when n equals the buffer's size: wasted work rather than a wrong
+	// answer, because every consumer slices to [:n*...] and a larger buffer reads correctly. No
+	// behaviour distinguishes the two spellings, so no test can either; it is ` < ` because
+	// equality needs no new allocation.
 	if m.buf == nil || m.buf.n < n {
 		m.buf = newBatch(cfg, n)
 	}

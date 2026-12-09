@@ -127,9 +127,9 @@ func (s *Server) describeStreamedToken(id int32, shown string, logprob float32, 
 		text = strings.ToValidUTF8(string(raw), "\uFFFD")
 	}
 	out := []logprobText{{text: text, raw: raw, logprob: logprob}}
-	// `>= 0` is the same function: with no alternatives the loop runs zero times and the
-	// allocation below it is a zero-length slice, which is what the nil field already says.
-	// `mutate-cmp` reports this surviving, and this is why rather than a missing case.
+	// The guard is what keeps top nil when no alternatives were asked for, and nil is what
+	// orderedLogprobs.MarshalJSON turns into null; see the note there for why an empty list
+	// cannot stand in for it.
 	if len(top) > 0 {
 		out[0].top = make([]logprobText, len(top))
 		for j, a := range top {

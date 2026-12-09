@@ -335,12 +335,12 @@ func TestEveryBudgetProducesAParseableReply(t *testing.T) {
 // TestAllowedAndAcceptGuardTheirArguments covers the four comparisons that decide whether an id
 // is addressable at all, each on its own boundary.
 //
-// These survived a `just mutate-cmp internal/jsongrammar/mask.go internal/jsongrammar` run: every
-// existing test drove Allowed and Accept with ids well inside the vocabulary and a budget above
-// zero, so `< 0` could become `<= 0`, `>= len` could become `> len`, and `after < 0` could become
-// `after <= 0` with the suite green. The first and third are wrong answers; the second is a panic,
-// because `m.bytes[id]` one past the end indexes out of range. Which one a caller meets depends on
-// the vocabulary, not on anything a test with a 256-byte alphabet would show by accident.
+// Driving Allowed and Accept with ids well inside the vocabulary and a budget above zero leaves
+// every one of them untested: `< 0` can become `<= 0`, `>= len` can become `> len`, and
+// `after < 0` can become `after <= 0` with the suite green. The first and third are wrong
+// answers; the second is a panic, because `m.bytes[id]` one past the end indexes out of range.
+// Which one a caller meets depends on the vocabulary, not on anything a test with a 256-byte
+// alphabet would show by accident.
 //
 // Token 0 is the boundary worth exercising rather than id 1: a vocabulary's first entry is a real
 // token and a legal one here, so a `<= 0` mistake rejects it. The old suite could not see that
@@ -397,16 +397,16 @@ func TestAllowedAndAcceptGuardTheirArguments(t *testing.T) {
 }
 
 // TestMaskRefusesAStepThatLeavesAnUnfinishableState pins the negative-MinClose half of the budget
-// rule, which no test covered.
+// rule.
 //
-// `just mutate-cmp internal/jsongrammar/mask.go` reported both comparison operators in Allowed's
-// second branch as surviving, and reading the branch showed why: `!next.Complete()` is always true
-// there (a complete document has MinClose 0, not a negative one) and `!canFinishHere(...)` is the
-// same test as `MinClose() < 0`, since MinClose is Finish's length and Finish returns nil exactly
-// when it has nothing to append. What the branch really says is "a token that lands mid-character
-// or mid-escape is refused when there is no budget left to finish it", and only the mid-character
-// case is reachable at the mask's interface: a token's bytes are replayed, so an escape's own
-// digits arrive in the same step.
+// The test pins behaviour rather than either comparison in Allowed's second branch, because
+// neither can be told apart by outcome: `n < 0` is the same test as "no suffix can finish this
+// state", since MinClose is Finish's length and Finish returns nil exactly when it has nothing to
+// append, and `after == 0` cannot be observed as `after <= 0` once the guard above rejects
+// negatives. What the branch says is "a token that lands mid-character or mid-escape is refused
+// when there is no budget left to finish it", and only the mid-character case is reachable at the
+// mask's interface: a token's bytes are replayed, so an escape's own digits arrive in the same
+// step.
 func TestMaskRefusesAStepThatLeavesAnUnfinishableState(t *testing.T) {
 	// Inside a string, 0xE4 opens a three-byte character: the state after it owes two more bytes
 	// and no suffix can complete it, which is MinClose -1.

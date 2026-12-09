@@ -2157,13 +2157,22 @@ func classifyAt(s string, pred func(rune) bool) bool {
 }
 
 // knownPreNames is every tokenizer.ggml.pre value llama.cpp maps to a family, taken from
-// its llama-vocab.cpp name switch.
+// its llama-vocab.cpp name switch. Every name here has a rule: TestEveryKnownNameResolves
+// fails on an entry that does not, and TestImplementedNameCountPinsTheReadmeNumber keeps the
+// count equal to the one the README quotes.
 //
-// It exists so that "a family this package has not implemented" and "a name that is not a
-// family" are distinguishable. Both tokenize as one chunk, and both are silent, but only
-// the first means the model is being fed text it was never trained on. Keeping the whole
-// list rather than only the implemented names is the point: adding a family removes a name
-// from the unimplemented set, while a typo stays outside it entirely.
+// That invariant is what makes the name a usable answer to "is this file's pre-tokenizer
+// understood?". A typo outside the list and an unimplemented family inside it both split as
+// one chunk and both are silent, so the pair PreImplemented/PreKnown only separates them
+// while the list is exhaustive over what is implemented -- which it is, now that the last
+// family was written.
+//
+// A family llama.cpp adds and this package has not implemented belongs in neither place
+// until the rule exists. raon is the current example: adding it here first fails
+// TestEveryKnownNameResolves, and the count test would then have to disagree with the README.
+// The cost of leaving it out is that a raon file reads as a misspelled name rather than as a
+// known family that is not implemented; the benefit is that the list cannot claim coverage
+// the rules do not have.
 var knownPreNames = []string{
 	"afmoe",
 	"a.x-4.0",

@@ -132,7 +132,7 @@ closes. A caller can `json.loads` the message without a fence-stripping step. Me
 270M without the constraint, a reply asked for as JSON came back as a markdown fence, which is
 what a client then fails on far from the request that caused it.
 
-Two things about it are worth knowing before relying on it:
+Three things about it are worth knowing before relying on it:
 
 - The guarantee is about **syntax, not content**. The reply parses; nothing makes it a *useful*
   object, and a constrained decoder cannot improve the model. Measuring it is how this was
@@ -147,6 +147,16 @@ Two things about it are worth knowing before relying on it:
   the `gguftest` fixture and `just fixture`'s scaled checkpoint -- spell it as four single-byte
   pieces and report 4. `finish_reason` is the part that holds for every vocabulary, and it is
   what `TestJSONObjectStopsWhenTheDocumentCloses` asserts.
+- **A reply whose top level is a bare number spends its whole budget.** The grammar cannot tell
+  `1` from the start of `1.5` until it sees the next byte, and a top-level number has no next
+  byte, so `Complete` never becomes true for one: the sequence runs to `max_tokens` and reports
+  `finish_reason: "length"`. The reply still parses -- `65E98…` is valid JSON and Python's
+  `json.loads` reads it -- so the promise above holds; what is lost is the early stop. Reaching
+  this needs the model to start the document with a digit, which a `logit_bias` can force:
+  measured 2026-12-10 by biasing token ids 160-199 up by 100, which produced `65E989…` and
+  `finish_reason: "length"` at `max_tokens` 20 and 60. `true`, `null`, a string, an array and an
+  object do not share it -- each knows its own last byte.
+  `TestTopLevelNumberIsAcceptedAndNeverComplete` in `internal/jsongrammar` pins the cause.
 
 `response_format: {"type": "json_schema"}` is still refused. Arbitrary JSON is what the constraint
 can promise; "matches this schema" needs the schema's own `properties`, `required` and `enum` fed

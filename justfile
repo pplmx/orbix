@@ -303,6 +303,18 @@ bench:
 # it runs each target for FUZZTIME, so a full pass costs a couple of minutes and is worth doing
 # before a release rather than on every save.
 #
+# FUZZTIME is a wall-clock budget per target, and the same budget buys very different amounts of
+# searching. Measured 2026-12-10, three back-to-back pairs at 6s each: internal/quant's FuzzDecode
+# ran 8.08-8.23M executions and internal/tokenize's FuzzDecode 24,270-24,583 -- a ratio of
+# 328-339x, because one decodes a block of bytes and the other tokenizes a string. So the exec
+# count the recipe prints is how you tell which targets a given budget actually exercised, and
+# raising FUZZTIME pays off on the slow ones first.
+#
+# Quote the ratio, not a single absolute count. The same tokenize target reported ~7.1M execs on
+# some runs and ~24.6K on others with no difference in command, worker count or output, and no
+# failure either way; ten consecutive runs then landed at 24,308-24,951. An absolute count from
+# one run is not reproducible, which is why the figures above are a range from paired runs.
+#
 # run every fuzz target for a short time
 fuzz:
     #!/usr/bin/env bash

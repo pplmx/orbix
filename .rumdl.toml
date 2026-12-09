@@ -1,25 +1,20 @@
 [global]
 disable = ["MD029", "MD034", "MD036", "MD059", "MD033", "MD025"]
 respect_gitignore = true
-# Both entries are deliberate, and the reason matters because the count looks wrong without it:
+# The one entry is deliberate, and it is the only reason `just docs` can report fewer files than
+# `git ls-files '*.md'`. Today it changes nothing: CLAUDE.md is not in this repository, and an
+# exclusion that matches no file leaves the two counts equal -- run both rather than reading a
+# figure here, since no check guards this sentence.
 #
-# The counts: `just docs` reports one file fewer than `git ls-files '*.md'`, and that reads as a
-# bug in rumdl until you find this list -- the difference is AGENTS.md. The numbers were 12 and 13
-# when this was written; they are 15 and 16 now, so run the two commands rather than trusting the
-# figures in this sentence, which nothing checks.
+# CLAUDE.md is excluded rather than absent from the list so that a contributor who symlinks their
+# own agent instructions into the tree is not held to this repository's Markdown rules.
 #
-# CLAUDE.md is not in this repository. The entry exists so a contributor who symlinks their own
-# agent instructions into the tree is not held to this repo's Markdown rules.
-#
-# AGENTS.md used to be excluded too, and no longer is. The exclusion said the file needed 11
-# MD013 fixes that `rumdl fmt` could not make, so running it in the gate would leave the file
-# half-formatted. Remeasured 2026-12-02: `rumdl fmt` brings the file to zero issues -- the 19 long
-# lines it reports only exist while the tables are unaligned, and aligning them rewraps the
-# paragraphs in the same pass. With that stale, the exclusion was costing the instruction file its
-# only Markdown check to avoid an edit that works.
-#
-# Keeping the exclusion as a habit would be the worse of the two failures: nothing would ever
-# report that AGENTS.md had drifted out of the style every other page follows.
+# AGENTS.md used to be excluded too and no longer is. The exclusion said the file needed 11 MD013
+# fixes `rumdl fmt` could not make, so the gate would leave it half-formatted. Remeasured
+# 2026-12-02: `rumdl fmt` brings it to zero issues -- the long lines only exist while the tables are
+# unaligned, and aligning them rewraps the paragraphs in the same pass. Keeping the exclusion as a
+# habit is the worse failure: nothing would ever report that AGENTS.md had drifted out of the style
+# every other page follows.
 exclude = [
     "CLAUDE.md",
 ]

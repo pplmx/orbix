@@ -55,8 +55,9 @@ Keep `CHANGELOG.md` as the commit-level record and link to it rather than reprod
 
 Aim for **80 columns of display width**, counting a CJK character as two. The first version of
 these notes had a 382-character paragraph; GitHub renders prose at roughly 95 columns, so it
-wrapped twice and read as a wall. Measured across the three rewritten pages, the longest line is
-now 70.
+wrapped twice and read as a wall. There is no figure for the current pages: they live on the
+release pages rather than in the tree, so no command here can measure them -- wrap by eye and
+check the rendered page.
 
 Two shapes help more than the number:
 

@@ -144,3 +144,12 @@ may still emit. The last one sits beside `internal/tokenize` in the dependency o
 the reading path because it depends on nothing below it and nothing in the forward pass calls it:
 a request that does not ask for JSON never touches it. It is the one package here whose subject
 is the *text* of a reply rather than its numbers.
+
+A fourth package is off the path for a different reason: [`internal/leakcheck`](../internal/leakcheck/doc.go)
+is not part of a request at all. It wraps Go 1.27's `goroutineleak` profile into a `TestMain` that
+fails a package whose suite leaves a goroutine blocked on something nothing can reach, and every
+other package with tests installs it -- it does not install itself, because its own tests are what
+prove the check reports a leak instead of staying quiet. It is here rather than copied into each
+`TestMain` because the way to get the check wrong -- reading `Count` instead of `WriteTo`, or
+treating a missing profile as a pass -- is the same in every copy, and a copy that gets it wrong
+reports a leaking package as clean.

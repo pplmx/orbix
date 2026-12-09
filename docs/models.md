@@ -420,9 +420,9 @@ Two of those numbers are worth reading carefully, because both invite a wrong co
 
 - **`vocab 151665` is not the vocabulary width.** `config.json` declares `vocab_size: 151936`, and
   `tokenizer.json` defines 151643 base pieces plus `added_tokens` up to id 151664. The converter
-  fills the 271 undefined ids in between with `<unused{i}>` placeholders, so the file lists 151665
-  pieces while the output projection stays 151936 wide. `model inspect` and `run --stats` both
-  report 151936, which is the logits width.
+  fills the 271 undefined ids above the tokenizer's last one with `<unused{i}>` placeholders, so
+  the file lists 151936 pieces, 151665 of them defined, while the output projection stays 151936
+  wide. `model inspect` and `run --stats` both report 151936, which is the logits width.
 - **`cache 38/32768` and `prompt_tokens 44` are two different runs.** The first is `run --stats`:
   that field is `cache.Len()` against `cache.Cap()`, the positions in use rather than the budget,
   so 38 is its six-token prompt plus the 32 it generated. The second is the chat request below
@@ -752,17 +752,18 @@ There is no second variable to choose the reference with. The file name is part 
 an argument: the expected values are part of the repository, and a path given by the caller would
 let a run compare against something outside it. This paragraph used to name a `GEMMA3_REFERENCE`
 that no code reads, so a reader following it set a variable nothing consults and then had to work
-out from a passing run that it had never been needed. The six variables are `GEMMA3_MODEL`,
-`MISTRAL_MODEL`, `GEMMA_MODEL`, `QWEN2_MODEL` and `QWEN3_MODEL`; each case reads its own, and the
-table below pairs each one with its file.
+out from a passing run that it had never been needed. The six cases use five variables --
+`GEMMA3_MODEL`, `MISTRAL_MODEL`, `GEMMA_MODEL`, `QWEN2_MODEL` and `QWEN3_MODEL` -- because the two
+gemma3 cases read the same checkpoint at two prompt lengths. Each case reads its own variable, and
+the table below pairs each one with its file.
 
 Fixtures carry small pseudo-random weights, so two implementations that agree on them agree on the
 shape of the arithmetic and little else. A checkpoint brings the numerical range they cannot:
 residual streams in the thousands rather than below ten, norms whose weights were trained rather
 than set to one, and a 262144-wide vocabulary whose projection dominates the error budget. That is
 also why this test compares relative error against a tolerance of 1e-3 while the fixture test uses
-absolute logits -- 1e-3 absolute against a residual of 5109 would be asking float32 for twelve
-significant figures.
+absolute logits -- 1e-3 absolute against a residual of 5109 is a relative 2e-7, and float32
+carries about seven significant figures.
 
 Six reference files are checked, one per property none of the others can see:
 
@@ -849,11 +850,11 @@ code with either.
 
 Injected faults this catches include a 1% error in the embedding scale (6.7e-03 relative, reported
 against the specific logits that exceed tolerance) and, on the 513-token file only, the sliding
-window's off-by-one: that fault moves `brown` from 42.01 to 39.14, a relative error of 6.8e-02, sixty
-times the tolerance. The six-token file is blind to it because six tokens is far shorter than a
-window of 512. This is why the `window-edge` fixture and the 513-token checkpoint file both exist:
-the fixture catches the boundary in a few milliseconds, the checkpoint confirms the same boundary at
-real magnitudes.
+window's off-by-one: that fault moves `brown` from 42.01 to 39.14, a relative error of 6.8e-02,
+sixty-eight times the tolerance. The six-token file is blind to it because six tokens is far
+shorter than a window of 512. This is why the `window-edge` fixture and the 513-token checkpoint
+file both exist: the fixture catches the boundary in a few milliseconds, the checkpoint confirms
+the same boundary at real magnitudes.
 
 A repeated prompt is stored as `prompt_repeat` rather than as 513 ids, and the test re-tokenizes it
 with the checkpoint's own tokenizer. Listing the ids would make the file mostly prompt, and copying

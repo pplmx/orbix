@@ -158,11 +158,13 @@ between neighbouring rows.
 **The absolute numbers are a snapshot from 2026-11-20 and have aged; the ratios are what the table
 is for.** Re-running the same command on 2026-11-29 (same checkpoint, Go 1.27.4 rather than the
 1.27.3 in the caption, three runs) put `single stream` at 180.0/189.7 tok/s and `batch x16` at
-310.9/324.6, so every row reads 50-140% faster than recorded. What did not move is the comparison
-each pair exists to make: `paged x16` over `batch x16` was 0.99 when written and 0.98 now, and
-`prefix reuse` over `prefix no reuse` was 1.38 and is 1.46. Read the pairs, not the columns; if you
-need a current absolute figure, run the command, which prints its own conditions. The `NOTE` column in a live run is longer -- it also reports the
-block pool's shape and the positions reused, trimmed here to fit.
+310.9/324.6 -- 76% to 85% faster than the recorded `single stream`, and 143% to 154% faster than
+the recorded `batch x16`. The policy rows at the bottom of the table were not re-measured, so no
+range covers them. What did not move is the comparison each pair exists to make: `paged x16` over
+`batch x16` was 0.99 when written and 0.98 now, and `prefix reuse` over `prefix no reuse` was 1.38
+and is 1.46. Read the pairs, not the columns; if you need a current absolute figure, run the
+command, which prints its own conditions. The `NOTE` column in a live run is longer -- it also
+reports the block pool's shape and the positions reused, trimmed here to fit.
 
 `FIRST` is a latency of a different request depending on the row: on a throughput row it is
 how long until *any* request produced a token, and on the two policy rows it is the **short**
@@ -285,8 +287,8 @@ duration and the body's byte count. Two details are worth knowing before chartin
 
 `duration` is **nanoseconds**, as a bare integer. That is `slog.Duration`'s JSON encoding,
 not a choice made here, and it is the field most likely to be misread -- a dashboard that
-assumes milliseconds is off by 1000x. The `text` format prints it with a unit (`643.921µs`)
-precisely because a bare number has none.
+assumes milliseconds is off by 1e6, and one that assumes microseconds by 1e3. The `text` format
+prints it with a unit (`643.921µs`) precisely because a bare number has none.
 
 `bytes` is what the handler actually wrote, which is what makes a streaming record useful:
 505 bytes for a five-chunk SSE response is a statement about the response, where a status

@@ -498,6 +498,29 @@ skips:
     go test ./... -count=1 -v >"$log" 2>&1 || status=$?
     printf 'skipped: %s\n' "$(grep -ac '^--- SKIP' "$log" || true)"
     if [ "$status" -ne 0 ]; then
+        # A gate set to a relative path fails every test that opens it, because `go test`
+        # runs each package with that package's directory as the working directory while this
+        # recipe starts at the repository root. Measured 2026-12-10: MODEL=.cache/stress.gguf
+        # (the spelling `just stress` documents) failed four packages here and passed with the
+        # same file spelled absolutely. Said as its own cause, because "the suite failed"
+        # sends a reader to the tests when the path is what is wrong.
+        unresolved=""
+        for v in MODEL QWEN2_MODEL QWEN3_MODEL GEMMA_MODEL GEMMA2_MODEL GEMMA3_MODEL \
+                 MISTRAL_MODEL MIXTRAL_MODEL MODEL_KQUANT MODEL_Q4_1 MODEL_Q5_0 MODEL_Q5_1 \
+                 MODEL_IQ4_NL CODER_MODEL; do
+            val="${!v:-}"
+            case "$val" in
+                "") continue ;;
+                /*) continue ;;
+            esac
+            unresolved="$unresolved $v=$val"
+        done
+        if [ -n "$unresolved" ]; then
+            echo "just skips: these gates are relative paths:$unresolved" >&2
+            echo "  go test runs each package from its own directory, so a relative path that" >&2
+            echo "  works at the repository root does not resolve there. Use absolute paths," >&2
+            echo "  for example: just MODEL=\"\$PWD/.cache/stress.gguf\" skips" >&2
+        fi
         echo "just skips: the suite failed (exit $status), so this count describes a broken run" >&2
         exit "$status"
     fi

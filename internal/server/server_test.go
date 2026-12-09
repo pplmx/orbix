@@ -6736,10 +6736,12 @@ func TestIdlePollShiftValue(t *testing.T) {
 // nothing another request does makes room, so a client that honours Retry-After retries
 // forever.
 //
-// Measured before the fix, on the fixture with --blocks 2 --block-size 16 (32 positions): an
-// 11-token prompt asking for 4 tokens needs 3 blocks, got 503 with Retry-After 1 on four
-// attempts two seconds apart, while orbix_kv_pool_free stayed at 2. A shorter prompt
-// succeeded against the same idle server, which is what separates the two cases.
+// Before the fix, on the fixture with --blocks 2 --block-size 16 (32 positions), a request that
+// cannot fit got 503 with Retry-After 1 on four attempts two seconds apart while
+// orbix_kv_pool_free stayed at 2, and a shorter prompt succeeded against the same idle server --
+// which is what separates the two cases. The prompt that overflows here is the shortest the
+// tokenizer will produce, found by the loop below rather than named, because a fixed word count
+// in a comment is an arithmetic claim about a fixture this test is free to change.
 //
 // The refusal is a 400 with the two block counts in the message, because "block pool
 // exhausted" reads as transient and the numbers are what a caller can act on.

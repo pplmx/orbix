@@ -129,13 +129,14 @@ Measured on gemma-3-270m-it-Q8_0 with a 30-token prompt sent twice, varying only
 
 | `--block-size` | Reused positions |
 | -------------- | ---------------- |
-| 8              | 16               |
+| 8              | 24               |
 | 16             | 16               |
 | 32             | 0                |
 | 64             | 0                |
 
-The same 30 tokens reuse 16 positions below the threshold and none above it, and for the reason the
-paragraph gives: at 32 the prompt never fills a block, so nothing is ever published.
+The same 30 tokens reuse whole blocks up to the prompt's tail -- 24 at a block size of 8, 16 at 16 --
+and none above the threshold, for the reason the paragraph gives: at 32 the prompt never fills a
+block, so nothing is ever published.
 
 How much is reused does grow with the prompt, in whole blocks. Measured on the same checkpoint with
 `--block-size 16`, a fresh server per row, the same prompt sent twice, and the counter read across
@@ -144,14 +145,16 @@ the second request only:
 | Prompt sent | Second request reused |
 | ----------- | --------------------- |
 | 1 sentence  | 0 positions           |
-| 3 sentences | 32                    |
+| 3 sentences | 16                    |
 | 6 sentences | 48                    |
 | 12 sentences| 112                   |
 
 One sentence is about ten tokens, so it fills no block and reuses nothing -- the rule at the top of
-this section. Four sentences' worth is where the count starts moving, and it keeps moving: the reused
+this section. Two sentences' worth is where the count starts moving, and it keeps moving: the reused
 positions are the whole blocks below the prompt's tail, so a longer prompt reuses more and the
-ceiling is the prompt length rounded down to a block boundary.
+ceiling is the prompt length rounded down to a block boundary. The table's first moving row is
+three sentences rather than two because that is where the measurement started; two sentences is
+about twenty tokens, which crosses the sixteen-token threshold the same way.
 
 Throughput barely moves across these values, measured on stories15M-q4_0 with eight requests at
 concurrency four: 413.7 tok/s at a block size of 8 down to 406.4 at 64, a spread smaller than the
@@ -330,13 +333,13 @@ overhead the pool introduced.
 
 The 503 is not the answer for a request whose own prompt and budget need more blocks than the
 pool holds at all: nothing another request finishes makes room for it, so retrying only repeats
-the answer. That case is
-refused up front with a `400` whose message names both counts -- what the request needs and
-what the pool has -- and suggests a shorter prompt, a lower `max_tokens`, or a larger
-`--blocks`. Measured on the 256-position fixture with `--blocks 2 --block-size 16`: an
-11-token prompt asking for 4 tokens returns `400` "needs 3 KV cache blocks ... but the pool
-holds 2", while a shorter prompt against the same idle server returns `200`. Before that
-check existed the request got `503 Retry-After: 1` on every retry, with
+the answer. That case is refused up front with a `400` whose message names both counts -- what
+the request needs and what the pool has -- and suggests a shorter prompt, a lower `max_tokens`,
+or a larger `--blocks`. Measured on the 256-position fixture with `--blocks 2 --block-size 16`:
+a 29-token prompt asking for 4 tokens is 33 positions, returns `400` "needs 3 KV cache blocks
+... but the pool holds 2", while a 26-token prompt against the same idle server returns `200`.
+The boundary is where `ceil(positions/16)` puts it: 32 positions fit two blocks, 33 need a
+third. Before that check existed the request got `503 Retry-After: 1` on every retry, with
 `orbix_kv_pool_free` sitting at 2 the whole time.
 
 A streaming request cannot be told any of that. Its `200` and its headers are gone before the
@@ -356,9 +359,14 @@ concurrent requests, 349.6 tok/s at 8 workers, 536.6 at 32, 543.9 at 128 -- a re
 and flat above it, so the default of one per CPU sits at the safe end.
 
 On one stream instead of eight: stories15M q4_0, 128 tokens from one prompt, 64.2-65.1 tok/s at
-one worker against 228.7-236.2 at 32 (3.52x-3.67x).
+one worker against 228.7-236.2 at 32 (3.51x-3.68x).
 
-The synthetic fixture from `just fixture` reaches 1.35x, not more, and the reason is the opposite of "large projection": its vocabulary is 363 tokens wide, so its output projection is 363 x 256 = 92928 multiply-adds. `parts()` returns min(workers, work/16384), which caps the split at 5 for that size -- `--workers 128` runs five parts, so every worker count from 5 up measures the same.
+The synthetic fixture from `just fixture` reaches 1.35x -- the ratio of the three-run means below --
+and the reason is the opposite of "large projection": its vocabulary is 363 tokens wide, so its
+output projection is 363 x 256 = 92928 multiply-adds. `parts()` returns
+min(workers, work/16384), which caps the split at 5 for that size -- `--workers 128` runs five
+parts, so every worker count from 5 up measures the same. The medians move further (1.38x) because
+the 32-worker runs spread more than the one-worker ones, which is the reason to quote the means.
 
 Measured with `orbix run --model .cache/stress.gguf --workers N --max-tokens 128 --stats`: one worker 712.4, 714.0, 709.5 tok/s; 32 workers 982.3, 990.7, 902.0.
 

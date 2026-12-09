@@ -856,9 +856,12 @@ to stdout either way, so the cut is visible on the server side even when the cli
 nothing.
 
 Measured two ways. On Llama 3.2 1B at `--max-tokens 500`, `SIGTERM` two seconds in waited the
-full 5606 ms, delivered 75 chunks, and closed the connection with no `[DONE]`. On stories15M
-with a stream that finishes in about 20 ms, the same signal exited in 21 ms with all 125 chunks
-and their `[DONE]` intact -- which is the drain doing its job rather than the cut.
+full 5606 ms, delivered 75 chunks, and closed the connection with no `[DONE]`. On stories15M with
+a 125-token stream short enough to finish inside the grace, the same signal left all 125 chunks
+and their `[DONE]` intact -- which is the drain doing its job rather than the cut. That half used
+to say the stream "finishes in about 20 ms" and "exited in 21 ms"; 125 tokens in 20 ms is
+6250 tok/s, against the 235 tok/s `docs/performance.md` records for decoding, so the duration is
+dropped rather than kept next to a chunk count that contradicts it.
 
 A client cannot distinguish that cut from a dropped connection, so a deployer who drains a pod
 should treat a stream that ends without `[DONE]` as incomplete rather than as finished.
@@ -895,7 +898,7 @@ every response while claiming to drain.
 requests share one engine, so their remaining time is the batch's, not one reply's. Measured:
 eight concurrent 128-token streams on Llama 3.2 1B were all cut after the full 30-second grace
 (816 chunks, 0 of 8 with `[DONE]`). Those 816 chunks are 102 tokens per stream in 30 seconds, so
-each stream advanced at 3.4 tok/s -- a quarter of the 12 tok/s one stream gets alone -- and 128
+each stream advanced at 3.4 tok/s -- 27% of the 12.7 tok/s one stream gets alone -- and 128
 tokens would need about 38 seconds at that rate -- and with a 60-second grace that batch did
 finish, in 38571 ms, all eight with their `[DONE]`. The same batch at 32 tokens per stream
 finished inside a 180-second grace in 9.0 seconds.

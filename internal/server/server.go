@@ -1546,11 +1546,12 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request, p generatePara
 	// Retry-After is exactly what a client or proxy should act on. A request whose own
 	// prompt plus budget needs more blocks than the pool holds is permanent: nothing another
 	// request does makes room for it, so every retry gets the same 503 and the client backs
-	// off forever. Measured on the 256-position fixture with --blocks 2 --block-size 16 --
-	// two blocks, 32 positions -- an 11-token prompt asking for 4 tokens needs 3 blocks: it
-	// returned 503 with Retry-After 1 on four attempts two seconds apart while
-	// orbix_kv_pool_free stayed at 2, and a shorter prompt succeeded against the same idle
-	// server.
+	// off forever. With --blocks 2 --block-size 16 -- two blocks, 32 positions -- a 29-token
+	// prompt asking for 4 tokens is 33 positions and needs 3 blocks, so it is refused; a
+	// 26-token prompt against the same idle server is served. Both were driven through a real
+	// serve process on the 256-position fixture. This comment used to give an 11-token prompt
+	// for the refused case, which is 15 positions and one block: it could not have needed
+	// three, and nothing had checked the arithmetic.
 	//
 	// Refusing costs one multiplication and saves the client a retry loop that cannot end.
 	// The wording names the two numbers a caller can act on, the pool's positions and what

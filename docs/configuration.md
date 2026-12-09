@@ -150,11 +150,11 @@ the second request only:
 | 12 sentences| 112                   |
 
 One sentence is about ten tokens, so it fills no block and reuses nothing -- the rule at the top of
-this section. Two sentences' worth is where the count starts moving, and it keeps moving: the reused
-positions are the whole blocks below the prompt's tail, so a longer prompt reuses more and the
-ceiling is the prompt length rounded down to a block boundary. The table's first moving row is
-three sentences rather than two because that is where the measurement started; two sentences is
-about twenty tokens, which crosses the sixteen-token threshold the same way.
+this section. At that rate the count starts moving at two sentences, the first length whose whole
+blocks are not empty, and it keeps moving: the reused positions are the whole blocks below the
+prompt's tail, so a longer prompt reuses more and the ceiling is the prompt length rounded down to
+a block boundary. The table's smallest moving row is three sentences, which is where the
+measurement started; it is not the first length that moves.
 
 Throughput barely moves across these values, measured on stories15M-q4_0 with eight requests at
 concurrency four: 413.7 tok/s at a block size of 8 down to 406.4 at 64, a spread smaller than the

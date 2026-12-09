@@ -1,10 +1,18 @@
 # Continuous integration.
 #
 # The point of this file is to make the README's claims checkable rather than
-# asserted: that the project builds with CGo disabled on every platform it names, that
-# its tests pass without a model checkpoint on disk, and that the module still has no
-# external dependencies. Each of those is a statement in the documentation that was
-# true when written, and nothing was verifying it stayed true.
+# asserted: that the project builds with CGo disabled on every platform it names, and
+# that its tests pass without a model checkpoint on disk. Each of those is a statement
+# in the documentation that was true when written, and nothing was verifying it
+# stayed true.
+#
+# The third claim this header used to list -- that the module has no external
+# dependencies -- is not checked by any job and never was; the commit that added this
+# workflow described it as a job, and there is no such job below. Measured 2026-12-09:
+# a `require github.com/google/uuid v1.6.0` in go.mod plus the import, a go.sum, and
+# `just check` still exits 0 -- so nothing here would notice. `go list -m all` prints
+# one line for this module alone and would print one more per dependency, which is the
+# command AGENTS.md's dependency section offers instead of a guard.
 #
 # `just check` is the entry point rather than a list of go commands, because the local
 # gate and CI must not drift: a contributor who runs `just check` and sees green should

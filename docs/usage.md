@@ -140,8 +140,13 @@ Two things about it are worth knowing before relying on it:
   expectations written here.
 - `max_tokens` becomes a bound the reply can end before. The grammar will not let the budget run
   out with an unclosed brace, and it stops as soon as the document completes -- so a
-  `max_tokens: 400` request that writes `true` returns 1 completion token with
-  `finish_reason: "stop"`, not `"length"`.
+  `max_tokens: 400` request that writes `true` ends at `finish_reason: "stop"` after the tokens
+  `true` itself needed, not `"length"` after spending the budget. How many tokens that is
+  depends on the vocabulary, which is why no number is quoted: it is however many pieces the
+  vocabulary spells `true` with. Measured 2026-12-09, both vocabularies in this repository --
+  the `gguftest` fixture and `just fixture`'s scaled checkpoint -- spell it as four single-byte
+  pieces and report 4. `finish_reason` is the part that holds for every vocabulary, and it is
+  what `TestJSONObjectStopsWhenTheDocumentCloses` asserts.
 
 `response_format: {"type": "json_schema"}` is still refused. Arbitrary JSON is what the constraint
 can promise; "matches this schema" needs the schema's own `properties`, `required` and `enum` fed

@@ -805,6 +805,15 @@ func TestEscapeLabelValue(t *testing.T) {
 		{"tab\there", "tab\there", "a tab stays a tab"},
 		{"cr\rhere", "cr\rhere", "a carriage return stays literal"},
 		{"中文模型", "中文模型", "UTF-8 passes through"},
+		// Values shorter than the builder's initial capacity hint. `b.Grow(len(v) + 8)` is a
+		// hint, and only its sign is load-bearing: as `len(v) - 8` it goes negative for anything
+		// under eight bytes and strings.Builder panics with "Grow: negative count". Every case
+		// above is at least nine bytes, so none of them could see it -- measured 2026-12-10, a
+		// model name of `"` panicked the metrics endpoint.
+		{`"`, `\"`, "a short value with a quote"},
+		{`\`, `\\`, "a single backslash"},
+		{"\n", `\n`, "a single line feed"},
+		{"a\"b", `a\"b`, "three bytes with a quote"},
 	}
 	for _, c := range cases {
 		if got := escapeLabelValue(c.in); got != c.want {

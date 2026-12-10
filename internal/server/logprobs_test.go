@@ -209,3 +209,39 @@ func TestAppendHeldStartsTheRunAtTheFirstHeldOffset(t *testing.T) {
 		t.Errorf("offset = %d with nothing held, want the caller's 100", off)
 	}
 }
+
+// TestRenderedCoveringConvertsUnitsAtAnEntryBoundary covers the raw-to-rendered conversion.
+//
+// The two units differ exactly when the vocabulary is byte-level: an entry holding one invalid
+// byte renders as a three-byte replacement character, so the entries covering the first n raw
+// bytes of the content cover more than n bytes of text. The accumulator is `raw += len(d.raw)`,
+// and as a subtraction it runs negative, so the stop condition never fires and the function
+// answers the whole list's rendered width however small n is -- measured 2026-12-10: one entry
+// of one raw byte answered 6 for n=1 against the correct 3.
+//
+// What goes wrong then is the caller's: keptTokens is asked for a budget of 6 instead of 3, so a
+// reply cut at its first byte keeps entries describing text that is not there.
+func TestRenderedCoveringConvertsUnitsAtAnEntryBoundary(t *testing.T) {
+	// Three entries: 1 raw byte rendering as 3, then 3 raw bytes rendering as 3, then 2 and 2.
+	described := []logprobText{
+		{text: "\uFFFD", raw: []byte{0x80}},
+		{text: "abc", raw: []byte("abc")},
+		{text: "de", raw: []byte("de")},
+	}
+	cases := []struct{ raw, want int }{
+		// Nothing asked for: no entry is needed.
+		{0, 0},
+		// One raw byte is covered by the first entry alone, whose text is three bytes.
+		{1, 3},
+		// Up to four raw bytes: the first two entries, six bytes of text.
+		{4, 6},
+		// Past the end: everything.
+		{6, 8},
+		{100, 8},
+	}
+	for _, c := range cases {
+		if got := renderedCovering(described, c.raw); got != c.want {
+			t.Errorf("renderedCovering(%d raw bytes) = %d, want %d", c.raw, got, c.want)
+		}
+	}
+}

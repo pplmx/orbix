@@ -6386,12 +6386,24 @@ func TestMaxTokensZeroGeneratesNothing(t *testing.T) {
 		t.Error("omitting max_tokens generated nothing; the server default was not applied")
 	}
 
-	// The newer spelling means the same thing.
-	chatZero := decodeBody[chatResponse](t,
-		post(t, h, "/v1/chat/completions",
-			`{"messages": [{"role": "user", "content": "hi"}], "max_completion_tokens": 0}`))
+	// The newer spelling means the same thing. The status is asserted with the count, because a
+	// refusal also decodes to zero tokens: `max_completion_tokens < 0` tightened to `<= 0` makes
+	// this request a 400 that names 0 as negative, and the count alone could not see it --
+	// measured 2026-12-10. Zero is legal for both spellings, which is the point of the pointer
+	// described above.
+	zeroResp := post(t, h, "/v1/chat/completions",
+		`{"messages": [{"role": "user", "content": "hi"}], "max_completion_tokens": 0}`)
+	if zeroResp.StatusCode != 200 {
+		errBody := decodeBody[errorBody](t, zeroResp)
+		t.Fatalf("max_completion_tokens: 0 answered %d %q, want 200: zero is a budget, not a "+
+			"negative value", zeroResp.StatusCode, errBody.Error.Message)
+	}
+	chatZero := decodeBody[chatResponse](t, zeroResp)
 	if got := chatZero.Usage.CompletionTokens; got != 0 {
 		t.Errorf("max_completion_tokens: 0 generated %d tokens, want 0", got)
+	}
+	if len(chatZero.Choices) != 1 {
+		t.Errorf("got %d choices, want 1: the reply is empty, not absent", len(chatZero.Choices))
 	}
 
 	// Two spellings set is a conflict whether or not one of them is zero: the request names the
@@ -11151,5 +11163,40 @@ func TestStreamingCompletionsWithNoTopLogprobsSendsNull(t *testing.T) {
 	}
 	if !sawLogprobs {
 		t.Fatal("no chunk carried logprobs, so nothing was asserted")
+	}
+}
+
+// TestLogitBiasAcceptsTokenZero covers the lower bound of the key check.
+//
+// The guard is `err != nil || id < 0`, and `<= 0` refuses token id 0 -- the first id in every
+// vocabulary -- with a message saying "0" is not a token id. The existing cases use -1 for the
+// negative end and a real token for the positive one, so neither could tell the bound from one
+// below it; measured 2026-12-10: `{"logit_bias": {"0": -100}}` answered 200 before the flip and
+// 400 after.
+func TestLogitBiasAcceptsTokenZero(t *testing.T) {
+	srv, _ := newTestServer(t)
+	h := srv.Handler()
+
+	resp := post(t, h, "/v1/completions",
+		`{"prompt": "hi", "max_tokens": 2, "logit_bias": {"0": -100}}`)
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != 200 {
+		body := decodeBody[errorBody](t, resp)
+		t.Fatalf("logit_bias on token 0 answered %d %q; 0 is the first id in the vocabulary",
+			resp.StatusCode, body.Error.Message)
+	}
+
+	// The other side of the same bound, so the check cannot be satisfied by accepting everything:
+	// a negative key is still refused, and the message quotes it.
+	bad := post(t, h, "/v1/completions",
+		`{"prompt": "hi", "max_tokens": 2, "logit_bias": {"-1": -100}}`)
+	defer func() { _ = bad.Body.Close() }()
+	body := decodeBody[errorBody](t, bad)
+	if bad.StatusCode != 400 || body.Error.Param != "logit_bias" {
+		t.Fatalf("a negative key answered %d %q, want a 400 naming logit_bias",
+			bad.StatusCode, body.Error.Param)
+	}
+	if !strings.Contains(body.Error.Message, `"-1"`) {
+		t.Errorf("the refusal does not quote the key it refused: %q", body.Error.Message)
 	}
 }

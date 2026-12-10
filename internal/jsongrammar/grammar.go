@@ -161,11 +161,19 @@ func (s *State) startValue(b byte) bool {
 	// A close is checked before the flag clears. An empty array closes from this state
 	// without any value having been written, while a comma leaves the flag set and the
 	// closer then has to be refused -- that difference is the whole reason the flag exists.
+	//
+	// Only ']' is accepted here, never '}'. A value position inside an object is reached
+	// through a ':' (classColon sets classValue), and JSON has no member without a value, so
+	// `{"a":}` is not a document. An empty object closes from classKey instead, which is where
+	// startValue is never entered. Accepting '}' here made the grammar report `{"a":}` as a
+	// complete document while encoding/json rejects it, which for a constrained reply means
+	// response_format json_object could emit text that does not parse -- the one thing this
+	// package exists to prevent. Found 2026-12-10 by exhausting every string of up to six
+	// bytes over `{}[]":,na` and comparing Complete with json.Valid: nine mismatches, all of
+	// the form `{"…":}`.
 	switch {
 	case b == ']' && !s.afterComma:
 		return s.close(false)
-	case b == '}' && !s.afterComma:
-		return s.close(true)
 	}
 	s.afterComma = false
 	switch b {

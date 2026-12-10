@@ -523,3 +523,40 @@ func TestTopLevelNumberIsAcceptedAndNeverComplete(t *testing.T) {
 		t.Errorf("a second digit is refused, so the deadlock this test describes has changed")
 	}
 }
+
+// TestMaskRefusesACloseWhereAValueIsOwed pins the object-side sibling of the empty-array case.
+//
+// `[` is a value position that may close, because an empty array is a document. `{"a":` is also a
+// value position, and it may not: a member without a value is not JSON. The grammar used to admit
+// '}' from that state, so `{"a":}` was reported complete and the mask handed it to the sampler as
+// a legal ending -- text that encoding/json rejects, from the one feature whose promise is that
+// every reply parses.
+//
+// This is the mask-level assertion rather than only the grammar-level one in
+// TestRefusesWhatCannotBePrefixed, because the contract broken was the mask's: a decoder that
+// obeys Allowed has to produce a document that parses.
+func TestMaskRefusesACloseWhereAValueIsOwed(t *testing.T) {
+	// Byte tokens for `{`, `"a":` spelled out, and `}` rather than vocabFrom's single-byte
+	// fallbacks, so the three steps read as the document they build.
+	m := NewMask([][]byte{
+		[]byte("{"),
+		[]byte(`"a":`),
+		[]byte("}"),
+		[]byte("null"),
+		[]byte("]"),
+	})
+	if !m.Accept(0) || !m.Accept(1) {
+		t.Fatal("`{` or `\"a\":` was refused, so the state under test was never reached")
+	}
+	if m.Allowed(2, 5) {
+		t.Error("the mask allowed '}' where a member's value is owed; that document does not parse")
+	}
+	// The two tokens that do belong here are admitted, so the refusal above is about the brace
+	// rather than about the state refusing everything.
+	if !m.Allowed(3, 5) {
+		t.Error("the mask refused null where a member's value is owed")
+	}
+	if m.Allowed(4, 5) {
+		t.Error("the mask allowed ']' where a member's value is owed; the object is still open")
+	}
+}

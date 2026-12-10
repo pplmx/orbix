@@ -43,16 +43,17 @@ func feed(s *State, text string) bool {
 // any string over it that changes the machine's answer is covered by construction, and the next
 // arm added to the machine is covered without anyone remembering to extend a table.
 func TestNumbersAgreeWithEncodingJSON(t *testing.T) {
-	// The bytes the number states read, plus the two brackets that let a number end a document.
-	// `x` stands for any byte that is not part of a number, which is where a number may
-	// legitimately stop, so a string containing it is a prefix that must be accepted but can never
-	// itself be a complete document.
+	// The bytes the number states read, plus both bracket pairs. `x` stands for any byte that is
+	// not part of a number, which is where a number may legitimately stop, so a string containing
+	// it is a prefix that must be accepted but can never itself be a complete document.
 	//
-	// The brackets are not decoration: without them no string in the sweep is ever a complete
-	// document, because a top-level number is always still inside a number (see below). Measured
-	// at length 5: the alphabet without brackets reaches 513 accepted strings and 0 complete
-	// ones, so the "accepted and complete must be valid" assertion would never run.
-	const alphabet = "-[]01.eE+x"
+	// The brackets are not decoration. Without `[` and `]` no string in the sweep is ever a
+	// complete document, because a top-level number is always still inside a number (see below);
+	// measured at length 5, the alphabet without them reaches 513 accepted strings and 0 complete
+	// ones. And `{` and `}` are what reaches the object rules, where this sweep found a real
+	// defect: `{"a":}` was accepted as complete until startValue stopped taking '}' in a value
+	// position. A number-only alphabet cannot express that shape at all.
+	const alphabet = "-[]{}01.eE+x"
 	var buf []byte
 	var accepted, valid, complete int
 
@@ -78,6 +79,12 @@ func TestNumbersAgreeWithEncodingJSON(t *testing.T) {
 				if !got {
 					t.Fatalf("the grammar refused %q, which encoding/json accepts", s)
 				}
+			}
+			// The other direction, and the one that was missing: a document the grammar calls
+			// complete has to parse. `{"a":}` used to pass this sweep's accepted-and-complete
+			// branch only because that branch did not exist until a broader alphabet forced it.
+			if got && st.Complete() && !json.Valid(buf) {
+				t.Errorf("the grammar calls %q complete, but encoding/json rejects it", s)
 			}
 			if !got {
 				return
@@ -252,6 +259,13 @@ func TestRefusesWhatCannotBePrefixed(t *testing.T) {
 		{"short unicode escape", `"\u12Z"`},
 		{"mismatched close", `[}`},
 		{"close without open", `}`},
+		// A member needs a value. This case is here because nothing else caught it: startValue
+		// accepted '}' in the value position, so the grammar called `{"a":}` a complete document
+		// while encoding/json rejects it, and a constrained reply could have ended there with
+		// text that does not parse. The table's "trailing comma in object" covers the comma and
+		// not the colon, which is the state this one reaches.
+		{"no value after the colon", `{"a":}`},
+		{"no value, nested", `{"a":{"b":}}`},
 		{"two values", `{} {}`},
 		{"text after document", `{}x`},
 		{"invalid utf8 lead", "\"\xC3\"x"},

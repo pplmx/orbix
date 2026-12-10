@@ -277,6 +277,60 @@ func TestKernelsRejectDimensionsThatOverflowTheirProduct(t *testing.T) {
 	}
 }
 
+// TestOverflowGuardAcceptsAProductThatExactlyFits pins the boundary the guard in checkMatMul is
+// written as `>` for.
+//
+// Every case in the test above has a product that wraps past math.MaxInt by orders of magnitude,
+// so all of them are refused by either spelling of the comparison. The value it matters for is
+// the one whose product is exactly math.MaxInt: that size is representable, so no arithmetic in
+// the kernels can wrap, and the shape is refused only by a length check further down (the buffers
+// would have to be 34 exabytes). Changing `>` to `>=` therefore does not make the guard stricter
+// in a harmless way -- it takes over from the length check and answers with a different sentence,
+// and no test noticed: the package stayed green under that flip on 2026-12-10.
+//
+// 7 x 1317624576693539401 is exactly math.MaxInt on a 64-bit platform. The case is skipped where
+// int is narrower, since the product would then wrap and the assertion below would be about a
+// different thing.
+func TestOverflowGuardAcceptsAProductThatExactlyFits(t *testing.T) {
+	if math.MaxInt < math.MaxInt64 {
+		t.Skip("this case needs a 64-bit int for the product to fit at all")
+	}
+	const (
+		d0 = 7
+		d1 = math.MaxInt / 7 // 1317624576693539401, and d0*d1 is exactly math.MaxInt
+	)
+	if d0*d1 != math.MaxInt {
+		t.Fatalf("%d x %d is %d, not math.MaxInt; the arithmetic this test rests on has changed",
+			d0, d1, d0*d1)
+	}
+	buf := make([]float32, 4)
+	err := MatMul(buf, buf, buf, d0, d1, 1)
+	if err == nil {
+		t.Fatal("MatMul accepted a shape no buffer can hold; the length check vanished")
+	}
+	// The refusal must come from the length check, which names the buffer it needs, and not from
+	// the overflow guard, which claims the product does not fit an int -- it does.
+	if strings.Contains(err.Error(), "cannot have been allocated") {
+		t.Errorf("error %q refuses a product that fits an int exactly; the guard is off by one", err)
+	}
+	if !strings.Contains(err.Error(), strconv.Itoa(math.MaxInt)) {
+		t.Errorf("error %q does not name the %d it needs", err, math.MaxInt)
+	}
+	// checkMatVec carries the same comparison for MatVec. Its guard is documented as
+	// belt-and-braces (the `len(v) < k` check above it already refuses any k that could not be
+	// allocated), so removing it outright is caught by TestMatVecRejectsOverflowingShape and only
+	// the off-by-one survives. Asserted here anyway: the two guards are the same property and a
+	// reader comparing the functions should not find one measured and the other not.
+	err = MatVec(buf, buf, buf, d0, d1)
+	if err == nil {
+		t.Fatal("MatVec accepted a shape no buffer can hold; the length check vanished")
+	}
+	if strings.Contains(err.Error(), "cannot have been allocated") {
+		t.Errorf("MatVec error %q refuses a product that fits an int exactly; the guard is off "+
+			"by one", err)
+	}
+}
+
 func TestRMSNorm(t *testing.T) {
 	src := []float32{1, 2, 3, 4}
 	weight := []float32{1, 1, 1, 1}

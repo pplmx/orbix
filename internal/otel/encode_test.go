@@ -97,3 +97,37 @@ func TestEncodeOmitsAbsentParentAndZeroStatus(t *testing.T) {
 		}
 	}
 }
+
+// TestEncodeOmitsAnEmptyResource covers the field a relaxed guard adds to every payload.
+//
+// `if len(resourceAttrs) > 0` sets the resource only when there is something to put in it.
+// Relaxing it to `>= 0` left the package green on 2026-12-10, and the difference is visible in
+// the encoded document: with no resource attributes the mutant emits `"resource":{}` where the
+// real code emits no resource key at all.
+//
+// An empty resource is not the same claim as an absent one. OTLP reads the member as "these are
+// the attributes of the entity that produced this batch", and an exporter that has none should
+// say so by leaving it out rather than by asserting an empty set -- a collector that merges
+// resource attributes across batches treats the two differently.
+func TestEncodeOmitsAnEmptyResource(t *testing.T) {
+	b, err := Encode(nil, nil)
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if strings.Contains(string(b), `"resource"`) {
+		t.Errorf("a batch with no resource attributes carries a resource member:\n%s", b)
+	}
+
+	// The other direction, so the test is not satisfied by dropping the field always: with
+	// attributes present the member is there and holds them.
+	b, err = Encode([]Attribute{{Key: "service.name", Value: "orbix"}}, nil)
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if !strings.Contains(string(b), `"resource":{"attributes"`) {
+		t.Errorf("a batch with resource attributes has no resource member:\n%s", b)
+	}
+	if !strings.Contains(string(b), "service.name") {
+		t.Errorf("the resource member does not hold the attribute:\n%s", b)
+	}
+}

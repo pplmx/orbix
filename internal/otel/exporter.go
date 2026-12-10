@@ -275,6 +275,12 @@ func (e *Exporter) send(ctx context.Context, spans []Span) error {
 	// an unreadable acknowledgement is the collector's problem rather than a reason to
 	// report the send as failed.
 	ack, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	// `> 0`, and `>= 0` is the same function: at zero the extra branch adds nothing, and a
+	// negative count is skipped by both. Relaxing it is an equivalent mutant -- measured
+	// 2026-12-10 -- but a negative rejectedSpans is a thing a collector can send
+	// (partialSuccessRejected parses any int64), and the counter this guards is one that must
+	// never go down. `> 0` states that, so TestPartialSuccessRejectionIsCountedAndNeverSubtracted
+	// asserts the negative case through the field even though no flip can fail it.
 	if rejected := partialSuccessRejected(ack); rejected > 0 {
 		e.mu.Lock()
 		e.dropped += rejected

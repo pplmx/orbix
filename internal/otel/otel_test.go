@@ -1728,3 +1728,65 @@ func TestDroppedSumsBothCounters(t *testing.T) {
 		t.Errorf("Dropped = %d after 1 failed send and 2 tracer-side increments, want 3", got)
 	}
 }
+
+// TestPartialSuccessRejectionIsCountedAndNeverSubtracted pins the guard around the one place
+// the collector's own accounting changes orbix_trace_spans_dropped_total.
+//
+// A collector reporting rejectedSpans counts spans it threw away, and `rejected > 0` is what
+// tells "it dropped some" from "it kept them all". Relaxing it to `>= 0` left the package green
+// on 2026-12-10, and the difference is not confined to the zero case: partialSuccessRejected
+// parses whatever int64 the collector sends, so "-3" comes back as -3, and a `>= 0` guard would
+// then *subtract* three from a counter whose whole purpose is to only ever grow. A collector
+// that sent a negative field -- malformed, a bug on its side, but nothing this client controls
+// -- could make the metric read lower than it did before the export.
+//
+// Both halves are asserted: a positive count moves the counter up by that amount, and a
+// negative one leaves it alone rather than moving it down.
+func TestPartialSuccessRejectionIsCountedAndNeverSubtracted(t *testing.T) {
+	cases := []struct {
+		name string
+		ack  string
+		want int
+	}{
+		{"a collector that kept everything", `{}`, 0},
+		{"an explicit zero", `{"partialSuccess":{"rejectedSpans":"0"}}`, 0},
+		{"three rejected", `{"partialSuccess":{"rejectedSpans":"3"}}`, 3},
+		{"a negative count, which cannot mean anything", `{"partialSuccess":{"rejectedSpans":"-3"}}`, 0},
+		{"an unreadable acknowledgement", `not json`, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, c.ack)
+			}))
+			defer srv.Close()
+			exp, err := NewExporter(ExporterOptions{Endpoint: srv.URL, Interval: time.Hour})
+			if err != nil {
+				t.Fatalf("NewExporter: %v", err)
+			}
+			defer func() { _ = exp.Close() }()
+
+			// send rather than Flush: flush reads the queue, and the queue is guarded by the
+			// interval, so a Record followed by an immediate Flush can be a no-op -- which made
+			// the first version of this test pass under the mutant it exists to catch. send is
+			// the function that reads the acknowledgement and applies the guard.
+			// The exporter's own counter, read directly rather than through Dropped(): that
+			// accessor adds the tracer's half, and Dropped() clamps nothing, so a negative
+			// e.dropped would still be visible -- but only if the tracer contributes nothing,
+			// which makes the assertion depend on state this test does not control. Reading the
+			// field is what the guard protects, and it is in the same package.
+			if err := exp.send(context.Background(), []Span{testSpan(t, "chat")}); err != nil {
+				t.Fatalf("send: %v", err)
+			}
+			exp.mu.Lock()
+			got := exp.dropped
+			exp.mu.Unlock()
+			if got != c.want {
+				t.Errorf("dropped = %d after this acknowledgement, want %d; a negative count must "+
+					"be ignored rather than subtracted from a counter that only ever grows",
+					got, c.want)
+			}
+		})
+	}
+}

@@ -1472,3 +1472,38 @@ func TestNewBlockPoolRefusesAConfigWhoseGeometryOverflows(t *testing.T) {
 		t.Errorf("the refusal does not say the config is the problem: %v", err)
 	}
 }
+
+// TestBlockPoolRowsLength pins the width of the view rows hands out.
+//
+// rows returns one block's storage for one layer, and its length is what callers may rely on:
+// block*kvDim values. The paged-versus-contiguous comparisons do not check it, because they
+// re-slice with their own offset and write into the same arena either way -- a too-short length
+// still permits a write near the block's start, so the logits agree and nothing fails. Changing
+// the multiplication to a division left every test in the package green on 2026-12-10; with the
+// fixture's block of 16 and kvDim of 32 that division is 0, and a zero-length view with capacity
+// accepts the write at offset 0.
+//
+// The length is asserted at the first, a middle and the last block, because the capacity of the
+// view depends on where the block sits in the arena and only the last one exposes a view that
+// cannot grow.
+func TestBlockPoolRowsLength(t *testing.T) {
+	c := defaultTiny()
+	path := buildTinyWeights(t, c)
+	m, err := New(path)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	cfg := m.Config()
+	pool := pagedPool(t, cfg, 16)
+	want := 16 * cfg.kvDim()
+
+	for _, id := range []int32{0, int32(pool.total / 2), int32(pool.total - 1)} {
+		k, v := pool.rows(0, id)
+		if len(k) != want {
+			t.Errorf("rows(0, %d) k has %d values, want %d", id, len(k), want)
+		}
+		if len(v) != want {
+			t.Errorf("rows(0, %d) v has %d values, want %d", id, len(v), want)
+		}
+	}
+}

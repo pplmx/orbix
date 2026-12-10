@@ -314,6 +314,14 @@ func (p *BlockPool) RefCount(id int32) int {
 
 // rows returns the k and v storage for one block in one layer, viewed as
 // blockSize rows of kvDim.
+//
+// The length is the contract: callers may rely on block*kvDim values being addressable. The
+// capacity is an accident of where the block sits in the layer's arena, so a length that is too
+// small still accepts writes near its start -- a zero-length slice with capacity permits
+// `bk[off:off+dim]` as long as it fits. That is why the comparisons in TestPagedCache* cannot
+// catch a wrong length: they write through the re-slice and read the same arena back, and only a
+// write past the capacity would show. TestBlockPoolRowsLength asserts the length directly, which
+// is the property a caller actually depends on.
 func (p *BlockPool) rows(layer int, id int32) (k, v []float32) {
 	off := int(id) * p.block * p.cfg.kvDim()
 	end := off + p.block*p.cfg.kvDim()

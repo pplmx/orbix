@@ -6882,9 +6882,29 @@ func TestBlocksNeededMatchesTheCache(t *testing.T) {
 		}
 	}
 	// A server without a pool, and a zero request, have nothing to compare.
-	for _, c := range []struct{ positions, blockSize int }{{0, 16}, {-1, 16}, {10, 0}} {
+	//
+	// These values are chosen to tell the guard from its absence, which the obvious ones do
+	// not. Go truncates integer division toward zero, so for any positions in (-blockSize, 0]
+	// the unguarded expression already gives 0: a test written with -1 alone stayed green with
+	// `positions <= 0` deleted. At -32 with a block size of 16 it gives (-32+15)/16 = -1, and a
+	// negative block count is what would reach the refusal arithmetic.
+	//
+	// blockSize 0 would panic on the division, and blockSize -1 with a positive count gives a
+	// negative answer, so each of the two guards needs its own case.
+	for _, c := range []struct {
+		positions, blockSize int
+		why                  string
+	}{
+		{0, 16, "a request for no positions"},
+		{-1, 16, "a count inside one block below zero"},
+		{-32, 16, "two whole blocks below zero, where an unguarded result is negative"},
+		{10, 0, "no pool, which would divide by zero"},
+		{10, -1, "a negative block size"},
+		{-32, 0, "both bounds at once"},
+	} {
 		if got := blocksNeeded(c.positions, c.blockSize); got != 0 {
-			t.Errorf("blocksNeeded(%d, %d) = %d, want 0", c.positions, c.blockSize, got)
+			t.Errorf("blocksNeeded(%d, %d) = %d, want 0 (%s)",
+				c.positions, c.blockSize, got, c.why)
 		}
 	}
 }

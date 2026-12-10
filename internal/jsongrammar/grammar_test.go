@@ -53,7 +53,11 @@ func TestNumbersAgreeWithEncodingJSON(t *testing.T) {
 	// ones. And `{` and `}` are what reaches the object rules, where this sweep found a real
 	// defect: `{"a":}` was accepted as complete until startValue stopped taking '}' in a value
 	// position. A number-only alphabet cannot express that shape at all.
-	const alphabet = "-[]{}01.eE+x"
+	// `9` is in the alphabet for the other end of the digit range. The number states ask
+	// `b >= '0' && b <= '9'`, and with only 0 and 1 in the sweep the upper bound could be
+	// tightened to `< '9'` and stay green: measured 2026-12-10, that flip rejected every number
+	// containing a 9 -- `{"a":9}` among them -- while this test passed.
+	const alphabet = "-[]{}019.eE+x"
 	var buf []byte
 	var accepted, valid, complete int
 

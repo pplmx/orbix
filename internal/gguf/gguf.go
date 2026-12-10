@@ -554,9 +554,19 @@ func (f *File) Get[T Scalar](key string) (T, bool) {
 
 // GetArray returns the array stored at key converted elementwise to T.
 //
-// Element types are not silently mixed: asking for []float32 at a key holding
-// an int32 array reports false, because a malformed score table should be
-// reported rather than widened into something that looks plausible.
+// Conversion is Get's, applied elementwise, so it widens: asking for []float32 at a key holding
+// an int32 array returns the values as floats rather than reporting false. This comment used to
+// claim the opposite -- "asking for []float32 at a key holding an int32 array reports false,
+// because a malformed score table should be reported rather than widened" -- while the code has
+// always gone through scalarAs, which converts any number to any number. Measured 2026-12-10:
+// GetArray[float32] on an int32 array answered ([1 2], true).
+//
+// A caller that needs the declared element type has to read it from Value.ElemType, because the
+// conversion is by value and not by type. internal/llama's sliding_window_pattern reader does
+// exactly that, and says why: `GetArray[int]` would read a float array as a pattern of 1s and 0s
+// and call a corrupt file valid. That is the shape to copy rather than a reason to narrow this
+// function -- the tokenizer reads scores and merges by asking for the type it needs, and a
+// strict-by-type GetArray would make every numeric array key spell its type at the call site.
 func (f *File) GetArray[T Scalar](key string) ([]T, bool) {
 	v, ok := f.Metadata[key]
 	if !ok || v.Type != TypeArray {

@@ -2671,3 +2671,48 @@ func TestRefusesAnArrayWhoseDecodedSizeIsTooLarge(t *testing.T) {
 		t.Errorf("the %d-element array read back as %d values (ok = %v)", small, len(got), ok)
 	}
 }
+
+// TestGetArrayConvertsElementwise pins the contract the comment above GetArray used to invert.
+//
+// The comment claimed GetArray[float32] on an int32 array reports false. It has never done that:
+// the conversion is Get's, applied per element, so the values come back widened. The claim would
+// send a caller looking for a type gate that is not there, and the one place in the tree that
+// needs the gate -- internal/llama's sliding_window_pattern reader -- wrote its own, so nothing
+// depended on the wrong description. This test holds the behaviour the code has, so a future
+// change to either side has to decide which one it meant.
+func TestGetArrayConvertsElementwise(t *testing.T) {
+	f := &File{Metadata: map[string]Value{
+		"ints": {Type: TypeArray, ElemType: TypeInt32, Array: []Value{
+			{Type: TypeInt32, Int: 1},
+			{Type: TypeInt32, Int: -2},
+		}},
+		// Both float fields, as the reader sets them: Value carries Float for the numeric
+		// conversion and Num for callers that only want magnitude, and a hand-built Value with
+		// only one of them makes the conversion answer from a zero.
+		"floats": {Type: TypeArray, ElemType: TypeFloat32, Array: []Value{
+			{Type: TypeFloat32, Float: 1.5, Num: 1.5},
+		}},
+		"names": {Type: TypeArray, ElemType: TypeString, Array: []Value{
+			{Type: TypeString, Str: "a"},
+		}},
+	}}
+
+	// int32 → float32 widens rather than failing, which is the case the comment denied.
+	if got, ok := f.GetArray[float32]("ints"); !ok || !slices.Equal(got, []float32{1, -2}) {
+		t.Errorf("GetArray[float32] on an int32 array = (%v, %v), want ([1 -2], true)", got, ok)
+	}
+	// The element type is still readable for a caller that needs it, which is what makes the
+	// widening safe: internal/llama switches on ElemType before asking.
+	if v, ok := f.Metadata["ints"]; !ok || v.ElemType != TypeInt32 {
+		t.Errorf("ElemType = %v, want TypeInt32; a caller cannot gate on it", v.ElemType)
+	}
+	// A conversion that cannot succeed still reports false, so the widening is not a licence to
+	// read anything as anything: 1.5 is not an integer.
+	if got, ok := f.GetArray[int]("floats"); ok {
+		t.Errorf("GetArray[int] on a float array holding 1.5 = (%v, true), want false", got)
+	}
+	// And a string array is not a number array.
+	if got, ok := f.GetArray[float32]("names"); ok {
+		t.Errorf("GetArray[float32] on a string array = (%v, true), want false", got)
+	}
+}

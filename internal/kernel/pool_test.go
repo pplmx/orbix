@@ -146,6 +146,30 @@ func TestRunnerEdgeCases(t *testing.T) {
 	if dst[0] != 1 || dst[1] != 2 {
 		t.Errorf("nil Runner.MatVec = %v, want [1 2]", dst)
 	}
+	// Parallel too: it reads the worker count off the receiver, and the nil check is what keeps
+	// that read from dereferencing the zero value. As `r == nil` the branch runs the dereference
+	// instead, and a caller that leaves concurrency unset panics on its first parallel loop --
+	// measured 2026-12-10, nil Runner.Parallel(4, ...) panicked with a nil pointer dereference
+	// while the other three methods on the same receiver worked.
+	//
+	// Every index has to be visited exactly once and on the serial path's slot, which is what a
+	// one-worker runner does.
+	var seen []int
+	nilRunner.Parallel(4, func(i, slot int) {
+		seen = append(seen, i)
+		if slot != 0 {
+			t.Errorf("index %d ran on slot %d with one worker", i, slot)
+		}
+	})
+	if len(seen) != 4 {
+		t.Fatalf("Parallel visited %d indices, want 4: %v", len(seen), seen)
+	}
+	for i, v := range seen {
+		if v != i {
+			t.Errorf("Parallel visited %v, want 0..3 in order", seen)
+			break
+		}
+	}
 
 	// More parts than rows: 16 workers over a 2-row product must still finish and give
 	// the serial answer, not deadlock or skip rows. Exercised on MatMulTransposed too,

@@ -220,6 +220,46 @@ func TestRenderComment(t *testing.T) {
 	}
 }
 
+// TestCommentBodyIsNotScannedForQuotes covers the apostrophe that broke two released templates.
+//
+// The lexer finds a tag's closing delimiter with a quote-aware scan, because an expression can
+// contain the delimiter inside a string literal -- Qwen's template embeds a JSON example in one.
+// The scan was applied to comments too, where there is no string-literal syntax: an apostrophe in
+// prose opened a literal that nothing closed, and the tag was reported as unclosed. Measured
+// 2026-12-10, `{# don't emit #}x` answered `chat: template has an unclosed "{#" at offset 0`.
+//
+// It matters because the apostrophe is ordinary in real templates: Gemma's and Llama 3.2's
+// assets both carry comments about the template, and Unsloth's writes "Unsloth's template". A
+// comment is prose, which is why nothing in the existing table caught this -- every comment in
+// it happens to be free of punctuation.
+func TestCommentBodyIsNotScannedForQuotes(t *testing.T) {
+	cases := []struct{ src, want string }{
+		{`{# don't emit #}x`, "x"},
+		{`{# Unsloth's template #}{{ 'a' }}`, "a"},
+		{`{{ 'a' }}{# it's a comment #}`, "a"},
+		{`{# "double quoted" #}y`, "y"},
+		{`{# a \ backslash #}z`, "z"},
+	}
+	for _, c := range cases {
+		t.Run(c.src, func(t *testing.T) {
+			if got := render(t, c.src, nil, Inputs{}); got != c.want {
+				t.Errorf("%q = %q, want %q", c.src, got, c.want)
+			}
+		})
+	}
+
+	// The delimiter still ends the comment at its first occurrence, so a body containing "#}"
+	// is not made to swallow the rest of the template by this change.
+	if got := render(t, `{# a #}{{ 'b' }}`, nil, Inputs{}); got != "b" {
+		t.Errorf("a comment ending at its first #} left %q, want b", got)
+	}
+	// And an expression still gets the quote-aware scan: this is Qwen's JSON-example shape,
+	// which the plain search would cut in half.
+	if _, err := Parse(`{{ "a}}b" }}`); err != nil {
+		t.Errorf("an expression whose string literal contains }} was refused: %v", err)
+	}
+}
+
 // TestRenderFilters covers the three filters in the subset.
 func TestRenderFilters(t *testing.T) {
 	cases := []struct{ src, want string }{

@@ -147,7 +147,17 @@ func lex(src string) ([]piece, error) {
 			closeTag, kind = "#}", pieceText
 		}
 
-		end := indexCloseTag(src[i+2:], closeTag)
+		// A comment body has no string-literal syntax, so quote-aware scanning is not merely
+		// unnecessary there -- it is wrong. An apostrophe in prose ("Unsloth's template",
+		// "don't emit") opened a literal that never closed, and the tag was then reported as
+		// unclosed. Measured 2026-12-10: Parse(`{# don't emit #}x`) answered `template has an
+		// unclosed "{#" at offset 0`, and the same for a comment after an expression.
+		var end int
+		if kind == pieceText {
+			end = strings.Index(src[i+2:], closeTag)
+		} else {
+			end = indexCloseTag(src[i+2:], closeTag)
+		}
 		if end < 0 {
 			return nil, fmt.Errorf("chat: template has an unclosed %q at offset %d", open, i)
 		}

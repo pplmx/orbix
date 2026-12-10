@@ -1347,3 +1347,68 @@ func TestValidateServeFlagsRefusesEachBadValue(t *testing.T) {
 		})
 	}
 }
+
+// TestServeBannerPoolCapacityIsTheProduct covers the one multiplication in the startup banner.
+//
+// The capacity warning takes the pool's capacity as blocks*blockSize. Divided instead, 8 blocks of
+// 16 positions is 0, and a server whose pool exactly covers its context announces "the pool holds
+// 0 positions but one request needs up to 128" -- a warning on a configuration that is fine, which
+// is worse than no warning because it teaches the operator to ignore the line. No test reached it:
+// the pool warnings are asserted on their own, and the one end-to-end serve test does not read the
+// banner.
+//
+// The fixture is 128 positions, so 8 x 16 covers it exactly and the correct banner has no warning;
+// either a wrong product or a wrong comparison shows up as one.
+func TestServeBannerPoolCapacityIsTheProduct(t *testing.T) {
+	path := gguftest.Model{NoEOS: true, ContextLen: 128}.Write(t, t.TempDir())
+
+	guard := make(chan os.Signal, 1)
+	signal.Notify(guard, syscall.SIGTERM)
+	defer signal.Stop(guard)
+
+	done := make(chan error, 1)
+	banner := make(chan string, 1)
+	go func() {
+		out := captureStdout(t, func() {
+			if err := cmdServe([]string{"--model", path, "--addr", "127.0.0.1:0",
+				"--blocks", "8", "--block-size", "16", "--shutdown-grace", "1s"}); err != nil {
+				done <- err
+				return
+			}
+			done <- nil
+		})
+		banner <- out
+	}()
+
+	// Same wait as TestServeStopsOnASignalAndReturns, for the same reason: the signal has to
+	// arrive after cmdServe installs its handler.
+	time.Sleep(2 * time.Second)
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatalf("sending SIGTERM: %v", err)
+	}
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("cmdServe: %v", err)
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("cmdServe did not return within a minute")
+	}
+
+	out := <-banner
+	// The pool line itself, so the fixture's shape is what the test believes it is.
+	if !strings.Contains(out, "paged, 8 blocks x 16 positions") {
+		t.Fatalf("the banner does not describe the pool as configured:\n%s", out)
+	}
+	// And no capacity warning: 8 x 16 is exactly the 128-position window.
+	if strings.Contains(out, "the pool holds") {
+		t.Errorf("a pool that exactly covers the context warned about its capacity:\n%s", out)
+	}
+	// The contiguous note belongs to the other branch. `*cache.blocks == 0` flipped to `!=`
+	// prints it above the paged line, so the banner describes two different caches at once --
+	// and every assertion above still passes, because the paged line is printed either way.
+	if strings.Contains(out, "kv cache:   contiguous") {
+		t.Errorf("a paged server printed the contiguous cache's note:\n%s", out)
+	}
+}

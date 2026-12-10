@@ -1317,3 +1317,65 @@ func TestPreloadStops(t *testing.T) {
 		}
 	}
 }
+
+// TestDataStartAtTheExactEndOfFile pins the boundary between "the file ends here" and "this
+// starts past it".
+//
+// An offset whose start lands exactly on the file size with a zero length is a legal empty
+// read; one byte more, or one position further, is not. The comparison is `start > l.size`, so
+// `>=` refuses a zero-length tensor at the very end and `>` alone cannot tell the two cases
+// apart without a length to move it. Neither boundary had a case: relaxing either comparison
+// left the package green on 2026-12-10, and the mutants differ only at these two inputs.
+//
+// A zero-length tensor is not hypothetical here: a tensor whose dimensions include a zero has
+// N() == 0, which is what a pruned or placeholder entry looks like in a converted file.
+func TestDataStartAtTheExactEndOfFile(t *testing.T) {
+	l := &Loader{size: 1000}
+	l.file = &gguf.File{TensorDataLoc: 100}
+	ti := gguf.TensorInfo{Name: "w", Offset: 900, Dims: []uint64{4}, Type: gguf.F32}
+
+	// Exactly at the end with nothing to read: accepted, and it says where.
+	start, err := l.dataStart(ti, 0)
+	if err != nil {
+		t.Errorf("a zero-length tensor at exactly the end of the file was refused: %v", err)
+	} else if start != 1000 {
+		t.Errorf("start = %d, want 1000 (the file size)", start)
+	}
+	// One byte at that offset is past the end.
+	if _, err := l.dataStart(ti, 1); err == nil {
+		t.Error("one byte at the end of the file was accepted")
+	}
+	// One position further, with nothing to read, is also past the end.
+	later := gguf.TensorInfo{Name: "w", Offset: 901, Dims: []uint64{4}, Type: gguf.F32}
+	if _, err := l.dataStart(later, 0); err == nil {
+		t.Error("a zero-length tensor starting one byte past the end was accepted")
+	}
+}
+
+// TestDataStartAcceptsAnOffsetOfMaxInt64 covers the cast guard's own boundary.
+//
+// `ti.Offset > math.MaxInt64` refuses the values that would become negative when cast, and
+// MaxInt64 itself is the largest one that survives. No test used it: relaxing the comparison to
+// `>=` changed nothing the suite could see, because every case either passes a value far above
+// it or one far below. MaxInt64 still fails the range check that follows -- the start is simply
+// past the end of a small file -- so the assertion is on which message comes back, not on
+// success.
+func TestDataStartAcceptsAnOffsetOfMaxInt64(t *testing.T) {
+	l := &Loader{size: 1000}
+	l.file = &gguf.File{TensorDataLoc: 100}
+	ti := gguf.TensorInfo{Name: "w", Offset: math.MaxInt64, Dims: []uint64{4}, Type: gguf.F32}
+
+	_, err := l.dataStart(ti, 16)
+	if err == nil {
+		t.Fatal("an offset of MaxInt64 was accepted on a 1000-byte file")
+	}
+	// "too large" means the cast guard fired; "past end" means it did not and the range check
+	// did, which is the correct answer for a representable offset.
+	if strings.Contains(err.Error(), "too large") {
+		t.Errorf("offset %d was refused as unrepresentable, but it is exactly MaxInt64: %v",
+			uint64(math.MaxInt64), err)
+	}
+	if !strings.Contains(err.Error(), "past end") {
+		t.Errorf("error %q does not say the tensor is past the end", err)
+	}
+}

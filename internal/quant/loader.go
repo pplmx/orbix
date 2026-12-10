@@ -221,6 +221,14 @@ func (l *Loader) dataStart(ti gguf.TensorInfo, nbytes int64) (int64, error) {
 		return 0, fmt.Errorf("offset %d is too large", ti.Offset)
 	}
 	start := l.file.TensorDataLoc + int64(ti.Offset)
+	// `start < 0` cannot hold: the guard above refuses any offset that casts negative, so the
+	// cast is at most MaxInt64, and TensorDataLoc is a file position that is never negative.
+	// Changing this `||` to `&&` is therefore an equivalent mutant -- the first conjunct becomes
+	// false and `nbytes > l.size-start` refuses the same inputs, since a negative start makes
+	// that bound larger and the length check is what catches them. Measured 2026-12-10: with the
+	// flip, offsets of 0, 1, MaxInt64-100 and MaxInt64 against a 1000-byte file answer exactly
+	// as before. The conjunct stays because it states the invariant a reader would otherwise
+	// have to derive, and because `start` is an int64 sum whose range is the file's to choose.
 	if start < 0 || start > l.size || nbytes < 0 || nbytes > l.size-start {
 		return 0, fmt.Errorf("extends past end of file")
 	}

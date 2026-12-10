@@ -86,8 +86,24 @@ payload() { printf '%s' "${1/__MODEL__/$model_name}"; }
 # The value is a bound on a broken run, not a tuning knob. A run that has actually stopped
 # advancing fails on the gauge below and on the holder's timeout; a run that is merely slow must
 # not be reported as either.
-post() { curl -s -o /dev/null --max-time 120 -X POST "$api" -H 'Content-Type: application/json' -d "$(payload "$1")"; }
-stream() { curl -s -o /dev/null -N --max-time 120 -X POST "$api" -H 'Content-Type: application/json' -d "$(payload "$1")"; }
+# -f makes curl exit non-zero on a 4xx/5xx, which is what the caller's `|| fail` needs. Without it
+# a 400 is a successful transfer: measured 2026-12-10, three blank prompts (which the server
+# refuses with 400) left this whole script reporting "ok -- no races, no 5xx" and exiting 0, while
+# the access log for the same run held four `"status":400` lines. `curl -s -o /dev/null` on a 400
+# exits 0, and the only HTTP check below greps for a 5xx.
+#
+# The failures are counted rather than aborting at the first one, so a run that is broken still
+# reports the rest of what it found -- the goroutine gauge and the cancel count are as informative
+# on a failing run as on a clean one.
+reqfail=0
+post() {
+    curl -sf -o /dev/null --max-time 120 -X POST "$api" -H 'Content-Type: application/json' \
+        -d "$(payload "$1")" || { echo "stress: a request failed: $1" >&2; reqfail=$((reqfail + 1)); }
+}
+stream() {
+    curl -sf -o /dev/null -N --max-time 120 -X POST "$api" -H 'Content-Type: application/json' \
+        -d "$(payload "$1")" || { echo "stress: a stream request failed: $1" >&2; reqfail=$((reqfail + 1)); }
+}
 
 # Requests run one after another rather than in parallel subshells. A background job plus
 # `wait` in a pipeline is unreliable here -- the earlier version of this script hung at the
@@ -186,9 +202,20 @@ if [ "$races" != "0" ]; then
     status=1
 fi
 
-if grep -q '"status":5' "$work/log"; then
-    echo "stress: the server answered a 5xx" >&2
-    grep '"status":5' "$work/log" | head -10 >&2
+# A request this script made and the server refused is a failure of the run, whatever the code:
+# a 400 means the payload was wrong, a 503 means the capacity assumptions above no longer hold,
+# and a 5xx means the engine broke. `reqfail` catches the first two from the client side even when
+# the access log is not where the evidence ends up.
+if [ "$reqfail" != "0" ]; then
+    echo "stress: $reqfail request(s) did not succeed; the load this run needs never happened" >&2
+    status=1
+fi
+
+# Any status outside 2xx, not only 5xx. Grepping for 5 alone missed 400 and 503 -- measured
+# 2026-12-10, a run with four 400s reported "ok -- no races, no 5xx, active returned to 0".
+if grep -qE '"status":[45]' "$work/log"; then
+    echo "stress: the server answered a non-2xx status" >&2
+    grep -E '"status":[45]' "$work/log" | head -10 >&2
     status=1
 fi
 
@@ -216,6 +243,6 @@ if [ "${cancelled:-0}" = "0" ]; then
 fi
 
 if [ "$status" = "0" ]; then
-    echo "stress: ok -- no races, no 5xx, active returned to 0, $cancelled cancelled"
+    echo "stress: ok -- no races, no non-2xx status, active returned to 0, $cancelled cancelled"
 fi
 exit "$status"

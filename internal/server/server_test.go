@@ -4303,6 +4303,26 @@ func TestFIMPromptAssembly(t *testing.T) {
 	if cfg.BOSID >= 0 && got[0] == int32(cfg.BOSID) {
 		t.Error("the prompt starts with BOS; the prefix marker belongs there")
 	}
+
+	// A short prefix with a long suffix, which is the shape the initial capacity is sized for.
+	// The two halves are added rather than subtracted: `len(prefix)/4-len(suffix)/4+3` goes
+	// negative here, and make() panics with "cap out of range" -- measured 2026-12-10. The case
+	// above cannot see it because both halves are under four bytes, where division gives 0
+	// either way.
+	longAfter := strings.Repeat("c", 200)
+	long := srv.fimPrompt("a", longAfter, fim)
+	// The structure, not a literal: one prefix marker, the prefix text, one suffix marker, the
+	// suffix text, one middle marker.
+	longPrefixIDs := tok.Encode("a", false)
+	longSuffixIDs := tok.Encode(longAfter, false)
+	if want := len(longPrefixIDs) + len(longSuffixIDs) + 3; len(long) != want {
+		t.Errorf("assembled %d ids for %d prefix and %d suffix tokens, want %d",
+			len(long), len(longPrefixIDs), len(longSuffixIDs), want)
+	}
+	if long[0] != fim.Prefix || long[len(long)-1] != fim.Middle {
+		t.Errorf("the asymmetric prompt does not start with the prefix marker and end with the "+
+			"middle one: %v", long)
+	}
 }
 
 // TestSuffixIsHonouredEndToEnd covers the request path for a checkpoint that can do it.

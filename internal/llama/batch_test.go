@@ -1970,3 +1970,40 @@ func TestScoreBuffersNeverReturnsAnEmptyList(t *testing.T) {
 		}
 	}
 }
+
+// TestEmbedRowRefusesATruncatedTable covers the second bound in embedRow, which no test reached.
+//
+// The vocabulary check above it refuses a token id outside the configured vocabulary. This one
+// catches the other inconsistency: a table shorter than VocabSize*Hidden, which a truncated file
+// or a config read from the wrong key produces. Without it the slice expression reads past the
+// end, and `off+cfg.Hidden` changed to `off-cfg.Hidden` left the package green on 2026-12-10 --
+// the relaxed bound never fires and the forward pass panics.
+//
+// The model is built by hand because no fixture can produce the shape: gguftest writes a table
+// that matches its config, and loadReal would refuse one that does not.
+func TestEmbedRowRefusesATruncatedTable(t *testing.T) {
+	cfg := Config{Hidden: 4, VocabSize: 4, Layers: 1, Heads: 1, HeadDim: 4, KVHeads: 1}
+	// Two rows of four where the config promises four rows: tokens 2 and 3 are inside the
+	// vocabulary and past the table.
+	m := &Model{W: &Weights{Config: cfg, TokenEmbedding: make([]float32, 8)}}
+	dst := make([]float32, cfg.Hidden)
+
+	for _, token := range []int{2, 3} {
+		err := m.embedRow(dst, token)
+		if err == nil {
+			t.Fatalf("embedRow(%d) on an 8-value table accepted; the slice read below runs off "+
+				"the end", token)
+		}
+		// Both numbers, because a reader needs to know how short the table is: the message is
+		// the whole product of this branch.
+		if !strings.Contains(err.Error(), fmt.Sprint(len(m.W.TokenEmbedding))) {
+			t.Errorf("error %q does not state the table's %d values", err, len(m.W.TokenEmbedding))
+		}
+		// And the control: the rows that are there still load.
+		if token == 2 {
+			if err := m.embedRow(dst, 1); err != nil {
+				t.Fatalf("embedRow(1) on the same table: %v", err)
+			}
+		}
+	}
+}

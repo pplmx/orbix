@@ -2324,3 +2324,50 @@ func TestLoadConfigGemma2WindowComesFromTheArchitecture(t *testing.T) {
 		})
 	}
 }
+
+// TestSlidingWindowPatternRefusesANonPositivePeriod covers the integer form's lower bound.
+//
+// A pattern can be written as a bool array or as a period, and the period form refuses anything
+// below one -- `n == 0` would divide in `l%n` on the next line. The `n < 0` check is what states
+// that, and relaxing it to `<= 0` left the package green on 2026-12-10, because every existing
+// case passes a negative value that some later check also refuses or a positive one that works.
+//
+// The two inputs are the same file with one key changed, so the assertion is about that key and
+// not about the fixture.
+func TestSlidingWindowPatternRefusesANonPositivePeriod(t *testing.T) {
+	base := tinyConfig{hidden: 8, layers: 4, heads: 2, kvHeads: 2, ffn: 16, ctx: 64, vocab: 8}
+	load := func(t *testing.T, period int64) error {
+		t.Helper()
+		v := gguf.Value{Type: gguf.TypeInt32, Int: period, Num: float64(period)}
+		f, err := gguf.Read(bytes.NewReader(
+			buildFile(append(base.kvs(), kv{"llama.attention.sliding_window_pattern", v}),
+				base.tensors(), nil)))
+		if err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+		_, err = LoadConfig(f)
+		return err
+	}
+
+	for _, period := range []int64{-1, -6} {
+		err := load(t, period)
+		if err == nil {
+			t.Fatalf("a period of %d was accepted", period)
+		}
+		// The value and the key, because the message is the whole product of this branch.
+		for _, want := range []string{"sliding_window_pattern", strconv.FormatInt(period, 10)} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not state %q", err, want)
+			}
+		}
+	}
+
+	// Zero is the other end and is *accepted*: the loop short-circuits on `n == 0` before the
+	// division, which makes every layer local. Asserted so a future tightening of the bound to
+	// `<= 0` -- which is what the sweep found attractive -- fails here rather than silently
+	// refusing a file that says "every layer is windowed".
+	if err := load(t, 0); err != nil {
+		t.Errorf("a period of 0 was refused with %v; it means every layer is local, and the "+
+			"loop short-circuits before the division", err)
+	}
+}

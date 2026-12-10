@@ -8716,6 +8716,79 @@ func TestPoolRefusalNamesTheLargerSide(t *testing.T) {
 	}
 }
 
+// TestPoolRefusalCountsEveryChoice covers the multiplication the capacity precheck exists for.
+//
+// One request with n choices needs n sequences' worth of blocks, and the check multiplies by
+// `candidates` to say so. Without that factor the request looks survivable: it is submitted, the
+// pool runs out while the choices are being generated, and the caller gets a 503 whose Retry-After
+// says waiting will help. It cannot -- the same request needs the same blocks however idle the
+// server is -- so the client backs off forever, which is exactly the confusion the precheck was
+// added to remove.
+//
+// Measured 2026-12-10 against a two-block pool with `{"prompt":"hi","max_tokens":4,"n":3}`: seven
+// positions times three choices is three blocks and the answer is 400
+// context_length_exceeded; with the factor deleted the same request answers 503 and the message
+// advises a retry. No other test can tell the two apart -- the rest of the pool-refusal table
+// uses n = 1, where the factor is 1.
+func TestPoolRefusalCountsEveryChoice(t *testing.T) {
+	path := gguftest.Model{NoEOS: true, ContextLen: 512}.Write(t, t.TempDir())
+	gf, err := gguf.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	tok, err := tokenize.New(gf)
+	if err != nil {
+		t.Fatalf("tokenize: %v", err)
+	}
+	// Two blocks of 16 positions. The prompt and budget fit in one block, so a single sequence
+	// is servable and the refusal has to come from the choice count rather than from the size.
+	// MaxActive 4 and a queue deep enough for the control plus the refused request: the refusal
+	// has to come from the block arithmetic, so the server must not answer 503 for a different
+	// reason. With MaxQueued 1 the n = 3 request blocked in the queue instead of reaching the
+	// check at all.
+	eng, err := engine.New(path, engine.Options{
+		MaxActive: 4, MaxQueued: 4, Blocks: 2, BlockSize: 16,
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	cfg := eng.Model().Config()
+	srv, err := New(eng, tok, Config{ModelName: cfg.Name, ContextLen: cfg.ContextLen})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	// The control generates, so it needs the pump. The refusal does not -- it returns before a
+	// request is submitted -- which is why every other test in this area builds a server and
+	// calls the handler directly. Without this the control blocks forever and the test reports
+	// a timeout rather than the arithmetic it is about.
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	srv.StartPump(ctx)
+
+	// The control: one choice is served, which is what makes the n = 3 refusal about the
+	// multiplication rather than about the request being too large at any n.
+	resp := post(t, srv.Handler(), "/v1/completions", `{"prompt": "hi", "max_tokens": 4}`)
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("n = 1 answered %d, want 200: the control for this test is not servable", resp.StatusCode)
+	}
+
+	resp = post(t, srv.Handler(), "/v1/completions", `{"prompt": "hi", "max_tokens": 4, "n": 3}`)
+	defer func() { _ = resp.Body.Close() }()
+	body := readBody(t, resp)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("n = 3 answered %d, want 400; without the choice count the pool runs out later "+
+			"and the caller is told to retry:\n%s", resp.StatusCode, body)
+	}
+	// The message has to carry the arithmetic, not just the verdict: a reader needs to see that
+	// three choices are the reason.
+	for _, want := range []string{"context_length_exceeded", "times 3 sequences"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("body does not contain %q:\n%s", want, body)
+		}
+	}
+}
+
 // TestGemma3RenderedPromptEncodesToReferenceIDs links the two halves of the prompt path.
 //
 // internal/chat renders a checkpoint's template and internal/tokenize turns the result into ids;
@@ -8979,10 +9052,20 @@ func TestLogitBiasBansAToken(t *testing.T) {
 
 	// A bad key is refused rather than skipped: a ban the caller believes in and the server
 	// never applied is the failure this whole path exists to avoid.
+	// The bound case is the vocabulary size itself, not a number far past it. 999999 is refused
+	// by `>` as readily as by `>=`, so it could not tell the two apart; the size is the value that
+	// matters, because the highest legal id is vocab-1 and an id equal to vocab is the first one
+	// that is not. Under `>` that id is accepted, and llama.Biased silently drops an id outside
+	// the vocabulary -- so the ban the caller asked for quietly did nothing while the response
+	// was a 200. Measured 2026-12-10: the whole package stayed green when the comparison was
+	// relaxed.
+	vocab := srv.eng.Model().Config().VocabSize
 	for _, tc := range []struct{ body, why string }{
 		{`{"prompt": "x", "logit_bias": {"Once": -100}}`, "a token's text is not an id"},
 		{`{"prompt": "x", "logit_bias": {"-1": -100}}`, "a negative id"},
 		{`{"prompt": "x", "logit_bias": {"999999": -100}}`, "an id past the vocabulary"},
+		{fmt.Sprintf(`{"prompt": "x", "logit_bias": {"%d": -100}}`, vocab),
+			"the first id past the vocabulary"},
 		{`{"prompt": "x", "logit_bias": {"0": -101}}`, "a bias below -100"},
 		{`{"prompt": "x", "logit_bias": {"0": 101}}`, "a bias above 100"},
 	} {
@@ -8992,6 +9075,16 @@ func TestLogitBiasBansAToken(t *testing.T) {
 			t.Errorf("%s answered %d %q, want a 400 naming logit_bias", tc.why, resp.StatusCode,
 				e.Error.Param)
 		}
+	}
+
+	// The message's own upper bound is a number a caller acts on -- it is the highest id they
+	// may send -- so it is asserted rather than left to the template. Printing the vocabulary
+	// size there instead of the last legal id left the package green on 2026-12-10, and sends a
+	// reader to an id the very next request would refuse.
+	resp := post(t, h, "/v1/completions",
+		fmt.Sprintf(`{"prompt": "x", "logit_bias": {"%d": -100}}`, vocab))
+	if body := readBody(t, resp); !strings.Contains(body, fmt.Sprintf("ends at %d", vocab-1)) {
+		t.Errorf("the refusal does not say the highest legal id is %d:\n%s", vocab-1, body)
 	}
 }
 

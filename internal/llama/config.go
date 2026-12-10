@@ -548,6 +548,17 @@ func (p configParser) experts(cfg *Config) error {
 	// A file states its expert counts under the architecture namespace. The
 	// tensors decide whether they are used, because some converters emit the counts
 	// for a model that then stores a dense FFN; validate enforces that the two agree.
+	//
+	// A negative count is refused rather than ignored. Zero is meaningful -- a converter that
+	// writes the key for a model that ended up dense is described above, and the tensors settle
+	// which shape the file actually is -- but a negative number is not a count at all, and
+	// treating it as "no experts" sends the reader to validate's tensor check, which answers
+	// "missing ffn_gate.weight" for a file whose real problem is one key. Measured 2026-12-10:
+	// `expert_count = -1` on an otherwise dense fixture loads, and the error that eventually
+	// arrives names a tensor nobody asked about.
+	if v, ok := f.Get[int](arch + ".expert_count"); ok && v < 0 {
+		return fmt.Errorf("llama: %s.expert_count = %d, which is not a number of experts", arch, v)
+	}
 	if v, ok := f.Get[int](arch + ".expert_count"); ok && v > 0 {
 		cfg.Experts = v
 	}

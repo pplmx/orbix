@@ -2371,3 +2371,50 @@ func TestSlidingWindowPatternRefusesANonPositivePeriod(t *testing.T) {
 			"loop short-circuits before the division", err)
 	}
 }
+
+// TestANegativeExpertCountNamesItself covers a refusal that used to arrive as the wrong one.
+//
+// expert_count is read with `ok && v > 0`, so a negative value was ignored and the model loaded
+// as dense. validate then asks for ffn_gate.weight -- the tensors a dense model has -- and a file
+// that also carries the MoE tensors is refused for those instead. The reader is told a tensor is
+// missing from a file whose real problem is one metadata key.
+//
+// Zero stays legal, which is the reason this is `v < 0` and not `v <= 0`: a converter that emits
+// the key for a model which ended up dense is described in the comment above the read, and the
+// tensors settle which shape the file actually is.
+func TestANegativeExpertCountNamesItself(t *testing.T) {
+	base := tinyConfig{hidden: 8, layers: 4, heads: 2, kvHeads: 2, ffn: 16, ctx: 64, vocab: 8}
+	load := func(t *testing.T, n int64) error {
+		t.Helper()
+		v := gguf.Value{Type: gguf.TypeInt32, Int: n, Num: float64(n)}
+		f, err := gguf.Read(bytes.NewReader(
+			buildFile(append(base.kvs(), kv{"llama.expert_count", v}), base.tensors(), nil)))
+		if err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+		_, err = LoadConfig(f)
+		return err
+	}
+
+	for _, n := range []int64{-1, -8} {
+		err := load(t, n)
+		if err == nil {
+			t.Fatalf("expert_count = %d was accepted", n)
+		}
+		// Both the key and the value, because the whole point is that the message names the thing
+		// the file got wrong rather than a tensor it never mentioned.
+		for _, want := range []string{"expert_count", strconv.FormatInt(n, 10)} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not state %q", err, want)
+			}
+		}
+		if strings.Contains(err.Error(), "ffn_gate") {
+			t.Errorf("error %q blames a tensor; the count is what is wrong", err)
+		}
+	}
+
+	// Zero is the boundary this refuses to take: the file is dense, and the dense fixture loads.
+	if err := load(t, 0); err != nil {
+		t.Errorf("expert_count = 0 was refused with %v; it means the file is dense", err)
+	}
+}

@@ -2839,3 +2839,130 @@ func TestRefusesAnArrayAtExactlyTheDecodedBudget(t *testing.T) {
 		t.Errorf("error %q does not say the decoded size is the problem", err)
 	}
 }
+
+// TestTensorDataAtTheExactEndOfFile pins the boundary between "the data ends here" and "this
+// starts past it", which is where `start > size` differs from `>=`.
+//
+// TestTensorDataRejectsOutOfRange asks for 1024 F32 values from a 64-byte payload, which both
+// spellings refuse. The inputs that tell them apart are a zero-length tensor whose start lands
+// exactly on the file size -- accepted, because nothing needs to be read -- and one that starts
+// a byte later. Relaxing either comparison in the range test left the package green on
+// 2026-12-10.
+//
+// A zero-length tensor is the honest shape of this: a metadata entry can declare a dimension of
+// zero, and N() is then 0.
+func TestTensorDataAtTheExactEndOfFile(t *testing.T) {
+	data := buildFile(nil, []TensorInfo{
+		{Name: "empty", Dims: []uint64{0}, Type: F32, Offset: 0},
+	}, 32, make([]byte, 64))
+	path := filepath.Join(t.TempDir(), "empty.gguf")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	// The zero-length tensor sits at the start of the data section, which is not the end of the
+	// file, so it is accepted -- and this is the control that shows the test is not satisfied by
+	// refusing every empty tensor.
+	r, err := f.TensorData(path, "empty")
+	if err != nil {
+		t.Fatalf("a zero-length tensor at the start of the data section was refused: %v", err)
+	}
+	_ = r.Close()
+
+	// Move the directory's offset so the start lands exactly on the file size, then one past it.
+	// The file is rewritten rather than the struct patched, because TensorData reads the fields
+	// it was opened with.
+	size := int64(len(data))
+	loc := int64(f.TensorDataLoc)
+	for _, c := range []struct {
+		name   string
+		offset uint64
+		wantOK bool
+	}{
+		{"start exactly at the end of the file", uint64(size - loc), true},
+		{"start one byte past the end", uint64(size - loc + 1), false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d := buildFile(nil, []TensorInfo{
+				{Name: "empty", Dims: []uint64{0}, Type: F32, Offset: c.offset},
+			}, 32, make([]byte, 64))
+			p := filepath.Join(t.TempDir(), "edge.gguf")
+			if err := os.WriteFile(p, d, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			g, err := Open(p)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			r, err := g.TensorData(p, "empty")
+			if c.wantOK {
+				if err != nil {
+					t.Fatalf("offset %d (start exactly at the end) was refused: %v", c.offset, err)
+				}
+				_ = r.Close()
+				return
+			}
+			if err == nil {
+				t.Fatalf("offset %d (start past the end) was accepted", c.offset)
+			}
+			if !strings.Contains(err.Error(), "past end") {
+				t.Errorf("error %q does not say the tensor is past the end", err)
+			}
+		})
+	}
+}
+
+// TestTensorDataAtANonZeroOffset pins the addition that turns a directory offset into a file
+// position.
+//
+// Every tensor the other tests read sits at offset 0, where `TensorDataLoc + offset` and
+// `TensorDataLoc - offset` are the same number. Changing the `+` to `-` therefore left the
+// package green on 2026-12-10, and for any tensor that is not first in the data section the
+// reader would seek to before the data section and decode whatever bytes it found there.
+//
+// The payload is written to be recognisable rather than to be a valid tensor: the directory
+// says the second tensor starts at offset 8 and is 4 bytes long, and the 4 bytes at that
+// position are distinct from the 4 bytes at the position the mutant would seek to.
+func TestTensorDataAtANonZeroOffset(t *testing.T) {
+	// 16 bytes of data: bytes 0-3 are 0xaa, bytes 8-11 are 0x5c. The mutant computes
+	// TensorDataLoc-8, which is the last 8 bytes of the metadata section -- not this payload.
+	payload := make([]byte, 16)
+	for i := 0; i < 4; i++ {
+		payload[i] = 0xaa
+		payload[8+i] = 0x5c
+	}
+	data := buildFile(nil, []TensorInfo{
+		// One F32 is four bytes, so the tensor reads exactly the 0x5c run at offset 8.
+		{Name: "second", Dims: []uint64{1}, Type: F32, Offset: 8},
+	}, 32, payload)
+	path := filepath.Join(t.TempDir(), "offset.gguf")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if got := f.TensorInfos[0].Offset; got != 8 {
+		t.Fatalf("the fixture's tensor is at offset %d, not 8; this test needs a non-zero offset "+
+			"to tell the two spellings apart", got)
+	}
+
+	rc, err := f.TensorData(path, "second")
+	if err != nil {
+		t.Fatalf("TensorData: %v", err)
+	}
+	raw, err := io.ReadAll(rc)
+	rc.Close()
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	want := []byte{0x5c, 0x5c, 0x5c, 0x5c}
+	if !bytes.Equal(raw, want) {
+		t.Errorf("read %# x at offset 8, want %# x: the directory offset was not added to the "+
+			"data section's start", raw, want)
+	}
+}

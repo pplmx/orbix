@@ -3973,6 +3973,23 @@ func TestRenderByteBoundIsReachableAndEnforced(t *testing.T) {
 	if !strings.Contains(err.Error(), "16777216") {
 		t.Errorf("error %q does not state the byte bound", err)
 	}
+
+	// Exactly the bound is served: the check fails on output that is *more* than maxRenderBytes,
+	// and `>=` refuses a render that fits. Every case above is far past the limit, where both
+	// spellings agree -- measured 2026-12-10, a render of exactly 16777216 bytes error'd under
+	// the flip and was fine before it.
+	exact := strings.Repeat("a", maxRenderBytes)
+	tplExact, err := Parse(`{{ text }}`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	exactOut, err := tplExact.Render(nil, Inputs{Variables: map[string]any{"text": exact}})
+	if err != nil {
+		t.Fatalf("a render of exactly maxRenderBytes was refused: %v", err)
+	}
+	if len(exactOut) != maxRenderBytes {
+		t.Errorf("rendered %d bytes, want exactly %d", len(exactOut), maxRenderBytes)
+	}
 }
 
 // TestLoopIterationsAreCharged covers the hole the node budget had: a body with no nodes.

@@ -2111,6 +2111,13 @@ func caseSplitRun(s string, start int) (int, bool) {
 
 	// Alternative 2: upper+ lower*. Reached when the first alternative found no lower
 	// character, so the run is at least one upper character.
+	//
+	// The lower* tail cannot match here, which is why the loop over it only exists to mirror the
+	// expression: reaching this point means every cut the first alternative tried had no lower
+	// character after it, and `i` is the last of those cuts. A lower at `s[i:]` would have made
+	// the first alternative return, so the loop's body is unreachable and `i` ends at the greedy
+	// upper run. Changing the advance to a subtraction therefore changes nothing either -- there
+	// is no iteration to advance -- and neither spelling is worth a test.
 	i := greedyUpperEnd(s, start)
 	if i == start {
 		return 0, false

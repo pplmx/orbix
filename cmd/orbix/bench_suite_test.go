@@ -1573,3 +1573,107 @@ func TestRepeatScenarioTakesTheUpperMiddleForEvenCounts(t *testing.T) {
 		t.Errorf("spread %q does not say how many runs it summarised", got.spread)
 	}
 }
+
+// TestSuiteRowsReportTheirRealBudget covers the two notes that describe how a row was run.
+//
+// The policy rows raise the long request's budget to a floor so there is a queue to order, and
+// the NOTE says when that happened -- otherwise the table contradicts its own header. The
+// condition is `long < 60`, and `<=` makes a caller who asked for exactly 60 read "raised from
+// --max-tokens 60": a change that did not happen, reported as one.
+//
+// The median clause has the same shape one level up: `repeatScenario` runs only when `n > 1`,
+// because one sample has no spread to report. Relaxed to `>= 1` every row of a default run grows
+// a "median of 1 runs, spread 0%" clause. Both flips left the package green on 2026-12-10.
+//
+// Both are asserted on one suite run at exactly the floor, which is the only budget where the two
+// "did it change" answers differ.
+func TestSuiteRowsReportTheirRealBudget(t *testing.T) {
+	path := suiteModel(t)
+	out := captureStdout(t, func() {
+		if err := cmdBench([]string{"--model", path, "--suite", "--max-tokens", "60",
+			"--workers", "2"}); err != nil {
+			t.Fatalf("cmdBench: %v", err)
+		}
+	})
+
+	// The rows ran, so the assertions below are about something.
+	for _, want := range []string{"policy shortest", "policy fifo"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("the table has no %q row:\n%s", want, out)
+		}
+	}
+	// A budget of exactly the floor was not raised, so no row may say it was.
+	if strings.Contains(out, "raised from") {
+		t.Errorf("a budget of 60 -- the floor itself -- was reported as raised:\n%s", out)
+	}
+	// One sample per row, so no median clause.
+	if strings.Contains(out, "median of") {
+		t.Errorf("a default run reported a median over its single sample:\n%s", out)
+	}
+
+	// The other side: a budget below the floor does get raised, and the note has to say so or the
+	// row's 63 tokens contradict the header's 1.
+	raised := captureStdout(t, func() {
+		if err := cmdBench([]string{"--model", path, "--suite", "--max-tokens", "1",
+			"--workers", "2"}); err != nil {
+			t.Fatalf("cmdBench: %v", err)
+		}
+	})
+	if !strings.Contains(raised, "raised from --max-tokens 1") {
+		t.Errorf("a raised policy row did not say so:\n%s", raised)
+	}
+}
+
+// TestRunRequestsReportsAPagedPoolAndCountsNoEarlyStops covers two fields of a suite row that
+// describe how the run went.
+//
+// A row on the paged cache names the pool in its NOTE, so a reader can tell which shapes were
+// compared; the guard is `if pool := eng.Pool(); pool != nil`, and inverting it leaves every
+// paged row with an empty note. A row whose requests all reached their budget has no early stops:
+// the counter is `mine < o.maxTok`, and relaxed to `<=` every complete request counts, so a
+// clean run reports "2 request(s) stopped early on EOS" -- a claim about the model that the run
+// contradicts. Neither flip failed before: the reuse tests assert prefixReused and the early-stop
+// test only drives the case where requests *do* stop early.
+func TestRunRequestsReportsAPagedPoolAndCountsNoEarlyStops(t *testing.T) {
+	path := gguftest.Model{NoEOS: true, ContextLen: 256}.Write(t, t.TempDir())
+	tok, cfg, err := benchLoad(path)
+	if err != nil {
+		t.Fatalf("benchLoad: %v", err)
+	}
+	o := suiteOptions{
+		model:   path,
+		prompt:  tok.Encode("hi", cfg.BOSID >= 0),
+		maxTok:  4,
+		workers: 2,
+	}
+	res, err := runRequests(o, 2, 1, engine.Options{
+		Workers: 2, BlockSize: 16, Blocks: 4096, MaxActive: 1,
+	})
+	if err != nil {
+		t.Fatalf("runRequests: %v", err)
+	}
+
+	// Every request reached its four-token budget, so nothing stopped early.
+	if res.tokens != 2*o.maxTok {
+		t.Fatalf("tokens = %d, want %d: the fixture was supposed to run to the budget",
+			res.tokens, 2*o.maxTok)
+	}
+	if res.earlyStops != 0 {
+		t.Errorf("earlyStops = %d on a run that reached its budget; every request would be "+
+			"reported as having stopped on end-of-sequence", res.earlyStops)
+	}
+	// The row names the pool it ran on. Both shapes of row need this: runSequential builds its
+	// result separately from runRequests, and each has its own pool guard.
+	if !strings.Contains(res.extra, "paged 4096x16") {
+		t.Errorf("extra = %q, want it to name the pool the row ran on", res.extra)
+	}
+	seq, err := runSequential(o, 2, engine.Options{
+		Workers: 2, BlockSize: 16, Blocks: 4096, MaxActive: 1, PrefixCache: true,
+	})
+	if err != nil {
+		t.Fatalf("runSequential: %v", err)
+	}
+	if !strings.Contains(seq.extra, "paged 4096x16") {
+		t.Errorf("runSequential extra = %q, want the pool shape too", seq.extra)
+	}
+}

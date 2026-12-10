@@ -185,6 +185,20 @@ AGENTS.md 的「测试」一节只留判据，每条判据背后的失败案例�
 `completion=253`、`finish_reason="length"`，因为 `engine.decode` 自己也在窗口处停。先写了
 `completion_tokens == 253` 的断言，注入后照样通过，于是删掉它，改为在代码注释里写清这行为什么存在。
 
+**一个用例通过的理由，可以和它看起来在测的那件事无关。** `jsongrammar` 的 `TestRefusesWhatCannotBePrefixed`
+里有一条 `{"surrogate utf8", "\"\xED\xA0\x80\"x"}`，读起来是「代理区码点被拒」。把 `validRune` 整条
+改成 `return true` 之后它照样通过：拒绝发生在那三个字节**之后**的 `x` 上——文档已经完成，`Step` 拒绝
+任何后续非空白字节。也就是说这条用例一直在断言「文档完成后不能追加」，而不是断言编码合法性。
+2026-12-10 按码点边界重写（U+D7FF / U+E000 / U+10FFFF 接受，U+D800 / U+DFFF / U+110000 拒绝）后，
+三种改坏 `validRune` 的变异体全部变红。判据：给一条用例做变异时，先问它因为什么才通过，再看它写着在测什么。
+
+**单向扫描只能杀死一类变异体。** 同一轮里给 `jsongrammar` 的数字状态机写了一版扫描：枚举字母表上
+长度 ≤4 的全部字符串，要求「被接受的每一条都必需能 `Finish` 成 `encoding/json` 读得懂的文档」。
+它杀死了四个把 `return false` 改成 `return true` 的变异体，却漏掉了两个把 `return true` 改成 `return false`
+的（`numZero` 与 `numFrac` 不再接受指数）——**收紧型变异体让语法拒绝得更多，而拒绝得更多的语法
+永远不会产出一个无法解析的前缀**。改成与参考实现双向比对（`json.Valid` 接受的必必需被接受，被接受
+且 complete 的必必需被 `json.Valid` 接受）之后 6 个全红。单向断言要问一句：往哪个方向改坏它看得见。
+
 **用模型输出验证功能之前，先确认那个模型有能力展示它。** 2026-11-28 手工验 `orbix chat` 的多轮记忆，
 用 gemma-3-270m 问「记住 BANANA」再问「我刚才让你记什么」，它答「我不记得你要我记的词」。读起来像
 历史没传过去。读代码是相反的：`cmd/orbix/chat.go` 的 `chatTurns(system, history, user)` 每轮都从整个历史

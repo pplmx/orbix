@@ -445,6 +445,15 @@ func (s *State) endNumber(b byte) bool {
 }
 
 // stepLiteral matches one byte of true, false or null.
+//
+// The first half of the condition is unreachable rather than defensive, and worth knowing before
+// someone spends a round mutating it: `lit` and `litAt` are only ever written together, at
+// startValue with litAt 1 and a four-or-five byte literal, and entering classLiteral with any
+// other pair is impossible. stepLiteral clears both and leaves the class as soon as litAt reaches
+// len(lit), so `litAt >= len(lit)` cannot hold while next is classLiteral. Replacing the `>=` with
+// `>` is therefore an equivalent mutant: measured 2026-12-10, feeding every string of up to five
+// bytes over `t f r u e n a l s \x00 "` never reached the first operand, and the package's tests
+// stay green under the flip for the same reason.
 func (s *State) stepLiteral(b byte) bool {
 	if s.litAt >= len(s.lit) || s.lit[s.litAt] != b {
 		return false

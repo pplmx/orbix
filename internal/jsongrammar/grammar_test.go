@@ -16,6 +16,124 @@ func feed(s *State, text string) bool {
 	return true
 }
 
+// TestNumbersAgreeWithEncodingJSON sweeps every short string over the number alphabet and
+// requires the grammar and encoding/json to agree in both directions.
+//
+// This exists because mutation testing found the number state machine's arms unkillable by the
+// curated tests above. Six mutants survived `go test ./internal/jsongrammar` on 2026-12-10:
+//
+//   - the "a minus with no digit follows" arm, the "a dot with no digit follows" arm, the "an
+//     exponent with no digit follows" arm and the "an exponent sign with no digit follows" arm
+//     each changed from `return false` to `return true`, which makes the grammar accept text no
+//     document can contain;
+//   - `numZero` and `numFrac` each stopped continuing into `numExp`, which makes it refuse `0e5`
+//     and `1.5e3`, both valid JSON.
+//
+// They survived because the curated lists test one string per rule, and only one side of it. The
+// documents above carry `1.5`, `-2e10` and `1E+3`, but never `0e5` or a bare `-0`, so an arm that
+// stops accepting one of those is invisible; and the refusal table names `01` and `+1` but no
+// `1.x` or `1ex`, so an arm that stops refusing one of those is invisible too.
+//
+// Both directions matter for the same reason, and finding that out took a second pass: an
+// "every accepted string must be finishable" sweep alone kills the four lenient mutants and lets
+// the two strict ones through, because a grammar that refuses too much never produces an
+// unparseable prefix. The check is therefore equality against the reference, not one-sided.
+//
+// A sweep rather than six more rows: the alphabet is the whole vocabulary these states read, so
+// any string over it that changes the machine's answer is covered by construction, and the next
+// arm added to the machine is covered without anyone remembering to extend a table.
+func TestNumbersAgreeWithEncodingJSON(t *testing.T) {
+	// The bytes the number states read, plus the two brackets that let a number end a document.
+	// `x` stands for any byte that is not part of a number, which is where a number may
+	// legitimately stop, so a string containing it is a prefix that must be accepted but can never
+	// itself be a complete document.
+	//
+	// The brackets are not decoration: without them no string in the sweep is ever a complete
+	// document, because a top-level number is always still inside a number (see below). Measured
+	// at length 5: the alphabet without brackets reaches 513 accepted strings and 0 complete
+	// ones, so the "accepted and complete must be valid" assertion would never run.
+	const alphabet = "-[]01.eE+x"
+	var buf []byte
+	var accepted, valid, complete int
+
+	var walk func(depth int)
+	walk = func(depth int) {
+		if depth == 0 {
+			s := string(buf)
+			var st State
+			got := feed(&st, s)
+
+			// A string encoding/json reads as a whole document is a prefix the grammar has to
+			// accept: every valid document is a prefix of itself. Without this direction a
+			// mutant that refuses `0e5` or `1.5e3` is invisible, because refusing a valid
+			// number never produces a prefix that fails to parse.
+			//
+			// Completeness is deliberately not required here. A top-level number is never
+			// Complete in this grammar: `1` is still inside a number, because `1.5` and `1e3`
+			// may follow, and the document only ends when a byte arrives that cannot continue
+			// it. Requiring Complete would be asserting that the grammar can guess where a
+			// number stops, which is the opposite of what a prefix grammar does.
+			if json.Valid(buf) {
+				valid++
+				if !got {
+					t.Fatalf("the grammar refused %q, which encoding/json accepts", s)
+				}
+			}
+			if !got {
+				return
+			}
+			accepted++
+			if st.Complete() {
+				complete++
+				// Every accepted complete document must be one encoding/json reads.
+				if !json.Valid(buf) {
+					t.Errorf("the grammar accepted %q as a complete document, but "+
+						"encoding/json rejects it", s)
+				}
+				return
+			}
+			// MinClose wraps Finish, so the two are asserted against each other: a state with no
+			// suffix must report -1, and one with a suffix must close into a document
+			// encoding/json reads. The second half is the property the package promises.
+			fin := st.Finish()
+			if fin == nil {
+				if n := st.MinClose(); n >= 0 {
+					t.Errorf("prefix %q cannot be finished, but MinClose reports %d bytes would",
+						s, n)
+				}
+				return
+			}
+			joined := s + string(fin)
+			var v any
+			if err := json.Unmarshal([]byte(joined), &v); err != nil {
+				t.Errorf("prefix %q was accepted; Finish %q gives %q, which encoding/json "+
+					"rejects: %v", s, fin, joined, err)
+			}
+			return
+		}
+		for i := range len(alphabet) {
+			buf = append(buf, alphabet[i])
+			walk(depth - 1)
+			buf = buf[:len(buf)-1]
+		}
+	}
+	for n := 1; n <= 5; n++ {
+		walk(n)
+	}
+
+	// A sweep that reached nothing would report agreement over an empty set, which is the
+	// failure mode the cross-check scripts in this repository exist to avoid. Every floor sits
+	// below what this alphabet measures at length 5 (794 accepted, 364 encoding/json-valid, 28
+	// complete) and above zero, so an alphabet typo or a feed that refuses everything fails here
+	// rather than passing quietly. All three need one: the third arm is the one that went
+	// unexercised when the alphabet lacked brackets, and a floor of zero would have said nothing.
+	if accepted < 200 || valid < 100 || complete < 5 {
+		t.Fatalf("the sweep covered %d accepted strings, %d encoding/json-valid ones and %d "+
+			"complete documents, which is too few for its agreement to mean anything",
+			accepted, valid, complete)
+	}
+}
+
 // TestPrefixAgreesWithEncodingJSON is the load-bearing test: the grammar's answer is compared
 // against Go's own decoder rather than against a hand-written table.
 //
@@ -289,6 +407,84 @@ func TestMultiByteCharactersSplitAcrossBytes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestHexDigitsCoverBothCasesAndTheRuneBoundaries pins the two tables a constrained reply leans
+// on and that the curated cases above do not reach.
+//
+// Mutation testing found three survivors here on 2026-12-10, each one a real behavioural change:
+//
+//   - `b <= 'f'` narrowed to `b < 'f'` in hexValue: `"\u00ff"` was then refused, since no other
+//     check looks at a lowercase hex digit (the existing case in
+//     TestPrefixAgreesWithEncodingJSON is `\u00e9`, whose digits are in 0-9 and a-e). Narrowing
+//     the uppercase arm instead broke `"\u00FF"`, which nothing covered either -- the two
+//     existing escapes use only digits and lowercase letters.
+//   - validRune replaced by `return true`: a lone surrogate or a code point past U+10FFFF was
+//     then accepted inside a string. The existing "surrogate utf8" case asserts that
+//     `"\xED\xA0\x80"x` is refused, and it still is under the mutant -- the trailing `x` after the
+//     closing quote is what Step refuses, so the case passes for a reason unrelated to the rune.
+//     That is the shape of a test that looks like it covers a check and does not.
+//   - validRune's two halves dropped one at a time: `r <= MaxRune` alone accepts surrogates,
+//     `r < 0xD800 || r > 0xDFFF` alone accepts past MaxRune.
+//
+// The boundaries are the values on either side of what the check rejects, not round numbers: a
+// test that only fed U+0041 would pass under every one of those mutants.
+func TestHexDigitsCoverBothCasesAndTheRuneBoundaries(t *testing.T) {
+	// Every escape below has to be accepted and has to complete a document. A hex letter appears
+	// in each position of the four digits, in both cases, so narrowing either range breaks one.
+	t.Run("hex digits", func(t *testing.T) {
+		for _, esc := range []string{
+			`"\u0000"`, `"\u0009"`, `"\u000a"`, `"\u000f"`, // the 0-9 arm and its top
+			`"\u0010"`,             // a digit after the low nibble's last value
+			`"\u00ff"`, `"\u00aF"`, // lowercase 'f' as the last digit, mixed case
+			`"\u00Ff"`, `"\u00FF"`, // uppercase 'F' as the last digit
+			`"\uabcd"`, `"\uABCD"`, // all-letters, both cases
+			`"\uAbCd"`, // mixed, so neither arm can be case-blind
+		} {
+			t.Run(esc, func(t *testing.T) {
+				var s State
+				if !feed(&s, esc) {
+					t.Fatalf("%q was refused: it is a valid \\u escape", esc)
+				}
+				if !s.Complete() {
+					t.Fatalf("%q was accepted but not reported complete (%s)", esc, s.String())
+				}
+			})
+		}
+	})
+
+	// The rune boundaries, as raw UTF-8 rather than as escapes: validRune judges what the
+	// multi-byte decoder accumulated, so an escape (which is copied through as text and never
+	// decoded) would not reach it.
+	t.Run("rune boundaries", func(t *testing.T) {
+		cases := []struct {
+			name string
+			enc  []byte
+			want bool
+		}{
+			{"last before the surrogate range", []byte{0xED, 0x9F, 0xBF}, true},        // U+D7FF
+			{"first after the surrogate range", []byte{0xEE, 0x80, 0x80}, true},        // U+E000
+			{"largest code point UTF-8 carries", []byte{0xF4, 0x8F, 0xBF, 0xBF}, true}, // U+10FFFF
+			{"first surrogate", []byte{0xED, 0xA0, 0x80}, false},                       // U+D800
+			{"last surrogate", []byte{0xED, 0xBF, 0xBF}, false},                        // U+DFFF
+			{"first past the range", []byte{0xF4, 0x90, 0x80, 0x80}, false},            // U+110000
+			{"four bytes of ones", []byte{0xF7, 0xBF, 0xBF, 0xBF}, false},              // U+1FFFFF
+		}
+		for _, c := range cases {
+			t.Run(c.name, func(t *testing.T) {
+				doc := append(append([]byte{'"'}, c.enc...), '"')
+				var s State
+				got := feed(&s, string(doc))
+				if got != c.want {
+					t.Fatalf("% x inside a JSON string: accepted = %v, want %v", c.enc, got, c.want)
+				}
+				if got && !s.Complete() {
+					t.Errorf("% x was accepted but the document is not complete (%s)",
+						c.enc, s.String())
+				}
+			})
+		}
+	})
 }
 
 // TestFinishClosesWhatIsOpen checks the suffix a decoder appends when the budget runs out.

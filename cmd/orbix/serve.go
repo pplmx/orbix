@@ -144,6 +144,7 @@ func cmdServe(args []string) error {
 		cache:         cache,
 		prefixCache:   *prefixCache,
 		otlpEndpoint:  *otlpEndpoint,
+		logFormat:     *logFormat,
 		shutdownGrace: grace,
 	}); err != nil {
 		return err
@@ -635,6 +636,7 @@ type serveFlags struct {
 	cache         cacheFlags
 	prefixCache   bool
 	otlpEndpoint  string
+	logFormat     string
 	shutdownGrace time.Duration
 }
 
@@ -738,6 +740,19 @@ func validateServeFlags(v serveFlags) error {
 	if v.prefixCache && (*v.cache.blocks) == 0 {
 		return fmt.Errorf("serve: --prefix-cache needs a paged cache; add --blocks (and " +
 			"optionally --block-size), or drop --prefix-cache")
+	}
+	// --log-format was the one flag checked after the model was loaded, because the check lived
+	// in accessLogger, which runs after openModel. Measured 2026-12-10 on the 284 MB synthetic
+	// checkpoint: `--log-format bogus` took 303 ms to fail, against 4-5 ms for --addr,
+	// --max-active and --otlp-endpoint, and the comment at the top of this function says every
+	// check is deliberately ahead of openModel.
+	//
+	// accessLogger keeps its own default arm; this is the same decision made early, so the two
+	// cannot disagree about which spellings are accepted.
+	switch v.logFormat {
+	case "off", "text", "json":
+	default:
+		return fmt.Errorf("serve: --log-format must be %s, not %q", logFormatChoices, v.logFormat)
 	}
 	return nil
 }

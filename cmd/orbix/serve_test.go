@@ -1257,6 +1257,7 @@ func TestValidateServeFlagsRefusesEachBadValue(t *testing.T) {
 			maxTokens: 256,
 			maxActive: 8,
 			maxQueued: 0,
+			logFormat: defaultLogFormat,
 			cache:     cacheFlags{blocks: &blocks, blockSize: &blockSize, workers: &workers},
 		}
 	}
@@ -1302,6 +1303,14 @@ func TestValidateServeFlagsRefusesEachBadValue(t *testing.T) {
 			edit: func(f *serveFlags) { f.prefixCache = true },
 			want: []string{"--prefix-cache", "--blocks"},
 			why:  "a contiguous cache has no block index to attach a prefix to"},
+		// --log-format was checked only in accessLogger, which runs after the model is loaded:
+		// measured 2026-12-10 on the 284 MB synthetic checkpoint, a bad value took 303 ms to
+		// fail against 4-5 ms for the flags above. The message has to name every accepted
+		// spelling, which is the same rule accessLogger's own test applies.
+		{name: "--log-format outside the choices",
+			edit: func(f *serveFlags) { f.logFormat = "yaml" },
+			want: []string{"--log-format", `"yaml"`, "text", "json", "off"},
+			why:  "it was reported only after a full model load"},
 	}
 
 	// The one value that must be *accepted* on this axis. docs/usage.md offers it as a

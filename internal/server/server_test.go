@@ -11107,3 +11107,49 @@ func TestContextOverflowBlamedWhenBothAreEqual(t *testing.T) {
 			"keeps equality on the prompt side", body.Error.Param, n)
 	}
 }
+
+// TestStreamingCompletionsWithNoTopLogprobsSendsNull covers the nil-versus-empty distinction in
+// the streamed logprobs object.
+//
+// With `logprobs: 0` a position carries the chosen token and no alternatives, and the schema says
+// null for that -- an empty list would claim the model was offered zero candidates, which is a
+// different statement. describeStreamedToken guards with `len(top) > 0` so the field stays nil,
+// and orderedLogprobs.MarshalJSON turns nil into null. Relaxing the guard to `>= 0` builds an
+// empty non-nil list instead: measured 2026-12-10, the streamed chunk carried
+// `"top_logprobs":[[]]` where the real code sends `"top_logprobs":[null]`.
+//
+// The blocking test asserts the null case for the non-streaming path; nothing asserted the
+// streamed one, which is a separate function building the same object.
+func TestStreamingCompletionsWithNoTopLogprobsSendsNull(t *testing.T) {
+	srv, _ := newTestServerModel(t, gguftest.Model{NoEOS: true, ContextLen: 512})
+	resp := post(t, srv.Handler(), "/v1/completions",
+		`{"prompt": "Once upon a time", "max_tokens": 3, "seed": 7, "stream": true, "logprobs": 0}`)
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+
+	sawLogprobs := false
+	if err := eachSSEChunk(resp.Body, func(chunk []byte) {
+		if !bytes.Contains(chunk, []byte(`"token_logprobs"`)) {
+			// A chunk whose choice carries no logprobs object at all -- the terminal one, or a
+			// token the stop gate is still holding -- is not what this asserts.
+			return
+		}
+		sawLogprobs = true
+		// The raw field, because the decoded form cannot tell null from an empty list: both
+		// unmarshal into a slice, and only the bytes say which was sent.
+		if bytes.Contains(chunk, []byte(`"top_logprobs":[[]]`)) {
+			t.Errorf("a position with no alternatives sent an empty list; the schema says null:\n%s",
+				chunk)
+		}
+		if !bytes.Contains(chunk, []byte(`"top_logprobs":[null]`)) {
+			t.Errorf("a position with no alternatives did not send null:\n%s", chunk)
+		}
+	}); err != nil {
+		t.Fatalf("reading the stream: %v", err)
+	}
+	if !sawLogprobs {
+		t.Fatal("no chunk carried logprobs, so nothing was asserted")
+	}
+}

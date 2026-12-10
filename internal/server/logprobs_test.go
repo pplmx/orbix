@@ -150,4 +150,62 @@ func TestStopsHeldWithRejectsAReleaseThatDoesNotEndWithTheToken(t *testing.T) {
 	if got := stopsHeldWith("北", "北京", nil, held); got {
 		t.Error("stopsHeldWith with a nil described entry returned true")
 	}
+
+	// The two guard halves are separate conditions, and the case above reaches neither on its own:
+	// its release does not end with the token, so HasSuffix refuses it whatever the guard does.
+	// Each half needs its own shape. `text == ""` with a release that ends with it -- every string
+	// ends with the empty string -- and `described == nil` with a release that does end with the
+	// token. Relaxing the `||` to `&&` left the suite green on 2026-12-10: measured, both of these
+	// answered true.
+	if got := stopsHeldWith("", "abc", entry, held); got {
+		t.Error("stopsHeldWith with an empty token text returned true; every release ends with " +
+			"the empty string, so the guard is the only thing refusing this")
+	}
+	if got := stopsHeldWith("b", "ab", nil, held); got {
+		t.Error("stopsHeldWith with a nil described entry and a matching release returned true")
+	}
+}
+
+// TestAppendHeldStartsTheRunAtTheFirstHeldOffset covers the offset the combined run reports.
+//
+// A held run is contiguous in the reply, so the combined run starts where the *first* held piece
+// started -- not where the caller's own offset points and not where a later held piece started.
+// The guard is `if all == nil` inside the loop, which is true only before the first non-nil entry
+// is appended. Flipped to `!=` it sets the offset on every iteration after the first, and keeps
+// the caller's value when there is only one; measured 2026-12-10, two held pieces answered 9 and a
+// single one answered 100 against the correct 7.
+//
+// Nothing tested this function directly, and the streaming tests that reach it happen to publish
+// chunks whose text is read whole rather than at an offset, so a wrong number there is invisible
+// in the reply's text but wrong in every text_offset a client indexes with.
+func TestAppendHeldStartsTheRunAtTheFirstHeldOffset(t *testing.T) {
+	a := []logprobText{{text: "a"}}
+	b := []logprobText{{text: "b"}}
+	released := []logprobText{{text: "c"}}
+
+	// Two held runs: the combined run starts at the first one's offset, 7.
+	all, off := appendHeld([]heldToken{{described: a, offset: 7}, {described: b, offset: 9}},
+		released, 100)
+	if off != 7 {
+		t.Errorf("offset = %d with two held runs, want 7 (the first one's)", off)
+	}
+	if len(all) != 3 {
+		t.Errorf("combined run has %d entries, want 3", len(all))
+	}
+
+	// One held run: still the held offset, not the caller's 100.
+	if _, off := appendHeld([]heldToken{{described: a, offset: 7}}, released, 100); off != 7 {
+		t.Errorf("offset = %d with one held run, want 7", off)
+	}
+
+	// A held entry with no description is skipped, and it must not claim the offset: the run
+	// starts at the first entry that actually carries text.
+	if _, off := appendHeld([]heldToken{{offset: 5}, {described: a, offset: 7}}, released, 100); off != 7 {
+		t.Errorf("offset = %d, want 7: an empty held entry is not where the run starts", off)
+	}
+
+	// Nothing held: the released run keeps the caller's offset, which is where it starts.
+	if _, off := appendHeld(nil, released, 100); off != 100 {
+		t.Errorf("offset = %d with nothing held, want the caller's 100", off)
+	}
 }

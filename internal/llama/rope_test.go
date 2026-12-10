@@ -395,6 +395,79 @@ func TestRopeFrequencyFactors(t *testing.T) {
 	}
 }
 
+// TestRopeScaleChangesTheTable pins that RopeScale multiplies the rotation angle.
+//
+// Nothing in the repository covered it before this: the only test that set a scale other
+// than 1 is TestDumpRope, which skips unless ORBIX_ROPEDUMP names an output file and whose
+// job is to write a corpus for scripts/rope_xcheck.py rather than to assert. Deleting
+// `float64(cfg.RopeScale) *` from the frequency loop therefore left the package green.
+//
+// The assertion is a difference against the same config with scale 1 rather than a literal
+// cosine: a literal would pin this toolchain's float rounding, and what the field promises
+// is that a scale of 0.5 means a different angle, bigger or smaller in proportion.
+func TestRopeScaleChangesTheTable(t *testing.T) {
+	cfg := testConfig()
+	cfg.RopeDim = 8
+	cfg.RopeBase = 10000
+	cfg.RopeFreqs = nil
+
+	const pos = 200
+	half := cfg
+	half.RopeScale = 0.5
+	scaled, err := newRope(half, 256)
+	if err != nil {
+		t.Fatalf("newRope: %v", err)
+	}
+	plain, err := newRope(cfg, 256)
+	if err != nil {
+		t.Fatalf("newRope: %v", err)
+	}
+
+	// Position 0 is the control: every dimension's angle is scale*0, so scaling cannot
+	// change it. A difference here would mean the scale reached something other than the
+	// angle.
+	if got, want := scaled.cos[0][0], plain.cos[0][0]; got != want {
+		t.Errorf("position 0 changed under a scale: %v vs %v", got, want)
+	}
+
+	// Every dimension past the first must move. dimTheta grows down the pairs, so a scale
+	// that was applied once to the whole table instead of per dimension would leave the
+	// later ones agreeing.
+	moved := 0
+	for k := range len(plain.cos[pos]) {
+		if scaled.cos[pos][k] != plain.cos[pos][k] {
+			moved++
+		}
+	}
+	if moved == 0 {
+		t.Fatalf("a scale of 0.5 left every dimension of position %d unchanged; the field "+
+			"is not reaching the angle", pos)
+	}
+	if moved != len(plain.cos[pos]) {
+		t.Errorf("%d of %d dimensions moved under a scale; the scale has to apply to each "+
+			"pair's angle", moved, len(plain.cos[pos]))
+	}
+
+	// Direction, not just change: dividing instead of multiplying moves every dimension too.
+	//
+	// The angle is scale * pos * thetaScale**k, so a scale of 0.5 at position p is the same
+	// angle as a scale of 1 at position p/2. That identity is what pins the sign, and it is
+	// exact in float64 because both sides multiply the same dimTheta by 0.5 before the
+	// cosine. A tolerance is still allowed for the float32 store.
+	atHalfPosition, err := newRope(cfg, 256)
+	if err != nil {
+		t.Fatalf("newRope: %v", err)
+	}
+	for k := range len(plain.cos[pos]) {
+		want := atHalfPosition.cos[pos/2][k]
+		if diff := math.Abs(float64(scaled.cos[pos][k] - want)); diff > 1e-6 {
+			t.Errorf("dimension %d: scale 0.5 at position %d should equal scale 1 at "+
+				"position %d, got %v vs %v (diff %v)", k, pos, pos/2,
+				scaled.cos[pos][k], want, diff)
+		}
+	}
+}
+
 // TestRopeFactorsAreNotCarriedForward checks that a dimension's factor applies to that
 // dimension only. Dividing a running product would compound every later dimension by the
 // earlier factor, which slows the whole head instead of part of it.

@@ -2134,3 +2134,90 @@ func TestParseToolCallsTreatsAnEmptyMarkerPairAsText(t *testing.T) {
 		}
 	}
 }
+
+// TestParseToolCallsSpansWithAValidCallAndALookalike covers the prose arithmetic in the branch
+// that releases an undecodable marker pair as text.
+//
+// The span cases above all use decodable calls, so they take the other branch; when a reply holds
+// no call at all the function returns one span covering everything, which hides this branch
+// entirely. The shape that reaches it is a reply with a real call *and* something that looks like
+// one: the lookalike's bytes have to be counted so the spans after it still point at the right
+// places. Changing any of the three additions in `whole := rest[start : start+len(open)+end+
+// len(closeTag)]` and the two lines under it left the package green on 2026-12-10, and the prose
+// lost the marker pair -- "ab<tool_call></tool_call>c" came back as "ab<c".
+//
+// The invariant asserted is the one a caller relies on: slicing the original text by the spans,
+// in order, reproduces the prose exactly. That pins the arithmetic without restating it.
+func TestParseToolCallsSpansWithAValidCallAndALookalike(t *testing.T) {
+	good := toolCallOpen + `{"name":"f","arguments":{}}` + toolCallClose
+	cases := []struct{ name, text string }{
+		{"a lookalike after a call", "a" + good + "b" + toolCallOpen + toolCallClose + "c"},
+		{"a lookalike before a call", "a" + toolCallOpen + "nope" + toolCallClose + "b" + good + "c"},
+		{"two lookalikes around a call",
+			toolCallOpen + "x" + toolCallClose + good + toolCallOpen + "y" + toolCallClose},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			prose, calls, spans := parseToolCallsSpans(c.text)
+			if len(calls) != 1 {
+				t.Fatalf("decoded %d calls, want 1; the case needs one to reach the branch", len(calls))
+			}
+			// Slicing the original text by the spans, in order, must reproduce the prose.
+			var joined strings.Builder
+			at := 0
+			for i, sp := range spans {
+				if sp.start < at {
+					t.Fatalf("span %d %v starts before the previous one ended (%d)", i, sp, at)
+				}
+				if sp.start == sp.end {
+					t.Errorf("span %d %v is empty", i, sp)
+				}
+				if sp.end > len(c.text) {
+					t.Fatalf("span %d %v runs past the %d-byte text", i, sp, len(c.text))
+				}
+				joined.WriteString(c.text[sp.start:sp.end])
+				at = sp.end
+			}
+			if got := joined.String(); got != prose {
+				t.Errorf("the spans select %q, but the prose is %q", got, prose)
+			}
+			// The lookalike is text the caller asked to see, so it has to survive in the prose.
+			if !strings.Contains(prose, toolCallOpen) {
+				t.Errorf("the prose %q dropped the lookalike marker", prose)
+			}
+		})
+	}
+}
+
+// TestParseToolCallsRefusesANamelessCall covers the model's own name field.
+//
+// A marker pair whose JSON parses but whose name is empty or only whitespace is not a call: there
+// is nothing to call, and the text has to stay prose so the caller still sees what the model wrote.
+// The guard is `err != nil || strings.TrimSpace(name) == ""`, and the two halves need each other --
+// relaxed to `&&`, an empty name passes whenever the JSON itself parsed, so the pair becomes a call
+// and the marker text vanishes from the prose. Measured 2026-12-10: `{"name":"","arguments":{}}`
+// decoded as one call with empty prose.
+//
+// The request-side check for tools[].function.name is a different path (the caller's declaration,
+// not the model's output) and its test does not reach this one.
+func TestParseToolCallsRefusesANamelessCall(t *testing.T) {
+	for _, body := range []string{
+		`{"name":"","arguments":{}}`,
+		`{"name":"   ","arguments":{}}`,
+		`{"name":"\t\n","arguments":{}}`,
+		`{"arguments":{}}`, // no name member at all
+	} {
+		t.Run(body, func(t *testing.T) {
+			text := toolCallOpen + body + toolCallClose
+			prose, calls := parseToolCalls(text)
+			if len(calls) != 0 {
+				t.Fatalf("%s decoded as %d call(s); there is no function to call", body, len(calls))
+			}
+			// The text survives: a marker the caller can see is better than silently dropping
+			// what the model wrote.
+			if prose != text {
+				t.Errorf("prose = %q, want the original text %q", prose, text)
+			}
+		})
+	}
+}

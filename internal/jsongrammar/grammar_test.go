@@ -432,8 +432,8 @@ func TestMultiByteCharactersSplitAcrossBytes(t *testing.T) {
 //
 // Mutation testing found three survivors here on 2026-12-10, each one a real behavioural change:
 //
-//   - `b <= 'f'` narrowed to `b < 'f'` in hexValue: `"\u00ff"` was then refused, since no other
-//     check looks at a lowercase hex digit (the existing case in
+//   - `b <= 'f'` narrowed to `b < 'f'` in the hex-digit check: `"\u00ff"` was then refused, since
+//     no other check looks at a lowercase hex digit (the existing case in
 //     TestPrefixAgreesWithEncodingJSON is `\u00e9`, whose digits are in 0-9 and a-e). Narrowing
 //     the uppercase arm instead broke `"\u00FF"`, which nothing covered either -- the two
 //     existing escapes use only digits and lowercase letters.

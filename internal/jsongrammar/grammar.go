@@ -29,9 +29,11 @@ type State struct {
 	afterComma bool
 	// esc reports that the previous byte in a string was a backslash.
 	esc bool
-	// hexLeft and codeUnit carry a \u escape in progress.
-	hexLeft  int
-	codeUnit rune
+	// hexLeft counts the hex digits a \u escape still owes. The digits' value is not kept:
+	// JSON does not require a \u sequence to name a character UTF-8 can carry, and
+	// encoding/json accepts an unpaired surrogate, so there is nothing to check once the four
+	// digits are there.
+	hexLeft int
 	// need and runeSoFar carry a multi-byte character split across bytes.
 	need      int
 	runeSoFar rune
@@ -255,17 +257,15 @@ func (s *State) stepString(b byte) bool {
 		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
 			return true
 		case 'u':
-			s.hexLeft, s.codeUnit = 4, 0
+			s.hexLeft = 4
 			return true
 		}
 		return false
 	}
 	if s.hexLeft > 0 {
-		v, ok := hexValue(b)
-		if !ok {
+		if !isHexDigit(b) {
 			return false
 		}
-		s.codeUnit = s.codeUnit<<4 | rune(v)
 		s.hexLeft--
 		return true
 	}
@@ -624,17 +624,21 @@ func (s *State) Finish() []byte {
 	return out
 }
 
-// hexValue reads one hexadecimal digit.
-func hexValue(b byte) (int, bool) {
+// isHexDigit reports whether b is one of the sixteen hex digits.
+//
+// It answers whether, not which: a \u escape's value is never used. JSON does not require the
+// four digits to name a character UTF-8 can carry -- encoding/json accepts an unpaired surrogate
+// and replaces it -- so the grammar only has to see the digits arrive.
+func isHexDigit(b byte) bool {
 	switch {
 	case b >= '0' && b <= '9':
-		return int(b - '0'), true
+		return true
 	case b >= 'a' && b <= 'f':
-		return int(b-'a') + 10, true
+		return true
 	case b >= 'A' && b <= 'F':
-		return int(b-'A') + 10, true
+		return true
 	}
-	return 0, false
+	return false
 }
 
 // validRune rejects the code points UTF-8 cannot carry as a character: surrogates and values

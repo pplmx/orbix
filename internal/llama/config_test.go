@@ -1020,6 +1020,41 @@ func TestTemperatureTopKRespected(t *testing.T) {
 	}
 }
 
+// TestGenerateWithAZeroBudgetGeneratesNothing covers the value one below the rejected one.
+//
+// MaxTokens is a budget, so zero means "none" and has to return the prompt with a nil error --
+// the server and the CLI both serve an explicit zero that way. The guard is `opts.MaxTokens < 0`,
+// and as `<= 0` that request is refused with "negative max tokens (0)": measured 2026-12-10, the
+// prompt came back for a zero budget and the call failed after the flip. Both halves are asserted
+// together, so the guard cannot be satisfied by accepting every budget.
+func TestGenerateWithAZeroBudgetGeneratesNothing(t *testing.T) {
+	c := defaultTiny()
+	path := buildTinyWeights(t, c)
+	m, err := New(path)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	cache, err := NewKVCache(m.Config(), 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := m.Generate(cache, []int32{0}, Greedy{}, GenerateOptions{MaxTokens: 0})
+	if err != nil {
+		t.Fatalf("a zero budget was refused: %v", err)
+	}
+	if len(out) != 1 || out[0] != 0 {
+		t.Errorf("a zero budget returned %v, want just the prompt [0]", out)
+	}
+
+	// A negative budget is the mistake the guard is for, and the message names it.
+	if _, err := m.Generate(cache, []int32{0}, Greedy{}, GenerateOptions{MaxTokens: -1}); err == nil {
+		t.Error("a negative budget was accepted")
+	} else if !strings.Contains(err.Error(), "-1") {
+		t.Errorf("error %q does not name the budget it refused", err)
+	}
+}
+
 func TestGenerateStopsAtMaxTokens(t *testing.T) {
 	c := defaultTiny()
 	path := buildTinyWeights(t, c)
@@ -1236,6 +1271,24 @@ func TestConfigStringVariants(t *testing.T) {
 		s := c.String()
 		if !strings.Contains(s, ", attention bias") {
 			t.Errorf("String() = %q, want it to name the attention bias", s)
+		}
+	})
+
+	// Either softcap alone is enough to describe: the guard is
+	// `AttnSoftcap != 0 || FinalSoftcap != 0`, and as `&&` a model that declares only one of
+	// them loses the clause entirely -- measured 2026-12-10, an attention softcap of 50 with no
+	// final one printed no "softcaps" text at all. The fixture sets neither, so both arms of the
+	// conjunction needed their own case.
+	t.Run("one softcap is enough to describe", func(t *testing.T) {
+		c := base
+		c.AttnSoftcap, c.FinalSoftcap = 50, 0
+		if s := c.String(); !strings.Contains(s, "softcaps 50/0") {
+			t.Errorf("String() = %q, want it to report the attention softcap alone", s)
+		}
+		c = base
+		c.AttnSoftcap, c.FinalSoftcap = 0, 30
+		if s := c.String(); !strings.Contains(s, "softcaps 0/30") {
+			t.Errorf("String() = %q, want it to report the final softcap alone", s)
 		}
 	})
 

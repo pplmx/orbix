@@ -94,6 +94,15 @@ func TestChatReportsARealRenderTimeFallback(t *testing.T) {
 	if !strings.Contains(out, "could not render this conversation") {
 		t.Errorf("a template that failed at render time was not reported:\n%s", out)
 	}
+	// And the session carried on to read /exit after the note. The assertion above cannot tell a
+	// printed-and-continued note from a printed-and-returned one, and the print's error check is
+	// `werr != nil`: flipped to `== nil`, the first successful note ends the session. Measured
+	// 2026-12-10: the real code shows two prompts for this input (the turn and /exit) and the
+	// flip shows one.
+	if got, want := strings.Count(out, "> "), 2; got != want {
+		t.Errorf("the session showed %d prompts, want %d; it stopped after the fallback note:\n%s",
+			got, want, out)
+	}
 }
 
 func TestChatRepliesAndExits(t *testing.T) {
@@ -1023,6 +1032,16 @@ func TestChatSaysWhenTheWindowCutTheBudgetOnce(t *testing.T) {
 	if got, want := strings.Count(out, "window is full"), 1; got != want {
 		t.Errorf("the cut note appeared %d times, want %d once:\n%s", got, want, out)
 	}
+	// And the session kept going after the note. The count above cannot tell "printed once and
+	// carried on" from "printed once and returned", and the print's error check is written
+	// `werr != nil`: flipped to `== nil` the first successful note ends the session, and this
+	// test still saw exactly one note because there was only ever one turn. Measured
+	// 2026-12-10: three input lines produced four prompts on the real code and one under that
+	// flip.
+	if got, want := strings.Count(out, "> "), 4; got != want {
+		t.Errorf("the session showed %d prompts for 3 turns plus /exit, want %d; it stopped "+
+			"early:\n%s", got, want, out)
+	}
 }
 
 // TestChatRefusesABadModelBeforePrompting covers chat's two startup failures.
@@ -1806,4 +1825,91 @@ func chatCommandIsHandled(t *testing.T, name string) bool {
 		t.Fatalf("chatCommand(%q): %v", name, err)
 	}
 	return !strings.HasPrefix(out.String(), "unknown command")
+}
+
+// TestChatAcceptsAMaxTokensOfOneAndRefusesZero pins the boundary of chat's own budget check.
+//
+// chat parts company with `run` on this flag: run accepts 0 as "prefill and print nothing",
+// while a REPL whose every turn generates nothing looks broken rather than frugal. The check is
+// `*maxTokens < 1`, and narrowing it to `<= 1` refuses one token -- a legal budget that a caller
+// asking for the shortest possible answer would use. Measured 2026-12-10: cmdChat with
+// --max-tokens 1 returned nil before the flip and the refusal message after it.
+//
+// The existing chat tests call runChat with a chatOptions struct, which bypasses flag parsing
+// entirely, so nothing reached this check from either side.
+func TestChatAcceptsAMaxTokensOfOneAndRefusesZero(t *testing.T) {
+	path := gguftest.Model{NoEOS: true, ContextLen: 64}.Write(t, t.TempDir())
+
+	// A session with an empty stdin ends at EOF, so this returns instead of blocking.
+	if err := cmdChat([]string{"--model", path, "--max-tokens", "1"}); err != nil {
+		t.Errorf("--max-tokens 1 was refused: %v", err)
+	}
+
+	err := cmdChat([]string{"--model", path, "--max-tokens", "0"})
+	if err == nil {
+		t.Fatal("--max-tokens 0 was accepted")
+	}
+	// The message has to name the bound and the reason: an operator who set 0 deliberately
+	// (carrying the habit over from run) needs to know why chat differs.
+	for _, want := range []string{"--max-tokens", "at least 1", "empty line"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not contain %q", err, want)
+		}
+	}
+}
+
+// TestDrainChatEventsFlushesAHeldCharacter covers the tail that only a stream can hold back.
+//
+// The stream decoder buffers a byte-level piece until the character it starts is complete. When
+// the sequence ends mid-character the buffered bytes are flushed, and both the printed text and
+// the recorded reply have to carry them: a reply whose visible text and stored text differ would
+// make /history and the next turn's prompt disagree with what the caller just read.
+//
+// Neither half had a test. Flipping `tail != ""` to `==` drops the character from both, and
+// flipping the write's `err != nil` to `== nil` returns after printing but before
+// `ended.reply += tail`, so the two texts diverge. Measured 2026-12-10 on a byte-level fixture:
+// a lone continuation byte prints U+FFFD and records it, and each flip loses one of the two.
+func TestDrainChatEventsFlushesAHeldCharacter(t *testing.T) {
+	path := gguftest.Model{TokenizerModel: "gpt2", ContextLen: 64, NoEOS: true}.Write(t, t.TempDir())
+	f, err := gguf.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	tok, err := tokenize.New(f)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	// A bare continuation byte: invalid UTF-8 on its own, so the decoder holds it until Flush.
+	contID := int32(-1)
+	for id := int32(0); id < 400; id++ {
+		if b := tok.PieceBytes(id); len(b) == 1 && b[0] >= 0x80 && b[0] < 0xC0 {
+			contID = id
+			break
+		}
+	}
+	if contID < 0 {
+		t.Skip("this vocabulary has no bare continuation byte")
+	}
+
+	dec := tok.Seq()
+	if got := dec.Token(contID); got != "" {
+		t.Fatalf("the decoder emitted a partial character immediately: %q", got)
+	}
+
+	closed := make(chan engine.Event)
+	close(closed)
+	var printed strings.Builder
+	var ended chatTurnResult
+	if err := drainChatEvents(closed, &printed, dec, &ended); err != nil {
+		t.Fatalf("drainChatEvents: %v", err)
+	}
+
+	want := tok.DecodeCompletion([]int32{contID})
+	if printed.String() != want {
+		t.Errorf("printed %q, want %q (the flush of the held byte)", printed.String(), want)
+	}
+	if ended.reply != want {
+		t.Errorf("recorded reply %q, want %q; the printed text and the stored one disagree",
+			ended.reply, want)
+	}
 }

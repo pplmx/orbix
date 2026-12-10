@@ -5126,3 +5126,32 @@ func TestALoneOpenBraceAtTheEndIsText(t *testing.T) {
 		})
 	}
 }
+
+// TestAnOperatorAsTheLastByteDoesNotReadPastTheEnd covers the lexer's two-character lookahead.
+//
+// `==`, `!=`, `<=` and `>=` are read as one token by looking at src[i+1]. The guard is
+// `i+1 < len(src)`, and relaxing it to `<=` reads one byte past the end of the expression:
+// measured 2026-12-10, Parse("{{ a = }}") panicked with an index-out-of-range error rather than
+// reporting the stray '='.
+//
+// An expression ending on an operator is not exotic -- it is what a half-written template looks
+// like -- and the package's rule is that a bad template produces an error naming the offset, not
+// a panic.
+func TestAnOperatorAsTheLastByteDoesNotReadPastTheEnd(t *testing.T) {
+	// Every operator character the lexer looks ahead from, each as the final byte of the
+	// expression, so the lookahead runs off the end rather than finding a second character.
+	for _, op := range []string{"=", "!", "<", ">"} {
+		src := "{{ a " + op + " }}"
+		t.Run(op, func(t *testing.T) {
+			_, err := Parse(src)
+			if err == nil {
+				t.Fatalf("Parse(%q) accepted a dangling %q", src, op)
+			}
+			// The message has to name where it happened: an expression error without an offset
+			// sends the reader looking through the whole template.
+			if !strings.Contains(err.Error(), "offset") {
+				t.Errorf("error %q does not state the offset", err)
+			}
+		})
+	}
+}

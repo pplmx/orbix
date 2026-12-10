@@ -1084,3 +1084,54 @@ func TestFinalSoftcapAppliesToEveryRow(t *testing.T) {
 		}
 	}
 }
+
+// TestPostNormRowsNormalizesEveryRow covers the batched arm of the post-norm.
+//
+// The single-row postNorm is tested above; the batched one is what the decode and prefill
+// batches call with one normalization per row, and nothing exercised it. Two ways it can be wrong
+// both leave the suite green: returning as soon as kernel.RMSNorm reports a nil error, which
+// normalizes the first row and leaves the rest untouched, and computing the shape check as
+// rows/h instead of rows*h, which makes the check too weak to notice a short buffer. Measured
+// 2026-12-10: with one row normalized and the other left alone, the untouched row's RMS stayed at
+// its input value rather than 1.
+func TestPostNormRowsNormalizesEveryRow(t *testing.T) {
+	path := gguftest.Model{Arch: "gemma2", Layers: 1, Hidden: 32, Heads: 4, FFN: 64,
+		PostNorms: true, ContextLen: 64}.Write(t, t.TempDir())
+	m, err := NewWithOptions(path, Options{})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	h := m.Config().Hidden
+	weight := m.W.Layers[0].attnPostNorm
+
+	// Two rows whose RMS is not 1, so the assertion below is about the normalization running.
+	v := make([]float32, 2*h)
+	for i := range v {
+		v[i] = float32(i%7 + 1)
+	}
+	if err := m.postNormRows(v, weight, 2); err != nil {
+		t.Fatalf("postNormRows: %v", err)
+	}
+	for r := range 2 {
+		var sum float64
+		for _, x := range v[r*h : (r+1)*h] {
+			sum += float64(x) * float64(x)
+		}
+		if rms := math.Sqrt(sum / float64(h)); math.Abs(rms-1) > 1e-5 {
+			t.Errorf("row %d has RMS %v after the post-norm, want 1", r, rms)
+		}
+	}
+
+	// A buffer too short for the rows it claims is reported rather than sliced past: the message
+	// names all three numbers, which is what makes it actionable.
+	short := v[:len(v)-1]
+	err = m.postNormRows(short, weight, 2)
+	if err == nil {
+		t.Fatal("a buffer one value short was accepted")
+	}
+	for _, want := range []string{"63", "2 rows", "32"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %q", err.Error(), want)
+		}
+	}
+}

@@ -202,10 +202,14 @@ func TestSubmitRejectsBadRequests(t *testing.T) {
 	} else {
 		// Both sizes belong in the message: the caller has to know how far over it is, and the
 		// context length is not something it can read from here. Dropping either passed.
-		for _, want := range []string{strconv.Itoa(len(long)), strconv.Itoa(cfg.ContextLen)} {
-			if !strings.Contains(err.Error(), want) {
-				t.Errorf("error %q does not state %s", err, want)
-			}
+		//
+		// The sentence is asserted whole rather than as two separate numbers, because the two
+		// are one apart here -- long is ContextLen+1 -- and each appears in the message whichever
+		// slot it is printed from. Swapping the arguments left the package green on 2026-12-10,
+		// and the result would tell a caller their context is the length of their prompt.
+		want := fmt.Sprintf("engine: prompt is %d tokens, context is %d", len(long), cfg.ContextLen)
+		if got := err.Error(); got != want {
+			t.Errorf("error = %q, want %q", got, want)
 		}
 	}
 	if _, err := e.Submit(Request{Prompt: tok.Encode("x", true), MaxTokens: -1}); err == nil {

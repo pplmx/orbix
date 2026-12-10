@@ -379,6 +379,17 @@ func TestEmbeddingsRefusesTheTokenIDAtTheVocabularySize(t *testing.T) {
 	if !strings.Contains(w.Body.String(), "outside the vocabulary") {
 		t.Errorf("the refusal does not say the id is outside the vocabulary: %s", w.Body.String())
 	}
+	// Both numbers in the message are what a caller acts on: the id they must fix and the
+	// vocabulary the server holds. Replacing either with a neighbour left the package green on
+	// 2026-12-10, since the assertion above only checks the phrase around them.
+	for _, want := range []string{
+		fmt.Sprintf("token id %d", v),
+		fmt.Sprintf("outside the vocabulary (%d)", v),
+	} {
+		if !strings.Contains(w.Body.String(), want) {
+			t.Errorf("the refusal does not contain %q: %s", want, w.Body.String())
+		}
+	}
 }
 
 // TestEmbeddingsAcceptsDimensionsAtTheHiddenSize pins the other side of that bound.
@@ -465,5 +476,56 @@ func TestEmbeddingsDimensionsAtTheFullWidthNeedsNoTruncation(t *testing.T) {
 			t.Fatalf("component %d is %.9f with dimensions=%d and %.9f without; the full width "+
 				"should take the same path as no dimensions member", i, a[i], h, b[i])
 		}
+	}
+}
+
+// TestEmbeddingsRefusesAnInputLongerThanTheWindow covers the window message, which had no test.
+//
+// The check compares one input's length against the context, and the message prints both. Nothing
+// asserted it: swapping the two arguments, or printing a neighbouring number in either slot, left
+// the package green on 2026-12-10, and a caller who is told their context is the length of their
+// own input cannot tell which side to shorten.
+//
+// An input longer than the window is refused before any prefill, so the length is what the test
+// sends rather than something the fixture has to produce.
+func TestEmbeddingsRefusesAnInputLongerThanTheWindow(t *testing.T) {
+	srv, _ := newTestServer(t)
+	ctx := srv.cfg.ContextLen
+	long := make([]string, ctx+1)
+	for i := range long {
+		long[i] = strconv.Itoa(i % 100)
+	}
+	body := fmt.Sprintf(`{"input": [[%s]]}`, strings.Join(long, ","))
+
+	w := embedRequest(t, srv, body)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("an input of %d tokens against a %d-token window answered %d, want 400",
+			len(long), ctx, w.Code)
+	}
+	for _, want := range []string{
+		fmt.Sprintf("%d tokens", len(long)),
+		fmt.Sprintf("context is %d", ctx),
+	} {
+		if !strings.Contains(w.Body.String(), want) {
+			t.Errorf("the refusal does not contain %q: %s", want, w.Body.String())
+		}
+	}
+}
+
+// TestEmbeddingsDimensionsRefusalNamesTheModelWidth covers the number in the dimensions message.
+//
+// The comparison is pinned by TestEmbeddingsAcceptsDimensionsAtTheHiddenSize, but the message was
+// not: replacing the model's width with the width plus one left the package green, and that is the
+// number a caller uses to decide whether to truncate less.
+func TestEmbeddingsDimensionsRefusalNamesTheModelWidth(t *testing.T) {
+	srv, _ := newTestServer(t)
+	h := srv.hiddenSize()
+
+	w := embedRequest(t, srv, fmt.Sprintf(`{"input": "hi", "dimensions": %d}`, h+1))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("dimensions %d against a %d-wide model answered %d, want 400", h+1, h, w.Code)
+	}
+	if want := fmt.Sprintf("exceeds the model's %d", h); !strings.Contains(w.Body.String(), want) {
+		t.Errorf("the refusal does not contain %q: %s", want, w.Body.String())
 	}
 }

@@ -40,6 +40,32 @@ func TestRunNoArgsPrintsUsage(t *testing.T) {
 	}
 }
 
+// TestRunBareHelpPrintsUsage covers the argument count the help branch reads.
+//
+// `orbix help` with nothing after it prints the overview; `orbix help serve` reaches serve's own
+// help. The guard is `len(args) > 1 && !isHelpOnly(args[1])`, and relaxing it to `>= 1` reads
+// args[1] on a one-element slice: measured 2026-12-10, run([]string{"help"}) panicked with an
+// index-out-of-range error instead of printing anything.
+//
+// The bare form is the one the usage text tells the reader to run, so it is worth its own case
+// rather than being covered only as a side effect of a subcommand's help.
+func TestRunBareHelpPrintsUsage(t *testing.T) {
+	for _, args := range [][]string{{"help"}, {"-h"}, {"--help"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			out := captureStdout(t, func() {
+				if err := run(args); err != nil {
+					t.Fatalf("run(%v) = %v", args, err)
+				}
+			})
+			if !strings.Contains(out, "Usage:") {
+				t.Errorf("run(%v) printed no usage text:\n%s", args, out)
+			}
+		})
+	}
+	// The two-argument form is TestHelpForACommandPrintsThatCommandsFlags' subject; what this test
+	// adds is only that the guard tells the two apart without reading args[1] on the bare one.
+}
+
 // TestCommandHelpIsNotAFailure covers the exit status of `orbix <command> -h`.
 //
 // The usage text tells the reader to run exactly that to see a command's flags, and the flag

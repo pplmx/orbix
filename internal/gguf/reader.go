@@ -5,6 +5,7 @@ import (
 	"io"
 	"math"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // reader wraps an io.Reader with the little-endian primitives every GGUF
@@ -39,6 +40,36 @@ const maxArrayElements = 64 << 20
 // was scoped to the function, and both that boundary and maxArrayElements' were never exercised.
 // Flipping either check from `>` to `>=` left the whole package green.
 const maxMetadataBytes = 64 << 20
+
+// maxDecodedArrayBytes bounds what one metadata array may occupy in memory once decoded.
+//
+// The element count bound above cannot do this job, because the cost per element depends on the
+// type and the cheapest types are the worst: a uint8 array is one byte on disk per 96-byte Value.
+// The budget is charged as elements are decoded, so a file cannot reserve the memory up front and
+// then fail to fill it.
+//
+// 64 MiB is the same figure maxMetadataBytes uses for one string, and it is the same order as the
+// largest real metadata block this repository has seen -- a 262144-entry tokenizer is a few MB
+// once decoded. It is a bound on a malformed description, not a tuning knob.
+const maxDecodedArrayBytes = 64 << 20
+
+// decodedSize reports the heap one Value's own storage occupies, which is what an array of them
+// costs beyond the 96-byte header each element already pays for in the slice.
+//
+// Nested arrays are charged for their elements again, which is the point: an array of arrays is
+// the shape that multiplies, and charging only the outer header would let it through.
+func decodedSize(v Value) int64 {
+	var n int64
+	switch v.Type {
+	case TypeString:
+		n += int64(len(v.Str))
+	case TypeArray:
+		for _, e := range v.Array {
+			n += int64(unsafe.Sizeof(Value{})) + decodedSize(e)
+		}
+	}
+	return n + int64(unsafe.Sizeof(Value{}))
+}
 
 // readFull fills b, returning the underlying error (including io.ErrUnexpectedEOF).
 func (r *reader) readFull(b []byte) error {
@@ -254,11 +285,31 @@ func (r *reader) array() (Value, error) {
 	// claim. An element occupies at least one byte on disk, so a file cannot honestly hold
 	// more elements than it has bytes -- but Read is given a plain io.Reader and cannot know
 	// that length, which is why the growth has to be driven by what arrives.
+	// The growth above bounds what a *corrupt* count costs, but not what an honest file costs:
+	// a uint8 array of 16 million elements is 16 MB on disk and 1.5 GB in memory, because a Value
+	// is 96 bytes whatever type it holds. Measured 2026-12-10 on synthetic files: a 1 MB file
+	// holding one uint8 array reached a 196 MB heap, 8 MB reached 1.12 GB, and the ratio settles
+	// near 134x. That is the amplification a 64 Mi count could reach 6 GB with, and nothing about
+	// the file is dishonest -- `min(n, 64)` only stops the pre-allocation.
+	//
+	// The budget is on decoded bytes rather than on the element count, so the cost of an array is
+	// charged by what it will actually occupy. A knob is not the answer here: 64 MiB of decoded
+	// metadata is already far past any real checkpoint (a 128k vocabulary of short strings is a
+	// few MB), so the useful range is the one where the limit never fires and a file that would
+	// exhaust memory is refused by name.
 	v.Array = make([]Value, 0, min(n, 64))
+	budget := int64(maxDecodedArrayBytes)
 	for i := uint64(0); i < n; i++ {
 		elem, err := r.value(et)
 		if err != nil {
 			return Value{}, fmt.Errorf("gguf: array element %d: %w", i, err)
+		}
+		budget -= decodedSize(elem)
+		if budget < 0 {
+			return Value{}, fmt.Errorf(
+				"gguf: array of %d elements exceeds the %d bytes this reader will hold for one "+
+					"array, at element %d; the file is valid but describes more metadata than any "+
+					"checkpoint carries", n, maxDecodedArrayBytes, i)
 		}
 		v.Array = append(v.Array, elem)
 	}

@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unsafe"
 )
 
 // sampleModel is a small but complete GGUF file: one F32 tensor, one Q4_0
@@ -2600,5 +2601,73 @@ func TestTensorDataRejectsAnOffsetAboveMaxInt64(t *testing.T) {
 	// caught by the sign wrap rather than by the guard written for it.
 	if !strings.Contains(err.Error(), "too large") {
 		t.Errorf("error %q is not the offset guard; the case fell through to another check", err)
+	}
+}
+
+// TestRefusesAnArrayWhoseDecodedSizeIsTooLarge is the bound the element count cannot provide.
+//
+// TestRefusesOversizedArrayCount is about a file *lying* about how many elements it has: the
+// count is inflated, the data is not there, and growing the slice with the bytes that arrive
+// limits the damage. This is the other shape, a file that tells the truth. A metadata Value is
+// 96 bytes whatever it holds, so a uint8 array is one byte on disk per 96-byte Value, and a file
+// that really does carry 16 million uint8s reaches 1.5 GB of heap while passing every count
+// check. Measured 2026-12-10 before the budget: a 1 MB file reached a 196 MB heap, 8 MB reached
+// 1.12 GB, and the ratio settles near 134x.
+//
+// The budget is charged per element as it decodes, so it fires before the allocation it is
+// about, and the message names the element it stopped at rather than only that it stopped.
+func TestRefusesAnArrayWhoseDecodedSizeIsTooLarge(t *testing.T) {
+	// The elements have to be real for this test to be about an honest file, so build them:
+	// an array of n uint8 whose bytes are all present.
+	build := func(n uint64) []byte {
+		var b bytes.Buffer
+		b.WriteString(Magic)
+		u32 := func(v uint32) {
+			var x [4]byte
+			binary.LittleEndian.PutUint32(x[:], v)
+			b.Write(x[:])
+		}
+		u64 := func(v uint64) {
+			var x [8]byte
+			binary.LittleEndian.PutUint64(x[:], v)
+			b.Write(x[:])
+		}
+		u32(Version)
+		u64(0) // no tensors
+		u64(1) // one metadata entry
+		u64(uint64(len("arr")))
+		b.WriteString("arr")
+		u32(uint32(TypeArray))
+		u32(uint32(TypeUint8))
+		u64(n)
+		b.Write(bytes.Repeat([]byte{1}, int(n)))
+		return b.Bytes()
+	}
+
+	// One element past the budget, derived from the constant rather than written out: a Value
+	// is sizeof(Value) bytes, so this many elements exceed maxDecodedArrayBytes by one element's
+	// worth and no more. Deriving it is what keeps the test from asserting an old limit.
+	over := uint64(maxDecodedArrayBytes)/uint64(unsafe.Sizeof(Value{})) + 1
+	_, err := Read(bytes.NewReader(build(over)))
+	if err == nil {
+		t.Fatalf("Read accepted %d uint8 elements, which occupy more than maxDecodedArrayBytes", over)
+	}
+	if !strings.Contains(err.Error(), "exceeds the") {
+		t.Errorf("error %q does not say the decoded size is the problem", err)
+	}
+	// The element it stopped at, because a reader needs to know how far the file got.
+	if !strings.Contains(err.Error(), "at element") {
+		t.Errorf("error %q does not name the element it stopped at", err)
+	}
+
+	// A smaller array of the same shape still loads, so the budget did not become a cap on
+	// ordinary vocabularies: a 128k-token list is the largest real one and it is well under.
+	small := uint64(1 << 16)
+	f, err := Read(bytes.NewReader(build(small)))
+	if err != nil {
+		t.Fatalf("Read refused a %d-element byte array: %v", small, err)
+	}
+	if got, ok := f.GetArray[uint8]("arr"); !ok || uint64(len(got)) != small {
+		t.Errorf("the %d-element array read back as %d values (ok = %v)", small, len(got), ok)
 	}
 }

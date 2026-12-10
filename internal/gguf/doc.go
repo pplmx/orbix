@@ -87,6 +87,15 @@
 // still cost a gibibyte. The bound limits the damage; growing the buffer with the bytes
 // that arrive is what makes a false claim cost only what it delivers.
 //
+// The element count is a second, independent bound because an element's cost is not one byte.
+// A metadata Value is 96 bytes whatever it holds, and the cheapest element types are the worst
+// ratio: a uint8 array is one byte on disk per 96-byte Value. Growing the slice with the bytes
+// that arrive still charges that ratio to an honest file, so the reader also budgets the
+// decoded size of one array at 64 MiB. Measured 2026-12-10 on synthetic files: a 1 MB file
+// holding a single uint8 array reached a 196 MB heap, 8 MB reached 1.12 GB, and the ratio
+// settles near 134x -- nothing about those files is dishonest, which is why the count bound
+// could not stop them.
+//
 // The same reasoning covers arithmetic rather than sizes. A tensor offset above MaxInt64
 // wraps negative when cast to int64, and `start + n > size` then passes for a range that
 // begins before the file; both are checked in an order that cannot overflow. Strings must

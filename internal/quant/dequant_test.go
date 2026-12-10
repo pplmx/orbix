@@ -1491,3 +1491,51 @@ func TestBlockSizesMatchTheFormatDefinitions(t *testing.T) {
 		})
 	}
 }
+
+// TestEveryFormatDecodesTheSameBlocksInSequence covers the source stride between blocks.
+//
+// Each decoder walks its input one block at a time, so block b's bytes start at b*blockBytes. A
+// division there reads block 0 for every b: the first block comes out right and every later one
+// is a copy of it, which is invisible to any test that decodes a single block -- and every
+// per-format table in this file builds exactly one. Measured 2026-12-10, nine such sites across
+// Q5_0, Q3_K, IQ4_NL, Q2_K and Q5_K survived the package.
+//
+// The property asserted is the one those tables cannot express without a second block each:
+// decoding n blocks gives the same answer as decoding them one at a time and concatenating. It
+// says nothing about what the values mean, so it holds for every format at once, including the
+// ones whose layout only k-quants use.
+func TestEveryFormatDecodesTheSameBlocksInSequence(t *testing.T) {
+	for typ, c := range codecs {
+		if c.block <= 0 || c.size <= 0 {
+			continue
+		}
+		t.Run(typ.String(), func(t *testing.T) {
+			// Two blocks whose bytes differ, so a decoder that reads block 0 twice cannot agree
+			// with the per-block answer for the second one.
+			src := make([]byte, 2*c.size)
+			for i := range src {
+				src[i] = byte(i*7 + 3)
+			}
+			whole := make([]float32, 2*c.block)
+			if err := Decode(typ, src, whole); err != nil {
+				t.Fatalf("Decode: %v", err)
+			}
+
+			for half := range 2 {
+				alone := make([]float32, c.block)
+				if err := Decode(typ, src[half*c.size:(half+1)*c.size], alone); err != nil {
+					t.Fatalf("Decode block %d: %v", half, err)
+				}
+				for i := range c.block {
+					got, want := whole[half*c.block+i], alone[i]
+					// Bit comparison, because a garbage block can decode to a NaN and NaN != NaN
+					// would report a difference that is not there.
+					if math.Float32bits(got) != math.Float32bits(want) {
+						t.Fatalf("block %d element %d = %v, want %v (the value its own bytes "+
+							"give)", half, i, got, want)
+					}
+				}
+			}
+		})
+	}
+}

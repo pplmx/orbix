@@ -411,6 +411,13 @@ func (s *State) stepNumber(b byte) bool {
 			s.num = numExpVal
 			return true
 		}
+		// false, not endNumber(b): an exponent sign with no digits after it is not a number
+		// that ended, it is a malformed one. Writing endNumber here is an equivalent mutant
+		// rather than a bug, which is worth knowing before someone "fixes" it with a test --
+		// Step restores the whole receiver when step reports false, so the done flag
+		// endNumber sets is discarded along with everything else. Measured 2026-12-10:
+		// "1e+]" refuses the ']' identically under both forms, and the state is the same
+		// afterwards.
 		return false
 	case numExpVal:
 		if digit {

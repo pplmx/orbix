@@ -97,6 +97,19 @@ func main() {
 		}
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].funcs > rows[j].funcs })
+	// A run from the wrong directory matched nothing and printed a table of zeros with exit 0,
+	// which is the failure this file's fail() exists for one level down: every documented figure
+	// would be wrong, and the table said so in a way a reader could mistake for "the tree is
+	// empty". Measured 2026-12-10: `cd /tmp && go run /workspace/orbix/scripts/count.go -table`
+	// printed a total row of zeros and exited 0.
+	//
+	// The globs are relative to the working directory rather than to this file, and they stay
+	// that way: the numbers are meant to describe the tree the reader is standing in, and
+	// resolving paths from runtime.Caller would silently count the repository this binary was
+	// built from even when run elsewhere. What changes is that an empty answer is an error.
+	if len(rows) == 0 {
+		fail("no packages under %s: expected internal/* and cmd/orbix; run this from the repository root", base)
+	}
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "-table":

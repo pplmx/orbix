@@ -221,15 +221,23 @@ func TestChatBannerNamesEveryCommand(t *testing.T) {
 		if !strings.Contains(chatCommands, primary) {
 			t.Errorf("chatHelp lists %q but the banner (%q) does not", primary, chatCommands)
 		}
-		// An alias whose primary is missing is the same failure, reported once.
+		// Every alias chatHelp lists has to be one chatCommand actually handles. This used to
+		// test `strings.Contains(chatCommands, primary)` inside the alias loop, which repeats a
+		// check the line above just made and can therefore never fail: injecting ", /quitter,
+		// /zz" into the /exit line left the test green even though neither alias reaches a case.
+		// A reader who followed the help would get "unknown command /quitter".
+		//
+		// The banner is not the thing to check here -- the comment on chatCommands says the
+		// banner is the one-line form and leaves aliases to chatHelp. What has to hold is that
+		// the help does not advertise a name the switch drops.
 		for _, alias := range names[1:] {
 			alias = strings.TrimSpace(alias)
 			if !strings.HasPrefix(alias, "/") {
 				continue
 			}
-			if !strings.Contains(chatCommands, primary) {
-				t.Errorf("chatHelp lists %q as an alias of %q, which the banner omits",
-					alias, primary)
+			if !chatCommandIsHandled(t, alias) {
+				t.Errorf("chatHelp lists %q as an alias of %q, but chatCommand has no case for "+
+					"it, so a reader who types it is told it is unknown", alias, primary)
 			}
 		}
 	}
@@ -1777,4 +1785,25 @@ func TestChatPrefixReuseOptionChangesTheReport(t *testing.T) {
 	if !strings.Contains(off, "reused:     0 prompt positions") {
 		t.Errorf("with the option off, /stats did not report zero reuse:\n%s", off)
 	}
+}
+
+// chatCommandIsHandled reports whether chatCommand has a case for name.
+//
+// It runs the command rather than reading the switch: a source scan would match the string in
+// the help const or in a comment as readily as in a case label, which is the mistake the alias
+// loop it supports used to make about the banner. The commands have no side effects this needs
+// to undo except /clear, which is given a history it can empty.
+//
+// The unknown-command message is the thing being ruled out, so it is matched as a prefix rather
+// than checked for emptiness: every handled command writes something, and only the default writes
+// this.
+func chatCommandIsHandled(t *testing.T, name string) bool {
+	t.Helper()
+	var out bytes.Buffer
+	history := []chatTurn{{text: "x"}, {text: "y"}}
+	_, err := chatCommand(&out, name, &history, func() engine.Stats { return engine.Stats{} })
+	if err != nil {
+		t.Fatalf("chatCommand(%q): %v", name, err)
+	}
+	return !strings.HasPrefix(out.String(), "unknown command")
 }

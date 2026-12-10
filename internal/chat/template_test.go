@@ -1821,7 +1821,12 @@ func TestSetAndStatementErrors(t *testing.T) {
 
 // TestIsIdentifier pins the name rule the set tag and the expression parser share.
 func TestIsIdentifier(t *testing.T) {
-	valid := []string{"x", "_x", "x1", "x_y", "X", "_", "a1b2", "toolCalls"}
+	// Every digit is listed, not just the low ones: `r <= '9'` narrowed to `r < '9'` left the
+	// package green on 2026-12-10, because the existing names happen to use only 1 and 2. A
+	// template variable called `x9` or `a9b` would then fail to parse at the point the file uses
+	// it, which is a long way from the character that caused it.
+	valid := []string{"x", "_x", "x1", "x_y", "X", "_", "a1b2", "toolCalls",
+		"x9", "a9b", "_9", "x0", "x5"}
 	for _, s := range valid {
 		if !isIdentifier(s) {
 			t.Errorf("isIdentifier(%q) = false, want true", s)
@@ -5081,5 +5086,43 @@ func TestElseMismatchNamesTheTagAndOffset(t *testing.T) {
 		if !strings.Contains(msg, c.wantOffs) {
 			t.Errorf("Parse(%q) error %q does not say where: want %q", c.src, msg, c.wantOffs)
 		}
+	}
+}
+
+// TestALoneOpenBraceAtTheEndIsText covers the bound on the scan that looks for the next tag.
+//
+// The lexer searches for the first of '{{', '{%' and '{#' by stepping while `j+1 < len(src)`,
+// because it reads src[j] and src[j+1] together. Relaxing that to `<=` makes the last byte of a
+// template that ends in a brace index one past the end: measured 2026-12-10, Parse("{") panicked
+// with a slice bounds error rather than answering, and the whole package stayed green because no
+// fixture ends that way.
+//
+// A lone brace is ordinary text, not an error: a template is prose with tags in it, and a brace
+// that does not open one is part of the prose. The assertion is on both -- no panic, and the text
+// comes back unchanged -- because either alone would pass a lexer that dropped the character.
+func TestALoneOpenBraceAtTheEndIsText(t *testing.T) {
+	cases := []struct{ src, want string }{
+		{"{", "{"},
+		{"a{", "a{"},
+		// A brace after a real tag, so the scan has already produced one piece before it reaches
+		// the end of the template.
+		{"{{ 'x' }}{", "x{"},
+		{"{not a tag}", "{not a tag}"},
+		{"{% set y = 1 %}{", "{"},
+	}
+	for _, c := range cases {
+		t.Run(c.src, func(t *testing.T) {
+			tpl, err := Parse(c.src)
+			if err != nil {
+				t.Fatalf("Parse(%q): %v", c.src, err)
+			}
+			got, err := tpl.Render(nil, Inputs{})
+			if err != nil {
+				t.Fatalf("Render(%q): %v", c.src, err)
+			}
+			if got != c.want {
+				t.Errorf("Render(%q) = %q, want %q", c.src, got, c.want)
+			}
+		})
 	}
 }

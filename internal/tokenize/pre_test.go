@@ -1,6 +1,7 @@
 package tokenize
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -3966,4 +3967,107 @@ func TestPreNameAliasesMatchUpstreamsBranches(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestPreSplitFastPathAgreesWithTheSlowOne pins the shortcut at the top of preSplit.
+//
+// When the family's earlier expressions leave the text as one unchanged piece -- the common case,
+// since most families have no leading rule at all -- preSplit calls splitByRule directly instead
+// of running it per piece. The two paths have to agree, because the only difference intended is
+// that one skips a loop.
+//
+// `len(pieces) == 1 && pieces[0] == text` is the condition, and both halves survive being flipped
+// -- measured 2026-12-10 -- because the shortcut turns out to be an equivalence for every family
+// rather than an optimisation with an edge: over all of knownPreNames and inputs whose leading
+// rules really do cut (a newline, digits from the right, CJK), the piece-then-rule path and the
+// whole-text path agree, so skipping the loop cannot change an answer. What the test buys is that
+// claim being checked rather than assumed: a family added later whose earlier expression makes
+// the two paths diverge fails here, and that is the case the condition exists to guard.
+func TestPreSplitFastPathAgreesWithTheSlowOne(t *testing.T) {
+	inputs := []string{
+		"abc123def", // the ordinary case: no leading rule fires, so the shortcut is taken
+		"\nabc",     // leadingNewlinePass
+		"中文abc",     // cjk
+		" leading",  // an ordinary word with a space
+		"a1b2c3",    // digitsFromRight and preDigits
+		"",
+	}
+	for _, name := range knownPreNames {
+		t.Run(name, func(t *testing.T) {
+			tok := tokenizerForPre(t, name)
+			fam, ok := preFamilyOf(tok.pre)
+			if !ok || fam.whitespaceOnly || fam.stopSet != "" || fam.coder || fam.falcon ||
+				fam.chameleon || fam.kimiK2 || fam.deepseekLLM || fam.tinyAya ||
+				fam.newlineRuns || fam.zonos3 || fam.partition ||
+				(fam.digitsFromRight && !fam.caseSplit && !fam.letterMarks) {
+				// Families whose entry point is not the piece-then-rule shape return before the
+				// shortcut is reached, so there is nothing to compare.
+				t.Skip("this family does not reach the shortcut")
+			}
+			for _, in := range inputs {
+				got := tok.preSplit(in)
+				want := slowPreSplit(in, fam)
+				if !slices.Equal(got, want) {
+					t.Errorf("preSplit(%q) = %q, slow path = %q", in, got, want)
+				}
+			}
+		})
+	}
+}
+
+// tokenizerForPre builds a tokenizer whose pre-tokenizer is the named family.
+func tokenizerForPre(t *testing.T, name string) *Tokenizer {
+	t.Helper()
+	path := gguftest.Model{
+		Vocab:          []string{"<unk>", "<s>", "</s>", "\u2581", "a"},
+		Merges:         []string{"a a"},
+		TokenizerModel: "gpt2",
+		NoBytes:        true,
+		Pre:            name,
+		ContextLen:     64,
+	}.Write(t, t.TempDir())
+	f, err := gguf.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	tok, err := New(f)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return tok
+}
+
+// slowPreSplit is preSplit with the one-piece shortcut removed, written the way the function
+// would look without it. It exists only to be compared against.
+func slowPreSplit(text string, fam preRule) []string {
+	if text == "" {
+		return []string{text}
+	}
+	pieces := []string{text}
+	if fam.leadingNewlinePass {
+		pieces = splitNewlineRuns(text)
+	}
+	if fam.digitsFromRight {
+		pieces = splitDigitsFromRight(text, false, false)
+	}
+	if fam.preDigits > 0 {
+		pieces = splitDigitGroups(pieces, fam.preDigits)
+	}
+	if fam.cjk {
+		pieces = splitCJK(pieces)
+	}
+	if fam.asian {
+		pieces = splitEach(pieces, splitAsianRuns)
+	}
+	if fam.youtuScripts {
+		pieces = splitYoutuScripts(text)
+	}
+	var out []string
+	for _, piece := range pieces {
+		out = append(out, splitByRule(piece, fam)...)
+	}
+	if fam.postDigits > 0 {
+		out = splitDigitGroups(out, fam.postDigits)
+	}
+	return out
 }

@@ -466,3 +466,37 @@ func TestNaNScaleTensorMustNameARealTensor(t *testing.T) {
 		t.Errorf("error %q does not explain the block requirement", err)
 	}
 }
+
+// TestNegativeSpecialIDOmitsTheKey covers the request for a model that declares no BOS.
+//
+// BOSID is an int, and a negative one is how a caller says "this checkpoint has no BOS key" --
+// the only shape that makes an empty prompt encode to nothing, which TestRunRefusesAnEmptyEncoding
+// in cmd/orbix needs. The key used to be written through u32KV, whose conversion from int is
+// modular, so BOSID -1 reached the file as 4294967295: a key that was present with a value no
+// vocabulary has, which is a different thing from a key that is absent, and which tokenize is
+// right to refuse.
+func TestNegativeSpecialIDOmitsTheKey(t *testing.T) {
+	path := Model{NoEOS: true, ContextLen: 64, BOSID: -1}.Write(t, t.TempDir())
+	f, err := gguf.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if v, ok := f.Uint32("tokenizer.ggml.bos_token_id"); ok {
+		t.Fatalf("bos_token_id is present with value %d; a negative BOSID must omit the key", v)
+	}
+	// The positive path is unaffected, so this is a special case and not a blanket omission.
+	path = Model{Vocab: []string{"<unk>", "<s>", "a"}, BOSID: 1}.Write(t, t.TempDir())
+	f, err = gguf.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if v, ok := f.Uint32("tokenizer.ggml.bos_token_id"); !ok || v != 1 {
+		t.Errorf("bos_token_id = (%d, %v), want (1, true)", v, ok)
+	}
+	// No empty key leaks into the directory: the writer encodes every kv it is handed.
+	for k := range f.All() {
+		if k == "" {
+			t.Error("the file carries an empty metadata key")
+		}
+	}
+}

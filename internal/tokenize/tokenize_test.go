@@ -1370,3 +1370,58 @@ func TestEncodeChunkMergesAtTheEndsOfTheChain(t *testing.T) {
 		}
 	}
 }
+
+// TestSpecialIDsMustFitAnInt32 covers the truncation that made a BOS vanish without a word.
+//
+// The ids are read as uint32 and stored as int32, so 2^31 came back as -2147483648. Every check
+// that reads an id tests `>= 0` to mean "this model has one", so a negative BOS reads as "no BOS":
+// measured 2026-12-10 on the synthetic fixture with `bos_token_id = 2147483648`, New succeeded,
+// bosID was -2147483648, and Encode("a", true) returned the text tokens alone. Nothing reported
+// anything wrong.
+//
+// The check is the int32 range and not the vocabulary size, because an id outside the vocabulary
+// is something a file legitimately carries: gguftest writes NoEOSSentinel (2^30) so that a
+// fixture's generation never reaches an EOS, and the fixture would become unusable if New refused
+// it. Both sides are asserted here -- 2^30 loads, 2^31 is refused -- so a check that tightened
+// into a vocabulary bound fails rather than passing quietly.
+func TestSpecialIDsMustFitAnInt32(t *testing.T) {
+	build := func(t *testing.T, key string, id int) error {
+		t.Helper()
+		m := gguftest.Model{Vocab: []string{"<unk>", "<s>", "a", "b"}}
+		switch key {
+		case "tokenizer.ggml.bos_token_id":
+			m.BOSID = id
+		case "tokenizer.ggml.eos_token_id":
+			m.EOSID = id
+		default:
+			t.Fatalf("no fixture field for %s", key)
+		}
+		f, err := gguf.Open(m.Write(t, t.TempDir()))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		_, err = New(f)
+		return err
+	}
+
+	for _, key := range []string{
+		"tokenizer.ggml.bos_token_id",
+		"tokenizer.ggml.eos_token_id",
+	} {
+		t.Run(key, func(t *testing.T) {
+			// The sentinel above the vocabulary but inside int32 is accepted: the fixture's
+			// own NoEOS mechanism depends on it.
+			if err := build(t, key, gguftest.NoEOSSentinel); err != nil {
+				t.Errorf("%d was refused, but an id outside the vocabulary is legal: %v",
+					gguftest.NoEOSSentinel, err)
+			}
+			// 2^31 truncates to a negative int32, which reads as "no such token".
+			const tooBig = 1 << 31
+			if err := build(t, key, tooBig); err == nil {
+				t.Fatalf("%d was accepted; it truncates to a negative int32", int(tooBig))
+			} else if !strings.Contains(err.Error(), key) {
+				t.Errorf("error %q does not name the key %s", err, key)
+			}
+		})
+	}
+}

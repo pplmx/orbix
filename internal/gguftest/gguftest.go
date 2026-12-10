@@ -440,7 +440,7 @@ func (m Model) Bytes() ([]byte, error) {
 		offset += int(n) * 4
 	}
 
-	return buildFile(m.kvs(), infos, data), nil
+	return buildFile(withoutEmptyKeys(m.kvs()), infos, data), nil
 }
 
 // fillWeights writes deterministic values into one tensor.
@@ -568,8 +568,8 @@ func (m Model) kvs() []kv {
 		arrayKV("tokenizer.ggml.tokens", gguf.TypeString, tokens),
 		arrayKV("tokenizer.ggml.token_type", gguf.TypeInt32, types),
 		arrayKV("tokenizer.ggml.scores", gguf.TypeFloat32, scores),
-		u32KV("tokenizer.ggml.bos_token_id", m.BOSID),
-		u32KV("tokenizer.ggml.eos_token_id", m.EOSID),
+		specialIDKV("tokenizer.ggml.bos_token_id", m.BOSID),
+		specialIDKV("tokenizer.ggml.eos_token_id", m.EOSID),
 		u32KV("tokenizer.ggml.unknown_token_id", 0),
 	)
 	// A SentencePiece vocabulary prepends a space during training, so the key is written
@@ -821,6 +821,38 @@ func itoa(v int) string {
 // strKV, u32KV, f32KV, boolKV, and arrayKV build metadata entries.
 func strKV(k, v string) kv {
 	return kv{Key: k, Value: gguf.Value{Type: gguf.TypeString, Str: v}}
+}
+
+// specialIDKV writes a special-token id, omitting the key for a negative id.
+//
+// A negative BOSID is how a caller asks for a model that declares no BOS at all -- the one
+// shape that makes an empty prompt encode to nothing. Writing it through u32KV put 4294967295
+// in the file, because the conversion from int is modular: the key was then present with a value
+// no vocabulary has, which is a different thing from the key being absent. Omitting it is what a
+// checkpoint without that key actually looks like.
+func specialIDKV(k string, v int) kv {
+	if v < 0 {
+		// Key == "" is the marker kvs() drops; an empty key written into the file would be a
+		// different defect from the one this avoids.
+		return kv{}
+	}
+	return u32KV(k, v)
+}
+
+// withoutEmptyKeys drops the placeholders specialIDKV returns for an omitted id.
+//
+// The writer encodes every entry it is handed, so a kv with no key would put a zero-length key
+// into the file's metadata map -- a key no loader asked for, and one that makes the file's
+// directory disagree with what the caller described.
+func withoutEmptyKeys(kvs []kv) []kv {
+	out := kvs[:0:0]
+	for _, e := range kvs {
+		if e.Key == "" {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
 }
 
 func u32KV(k string, v int) kv {

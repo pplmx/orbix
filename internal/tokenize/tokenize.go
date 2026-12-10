@@ -2,6 +2,7 @@ package tokenize
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -484,9 +485,15 @@ func loadTokenMetadata(f *gguf.File, t *Tokenizer) error {
 	})
 
 	if id, ok := f.Uint32("tokenizer.ggml.unknown_token_id"); ok {
+		if err := checkSpecialID("tokenizer.ggml.unknown_token_id", id); err != nil {
+			return err
+		}
 		t.unknownID = int32(id)
 	}
 	if id, ok := f.Uint32("tokenizer.ggml.bos_token_id"); ok {
+		if err := checkSpecialID("tokenizer.ggml.bos_token_id", id); err != nil {
+			return err
+		}
 		t.bosID = int32(id)
 	}
 	// The family default is the pre-tokenizer's, so the file's explicit answer is read
@@ -496,6 +503,9 @@ func loadTokenMetadata(f *gguf.File, t *Tokenizer) error {
 		t.addBOS = &v
 	}
 	if id, ok := f.Uint32("tokenizer.ggml.eos_token_id"); ok {
+		if err := checkSpecialID("tokenizer.ggml.eos_token_id", id); err != nil {
+			return err
+		}
 		t.eosID = int32(id)
 	}
 	// The vocab family decides both the space marker and whether a leading space is
@@ -680,6 +690,27 @@ func loadPreTokenization(f *gguf.File, t *Tokenizer) error {
 	}
 
 	return nil
+}
+
+// checkSpecialID refuses a special-token id that int32 cannot hold.
+//
+// The ids are read as uint32 and stored as int32, so an id at or above 2^31 truncated to a
+// negative number. The consequence was silent: a BOS of 2^31 became -1, which every `id >= 0`
+// check in this file reads as "this model has no BOS", so Encode with addSpecial emitted no BOS
+// at all and reported no error. Measured 2026-12-10 on the synthetic fixture with
+// `bos_token_id = 2147483648`: bosID came out -2147483648 and Encode("a", true) returned the text
+// tokens alone.
+//
+// The check is on the int32 range, not on the vocabulary size, because an id outside the
+// vocabulary is a legitimate thing for a file to carry: gguftest writes NoEOSSentinel for exactly
+// that purpose, so that a fixture's generation never reaches an EOS. What no file can mean is an
+// id that cannot be represented at all, and that is the case this refuses -- naming the key, the
+// id and what the field can hold.
+func checkSpecialID(key string, id uint32) error {
+	if id <= math.MaxInt32 {
+		return nil
+	}
+	return fmt.Errorf("tokenize: %s is %d, which does not fit the int32 an index uses", key, id)
 }
 
 func fillNeg1() (out [256]int32) {

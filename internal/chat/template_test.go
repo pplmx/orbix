@@ -5253,3 +5253,35 @@ func TestADeeplyNestedVariableIsRefused(t *testing.T) {
 		t.Errorf("nested-4 tojson = %q, want %q", got, want)
 	}
 }
+
+// TestIsDefinedOnAListIndexSitsOnItsBounds covers the both ends of a subscript's definedness.
+//
+// An out-of-range index is the absent case rather than an error, because that is what the
+// template is asking about -- so the answer is `n >= 0 && n < len(list)`. Each end fails on its
+// own: `>` refuses index 0, the first element of every list, and `<=` accepts index len, which is
+// one past the end. Neither was covered: the existing subscript case tests `messages[0].role`,
+// which is the message slice's own path rather than a caller's list variable, and it never asks
+// about an index past the end. Measured 2026-12-10, `xs[0] is defined` answered false under the
+// lower-bound flip.
+func TestIsDefinedOnAListIndexSitsOnItsBounds(t *testing.T) {
+	xs := []any{"a", "b"}
+	in := Inputs{Variables: map[string]any{"xs": xs}}
+	cases := []struct{ src, want string }{
+		// Inside the list, first and last.
+		{`{% if xs[0] is defined %}y{% else %}n{% endif %}`, "y"},
+		{`{% if xs[1] is defined %}y{% else %}n{% endif %}`, "y"},
+		// One past the end, and a negative index: both absent.
+		{`{% if xs[2] is defined %}y{% else %}n{% endif %}`, "n"},
+		{`{% if xs[-1] is defined %}y{% else %}n{% endif %}`, "n"},
+	}
+	for _, c := range cases {
+		if got := render(t, c.src, nil, in); got != c.want {
+			t.Errorf("%s rendered %q, want %q", c.src, got, c.want)
+		}
+	}
+	// The same bounds through the negated spelling, since that is a separate arm of the switch
+	// in some Jinja implementations and cheap to pin here.
+	if got := render(t, `{% if xs[0] is not defined %}absent{% else %}bound{% endif %}`, nil, in); got != "bound" {
+		t.Errorf("xs[0] is not defined rendered %q, want %q", got, "bound")
+	}
+}

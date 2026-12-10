@@ -86,6 +86,20 @@ func scalarAs[T Scalar](v Value) (T, bool) {
 			if v.Float != math.Trunc(v.Float) || math.IsInf(v.Float, 0) || math.IsNaN(v.Float) {
 				return zero, false
 			}
+			// The range check is not redundant with intAs. Go leaves an out-of-range float →
+			// integer conversion implementation-defined, and amd64 answers MinInt64, so
+			// int64(1e300) is a perfectly ordinary-looking number that intAs then accepts. A
+			// float larger than MaxInt64 became MinInt64 with ok true, which is the wrapping
+			// Get's contract says an integer destination never does: measured 2026-12-10,
+			// scalarAs[int64](Value{TypeFloat64, 1e300}) returned (-9223372036854775808, true)
+			// while the same value asked for as uint64 correctly returned false.
+			//
+			// 2^63 is exact in float64, so the comparison is too, and MaxInt64 is not
+			// representable there -- `v.Float >= 2^63` is the correct upper test, not
+			// `> MaxInt64`. The lower bound is inclusive because -2^63 is a valid int64.
+			if v.Float < -9223372036854775808 || v.Float >= 9223372036854775808 {
+				return zero, false
+			}
 			return intAs[T](int64(v.Float))
 		}
 		if v.Type.isUnsigned() {

@@ -1093,6 +1093,58 @@ func TestScalarAsFloatToInteger(t *testing.T) {
 	}
 }
 
+// TestScalarAsFloatToWideIntStaysInRange covers the destination widths the case above cannot.
+//
+// int32 does catch 1e300, but only because intAs refuses the value int64(v.Float) produced --
+// and for a destination as wide as int64 there is no wider check left to do it. Go leaves an
+// out-of-range float → integer conversion implementation-defined and amd64 answers MinInt64, so
+// int64(1e300) is an ordinary-looking number that intAs then accepts: measured 2026-12-10,
+// scalarAs[int64] and scalarAs[int] both returned (-9223372036854775808, true) for 1e300 and for
+// -1e300, while the same value asked for as uint64 correctly returned false. Get's contract says
+// an integer destination is refused when the value does not fit, so this was a wrapped number
+// reported as a successful read.
+//
+// The boundaries are 2^63, which is exact in float64 and must be refused, and -2^63, which is
+// exactly MinInt64 and must be accepted. A test that only fed 1e300 would pass under a range check
+// written against any smaller bound.
+func TestScalarAsFloatToWideIntStaysInRange(t *testing.T) {
+	const twoTo63 = 9223372036854775808.0 // 2^63, exact in float64
+	cases := []struct {
+		name   string
+		f      float64
+		want64 int64
+		wantOK bool
+	}{
+		{"far above the range", 1e300, 0, false},
+		{"far below the range", -1e300, 0, false},
+		{"largest finite float64", math.MaxFloat64, 0, false},
+		{"just above MaxInt64 as a float", 9.3e18, 0, false},
+		{"just below MinInt64 as a float", -9.3e18, 0, false},
+		{"exactly 2^63", twoTo63, 0, false},
+		{"exactly -2^63", -twoTo63, math.MinInt64, true},
+		{"2^62", 1 << 62, 1 << 62, true},
+		{"zero", 0, 0, true},
+		{"negative one", -1, -1, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			v := Value{Type: TypeFloat64, Float: c.f}
+			got, ok := scalarAs[int64](v)
+			if ok != c.wantOK {
+				t.Fatalf("scalarAs[int64](%g) ok = %v, want %v", c.f, ok, c.wantOK)
+			}
+			if ok && got != c.want64 {
+				t.Errorf("scalarAs[int64](%g) = %d, want %d", c.f, got, c.want64)
+			}
+			// int is a second destination type, and the same conversion serves both; asserting
+			// only one leaves the other free to be widened independently later.
+			if _, ok := scalarAs[int](v); ok != c.wantOK {
+				t.Errorf("scalarAs[int](%g) ok = %v, want %v", c.f, ok, c.wantOK)
+			}
+		})
+	}
+}
+
 // TestScalarAsIntegerToFloat covers the signed-integer-to-float direction. Only the
 // unsigned case was reached before, because the fixture's large value happens to be
 // unsigned; a negative metadata value is the interesting one, since a conversion that

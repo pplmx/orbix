@@ -4031,3 +4031,49 @@ func TestPenaltiesSkipTokensOutsideTheLogitRow(t *testing.T) {
 		t.Errorf("id 0 was not penalised: %v", first)
 	}
 }
+
+// TestFrequencyPenaltyScalesWithPromptOccurrences pins the one reading of the count that was
+// never decided.
+//
+// applyPenalties counts a token's occurrences to scale the frequency penalty. The prompt's run
+// was recorded with `seen[tok] = 1`, so a token the prompt repeated three times cost the same as
+// one it used once, while the comment beside it said "every prompt token is seen once" and the
+// one further down said "occurrences including the prompt's". Changing the assignment to `++` --
+// the reading those comments describe -- left the whole engine suite green on 2026-12-10.
+//
+// A prompt-only request is enough to see the difference: nothing was generated, so the count is
+// the prompt's alone. The exact value is asserted rather than "greater than before", because a
+// penalty applied twice and a penalty applied once to the wrong count both look like a change.
+func TestFrequencyPenaltyScalesWithPromptOccurrences(t *testing.T) {
+	logitsAfter := func(prompt []int32, presence, frequency float32) []float32 {
+		t.Helper()
+		logits := make([]float32, 8)
+		applyPenalties(logits, &Request{
+			Prompt: prompt, PresencePenalty: presence, FrequencyPenalty: frequency,
+		}, nil)
+		return logits
+	}
+
+	// Three occurrences, frequency 1: the token is pushed down by exactly 3.
+	thrice := logitsAfter([]int32{5, 5, 5}, 0, 1)
+	if got := thrice[5]; got != -3 {
+		t.Errorf("a token occurring 3 times with frequency_penalty 1 moved by %v, want -3", got)
+	}
+	// Once: the same request with one occurrence moves by 1, so the difference between these two
+	// answers is the count and nothing else.
+	once := logitsAfter([]int32{5}, 0, 1)
+	if got := once[5]; got != -1 {
+		t.Errorf("a token occurring once moved by %v, want -1", got)
+	}
+	// The presence penalty is a constant, so the same three occurrences cost it 1, not 3. This is
+	// the half a fix to the frequency count must not drag along with it.
+	presence := logitsAfter([]int32{5, 5, 5}, 1, 0)
+	if got := presence[5]; got != -1 {
+		t.Errorf("presence_penalty 1 on a token occurring 3 times moved it by %v, want -1", got)
+	}
+	// Both together: 1 + 3.
+	both := logitsAfter([]int32{5, 5, 5}, 1, 1)
+	if got := both[5]; got != -4 {
+		t.Errorf("presence 1 plus frequency 1 on 3 occurrences moved by %v, want -4", got)
+	}
+}

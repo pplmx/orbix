@@ -1219,12 +1219,17 @@ func applyPenalties(logits []float32, req *Request, out []int32) {
 	if req.PresencePenalty == 0 && req.FrequencyPenalty == 0 {
 		return
 	}
-	// The counts of generated tokens, then the prompt's, because every prompt token is seen once.
-	// A token counts once per occurrence for the frequency penalty and once in total for the
-	// presence penalty.
+	// One count per token id: the prompt's occurrences plus the generated ones. The frequency
+	// penalty scales with that count, so a token the prompt repeats is penalised in proportion to
+	// how often it appears -- which is what the field is for. Counting the prompt's run as a
+	// single occurrence (the `seen[tok] = 1` this used to be) made a three-times-repeated token
+	// cost the same as one that appeared once, and nothing asserted either reading.
+	//
+	// The presence penalty is a constant rather than a scaled one, so it does not care about the
+	// count at all: a token seen any number of times takes exactly its value.
 	seen := make(map[int32]int32, len(out)+16)
 	for _, tok := range req.Prompt {
-		seen[tok] = 1
+		seen[tok]++
 	}
 	for _, tok := range out {
 		seen[tok]++
@@ -1238,8 +1243,9 @@ func applyPenalties(logits []float32, req *Request, out []int32) {
 			penalty += req.PresencePenalty
 		}
 		if req.FrequencyPenalty != 0 {
-			// n is occurrences including the prompt's single one, and the frequency penalty
-			// scales with that count rather than with the count after the first.
+			// n is the token's total occurrences across the prompt and the reply, which is the
+			// count the field is defined against -- not "occurrences after the first", which
+			// would leave a token seen once unpenalised.
 			penalty += req.FrequencyPenalty * float32(n)
 		}
 		logits[tok] -= penalty

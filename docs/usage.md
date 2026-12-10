@@ -125,6 +125,14 @@ is asking for different text, not expressing a tolerance, and all three measured
 output with and without them. Fields describing the *response* are refused with a 400 naming every
 one, since a client that sent `n: 3` indexes `choices[2]`.
 
+The two penalties count occurrences differently, which is the distinction the fields themselves
+make. `frequency_penalty` scales with how many times a token appears across the prompt and the
+reply, so a token the prompt repeats three times is pushed down three times as far as one it uses
+once; `presence_penalty` is a constant, so any token that has appeared at all takes exactly its
+value however often it appeared. A prompt-only request shows the difference without generating
+anything: three copies of one token with `frequency_penalty: 1` move its logit by -3 and with
+`presence_penalty: 1` by -1.
+
 `response_format: {"type": "json_object"}` is served, and the promise it makes is kept by
 constraining the reply rather than by hoping: every sampling step is restricted to tokens that
 keep the output a prefix of a valid JSON document, and the sequence stops when that document

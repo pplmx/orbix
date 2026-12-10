@@ -630,10 +630,9 @@ func (e *Engine) Pump() int {
 	}
 
 	// EOSID is -1 when the file does not define the key, and 0 is a legal id rather than a
-	// sentinel, which is why this is `>= 0`. The 0 case cannot be reached through gguftest: its
-	// resolve() rewrites a zero BOSID and EOSID to 1 and 2 together, so a fixture cannot state
-	// "end on token 0". A real file can, and the comparison above is what honours it -- there is
-	// no test for it because the fixture cannot express it, not because the case is unimportant.
+	// sentinel, which is why this is `>= 0`. TestStopTokenZeroIsAnEndOfSequence pins the 0 case:
+	// gguftest rewrites a zero BOSID and EOSID together only when both are zero, so naming a BOS
+	// leaves EOSID 0 in the file and a sampler can make the engine emit that id.
 	eos := int32(-1)
 	if v := e.model.Config().EOSID; v >= 0 {
 		eos = int32(v)

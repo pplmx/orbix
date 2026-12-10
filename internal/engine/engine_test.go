@@ -330,6 +330,44 @@ func TestInterleavingMatchesSequentialResults(t *testing.T) {
 	}
 }
 
+// TestStopTokenZeroIsAnEndOfSequence covers the id the engine treats as "no key" one position away.
+//
+// A file that does not define tokenizer.ggml.eos_token_id loads EOSID as -1, and 0 is a legal id
+// rather than a sentinel -- so the check is `v >= 0`. As `v > 0` a model whose end-of-sequence
+// token is the first in its vocabulary never stops: measured 2026-12-10, a sampler pinned to id 0
+// ran the full budget and reported "length" where the engine should have ended on its first token.
+//
+// A fixture can express this even though gguftest rewrites zeros: resolve() adjusts BOSID and EOSID
+// together only when *both* are zero, so naming a BOS leaves EOSID 0 intact. The sampler decides
+// the emitted id, which is what makes the case reachable without depending on the fixture's
+// greedy path.
+func TestStopTokenZeroIsAnEndOfSequence(t *testing.T) {
+	path := gguftest.Model{BOSID: 1, EOSID: 0, ContextLen: 64}.Write(t, t.TempDir())
+	e, tok := loadModelAt(t, path, Options{})
+	if got := e.model.Config().EOSID; got != 0 {
+		t.Fatalf("the fixture declares EOS id %d, not 0; the case is not being exercised", got)
+	}
+
+	ch, err := e.Submit(Request{
+		Prompt:    tok.Encode("hi", true),
+		MaxTokens: 8,
+		Sampler:   &fixedSampler{tok: 0},
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	for e.Pump() > 0 {
+	}
+	out, reason := collect(t, ch)
+	if len(out) != 0 {
+		t.Errorf("generated %d tokens through an end-of-sequence token; the first sampled id "+
+			"is EOS, so nothing should have been emitted", len(out))
+	}
+	if reason != "stop" {
+		t.Errorf("finish reason = %q, want stop", reason)
+	}
+}
+
 func TestStopToken(t *testing.T) {
 	// One fixture, two engines: the first learns the greedy continuation, the second
 	// checks that stopping on it ends the request. Sharing the path is what makes the

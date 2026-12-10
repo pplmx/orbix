@@ -2804,3 +2804,105 @@ func TestUsageBannerAndDispatchNameTheSameCommands(t *testing.T) {
 			"the other means `orbix <name>` fails while `orbix help` still offers it", banner, dispatch)
 	}
 }
+
+// TestRunPromptHandlesTheSeparator covers the `--` branch of promptFromArgs, which nothing drove.
+//
+// The separator is what lets a prompt start with a dash: `orbix run -- "-5 degrees outside"`.
+// Where flag.Parse leaves it depends on what came before it -- consumed after the flags, or still
+// in fs.Args() when Parse stopped at an earlier non-flag word -- and the branch has to strip it
+// from the prompt either way. Neither the separator nor a leading-dash prompt appeared in the
+// existing table, and flipping `case at >= 0` to `> 0` or `words[at+1:]` to `words[at-1]` left the
+// package green on 2026-12-10: the first put a literal "--" into the prompt when the separator was
+// the first remaining word, the second panicked with a negative slice bound on the same input.
+func TestRunPromptHandlesTheSeparator(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		// Parse consumes the separator: fs.Args() no longer holds it, and the words after it are
+		// the prompt, dash and all.
+		{"separator before a dash prompt", []string{"--", "-5 degrees outside"}, "-5 degrees outside"},
+		// Parse stopped at a non-flag word, so the separator is still in fs.Args() and has to be
+		// dropped from the middle.
+		{"separator between words", []string{"hello", "--", "world"}, "hello world"},
+		// Two separators: the first terminates parsing, the second survives into fs.Args() at
+		// index 0. Stripping it from the front is the case `at > 0` lost.
+		{"separator as the first remaining word", []string{"--", "--", "x"}, "x"},
+		// No separator at all still joins every word.
+		{"no separator", []string{"hello", "world"}, "hello world"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fs := flag.NewFlagSet("run", flag.ContinueOnError)
+			fs.SetOutput(nil)
+			if err := fs.Parse(c.args); err != nil {
+				t.Fatalf("Parse(%v): %v", c.args, err)
+			}
+			got, err := promptFromArgs(fs, c.args)
+			if err != nil {
+				t.Fatalf("promptFromArgs(%v): %v", c.args, err)
+			}
+			if got != c.want {
+				t.Errorf("promptFromArgs(%v) = %q, want %q", c.args, got, c.want)
+			}
+		})
+	}
+}
+
+// TestRunStatsNotesAWindowCutOnlyWhenItCutSomething covers the two halves of the cut note.
+//
+// The note says the window cut the budget, so it belongs on a run that asked for more than the
+// window had. Two shapes must not print it: a run that fits exactly (nothing was cut) and a run
+// where the model stopped itself (fewer tokens, but the window had room). The second is why the
+// condition tests the cache being full rather than just `n < maxTokens`; the first is why it also
+// tests `n < maxTokens`. Relaxing the `&&` to `||` left the package green on 2026-12-10 and made
+// an exact-fit run claim its budget had been cut.
+//
+// The prompt length is measured rather than assumed: the fixture's tokenizer decides it, and a
+// hard-coded number would pin the vocabulary instead of the boundary.
+func TestRunStatsNotesAWindowCutOnlyWhenItCutSomething(t *testing.T) {
+	const nCtx = 64
+	path := gguftest.Model{NoEOS: true, ContextLen: nCtx}.Write(t, t.TempDir())
+	prompt := strings.Repeat("word ", 5)
+
+	stats := func(maxTokens int) string {
+		t.Helper()
+		out := captureStderr(t, func() {
+			if err := cmdRun([]string{"--model", path, "--max-tokens", fmt.Sprint(maxTokens),
+				"--stats", prompt}); err != nil {
+				t.Fatalf("cmdRun(max-tokens %d): %v", maxTokens, err)
+			}
+		})
+		return out
+	}
+
+	// The prompt's own length, then the room the window leaves for generation.
+	first := stats(1)
+	m := regexp.MustCompile(`prompt: (\d+) tokens`).FindStringSubmatch(first)
+	if m == nil {
+		t.Fatalf("the stats report has no prompt line:\n%q", first)
+	}
+	promptTokens, err := strconv.Atoi(m[1])
+	if err != nil {
+		t.Fatalf("prompt token count %q: %v", m[1], err)
+	}
+	room := nCtx - promptTokens
+	if room < 2 {
+		t.Fatalf("the fixture leaves %d tokens of room, too few for a boundary", room)
+	}
+
+	// Exactly the room: the budget was reached, not cut, so no note.
+	if out := stats(room); strings.Contains(out, "window is full") {
+		t.Errorf("a budget of %d against %d tokens of room reported a cut:\n%q", room, room, out)
+	}
+	// One more than the room: the window cut it, so the note appears and names both numbers.
+	over := stats(room + 1)
+	if !strings.Contains(over, "window is full") {
+		t.Errorf("a budget of %d against %d tokens of room did not report the cut:\n%q",
+			room+1, room, over)
+	}
+	if want := fmt.Sprintf("%d-token window", nCtx); !strings.Contains(over, want) {
+		t.Errorf("the note does not name the %s:\n%q", want, over)
+	}
+}

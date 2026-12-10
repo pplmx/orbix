@@ -147,6 +147,22 @@ func TestVariablesRenderLikeJinja2(t *testing.T) {
 		// reported "index out of range [2] with length 2" instead of the quoted string. The
 		// three offsets the comment on jsonNumberLiteral calls unreachable are unreachable from
 		// this package's own numbers; they are reachable from a caller's.
+		// Every digit, because `text[i] <= '9'` narrowed to `< '9'` makes 9 not a digit and
+		// turns a legitimate number into a quoted string: measured 2026-12-10, jsonNumberLiteral("9")
+		// returned false and the package stayed green, since every other case here happens to use
+		// a number without a 9 in it. A template tojson-ing a caller's counter would send "9"
+		// where the schema says number.
+		{"tojson of zero", `{{ n|tojson }}`, map[string]any{"n": json.Number("0")}, "0"},
+		{"tojson of a fraction below one", `{{ n|tojson }}`,
+			map[string]any{"n": json.Number("0.5")}, "0.5"},
+		{"tojson of nine", `{{ n|tojson }}`, map[string]any{"n": json.Number("9")}, "9"},
+		{"tojson of ninety-nine", `{{ n|tojson }}`, map[string]any{"n": json.Number("99")}, "99"},
+		{"tojson of a nine in the fraction", `{{ n|tojson }}`,
+			map[string]any{"n": json.Number("1.9")}, "1.9"},
+		{"tojson of a nine in the exponent", `{{ n|tojson }}`,
+			map[string]any{"n": json.Number("1e9")}, "1e9"},
+		{"tojson of a negative nine", `{{ n|tojson }}`,
+			map[string]any{"n": json.Number("-9")}, "-9"},
 		{"tojson of a json.Number ending in the exponent marker", `{{ n|tojson }}`,
 			map[string]any{"n": json.Number("1e")}, `"1e"`},
 		{"tojson of a json.Number ending in an exponent sign", `{{ n|tojson }}`,

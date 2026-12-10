@@ -1288,6 +1288,15 @@ func TestWriteJSONStringEscapesNonASCII(t *testing.T) {
 		// ASCII passes through, including the characters json.Marshal escapes itself.
 		{"plain", `"plain"`},
 		{`q"b\s`, `"q\"b\\s"`},
+		// The three boundaries the two comparisons in writeJSONString turn on, each from both
+		// sides. The existing cases are all well inside a range, so `r < utf8.RuneSelf` relaxed to
+		// `<=` and `r <= 0xFFFF` tightened to `<` both left the package green on 2026-12-10: the
+		// first writes U+0080 as a raw byte, where Python escapes it, and the second turns U+FFFF
+		// into the surrogate pair \ud7ff\udfff, which decodes to two different characters.
+		{"\u007f", "\"\u007f\""}, // the last ASCII code point, passed through by json.Marshal
+		{"\u0080", `"\u0080"`},   // the first non-ASCII one, escaped
+		{"\ufffe", `"\ufffe"`},   // still a BMP rune
+		{"\uffff", `"\uffff"`},   // the last BMP rune, not a surrogate pair
 		// A two-byte BMP rune, one escape per code point.
 		{"\u4f60\u597d", `"\u4f60\u597d"`},
 		// A four-byte rune becomes a surrogate pair, as Python writes it, not \U0001f389.

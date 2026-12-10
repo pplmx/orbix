@@ -49,6 +49,7 @@ func cmdBench(args []string) error {
 		maxTokens:   *maxTokens,
 		requests:    *requests,
 		suite:       *suite,
+		repeat:      *repeat,
 		prefixCache: *prefixCache,
 		cache:       cache,
 		visit:       fs.Visit,
@@ -70,9 +71,6 @@ func cmdBench(args []string) error {
 		promptIDs := tok.Encode(*prompt, cfg.BOSID >= 0)
 		if len(promptIDs) >= cfg.ContextLen {
 			return fmt.Errorf("bench: prompt is %d tokens, context is %d", len(promptIDs), cfg.ContextLen)
-		}
-		if *repeat < 1 {
-			return fmt.Errorf("bench: --repeat must be at least 1, got %d", *repeat)
 		}
 		return runSuite(suiteOptions{
 			model:   *model,
@@ -277,6 +275,7 @@ type benchFlags struct {
 	maxTokens   int
 	requests    int
 	suite       bool
+	repeat      int
 	prefixCache bool
 	cache       cacheFlags
 	// visit reports the flags that were set explicitly, which the suite check needs: a
@@ -353,6 +352,29 @@ func validateBenchFlags(v benchFlags) error {
 	if v.prefixCache && (*v.cache.blocks) == 0 {
 		return fmt.Errorf("bench: --prefix-cache needs a paged cache; add --blocks (and " +
 			"optionally --block-size), or drop --prefix-cache")
+	}
+
+	// --repeat decides how many samples a row's median comes from, and only the suite has rows.
+	// Without --suite it was accepted and then never read, so `--repeat 3` looked like a request
+	// for three samples of one configuration and measured one. The suite path did refuse a value
+	// below 1, which made the flag's two halves disagree: `--repeat 0` failed with `--suite` and
+	// exited 0 without it. Both halves are checked here now, by walking what was set rather than
+	// comparing against the default, for the reason the suite check already gives.
+	//
+	// --repeat 0 without --suite used to be accepted because the check lived inside the suite
+	// branch; measured 2026-12-10, `bench --repeat 0` exited 0 with a normal report.
+	repeatSet := false
+	v.visit(func(f *flag.Flag) {
+		if f.Name == "repeat" {
+			repeatSet = true
+		}
+	})
+	if !v.suite && repeatSet {
+		return fmt.Errorf("bench: --repeat only applies to --suite, which uses it to decide how " +
+			"many samples each row's median comes from; drop the flag, or add --suite")
+	}
+	if v.repeat < 1 {
+		return fmt.Errorf("bench: --repeat must be at least 1, got %d", v.repeat)
 	}
 
 	return nil

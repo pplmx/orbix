@@ -36,7 +36,7 @@ func flagsFor(names ...string) func(func(*flag.Flag)) {
 // report does not describe what was measured.
 func TestValidateBenchFlagsRefusesWhatTheSuiteCannotHonour(t *testing.T) {
 	v := benchFlags{
-		concurrency: 1, maxTokens: 8, suite: true,
+		concurrency: 1, maxTokens: 8, suite: true, repeat: 1,
 		cache: newCacheFlags(0, 0),
 		visit: flagsFor("suite", "concurrency", "policy"),
 	}
@@ -57,7 +57,7 @@ func TestValidateBenchFlagsRefusesWhatTheSuiteCannotHonour(t *testing.T) {
 // must pass, or the check would refuse every legitimate invocation.
 func TestValidateBenchFlagsAcceptsWhatTheSuiteUses(t *testing.T) {
 	v := benchFlags{
-		concurrency: 1, maxTokens: 8, suite: true,
+		concurrency: 1, maxTokens: 8, suite: true, repeat: 1,
 		cache: newCacheFlags(0, 0),
 		visit: flagsFor("suite", "model", "max-tokens", "prompt", "workers", "repeat"),
 	}
@@ -72,7 +72,7 @@ func TestValidateBenchFlagsAcceptsWhatTheSuiteUses(t *testing.T) {
 // must not be refused.
 func TestValidateBenchFlagsWithoutSuiteIgnoresTheSet(t *testing.T) {
 	v := benchFlags{
-		concurrency: 4, maxTokens: 8, suite: false,
+		concurrency: 4, maxTokens: 8, suite: false, repeat: 1,
 		cache: newCacheFlags(0, 0),
 		visit: flagsFor("concurrency", "policy", "requests"),
 	}
@@ -87,7 +87,7 @@ func TestValidateBenchFlagsWithoutSuiteIgnoresTheSet(t *testing.T) {
 // negative value used to be silently the same as zero. In a benchmark the request count is the
 // sample size: a mistyped one is not a smaller measurement but a different one.
 func TestValidateBenchFlagsRefusesNegativeRequestCount(t *testing.T) {
-	v := benchFlags{concurrency: 1, maxTokens: 8, requests: -5, cache: newCacheFlags(0, 0),
+	v := benchFlags{concurrency: 1, maxTokens: 8, requests: -5, repeat: 1, cache: newCacheFlags(0, 0),
 		visit: flagsFor()}
 	err := validateBenchFlags(v)
 	if err == nil {
@@ -105,7 +105,7 @@ func TestValidateBenchFlagsRefusesNegativeRequestCount(t *testing.T) {
 // print rather than reporting.
 func TestValidateBenchFlagsRefusesPrefixCacheWithoutAPool(t *testing.T) {
 	v := benchFlags{
-		concurrency: 1, maxTokens: 8, prefixCache: true,
+		concurrency: 1, maxTokens: 8, repeat: 1, prefixCache: true,
 		// Both zero: a non-zero block size with no count is refused earlier, by a different
 		// check, so this case has to reach the prefix-cache rule the way an operator would.
 		cache: newCacheFlags(0, 0),
@@ -132,7 +132,7 @@ func TestValidateBenchFlagsRefusesPrefixCacheWithoutAPool(t *testing.T) {
 // looks like a slow server rather than like a request to measure nothing, which is why the value
 // is refused instead of measured.
 func TestValidateBenchFlagsRefusesAZeroBudget(t *testing.T) {
-	v := benchFlags{concurrency: 1, maxTokens: 0, cache: newCacheFlags(0, 0), visit: flagsFor()}
+	v := benchFlags{concurrency: 1, maxTokens: 0, repeat: 1, cache: newCacheFlags(0, 0), visit: flagsFor()}
 	err := validateBenchFlags(v)
 	if err == nil {
 		t.Fatal("--max-tokens 0 was accepted")
@@ -148,5 +148,50 @@ func TestValidateBenchFlagsRefusesAZeroBudget(t *testing.T) {
 	v.maxTokens = -1
 	if err := validateBenchFlags(v); err == nil {
 		t.Error("--max-tokens -1 was accepted")
+	}
+}
+
+// TestValidateBenchFlagsRefusesRepeatWithoutSuite covers a flag whose two halves disagreed.
+//
+// --repeat decides how many samples a row's median comes from, and only the suite has rows. The
+// range check lived inside the suite branch, so `bench --repeat 0` without --suite was accepted
+// and exited 0 with an ordinary report, while the same value with --suite was refused. A value
+// of 3 was worse than refused: it was never read, so a caller asking for three samples of one
+// configuration got one and nothing said so.
+//
+// Measured 2026-12-10: `bench --requests 2 --repeat 0` exited 0; it now exits 1.
+func TestValidateBenchFlagsRefusesRepeatWithoutSuite(t *testing.T) {
+	for _, repeat := range []int{0, 3} {
+		v := benchFlags{
+			concurrency: 1, maxTokens: 8, repeat: repeat,
+			cache: newCacheFlags(0, 0),
+			visit: flagsFor("repeat"),
+		}
+		err := validateBenchFlags(v)
+		if err == nil {
+			t.Fatalf("--repeat %d was accepted without --suite, where nothing reads it", repeat)
+		}
+		if !strings.Contains(err.Error(), "--repeat") || !strings.Contains(err.Error(), "--suite") {
+			t.Errorf("the refusal for --repeat %d names neither the flag nor the way out: %v",
+				repeat, err)
+		}
+	}
+
+	// The suite still accepts it, including the value that used to be refused only there.
+	v := benchFlags{
+		concurrency: 1, maxTokens: 8, suite: true, repeat: 2,
+		cache: newCacheFlags(0, 0),
+		visit: flagsFor("suite", "repeat"),
+	}
+	if err := validateBenchFlags(v); err != nil {
+		t.Errorf("--suite --repeat 2 was refused: %v", err)
+	}
+	// And a repeat below 1 is still refused with the suite, so the range check did not move out
+	// of reach by moving out of the branch.
+	v.repeat = 0
+	if err := validateBenchFlags(v); err == nil {
+		t.Error("--suite --repeat 0 was accepted")
+	} else if !strings.Contains(err.Error(), "at least 1") {
+		t.Errorf("the range refusal does not say the bound: %v", err)
 	}
 }

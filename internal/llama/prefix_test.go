@@ -1396,3 +1396,84 @@ func TestRememberPrefixWithoutAnIndexIsANoOp(t *testing.T) {
 			"without --prefix-cache would fail every prefill", err)
 	}
 }
+
+// TestMatchRefusesAKeyWhoseTokensDiffer covers the half of the lookup a hash cannot decide.
+//
+// The index is keyed by a 64-bit chain hash, so two different token runs can land on one key. The
+// guard is `!ok || !sameTokens(...)`: a key that exists but whose remembered tokens differ is a
+// collision, and matching it would hand the caller a block holding someone else's prefix -- which
+// the sequence then appends into, rewriting keys another holder is reading. As `&&` only a missing
+// key breaks the loop, and the collision is accepted: measured 2026-12-10, a planted entry under
+// the same key with different tokens matched four positions and returned its block.
+//
+// Producing a real collision by searching is not practical, so the entry is rewritten to what a
+// collision looks like from this code's side: the key is unchanged and the stored tokens are not
+// the ones being matched.
+func TestMatchRefusesAKeyWhoseTokensDiffer(t *testing.T) {
+	pool := pagedPool(t, testConfig(), 4)
+	idx := pool.EnablePrefixCache()
+	size := pool.block
+	tokens := make([]int32, size)
+	for i := range tokens {
+		tokens[i] = 7
+	}
+	block := idx.pool.acquireHeld(t)
+	if err := idx.Remember(tokens, block, 0); err != nil {
+		t.Fatalf("Remember: %v", err)
+	}
+	// The entry matches before it is tampered with, so the assertion below is about the tokens and
+	// not about a lookup that never worked.
+	if n, blocks := idx.Match(tokens); n != size || len(blocks) != 1 || blocks[0] != block {
+		t.Fatalf("Match before the collision = (%d, %v), want (%d, [%d])",
+			n, blocks, size, block)
+	}
+
+	key := chainKey(0, hashTokens(tokens))
+	entry := idx.entries[key]
+	entry.tokens = []int32{9, 9}
+	idx.entries[key] = entry
+
+	n, blocks := idx.Match(tokens)
+	if n != 0 || len(blocks) != 0 {
+		t.Errorf("a key whose remembered tokens differ matched %d positions and blocks %v; "+
+			"the block holds another prefix and appending into it would overwrite that prefix",
+			n, blocks)
+	}
+}
+
+// TestReRememberedEntryKeepsItsParent covers the replace branch's half of the chain link.
+//
+// Remember stores hasParent with the entry because eviction has to know which entries continue
+// another: dropping one that does strands everything after it. A re-remember under an existing
+// key takes the replace branch, and that branch sets the flag separately from the insert branch --
+// as `parent == 0` it records a continuation as a root, so eviction stops seeing the entry's
+// parent as having a child and drops a block from the middle of the chain instead of its tail.
+// Measured 2026-12-10: after refreshing the last block of a three-block chain, one eviction left
+// four matchable positions instead of eight.
+//
+// The existing tail test never re-remembers anything, so it only reaches the insert branch.
+func TestReRememberedEntryKeepsItsParent(t *testing.T) {
+	tokens := []int32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+	_, idx := buildChain(t, tokens)
+	_, blocks := idx.Match(tokens)
+	if len(blocks) != 3 {
+		t.Fatalf("the chain holds %d blocks, want 3; the setup did not publish it", len(blocks))
+	}
+
+	// Same tokens, same block, same parent: this is the replace branch, which is what a second
+	// prefill of the same prompt does.
+	size := idx.pool.block
+	if err := idx.Remember(tokens[2*size:], blocks[2], chainRoot(size, tokens, 2)); err != nil {
+		t.Fatalf("re-remember: %v", err)
+	}
+
+	if !idx.evictOne() {
+		t.Fatal("evictOne reported nothing to evict")
+	}
+	// Two blocks must still be reachable: the eviction has to take the tail, whose block nothing
+	// continues.
+	if n, _ := idx.Match(tokens); n != 2*size {
+		t.Errorf("match after re-remembering and one eviction = %d positions, want %d; the "+
+			"eviction took a block from the middle of the chain", n, 2*size)
+	}
+}

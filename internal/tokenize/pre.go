@@ -290,6 +290,15 @@ func splitKimiK2(text string) []string {
 
 		// The word alternative: an optional leading character that is not a newline, letter
 		// or number, then a run of non-Han letters, then an optional clitic.
+		//
+		// Two of these conjunctions cannot be flipped, which is worth knowing before someone
+		// sweeps this line: `isLetter(c) && !isHan(c)` and `!isNewline(c) && !isLetter(c) &&
+		// !isNumber(c)` are exclusive by construction in the second group (a letter is never
+		// also not-a-letter), and `ok &&` guards a rune the two groups both need. Measured
+		// 2026-12-10 by changing each `&&` to `||` in turn and re-splitting a'b, a', 'b, " a'b",
+		// 中'a, a1'b, a-中, -中a, 你'好, 😀'a and "\nab": every answer identical. The shape that
+		// would distinguish them is a rune that is both a letter and a Han character with
+		// restsOnLetter false, and no such rune reaches this branch.
 		c, ok := runeAt(text, pos)
 		if ok && (isLetter(c) && !isHan(c) ||
 			!isNewline(c) && !isLetter(c) && !isNumber(c) && restsOnLetter(text, pos)) {

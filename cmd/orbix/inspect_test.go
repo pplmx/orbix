@@ -70,6 +70,18 @@ func TestInspectReportsPreTokenizer(t *testing.T) {
 		if c.want == "implemented" && strings.Contains(out, "NOT implemented") {
 			t.Errorf("pre=%q: reported as implemented but the output warns it is not:\n%s", c.pre, out)
 		}
+		// The Tokenizer line repeats the family by name, and the name is what a reader compares
+		// against the checkpoint's own metadata. `if name == ""` inverted made every file with a
+		// pre-tokenizer claim it had none -- the "Pre-tokenizer implemented" row above still
+		// appeared, so the assertions above could not see it. Measured 2026-12-10.
+		if !strings.Contains(out, "pre-tokenizer "+c.pre+",") &&
+			!strings.Contains(out, "pre-tokenizer "+c.pre+"\n") {
+			t.Errorf("pre=%q: the Tokenizer line does not name the family:\n%s", c.pre, out)
+		}
+		if strings.Contains(out, "(absent; llama.cpp applies none") {
+			t.Errorf("pre=%q: a file that declares a pre-tokenizer was described as absent:\n%s",
+				c.pre, out)
+		}
 	}
 }
 
@@ -658,6 +670,19 @@ func TestTruncateForDisplayHandlesBudgetsUnderTheEllipsis(t *testing.T) {
 	if got := truncateForDisplay("中文字符", 1); got != "..." {
 		t.Errorf("truncateForDisplay(CJK, 1) = %q, want \"...\"", got)
 	}
+
+	// A value that is nothing but continuation bytes. A file supplies tensor names and metadata
+	// strings, so the input need not be valid UTF-8 at all: this is 70 bytes of 0x80, which
+	// utf8.RuneStart refuses at every position. The retreat loop walks all the way to 0, and the
+	// `keep > 0` condition is what stops it there -- as `keep >= 0` it reads s[0], decrements to
+	// -1 and slices s[:-1], which panics. Measured 2026-12-10: the correct code answers "...".
+	//
+	// The visible result is the same ellipsis as the CJK case above; what this pins is that the
+	// retreat stops at the start of the string instead of one byte before it.
+	if got := truncateForDisplay(strings.Repeat("\x80", 70), maxValueWidth); got != "..." {
+		t.Errorf("truncateForDisplay(70 continuation bytes, %d) = %q, want \"...\"",
+			maxValueWidth, got)
+	}
 }
 
 // TestInspectTruncatesLongTensorNamesOnce covers the table the helper was extended for.
@@ -988,4 +1013,75 @@ func findHyperparamLine(out, label string) string {
 		return trimmed
 	}
 	return ""
+}
+
+// TestInspectQuantizationTableSumsTensorBytes covers the byte total the summary table prints.
+//
+// The table's Size column is the sum of every tensor's encoded size for that type. It was
+// accumulated with `+=`, and flipping that to `-=` left the whole command's tests green on
+// 2026-12-10: nothing read the column. A negative total is not a rounding error, it is a table
+// telling a reader the file is smaller than nothing.
+//
+// The reference is the sum of gguf.TensorInfo.Bytes over the same file, computed here rather than
+// restated from the code: what is under test is the accumulation and the rendering, not the size
+// arithmetic, which gguf's own tests cover.
+func TestInspectQuantizationTableSumsTensorBytes(t *testing.T) {
+	path := gguftest.Model{Vocab: []string{"<unk>", "<s>", "</s>", "a", "b"}, ContextLen: 64}.
+		Write(t, t.TempDir())
+	f, err := gguf.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	var buf bytes.Buffer
+	if err := writeHuman(&buf, f, path); err != nil {
+		t.Fatalf("writeHuman: %v", err)
+	}
+
+	perType := make(map[gguf.QuantType]int64)
+	for ti := range f.Tensors() {
+		if n, ok := ti.Bytes(); ok {
+			perType[ti.Type] += n
+		}
+	}
+	if len(perType) == 0 {
+		t.Fatal("the fixture has no tensors with an encoded size")
+	}
+	out := buf.String()
+	// The table is written through tabwriter, so a row's columns are padded with spaces rather
+	// than separated by tabs in the final text. Find rows by their first field instead.
+	rows := make(map[string]string)
+	inTable := false
+	for _, l := range strings.Split(out, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(l), "Quantization") {
+			inTable = true
+			continue
+		}
+		if !inTable {
+			continue
+		}
+		fields := strings.Fields(l)
+		if len(fields) == 0 {
+			continue
+		}
+		if len(fields) >= 3 {
+			if _, seen := rows[fields[0]]; !seen {
+				rows[fields[0]] = l
+			}
+		}
+	}
+	for q, want := range perType {
+		line := rows[q.String()]
+		if line == "" {
+			t.Errorf("the Quantization table has no row for %s:\n%s", q, out)
+			continue
+		}
+		// The size column is indented by two spaces like the rest of the row.
+		if !strings.Contains(line, formatBytes(want)) && !strings.Contains(line, "partial") {
+			t.Errorf("row for %s = %q, want it to carry %s (the sum of its tensors)",
+				q, line, formatBytes(want))
+		}
+		if strings.Contains(line, "-") {
+			t.Errorf("row for %s carries a negative size: %q", q, line)
+		}
+	}
 }

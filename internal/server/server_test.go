@@ -11200,3 +11200,116 @@ func TestLogitBiasAcceptsTokenZero(t *testing.T) {
 		t.Errorf("the refusal does not quote the key it refused: %q", body.Error.Message)
 	}
 }
+
+// TestStreamChoicesReportsAnyCancelledChoice covers the aggregation of the per-choice verdict.
+//
+// `cancelled` decides whether the stream ends with [DONE]. It is the one signal a client reads as
+// "this reply was cut" -- the schema has no finish_reason for a cancel -- so a multi-choice stream
+// where one choice was cancelled must not send the sentinel. The accumulator is
+// `cancelled = cancelled || results[i].cancelled`, and relaxed to `&&` it reports a cancel only
+// when every choice was cancelled: measured 2026-12-10, one cancelled choice among two answered
+// cancelled=false, which would have let the stream claim it completed.
+//
+// The choices are fed as channels rather than through the HTTP layer so the verdict is what is
+// asserted, not the wire format.
+func TestStreamChoicesReportsAnyCancelledChoice(t *testing.T) {
+	srv, tok := newTestServer(t)
+	ids := tok.Encode("x y", false)
+	if len(ids) == 0 {
+		t.Fatal("the fixture encodes the text to nothing")
+	}
+	feed := func(finish string) <-chan engine.Event {
+		ch := make(chan engine.Event, len(ids)+1)
+		for _, id := range ids {
+			ch <- engine.Event{Token: id, HasToken: true}
+		}
+		ch <- engine.Event{Done: true, FinishReason: finish}
+		close(ch)
+		return ch
+	}
+
+	cases := []struct {
+		name          string
+		reasons       []string
+		wantCancelled bool
+	}{
+		// One of two: the stream was cut, so the sentinel is owed to nobody.
+		{"one cancelled of two", []string{"cancel", "stop"}, true},
+		{"the other one cancelled", []string{"length", "cancel"}, true},
+		// Both: the shape the `&&` spelling would also accept, kept so the accumulator is not
+		// asserted only from the side that agrees.
+		{"both cancelled", []string{"cancel", "cancel"}, true},
+		// None: an ordinary stream still completes.
+		{"neither cancelled", []string{"stop", "length"}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			chans := make([]<-chan engine.Event, len(c.reasons))
+			for i, reason := range c.reasons {
+				chans[i] = feed(reason)
+			}
+			p := generateParams{responseID: "chatcmpl-cancel", stop: nil}
+			_, cancelled, broken := srv.streamChoices(chans, p, func(streamItem) bool { return true })
+			if broken {
+				t.Fatal("streamChoices reported a broken stream with a sink that accepts everything")
+			}
+			if cancelled != c.wantCancelled {
+				t.Errorf("cancelled = %v with reasons %v, want %v", cancelled, c.reasons,
+					c.wantCancelled)
+			}
+		})
+	}
+}
+
+// TestBestOfOneWithSeveralChoicesIsTheSameAsOmittingIt covers the value OpenAI documents as the
+// default, sent explicitly alongside n > 1.
+//
+// best_of turns on candidate selection only when it is greater than n, so best_of: 1 is a
+// no-op spelling of "no selection" and the request should get all n choices. The guard is
+// `p.bestOf > 1`, and `>= 1` changes two things at once: the candidate count becomes best_of
+// itself, so the request returns a single choice instead of three, and the stream check refuses
+// the combination outright. Measured 2026-12-10: n=3 with best_of=1 answered one choice before
+// the flip and, with stream=true, a 400 that the request did not merit.
+//
+// The existing cases send best_of=1 with the default n of 1, where both spellings agree.
+func TestBestOfOneWithSeveralChoicesIsTheSameAsOmittingIt(t *testing.T) {
+	srv, _ := newTestServer(t)
+	h := srv.Handler()
+
+	// n=3 with best_of=1: three choices, in index order, exactly as if best_of were omitted.
+	type indexed struct {
+		Choices []struct {
+			Index int `json:"index"`
+		} `json:"choices"`
+	}
+	with := decodeBody[indexed](t,
+		post(t, h, "/v1/completions",
+			`{"prompt": "hi", "max_tokens": 2, "n": 3, "best_of": 1}`))
+	without := decodeBody[indexed](t,
+		post(t, h, "/v1/completions", `{"prompt": "hi", "max_tokens": 2, "n": 3}`))
+	if len(with.Choices) != 3 {
+		t.Fatalf("best_of: 1 with n=3 returned %d choices, want 3: best_of at or below n means "+
+			"no selection", len(with.Choices))
+	}
+	if len(with.Choices) != len(without.Choices) {
+		t.Errorf("best_of: 1 returned %d choices and omitting it returned %d",
+			len(with.Choices), len(without.Choices))
+	}
+	for i := range with.Choices {
+		if with.Choices[i].Index != i {
+			t.Errorf("choice %d reports index %d; best_of at or below n keeps submission order",
+				i, with.Choices[i].Index)
+		}
+	}
+
+	// And streaming is legal, because no selection happens: the refusal is for a best_of that
+	// would have to rank candidates after they finish.
+	stream := post(t, h, "/v1/completions",
+		`{"prompt": "hi", "max_tokens": 2, "n": 2, "best_of": 1, "stream": true}`)
+	defer func() { _ = stream.Body.Close() }()
+	if stream.StatusCode != 200 {
+		body := decodeBody[errorBody](t, stream)
+		t.Fatalf("stream with best_of: 1 answered %d %q; nothing is ranked, so nothing has to "+
+			"wait", stream.StatusCode, body.Error.Message)
+	}
+}

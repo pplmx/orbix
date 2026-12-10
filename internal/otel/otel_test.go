@@ -1790,3 +1790,34 @@ func TestPartialSuccessRejectionIsCountedAndNeverSubtracted(t *testing.T) {
 		})
 	}
 }
+
+// TestExporterClientHasATimeout covers the bound that keeps a stalled collector from holding a
+// goroutine and its spans.
+//
+// The default client is built with `Timeout: 5 * time.Second`. As a division that expression is
+// zero -- integer division of a Duration rounds to nothing -- and a zero Timeout means "no
+// timeout at all", which is the opposite of the comment above it: a collector that accepts the
+// connection and never answers would pin the flush goroutine indefinitely. Measured 2026-12-10,
+// the constructed client reported 5s before the flip and 0s after it.
+//
+// The budget is asserted on the client the exporter keeps rather than by hanging a server,
+// because the value is the contract; what a zero would do is net/http's documented behaviour.
+func TestExporterClientHasATimeout(t *testing.T) {
+	e, err := NewExporter(ExporterOptions{Endpoint: "http://127.0.0.1:1/v1/traces"})
+	if err != nil {
+		t.Fatalf("NewExporter: %v", err)
+	}
+	if got, want := e.client.Timeout, 5*time.Second; got != want {
+		t.Errorf("the exporter's client timeout is %v, want %v: a zero timeout means no bound "+
+			"at all", got, want)
+	}
+	// A caller's own client is used as given, which is the other half of the same switch.
+	custom := &http.Client{Timeout: time.Millisecond}
+	e2, err := NewExporter(ExporterOptions{Endpoint: "http://127.0.0.1:1/v1/traces", Client: custom})
+	if err != nil {
+		t.Fatalf("NewExporter with a client: %v", err)
+	}
+	if e2.client != custom {
+		t.Error("NewExporter replaced the caller's client")
+	}
+}

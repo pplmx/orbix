@@ -588,8 +588,23 @@ func (e *Engine) Pump() int {
 	}
 	e.mu.Unlock()
 
-	// Deterministic order keeps runs reproducible, which matters when comparing
-	// against a reference implementation.
+	// Deterministic order, so the round's work happens in id order rather than in whatever
+	// order Go's map iteration produced.
+	//
+	// Deleting this call is an equivalent mutant in the tests that exist: measured 2026-12-10,
+	// removing it left internal/engine, internal/server and cmd/orbix green over six runs, and
+	// the tokens each sequence produced were identical. Two things make it unobservable from
+	// outside. Every downstream user of the order is per-sequence -- sample reads one
+	// sequence's logits, DecodeStep walks the batch entry by entry against that entry's own
+	// cache -- so reordering changes which sequence is served first, not what any sequence
+	// gets. And the arrival order a caller sees is already the scheduler's, not this slice's:
+	// each drain goroutine races for its channel, so the observable interleaving varies from
+	// run to run with or without the sort.
+	//
+	// It stays for the reading and for the one thing it does guarantee: a trace recorded inside
+	// this function, or a future change that lets one sequence's result depend on another's
+	// position, would otherwise inherit map order. TestSortByID covers the sort itself; nothing
+	// can cover this call site without observing engine internals.
 	sortByID(seqs)
 	// The round number is taken under the lock and stamped on the admitted sequences
 	// here, before any of them runs: PriorityFair compares it later, and reading it

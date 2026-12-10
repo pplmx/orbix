@@ -52,12 +52,19 @@ for i in $(seq 1 90); do
     echo "wait_healthy: attempt $i: $state"
     case "$state" in
     healthy)
-        docker logs "$cid" 2>&1 | tail -3
+        # `|| true` on every log line: the logs are the evidence attached to a verdict, not part
+        # of it. Under `set -euo pipefail` a `docker logs` that fails -- a daemon hiccup, a
+        # container whose log driver no longer has the stream -- aborted the script after the
+        # container had already reported healthy, so a healthy image exited 1. Measured
+        # 2026-12-10 with a fake docker whose `logs` exits 1: the script printed
+        # "attempt 1: healthy", then the docker error, and exited 1 with nothing on the
+        # verdict's own stream.
+        docker logs "$cid" 2>&1 | tail -3 || true
         exit 0
         ;;
     unhealthy)
         echo "wait_healthy: the container reported unhealthy" >&2
-        docker logs "$cid" 2>&1 | tail -40 >&2
+        docker logs "$cid" 2>&1 | tail -40 >&2 || true
         exit 1
         ;;
     esac
@@ -65,5 +72,5 @@ for i in $(seq 1 90); do
 done
 
 echo "wait_healthy: no healthy verdict within 180s" >&2
-docker logs "$cid" 2>&1 | tail -40 >&2
+docker logs "$cid" 2>&1 | tail -40 >&2 || true
 exit 1

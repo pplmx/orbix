@@ -637,8 +637,18 @@ func hexValue(b byte) (int, bool) {
 	return 0, false
 }
 
-// validRune rejects what UTF-8 cannot carry as a character: surrogates, values past U+10FFFF,
-// and overlong encodings that a length check alone would let through.
+// validRune rejects the code points UTF-8 cannot carry as a character: surrogates and values
+// past U+10FFFF.
+//
+// Overlong encodings are not rejected here, and this comment used to say they were. It claimed
+// the function also caught "overlong encodings that a length check alone would let through",
+// while the check is on the decoded value alone: `C0 80` decodes to U+0000 and passes. Measured
+// 2026-12-10, the grammar accepts `"\xC0\x80"`, `"\xE0\x80\xAF"`, `"\xF0\x80\x80\xAF"` and
+// `"\xC1\xBF"` inside strings -- and encoding/json accepts every one of them too, decoding each
+// to replacement characters. Nothing observable depends on rejecting them, which is why this is
+// a comment correction rather than a behaviour change: a reply that reaches this layer came from
+// a vocabulary whose byte pieces are concatenated, and a client that parses it with any standard
+// decoder sees exactly what this grammar allowed.
 func validRune(r rune) bool {
 	return r <= utf8.MaxRune && (r < 0xD800 || r > 0xDFFF)
 }

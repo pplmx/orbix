@@ -694,3 +694,32 @@ func TestStateStringNamesEveryPosition(t *testing.T) {
 		})
 	}
 }
+
+// TestOverlongEncodingsAreAcceptedLikeEncodingJSON records a deliberate non-rejection.
+//
+// validRune's comment used to claim it rejected overlong encodings; it never did, because the
+// check reads the decoded value and `C0 80` decodes to U+0000. The behaviour is right anyway:
+// encoding/json accepts these sequences inside strings too, decoding each to replacement
+// characters, so a reply this grammar lets through parses the same way at the client.
+//
+// The test is here rather than left implicit so that a future reader who notices the comment
+// and "fixes" the code meets the reason first: rejecting them would make this the only JSON
+// parser in the request's path that does, and a constrained reply would then be refused text a
+// plain encoding/json check accepts.
+func TestOverlongEncodingsAreAcceptedLikeEncodingJSON(t *testing.T) {
+	for _, raw := range [][]byte{
+		{0xC0, 0x80},             // overlong U+0000
+		{0xC1, 0xBF},             // overlong U+007F
+		{0xE0, 0x80, 0xAF},       // overlong U+002F
+		{0xF0, 0x80, 0x80, 0xAF}, // overlong U+002F, four bytes
+	} {
+		doc := append(append([]byte{'"'}, raw...), '"')
+		var s State
+		got := feed(&s, string(doc))
+		want := json.Valid(doc)
+		if got != want {
+			t.Errorf("% x inside a JSON string: grammar accepts = %v, encoding/json = %v",
+				raw, got, want)
+		}
+	}
+}

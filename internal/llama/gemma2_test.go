@@ -1034,3 +1034,53 @@ func TestSlidingWindowReachIsInclusive(t *testing.T) {
 		t.Errorf("windowFor with no window = %d, want 0", got)
 	}
 }
+
+// TestFinalSoftcapAppliesToEveryRow covers the cap's place in the batched decode path.
+//
+// Gemma 2 bounds its output logits with tanh, and the call that does it sits inside the per-row
+// loop that walks the logits buffer. Two things there are easy to get wrong and neither showed up
+// in the tests: returning after the matrix multiply on a nil error, which skips the capping
+// entirely, and computing the row's window as r/VocabSize instead of r*VocabSize, which hands the
+// cap an empty slice for every row. Both leave the suite green because a fixture without a softcap
+// is unaffected -- kernel.Softcap answers every value unchanged when the cap is non-positive.
+//
+// The fixture is capped at 0.01 so the difference is unmistakable: measured 2026-12-10, the same
+// prefill ends at 10.001434 without the cap and 0.01 with it.
+func TestFinalSoftcapAppliesToEveryRow(t *testing.T) {
+	path := gguftest.Model{ContextLen: 64, FinalSoftcap: 0.01}.Write(t, t.TempDir())
+	m, err := New(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	const cap = 0.01
+	if got := m.Config().FinalSoftcap; got != cap {
+		t.Fatalf("the fixture declares a softcap of %v, want %v", got, cap)
+	}
+	// DecodeStep is the path that projects every row: Prefill and PrefillWithPrefix hand back
+	// only the last position's logits, so neither reaches the per-row loop this is about.
+	caches := make([]Cache, 2)
+	for i := range caches {
+		c, err := NewKVCache(m.Config(), 8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.Prefill(c, []int32{1}, 0); err != nil {
+			t.Fatalf("Prefill %d: %v", i, err)
+		}
+		caches[i] = c
+	}
+	logits, err := m.DecodeStep(caches, []int32{1, 1})
+	if err != nil {
+		t.Fatalf("DecodeStep: %v", err)
+	}
+	vw := m.Config().VocabSize
+	if len(logits) != 2*vw {
+		t.Fatalf("prefill returned %d logits for two rows of %d", len(logits), vw)
+	}
+	for i, v := range logits {
+		if math.Abs(float64(v)) > float64(cap) {
+			t.Fatalf("logit %d = %v is outside the softcap of %v; the cap did not reach this "+
+				"row", i, v, cap)
+		}
+	}
+}

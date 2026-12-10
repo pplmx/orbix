@@ -4071,3 +4071,63 @@ func slowPreSplit(text string, fam preRule) []string {
 	}
 	return out
 }
+
+// TestAsianRangesIncludeBothEnds covers the boundaries of afmoe's CJK class.
+//
+// The membership test is `r >= rg[0] && r <= rg[1]`, and the upper bound as `<` drops the last
+// code point of every range: measured 2026-12-10, U+4DBF, U+FAFF and U+309F stopped being CJK
+// while the range table still claimed to include them. Text ending in one of those would be cut
+// at a different place than the same text one code point shorter.
+//
+// Each range's two endpoints are asserted rather than a sample from inside one, because the whole
+// class of mistake lives at the ends: a test that feeds U+4E00 passes under every off-by-one.
+func TestAsianRangesIncludeBothEnds(t *testing.T) {
+	if len(asianRanges) == 0 {
+		t.Fatal("the range table is empty")
+	}
+	for _, rg := range asianRanges {
+		if !isAsian(rg[0]) {
+			t.Errorf("U+%04X is the first code point of a listed range but is not CJK", rg[0])
+		}
+		if !isAsian(rg[1]) {
+			t.Errorf("U+%04X is the last code point of a listed range but is not CJK", rg[1])
+		}
+	}
+	// And the class is not everything: an ASCII letter and a rune past the last range are not.
+	for _, r := range []rune{'a', '\u2FFF', '\uFE00'} {
+		if isAsian(r) {
+			t.Errorf("U+%04X is not in any listed range but is reported as CJK", r)
+		}
+	}
+}
+
+// TestDeepseekLLMCJKRangesIncludeBothEnds covers the family predicate's four bounds.
+//
+// The expression writes two closed ranges, and either comparison loosened by one drops an
+// endpoint: U+9FA5 and U+D7FF stop being CJK, which is where a script's last character lives.
+// Measured 2026-12-10, U+9FA5 and U+D7FF answered false while the ranges above still claimed to
+// end there.
+//
+// The endpoints are asserted from both sides, because the two arms are independent: a test that
+// only fed a Han character would pass under a broken Hangul arm.
+func TestDeepseekLLMCJKRangesIncludeBothEnds(t *testing.T) {
+	for _, c := range []struct {
+		r    rune
+		want bool
+		why  string
+	}{
+		{0x0800, true, "first of the first range"},
+		{0x9FA5, true, "last of the first range"},
+		{0x0FFF, true, "inside the first range"},
+		{0xAC00, true, "first of the Hangul range"},
+		{0xD7FF, true, "last of the Hangul range"},
+		{0x7FF, false, "one before the first range"},
+		{0x9FA6, false, "one past the first range"},
+		{0xD800, false, "one past the Hangul range, and a surrogate"},
+		{'a', false, "ASCII is a letter, not CJK"},
+	} {
+		if got := isDeepseekLLMCJK(c.r); got != c.want {
+			t.Errorf("isDeepseekLLMCJK(U+%04X) = %v, want %v (%s)", c.r, got, c.want, c.why)
+		}
+	}
+}

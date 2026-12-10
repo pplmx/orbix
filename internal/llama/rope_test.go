@@ -213,6 +213,19 @@ func TestKVCacheRejectsBadArguments(t *testing.T) {
 			_, _, err := c.appendKV(0, make([]float32, 1), make([]float32, 1), 0)
 			return err
 		}},
+		// One side short and the other correct, in both directions. The case above has both
+		// wrong, which the `&&` spelling of the guard refuses as readily as `||` -- and under
+		// `&&` these two are accepted silently, after which the copy below reads one element past
+		// the caller's slice. Measured 2026-12-10: the whole package stayed green with the
+		// conjunction relaxed.
+		{"a short k and a correct v", "kv width", func() error {
+			_, _, err := c.appendKV(0, make([]float32, 1), make([]float32, dim), 0)
+			return err
+		}},
+		{"a correct k and a short v", "kv width", func() error {
+			_, _, err := c.appendKV(0, make([]float32, dim), make([]float32, 1), 0)
+			return err
+		}},
 		{"a zero size", "cache size", func() error {
 			_, err := NewKVCache(cfg, 0)
 			return err

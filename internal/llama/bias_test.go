@@ -1,6 +1,7 @@
 package llama
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/pplmx/orbix/internal/gguftest"
@@ -478,5 +479,51 @@ func TestEachAttentionBiasReachesTheOutput(t *testing.T) {
 			t.Errorf("clearing the %s bias changed no logit, so the forward pass does not "+
 				"read it", c.name)
 		})
+	}
+}
+
+// TestAddBiasRunsWhenOnlySomeLayersCarryBiases pins the early return's shape.
+//
+// addBiasTo skips the work when all three bias vectors are nil, which is every Llama and Gemma
+// layer. Relaxing the conjunction to `||` makes it skip whenever any one of them is nil -- and
+// then a layer that carries a query bias but no key or value bias gets none of its biases
+// applied, silently, because the function returns before the first AddBias.
+//
+// No fixture produces that shape: gguftest writes all three vectors or none. So the test builds
+// the layer itself and calls the function, which is the same unit the sweep flipped. The
+// assertion is on the output buffers rather than on an error, because the failure mode is a
+// silent no-op.
+func TestAddBiasRunsWhenOnlySomeLayersCarryBiases(t *testing.T) {
+	const heads, headDim, rows = 2, 2, 2
+	cfg := Config{Layers: 1, Heads: heads, HeadDim: headDim, KVHeads: heads}
+	w := &Weights{Config: cfg, Layers: make([]layer, 1)}
+	m := &Model{W: w}
+
+	q := make([]float32, rows*heads*headDim)
+	k := make([]float32, rows*cfg.kvDim())
+	v := make([]float32, rows*cfg.kvDim())
+
+	// Query bias present, the other two absent. This is the shape `||` skips entirely.
+	m.W.Layers[0].qBias = make([]float32, heads*headDim)
+	for i := range m.W.Layers[0].qBias {
+		m.W.Layers[0].qBias[i] = 1
+	}
+	if err := m.addBiasTo(&m.W.Layers[0], q, k, v, rows); err != nil {
+		t.Fatalf("addBiasTo: %v", err)
+	}
+	if q[0] != 1 {
+		t.Errorf("q[0] = %v, want 1: a layer with only a query bias still has it applied", q[0])
+	}
+
+	// And the early return still holds for a layer with none of the three, which is the case it
+	// exists for. Asserted through a buffer that would panic on a nil bias add rather than by
+	// timing it.
+	m.W.Layers[0].qBias = nil
+	q2 := make([]float32, rows*heads*headDim)
+	if err := m.addBiasTo(&m.W.Layers[0], q2, k, v, rows); err != nil {
+		t.Fatalf("addBiasTo with no biases: %v", err)
+	}
+	if !slices.Equal(q2, make([]float32, rows*heads*headDim)) {
+		t.Errorf("a layer with no biases changed the query buffer: %v", q2)
 	}
 }

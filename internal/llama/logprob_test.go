@@ -180,6 +180,12 @@ func TestTokenLogprobsDegenerateInput(t *testing.T) {
 		{"all negative infinity", []float32{float32(math.Inf(-1)), float32(math.Inf(-1))}, 0},
 		{"all NaN", []float32{nan, nan}, 0},
 		{"chosen out of range", []float32{1, 2}, 99},
+		// Exactly one past the end, which is the value `<=` would admit and index with. 99 is
+		// far enough out that either comparison refuses it, so it cannot tell them apart:
+		// relaxing the bound to `<=` left the package green on 2026-12-10, and the read is
+		// logits[len(logits)] -- a panic in the sampler's hot path, not a wrong number.
+		{"chosen one past the end", []float32{1, 2}, 2},
+		{"chosen at the last index", []float32{1, 2}, 1},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

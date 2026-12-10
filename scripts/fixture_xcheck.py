@@ -119,11 +119,17 @@ def compare(fixture: Path) -> int:
         print(f"DIFFER tensor names: only python {sorted(set(py_tensors) - set(go_tensors))}, "
               f"only go {sorted(set(go_tensors) - set(py_tensors))}")
     for name in sorted(set(py_tensors) & set(go_tensors)):
-        # gguf reports dimensions in file order; orbix reverses to row-major, so compare the
-        # multiset and the product rather than the sequence.
+        # Both sides report GGUF's stored order, so this is a sequence comparison. It used to be
+        # `sorted(pd) != sorted(gd)`, on the comment's claim that orbix reverses to row-major;
+        # that claim was wrong, and the sort made the check blind to the one defect it exists
+        # for. Measured 2026-12-10: token_embd.weight reports [256, 363] from both
+        # `orbix model inspect --json` and gguf's Tensor.shape, and a reversed [363, 256] gives
+        # the same sorted multiset, so differ stayed 0 either way. scripts/gguf_xcheck.py says
+        # the same thing in its own words -- it compares shape sequences and records that a
+        # bare reversal makes 112 of TinyLlama's 201 tensors disagree.
         pd, pt = py_tensors[name]
         gd, gt = go_tensors[name]
-        if sorted(pd) != sorted(gd):
+        if pd != gd:
             differ += 1
             print(f"DIFFER {name} dims: python {pd} go {gd}")
         if pt != gt:

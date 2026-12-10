@@ -2966,3 +2966,72 @@ func TestTensorDataAtANonZeroOffset(t *testing.T) {
 			"data section's start", raw, want)
 	}
 }
+
+// closeRecorder is an io.ReadCloser over fixed bytes whose Close returns a chosen error.
+type closeRecorder struct {
+	*bytes.Reader
+	closeErr error
+	closed   bool
+}
+
+func (c *closeRecorder) Close() error {
+	c.closed = true
+	return c.closeErr
+}
+
+// TestReadAndCloseReportsACloseFailure covers the branch that only a close error can reach.
+//
+// The handle's Close runs after the directory has been parsed, so a failure there cannot lose
+// data -- but it is reported, because on some platforms it is the first sign of an I/O problem.
+// The guard is `cerr != nil && err == nil`, and both halves are load-bearing: `err != nil` drops
+// the close error when the parse succeeded, and it also replaces a parse error with the close
+// error when both failed, which is the one direction a caller cannot work with.
+//
+// Nothing reached this branch before: open() takes a real *os.File, and a regular file's Close
+// does not fail on any platform the tests run on. The split into readAndClose is what gives the
+// three cases a place to be written.
+func TestReadAndCloseReportsACloseFailure(t *testing.T) {
+	closeErr := errors.New("close failed")
+
+	t.Run("parse succeeds, close fails", func(t *testing.T) {
+		r := &closeRecorder{Reader: bytes.NewReader(sampleModel()), closeErr: closeErr}
+		f, err := readAndClose(r)
+		if !r.closed {
+			t.Error("the handle was not closed")
+		}
+		if f != nil {
+			t.Error("a file was returned alongside a close failure")
+		}
+		if !errors.Is(err, closeErr) {
+			t.Errorf("error = %v, want the close failure", err)
+		}
+	})
+
+	t.Run("both fail, the parse error wins", func(t *testing.T) {
+		r := &closeRecorder{Reader: bytes.NewReader([]byte("not a model")), closeErr: closeErr}
+		_, err := readAndClose(r)
+		if err == nil {
+			t.Fatal("no error for a file that is not a GGUF directory")
+		}
+		if errors.Is(err, closeErr) {
+			t.Errorf("error = %v: the close failure displaced the parse failure", err)
+		}
+		if !strings.Contains(err.Error(), "magic") {
+			t.Errorf("error = %v, want the parser's own refusal", err)
+		}
+	})
+
+	t.Run("both succeed", func(t *testing.T) {
+		r := &closeRecorder{Reader: bytes.NewReader(sampleModel())}
+		f, err := readAndClose(r)
+		if err != nil {
+			t.Fatalf("readAndClose: %v", err)
+		}
+		if f == nil {
+			t.Fatal("no file returned for a valid directory")
+		}
+		if !r.closed {
+			t.Error("the handle was not closed")
+		}
+	})
+}

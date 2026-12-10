@@ -114,11 +114,19 @@ func open(path string) (*File, error) {
 	if err != nil {
 		return nil, err
 	}
-	file, err := Read(f)
-	// The directory is fully parsed by now, so a close error cannot lose data.
-	// It is still reported rather than discarded, because on some platforms a
-	// close failure is the first sign of an I/O problem.
-	if cerr := f.Close(); cerr != nil && err == nil {
+	return readAndClose(f)
+}
+
+// readAndClose parses r and gives up the handle, reporting a close failure only when the parse
+// itself succeeded.
+//
+// The directory is fully parsed by the time the close runs, so a close error cannot lose data. It
+// is reported anyway: on some platforms a close failure is the first sign of an I/O problem.
+// Ordering matters in the other direction too -- a parse error is the one the caller can act on,
+// and a close error must not replace it.
+func readAndClose(r io.ReadCloser) (*File, error) {
+	file, err := Read(r)
+	if cerr := r.Close(); cerr != nil && err == nil {
 		return nil, cerr
 	}
 	return file, err

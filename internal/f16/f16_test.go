@@ -366,6 +366,48 @@ func TestFromFloat32NaNBecomesNaN(t *testing.T) {
 	}
 }
 
+// TestFromFloat32KeepsAQuietNaNsPayload covers the branch the test above cannot see.
+//
+// Every NaN that test feeds has a payload confined to the low mantissa bits, so all of them take
+// the `mant&0x7fe000 == 0` arm and come back as the canonical 0x7e00. Turning that condition into
+// `!= 0` reverses which naNs keep their payload and which get the canonical constant, and the
+// package stayed green: measured 2026-12-10, the flip changed `0x7fbfffff` from 0x7fff to 0x7e00
+// and `0x7fffffff` from 0x7fff to 0x7e00 while `go test ./internal/f16` passed.
+//
+// That matters because the arm exists to keep a payload -- "A payload of zero would turn into
+// infinity, so force at least one mantissa bit" -- and the other arm is the one that actually
+// carries the bits across. A NaN whose payload is dropped is still a NaN, so only a test on the
+// bit pattern can tell the two apart.
+func TestFromFloat32KeepsAQuietNaNsPayload(t *testing.T) {
+	cases := []struct {
+		name string
+		bits uint32
+		want uint16
+	}{
+		// Payload entirely in the low 13 bits: nothing survives the shift to binary16, so the
+		// canonical quiet NaN is the answer.
+		{"signaling NaN, low payload only", 0x7f800001, 0x7e00},
+		{"quiet NaN, canonical", 0x7fc00000, 0x7e00},
+		// Payload reaching the high mantissa bits: this is the arm under test. The shifted bits
+		// are kept and the quiet bit is forced on.
+		{"payload in the high bits", 0x7fbfffff, 0x7fff},
+		{"every mantissa bit", 0x7fffffff, 0x7fff},
+		// The sign survives as well.
+		{"negative, high payload", 0xffbfffff, 0xffff},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := FromFloat32(math.Float32frombits(c.bits))
+			if got != c.want {
+				t.Errorf("FromFloat32(0x%08x) = %#04x, want %#04x", c.bits, got, c.want)
+			}
+			if !IsNaN(got) {
+				t.Errorf("FromFloat32(0x%08x) = %#04x, which is not a NaN pattern", c.bits, got)
+			}
+		})
+	}
+}
+
 // TestFromFloat32RoundsAtTheSubnormalBoundary covers exponent -10, the one e value where the
 // two spellings of the underflow test disagree.
 //

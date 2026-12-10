@@ -5164,3 +5164,75 @@ func TestAnOperatorAsTheLastByteDoesNotReadPastTheEnd(t *testing.T) {
 		})
 	}
 }
+
+// TestToJSONIndentsAListOfPlainValues covers the list branch of writeJSONDepth with an indent.
+//
+// A container's items are separated by itemSep(depth+1), and the `+1` is what keeps each item on
+// its own indented line. Changing it to `-1` makes level() build strings.Repeat(" ", -2), which
+// panics -- measured 2026-12-10. The indent tests above use `messages`, a []Message that renders
+// through the map branch, so the list branch had no indented case and the whole package stayed
+// green under that flip.
+//
+// A list of plain values is what a template's tojson(indent=n) is most often pointed at: a tool
+// argument that is an array of strings.
+func TestToJSONIndentsAListOfPlainValues(t *testing.T) {
+	cases := []struct{ src, want string }{
+		// Two items, so a separator is emitted at all; one item exercises only the opener.
+		{`{{ xs|tojson(indent=2) }}`, "[\n  1,\n  2\n]"},
+		{`{{ xs|tojson(indent=4) }}`, "[\n    1,\n    2\n]"},
+		// Nested: the inner list is at depth 1, so its items indent twice.
+		{`{{ ys|tojson(indent=2) }}`, "[\n  [\n    1,\n    2\n  ]\n]"},
+	}
+	in := Inputs{Variables: map[string]any{
+		"xs": []any{1, 2},
+		"ys": []any{[]any{1, 2}},
+	}}
+	for _, c := range cases {
+		if got := render(t, c.src, nil, in); got != c.want {
+			t.Errorf("%s = %q, want %q", c.src, got, c.want)
+		}
+	}
+}
+
+// TestADeeplyNestedVariableIsRefused covers the depth bound on the walk that converts a caller's
+// value, which is a different path from the one slice_test.go pins.
+//
+// variableValueAt recurses with depth+1 and refuses past maxValueDepth. Changing that to depth-1
+// makes the counter go down, so the bound is never reached: measured 2026-12-10, a value nested
+// 200 levels deep rendered without complaint under that flip, and the whole package stayed green
+// because no test passes a deeply nested Variables value through tojson.
+//
+// The failure this prevents is a stack overflow from a caller's cyclic structure: the bound's
+// own message says "either very unusual or contains a cycle", and it is the only thing standing
+// between a template and unbounded recursion.
+func TestADeeplyNestedVariableIsRefused(t *testing.T) {
+	nest := func(depth int) any {
+		var v any = "x"
+		for range depth {
+			v = []any{v}
+		}
+		return v
+	}
+	// Well past the bound: refused, and the message says why.
+	deep := nest(200)
+	tpl, err := Parse(`{{ v|tojson }}`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if _, err := tpl.Render(nil, Inputs{Variables: map[string]any{"v": deep}}); err == nil {
+		t.Fatal("a value nested 200 levels deep rendered; the depth bound did not fire")
+	} else if !strings.Contains(err.Error(), "deep") {
+		t.Errorf("error %q does not say the value is nested too deep", err)
+	}
+
+	// And a value inside the bound still renders, so the check cannot be satisfied by refusing
+	// everything.
+	shallow := nest(4)
+	got, err := tpl.Render(nil, Inputs{Variables: map[string]any{"v": shallow}})
+	if err != nil {
+		t.Fatalf("a value nested 4 levels deep was refused: %v", err)
+	}
+	if want := `[[[["x"]]]]`; got != want {
+		t.Errorf("nested-4 tojson = %q, want %q", got, want)
+	}
+}

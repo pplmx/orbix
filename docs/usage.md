@@ -28,9 +28,9 @@ that page name a file per family, and stories15M q4_0 is enough to watch a reque
 19 MB, which is the same file `docs/configuration.md` measures as 18 MiB.
 
 The server implements `/v1/chat/completions`, `/v1/completions` (streaming and not),
-`/v1/models` plus `/v1/models/{id}` for `models.retrieve`, `/healthz` and `/metrics`. An
-unimplemented path under `/v1` answers 404 in the API's JSON envelope rather than Go's
-plain-text one, because the SDKs decode the body before raising.
+`/v1/embeddings`, `/v1/models` plus `/v1/models/{id}` for `models.retrieve`, `/healthz` and
+`/metrics`. An unimplemented path under `/v1` answers 404 in the API's JSON envelope rather
+than Go's plain-text one, because the SDKs decode the body before raising.
 
 Those two router answers carry a `code` like every validation error, so a client needs one
 decoder: `unknown_endpoint` with the 404, and `method_not_allowed` with a 405 and an `Allow`

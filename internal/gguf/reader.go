@@ -53,22 +53,24 @@ const maxMetadataBytes = 64 << 20
 // once decoded. It is a bound on a malformed description, not a tuning knob.
 const maxDecodedArrayBytes = 64 << 20
 
-// decodedSize reports the heap one Value's own storage occupies, which is what an array of them
-// costs beyond the 96-byte header each element already pays for in the slice.
+// decodedSize reports what one Value occupies in memory, header included.
 //
-// Nested arrays are charged for their elements again, which is the point: an array of arrays is
-// the shape that multiplies, and charging only the outer header would let it through.
+// A nested array is charged for its own elements as well, which is the point: an array of arrays
+// is the shape that multiplies the budget by its depth, and charging only the outer header would
+// let it through. Each element is charged exactly once -- the recursion already includes the
+// element's header, so the loop must not add it again.
 func decodedSize(v Value) int64 {
+	const header = int64(unsafe.Sizeof(Value{}))
 	var n int64
 	switch v.Type {
 	case TypeString:
 		n += int64(len(v.Str))
 	case TypeArray:
 		for _, e := range v.Array {
-			n += int64(unsafe.Sizeof(Value{})) + decodedSize(e)
+			n += decodedSize(e)
 		}
 	}
-	return n + int64(unsafe.Sizeof(Value{}))
+	return n + header
 }
 
 // readFull fills b, returning the underlying error (including io.ErrUnexpectedEOF).
@@ -298,13 +300,22 @@ func (r *reader) array() (Value, error) {
 	// few MB), so the useful range is the one where the limit never fires and a file that would
 	// exhaust memory is refused by name.
 	v.Array = make([]Value, 0, min(n, 64))
-	budget := int64(maxDecodedArrayBytes)
+	// The budget starts one header short, because decodedSize counts an array's own header along
+	// with its elements and this loop only ever charges the elements. Without the deduction the
+	// limit would be one header looser than the constant says, which is the kind of off-by-one a
+	// reader of the constant would never expect.
+	budget := int64(maxDecodedArrayBytes) - int64(unsafe.Sizeof(Value{}))
 	for i := uint64(0); i < n; i++ {
 		elem, err := r.value(et)
 		if err != nil {
 			return Value{}, fmt.Errorf("gguf: array element %d: %w", i, err)
 		}
 		budget -= decodedSize(elem)
+		// `< 0`, not `<= 0`, and the two are the same function here: after the header is
+		// deducted the budget is 67108768, which is 64 bytes past a multiple of 96, so no run of
+		// elements can land it exactly on zero. The largest accepted count leaves 64 and the next
+		// leaves -32. Written as `< 0` because "over budget" is the question; measured
+		// 2026-12-10, the `<=` flip keeps every test green.
 		if budget < 0 {
 			return Value{}, fmt.Errorf(
 				"gguf: array of %d elements exceeds the %d bytes this reader will hold for one "+

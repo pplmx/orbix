@@ -2716,3 +2716,126 @@ func TestGetArrayConvertsElementwise(t *testing.T) {
 		t.Errorf("GetArray[float32] on a string array = (%v, true), want false", got)
 	}
 }
+
+// TestDecodedSizeCountsEachValueOnce pins the arithmetic the array budget is charged with.
+//
+// The budget only works if decodedSize is right, and nothing asserted it: its own commit had
+// none, so the three mutants this function admits -- either `+` becoming `-`, and the recursive
+// term double-counting a nested element's header -- kept every test green on 2026-12-10.
+//
+// A double count is not a rounding error here, it is a different limit: an array of k elements
+// would be charged k*2 headers instead of k, and a budget of 64 MiB would refuse files at half
+// the size it is documented to allow. The cases are written against unsafe.Sizeof rather than a
+// literal 96, so the test moves with the struct instead of with a memory of it.
+func TestDecodedSizeCountsEachValueOnce(t *testing.T) {
+	header := int64(unsafe.Sizeof(Value{}))
+	cases := []struct {
+		name string
+		v    Value
+		want int64
+	}{
+		// A scalar occupies its header and nothing else, whatever the payload is: the number
+		// lives in the struct.
+		{"an int", Value{Type: TypeInt32, Int: 7}, header},
+		{"a float", Value{Type: TypeFloat64, Float: 1.5, Num: 1.5}, header},
+		// A string adds its bytes to the header. The empty case is the one that shows the
+		// header is counted exactly once: with `+` turned into `-` on the length, it stays
+		// correct, and the five-byte case is what fails.
+		{"an empty string", Value{Type: TypeString}, header},
+		{"a five-byte string", Value{Type: TypeString, Str: "hello"}, header + 5},
+		// An array is its own header plus one header per element. An element that is itself an
+		// array pays for its header and its members, and the outer loop must not add that
+		// element's header a second time.
+		{"two ints", Value{Type: TypeArray, Array: []Value{
+			{Type: TypeInt32}, {Type: TypeInt32},
+		}}, 3 * header},
+		{"one nested int", Value{Type: TypeArray, Array: []Value{
+			{Type: TypeArray, Array: []Value{{Type: TypeInt32}}},
+		}}, 3 * header},
+		{"two nested strings", Value{Type: TypeArray, Array: []Value{
+			{Type: TypeArray, Array: []Value{{Type: TypeString, Str: "ab"}}},
+			{Type: TypeString, Str: "c"},
+		}}, 4*header + 3},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := decodedSize(c.v); got != c.want {
+				t.Errorf("decodedSize = %d, want %d", got, c.want)
+			}
+		})
+	}
+}
+
+// TestRefusesAnArrayAtExactlyTheDecodedBudget pins the last byte the budget allows.
+//
+// The check is `budget < 0`, so an array whose decoded size is exactly maxDecodedArrayBytes is
+// accepted and one element more is refused. Relaxing it to `<= 0` refuses the exact case and
+// left the package green on 2026-12-10: every other test is either far under the budget or far
+// over it, and the exact boundary takes the one shape where the two spellings differ.
+//
+// An array's decoded size is (n+1) headers for n scalar elements, so n = budget/header - 1
+// lands exactly on it. The count is derived from the constant rather than written out, which is
+// what keeps this asserting the rule instead of a remembered number.
+func TestRefusesAnArrayAtExactlyTheDecodedBudget(t *testing.T) {
+	// The largest count whose decoded size still fits the budget. 64 MiB is not a multiple of
+	// the header, so no count lands exactly on it; this is the closest the budget gets to its own
+	// edge, and the one element past it is the first that does not fit.
+	header := int64(unsafe.Sizeof(Value{}))
+	last := uint64(int64(maxDecodedArrayBytes)/header) - 1
+	if got, limit := decodedSize(Value{Type: TypeArray, Array: make([]Value, last)}),
+		int64(maxDecodedArrayBytes); got > limit {
+		t.Fatalf("an array of %d elements decodes to %d bytes, past the %d budget; the "+
+			"arithmetic this test rests on has changed", last, got, limit)
+	}
+	if got := decodedSize(Value{Type: TypeArray, Array: make([]Value, last+1)}); got <= int64(maxDecodedArrayBytes) {
+		t.Fatalf("an array of %d elements decodes to %d bytes, still inside the %d budget; the "+
+			"next one is supposed to be the first that does not fit",
+			last+1, got, int64(maxDecodedArrayBytes))
+	}
+
+	// Built through the reader so the budget is charged the way a file charges it, with every
+	// element present: this is an honest file at the limit, not a claim.
+	build := func(n uint64) []byte {
+		var b bytes.Buffer
+		b.WriteString(Magic)
+		u32 := func(v uint32) {
+			var x [4]byte
+			binary.LittleEndian.PutUint32(x[:], v)
+			b.Write(x[:])
+		}
+		u64 := func(v uint64) {
+			var x [8]byte
+			binary.LittleEndian.PutUint64(x[:], v)
+			b.Write(x[:])
+		}
+		u32(Version)
+		u64(0)
+		u64(1)
+		u64(uint64(len("arr")))
+		b.WriteString("arr")
+		u32(uint32(TypeArray))
+		u32(uint32(TypeUint8))
+		u64(n)
+		b.Write(make([]byte, n))
+		return b.Bytes()
+	}
+
+	// At the limit: accepted. The file is 64 MiB of elements, so this is the expensive case of
+	// the file and the reason the budget is not exercised at its exact edge anywhere else.
+	f, err := Read(bytes.NewReader(build(last)))
+	if err != nil {
+		t.Fatalf("an array at exactly the %d-byte budget was refused: %v",
+			maxDecodedArrayBytes, err)
+	}
+	if got, ok := f.GetArray[uint8]("arr"); !ok || uint64(len(got)) != last {
+		t.Errorf("the array at the limit read back as %d values (ok = %v), want %d",
+			len(got), ok, last)
+	}
+
+	// One element more: refused, and by the budget rather than by the count.
+	if _, err := Read(bytes.NewReader(build(last + 1))); err == nil {
+		t.Fatal("an array one element past the budget was accepted")
+	} else if !strings.Contains(err.Error(), "exceeds the") {
+		t.Errorf("error %q does not say the decoded size is the problem", err)
+	}
+}

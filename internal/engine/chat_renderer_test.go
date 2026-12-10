@@ -411,3 +411,46 @@ func TestRenderConversationRefusesToolsWithoutATemplate(t *testing.T) {
 		t.Errorf("a conversation without tools was refused: %v", err)
 	}
 }
+
+// TestChatRendererRefusesABOSIdPastTheVocabulary covers the bound on the id lookup.
+//
+// A GGUF file supplies bos_token_id and the token list, so the two can disagree -- a truncated
+// conversion, a hand-edited file, a vocabulary written by a tool that counted differently. The
+// lookup is `id >= len(pieces)`, and as `>` an id equal to the length passes the guard and indexes
+// one past the end: measured 2026-12-10, a file declaring bos id 5 against five pieces panicked
+// NewChatRenderer with "index out of range [5] with length 5".
+//
+// The renderer is built before the model is served, so the panic is the whole command, not one
+// request. The contract is the empty string, which is what the other rejection arms return: a
+// template that interpolates bos_token gets nothing rather than a prompt with a made-up marker.
+func TestChatRendererRefusesABOSIdPastTheVocabulary(t *testing.T) {
+	tmpl := `{% for m in messages %}[{{ m.role }}:{{ m.content }}]{% endfor %}{{ bos_token }}`
+	f := buildFileWithMeta([]kvPair{
+		{name: "tokenizer.chat_template", kind: gguf.TypeString, str: tmpl},
+		// Two pieces, and an id two past the last: 0 and 1 exist, 2 and 3 do not.
+		{name: "tokenizer.ggml.tokens", kind: gguf.TypeArray, strs: []string{"<unk>", "<s>"}},
+		{name: "tokenizer.ggml.bos_token_id", kind: gguf.TypeUint32, num: 2},
+	})
+	r, err := NewChatRenderer(f)
+	if err != nil {
+		t.Fatalf("NewChatRenderer: %v", err)
+	}
+	// The template still renders; only the marker is absent.
+	if got, want := r.Render([]Turn{{Role: "user", Text: "hi"}}), "[user:hi]"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+
+	// The last real id still resolves, so the bound is not satisfied by refusing everything.
+	ok := buildFileWithMeta([]kvPair{
+		{name: "tokenizer.chat_template", kind: gguf.TypeString, str: tmpl},
+		{name: "tokenizer.ggml.tokens", kind: gguf.TypeArray, strs: []string{"<unk>", "<s>"}},
+		{name: "tokenizer.ggml.bos_token_id", kind: gguf.TypeUint32, num: 1},
+	})
+	okRenderer, err := NewChatRenderer(ok)
+	if err != nil {
+		t.Fatalf("NewChatRenderer: %v", err)
+	}
+	if got, want := okRenderer.Render([]Turn{{Role: "user", Text: "hi"}}), "[user:hi]<s>"; got != want {
+		t.Errorf("the last id in the vocabulary rendered %q, want %q", got, want)
+	}
+}

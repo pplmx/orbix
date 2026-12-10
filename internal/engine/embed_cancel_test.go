@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -204,5 +205,47 @@ func TestEmbedRefusesWhenItsQueueIsFull(t *testing.T) {
 	// `goroutineleak` counted that one, and a package-level leak assertion cannot tell it from
 	// a real one.
 	for e.Pump() > 0 {
+	}
+}
+
+// TestEmbedAcceptsASequenceThatFillsTheContext covers the inclusive end of the length check.
+//
+// A sequence of exactly ContextLen tokens is a legitimate embedding request -- the window is full,
+// not overflowed -- and the check is `len(seq) > cfg.ContextLen`. As `>=` it refuses that request
+// with a message claiming the context is shorter than the sequence it just accepted the length of.
+// Measured 2026-12-10: eight tokens against an eight-position window were queued before the flip
+// and answered "engine: embed sequence 0 is 8 tokens, context is 8" after it.
+//
+// The one over the boundary is asserted too, so the check is not satisfied by removing it.
+func TestEmbedAcceptsASequenceThatFillsTheContext(t *testing.T) {
+	path := gguftest.Model{NoEOS: true, ContextLen: 8}.Write(t, t.TempDir())
+	e, _ := loadModelAt(t, path, Options{MaxActive: 1})
+	n := e.Model().Config().ContextLen
+
+	full := make([]int32, n)
+	for i := range full {
+		full[i] = 1
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.Embed(context.Background(), [][]int32{full})
+		done <- err
+	}()
+	// It has to reach the queue rather than being refused, and the pump is what answers it.
+	// A refusal would return from Embed before the job was ever queued, so the wait is the
+	// discrimination: falling through to Pump means the length check let it through.
+	waitFor(t, func() bool { return e.queuedEmbeds() == 1 })
+	e.Pump()
+	if err := <-done; err != nil {
+		t.Fatalf("a sequence of exactly %d tokens was refused: %v", n, err)
+	}
+
+	// One more is over the window, and the error has to name both numbers so a caller can see
+	// which one to shorten.
+	over := append(append([]int32{}, full...), 1)
+	if _, err := e.Embed(context.Background(), [][]int32{over}); err == nil {
+		t.Fatalf("a sequence of %d tokens was accepted against a %d-token context", len(over), n)
+	} else if !strings.Contains(err.Error(), "context is") {
+		t.Errorf("error %q does not say the context is what was exceeded", err)
 	}
 }

@@ -1356,6 +1356,52 @@ func TestEqualValuesTypeArms(t *testing.T) {
 		if !equalValues(boolValue(false), boolValue(false)) {
 			t.Error("false != false")
 		}
+
+		// A boolean equals a number, because Python's bool is an int subclass -- and equality is
+		// symmetric, so both argument orders have to answer the same. The check that decides this
+		// is `a.isBool && b.isBool`, and as `||` it sends a bool-versus-number pair into the arm
+		// that compares two boolean payloads: measured 2026-12-10, `1 == true` rendered False
+		// while `true == 1` rendered True.
+		for _, c := range []struct {
+			name      string
+			left      value
+			right     value
+			wantEqual bool
+		}{
+			{"true == 1", boolValue(true), numberValue("1"), true},
+			{"1 == true", numberValue("1"), boolValue(true), true},
+			{"false == 0", boolValue(false), numberValue("0"), true},
+			{"0 == false", numberValue("0"), boolValue(false), true},
+			{"true == 0", boolValue(true), numberValue("0"), false},
+			{"0 == true", numberValue("0"), boolValue(true), false},
+		} {
+			if got := equalValues(c.left, c.right); got != c.wantEqual {
+				t.Errorf("%s: equalValues = %v, want %v", c.name, got, c.wantEqual)
+			}
+			// Symmetry, asserted rather than assumed: the same pair with the arguments swapped.
+			if got := equalValues(c.right, c.left); got != c.wantEqual {
+				t.Errorf("%s with the arguments swapped: equalValues = %v, want %v",
+					c.name, got, c.wantEqual)
+			}
+		}
+	})
+
+	t.Run("NaN equals nothing, itself included", func(t *testing.T) {
+		nan := numberValue("NaN")
+		// The arm parses both sides and compares, so NaN's own rule applies: it is never equal,
+		// including to another NaN. The guard is `xerr == nil && yerr == nil`, and flipping either
+		// comparison sends a pair that parsed into the text fallback, where "NaN" == "NaN":
+		// measured 2026-12-10, `{{ n == n }}` with n = NaN rendered True.
+		if equalValues(nan, nan) {
+			t.Error("NaN equalled itself")
+		}
+		if equalValues(nan, numberValue("5")) {
+			t.Error("NaN equalled 5")
+		}
+		// Infinities are ordinary numbers here: they parse, and they equal themselves.
+		if !equalValues(numberValue("+Inf"), numberValue("+Inf")) {
+			t.Error("+Inf did not equal itself")
+		}
 	})
 
 	t.Run("a list never equals a non-list", func(t *testing.T) {
@@ -3284,6 +3330,18 @@ func TestOrderingRefusesAMixedPair(t *testing.T) {
 		{`{{ b < n }}`, "True"},
 		{`{{ b <= n }}`, "True"},
 		{`{{ b > n }}`, "False"},
+		// Equal operands, one row per operator. Every case above compares values that differ, so
+		// each of the four arms could have its comparison nudged by one and still answer
+		// correctly here: `cmp > 0` as `>= 0` says 9 > 9, and `cmp <= 0` as `< 0` says 9 <= 9 is
+		// false. Measured 2026-12-10, both flips left the package green.
+		{`{{ 9 > 9 }}`, "False"},
+		{`{{ 9 >= 9 }}`, "True"},
+		{`{{ 9 < 9 }}`, "False"},
+		{`{{ 9 <= 9 }}`, "True"},
+		// And once through the string arm, since the comparison there is strings.Compare rather
+		// than the numeric subtraction.
+		{`{{ 'a' > 'a' }}`, "False"},
+		{`{{ 'a' <= 'a' }}`, "True"},
 	} {
 		if got := render(t, c.src, nil, Inputs{Variables: vars}); got != c.want {
 			t.Errorf("%q rendered %q, want %q", c.src, got, c.want)

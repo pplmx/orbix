@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/pplmx/orbix/internal/gguftest"
+	"github.com/pplmx/orbix/internal/llama"
 )
 
 // TestCancelledEmbedLeavesTheQueue pins what a client hanging up while its embedding job is still
@@ -247,5 +248,38 @@ func TestEmbedAcceptsASequenceThatFillsTheContext(t *testing.T) {
 		t.Fatalf("a sequence of %d tokens was accepted against a %d-token context", len(over), n)
 	} else if !strings.Contains(err.Error(), "context is") {
 		t.Errorf("error %q does not say the context is what was exceeded", err)
+	}
+}
+
+// TestReleaseAllToleratesANilCache covers the nil guard in the shared cleanup helper.
+//
+// The engine fills a caches slice as it builds it, and a failure part way through leaves the
+// entries after it nil before releaseAll sees them -- so the helper has to skip them and still
+// reset the ones it has. As `c == nil` it calls Reset on the nil entry (panic) and skips the real
+// ones (leaking their blocks), and no test reached either half: the ordinary paths always build
+// the whole slice.
+func TestReleaseAllToleratesANilCache(t *testing.T) {
+	path := gguftest.Model{ContextLen: 64}.Write(t, t.TempDir())
+	eng, err := New(path, Options{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	cfg := eng.Model().Config()
+	cache, err := llama.NewKVCache(cfg, cfg.ContextLen)
+	if err != nil {
+		t.Fatalf("NewKVCache: %v", err)
+	}
+	ids := []int32{int32(cfg.BOSID), 1, 2}
+	if _, err := eng.Model().Prefill(cache, ids, 0); err != nil {
+		t.Fatalf("Prefill: %v", err)
+	}
+	if cache.Len() == 0 {
+		t.Fatal("the cache holds nothing to reset; this test would assert nothing")
+	}
+
+	releaseAll([]llama.Cache{nil, cache})
+
+	if got := cache.Len(); got != 0 {
+		t.Errorf("the non-nil cache still holds %d positions; releaseAll skipped it", got)
 	}
 }

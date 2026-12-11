@@ -1304,6 +1304,17 @@ func TestConfigStringVariants(t *testing.T) {
 	// The window summary counts bounded layers rather than describing a rule, and neither of
 	// its two uncommon branches had a case: "no layer bounded" and "N of M layers bounded"
 	// both went unexercised, while the fixture's WindowLen of 0 skips the whole block.
+	// A model with no window says nothing about one: the block is skipped entirely. `> 0` as
+	// `>= 0` enters it, counts zero bounded layers and appends "no layer bounded to 0" -- a
+	// configuration mistake that is not there.
+	t.Run("no window at all", func(t *testing.T) {
+		c := base
+		c.WindowLen, c.LocalLayers = 0, nil
+		if s := c.String(); strings.Contains(s, "bounded") {
+			t.Errorf("String() = %q mentions a window on a model that has none", s)
+		}
+	})
+
 	t.Run("no layer bounded", func(t *testing.T) {
 		// A window declared but every layer marked global: LocalLayers is all false, so
 		// windowFor answers 0 for each one. The pair looks like a mistake to a reader, which is

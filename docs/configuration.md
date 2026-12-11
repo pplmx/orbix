@@ -39,7 +39,7 @@ Paged cache, on `serve`, `chat` and `bench`:
 | Flag                       | What it controls                                                    |
 | -------------------------- | ------------------------------------------------------------------- |
 | `--blocks`, `--block-size` | Paged KV cache; without them each request reserves a whole context  |
-| `--prefix-cache`           | Reuse KV blocks across requests sharing a prompt prefix             |
+| `--prefix-cache`           | `serve` and `bench`: reuse KV blocks across shared prompt prefixes  |
 | `--no-prefix-cache`        | `chat` only: turn reuse off, which is otherwise on for a REPL       |
 
 `serve`, plus `--policy`, which `bench` takes as well:

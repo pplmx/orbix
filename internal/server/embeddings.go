@@ -147,7 +147,10 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		}
 		emb, err := encodeEmbedding(v, format)
 		if err != nil {
-			writeErrorParam(w, http.StatusInternalServerError, err.Error(), "encoding_format", "invalid_value")
+			// Not the request's fault: the format it asked for was honoured, and the vector the
+			// model produced is what cannot be reported. A 500 with the cause, the way an engine
+			// failure is reported, rather than a parameter error blaming the caller.
+			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		data[i] = embeddingDatum{Object: "embedding", Embedding: emb, Index: i}
@@ -341,6 +344,17 @@ func truncateAndNormalize(v []float32, dim int) []float32 {
 // schema documents; a big-endian spelling would decode to numbers of the wrong magnitude rather
 // than fail, so the byte order is stated here rather than left to whatever the platform does.
 func encodeEmbedding(v []float32, format string) (any, error) {
+	// Checked before the format is looked at, because both spellings describe a vector and a
+	// vector with a NaN or an infinity in it is not one: the float form cannot be written as
+	// JSON at all, and the base64 form would hand a client the bit pattern to compute NaN with
+	// far from the response. A model whose arithmetic went wrong produces these, and a 500
+	// naming the cause is something a caller can act on where a 200 with an empty body is not.
+	for i, x := range v {
+		if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
+			return nil, fmt.Errorf("the model produced a non-finite embedding (%v at index %d); "+
+				"a NaN or an infinity cannot be reported as a vector", x, i)
+		}
+	}
 	if format == "float" {
 		out := make([]float64, len(v))
 		for i, x := range v {

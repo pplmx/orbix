@@ -815,6 +815,12 @@ Two members change the response rather than the vector's meaning:
   Matryoshka-style cut: a checkpoint trained for it degrades gracefully, and one that was not
   returns a coarser direction, which is the caller's request rather than this server's judgement.
 
+A vector the model could not compute -- one holding a NaN or an infinity, which a checkpoint whose
+arithmetic went wrong produces -- is answered with a 500 naming the value, in both encodings.
+Neither wire form describes it honestly: the float form has no JSON spelling for NaN, and the
+base64 form would hand a caller the bit pattern to compute NaN with, far from the response that
+caused it.
+
 **The cost of an embedding is a full prefill.** Nothing is generated, so there is no decode
 phase, but every prompt position still runs through every layer. Inputs are embedded one at a
 time on the engine's single pump goroutine -- the model has one set of scratch buffers -- so a

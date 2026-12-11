@@ -529,3 +529,54 @@ func TestEmbeddingsDimensionsRefusalNamesTheModelWidth(t *testing.T) {
 		t.Errorf("the refusal does not contain %q: %s", want, w.Body.String())
 	}
 }
+
+// TestEncodeEmbeddingRefusesANonFiniteVector covers the answer a broken model gets instead of a
+// response that cannot be written.
+//
+// The float form cannot express a NaN or an infinity at all, so encoding it fails after the
+// status is on the wire and the client receives an empty 200; the base64 form would encode the
+// bit pattern and hand a caller the means to compute NaN far from the response. Both are checked
+// before the format is looked at, and the message names the value and where it is so an operator
+// reading a 500 knows which side went wrong.
+func TestEncodeEmbeddingRefusesANonFiniteVector(t *testing.T) {
+	nan := float32(math.NaN())
+	inf := float32(math.Inf(1))
+	for _, format := range []string{"float", "base64"} {
+		for _, c := range []struct {
+			name string
+			v    []float32
+		}{
+			{"nan", []float32{0.1, nan}},
+			{"+inf", []float32{inf, 0.2}},
+			{"-inf", []float32{0.3, -inf}},
+		} {
+			t.Run(format+"/"+c.name, func(t *testing.T) {
+				got, err := encodeEmbedding(c.v, format)
+				if err == nil {
+					t.Fatalf("encodeEmbedding(%v, %q) = %v, want an error naming the value", c.v,
+						format, got)
+				}
+				if !strings.Contains(err.Error(), "non-finite") {
+					t.Errorf("error %q does not say the embedding is non-finite", err)
+				}
+				if !strings.Contains(err.Error(), "index 1") && !strings.Contains(err.Error(), "index 0") {
+					t.Errorf("error %q does not name where the value is", err)
+				}
+			})
+		}
+	}
+
+	// The finite vector still encodes in both spellings, so the check did not become a filter on
+	// ordinary output.
+	v := []float32{0.6, 0.8}
+	if got, err := encodeEmbedding(v, "float"); err != nil {
+		t.Errorf("encodeEmbedding(%v, float) = %v", v, err)
+	} else if vals, ok := got.([]float64); !ok || len(vals) != 2 || math.Abs(vals[0]-0.6) > 1e-6 {
+		t.Errorf("encodeEmbedding(%v, float) = %v", v, got)
+	}
+	if got, err := encodeEmbedding(v, "base64"); err != nil {
+		t.Errorf("encodeEmbedding(%v, base64) = %v", v, err)
+	} else if s, ok := got.(string); !ok || s == "" {
+		t.Errorf("encodeEmbedding(%v, base64) = %v", v, got)
+	}
+}

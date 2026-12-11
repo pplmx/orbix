@@ -263,6 +263,18 @@ func TestPagedCacheRejectsBadArguments(t *testing.T) {
 			_, _, err := c.appendKV(0, make([]float32, 1), make([]float32, 1), 0)
 			return err
 		}},
+		// One side wrong at a time. The pair above has both wrong, so it passes whether the check
+		// joins its two comparisons with || or && -- and with &&, a single short vector falls
+		// through to copy(), which copies the shorter one and leaves the rest of the row stale
+		// instead of refusing.
+		{"a short key", "kv width", func() error {
+			_, _, err := c.appendKV(0, make([]float32, dim-1), make([]float32, dim), 0)
+			return err
+		}},
+		{"a short value", "kv width", func() error {
+			_, _, err := c.appendKV(0, make([]float32, dim), make([]float32, dim-1), 0)
+			return err
+		}},
 		{"a position past the context", "position", func() error {
 			_, _, err := c.appendKV(0, make([]float32, dim), make([]float32, dim), cfg.ContextLen)
 			return err

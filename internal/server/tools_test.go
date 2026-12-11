@@ -2090,6 +2090,16 @@ func TestTrimSpansDropsOnlyTheTrimmedWhitespace(t *testing.T) {
 			spans: []proseSpan{{0, 2}, {2, 4}},
 			want:  []proseSpan{{0, 2}},
 		},
+		{
+			// The only span, and the trim lands on index 0. This is the shape every
+			// prose-then-call reply produces -- the newline before the marker is inside the one
+			// spanned range -- and `i >= 0` as `i > 0` leaves it untrimmed while the string above
+			// is trimmed, so the ranges describe bytes the response does not show.
+			name:  "trailing whitespace inside the only span",
+			prose: "Hello   ",
+			spans: []proseSpan{{0, 8}},
+			want:  []proseSpan{{0, 5}},
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

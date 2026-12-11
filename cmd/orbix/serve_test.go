@@ -1613,3 +1613,50 @@ func TestServeLogFormatOffWritesNoRecords(t *testing.T) {
 		t.Errorf("the banner names an access log with the log off:\n%s", out)
 	}
 }
+
+// TestServeLogFormatTextWritesRecords covers the other accepted spelling end to end.
+//
+// The json path is asserted by the stream test; text went through accessLogger's "non-nil" check
+// and nothing else, so a handler built as JSON for both spellings would have passed every test
+// while a terminal got records it cannot read. The record shape is slog's text handler: key=value
+// pairs on one line, the message as msg=request.
+func TestServeLogFormatTextWritesRecords(t *testing.T) {
+	_, errFile, url := startServeCapturingStreams(t,
+		"--blocks", "8", "--block-size", "16", "--log-format", "text")
+
+	resp, err := http.Get(url + "/healthz")
+	if err != nil {
+		t.Fatalf("GET %s/healthz: %v", url, err)
+	}
+	_ = resp.Body.Close()
+
+	var record string
+	deadline := time.Now().Add(10 * time.Second)
+	for record == "" && time.Now().Before(deadline) {
+		if b, _ := os.ReadFile(errFile.Name()); b != nil {
+			for _, line := range strings.Split(string(b), "\n") {
+				if strings.Contains(line, "path=/healthz") {
+					record = line
+					break
+				}
+			}
+		}
+		if record == "" {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	if record == "" {
+		b, _ := os.ReadFile(errFile.Name())
+		t.Fatalf("no text-format record for /healthz on stderr; stderr so far:\n%s", b)
+	}
+	// The parts a reader of the text format relies on: the message, and the fields' own
+	// spelling. A JSON record would carry quotes and braces instead.
+	for _, want := range []string{"msg=request", "status=200"} {
+		if !strings.Contains(record, want) {
+			t.Errorf("the text record %q does not contain %q", record, want)
+		}
+	}
+	if strings.Contains(record, `"path"`) {
+		t.Errorf("the text format produced a JSON record: %q", record)
+	}
+}

@@ -3722,6 +3722,8 @@ func (g *stopGate) push(text string) (release string, found bool) {
 		// longer stop go out; the rest waits for the next push to settle it, and flush cuts at
 		// this match if it never arrives.
 		if hold := earliestPartialStop(g.seen, g.stop, len(kept)); hold >= 0 {
+			// `>= g.sent` is the same function: with equality the slice is empty, sent does not
+			// move, and the false return is what the branch below gives anyway.
 			if hold > g.sent {
 				out := g.seen[g.sent:hold]
 				g.sent = hold
@@ -3735,7 +3737,8 @@ func (g *stopGate) push(text string) (release string, found bool) {
 		return kept[min(len(kept), g.sent):], true
 	}
 	// Nothing matched, so the tail that could still become a stop string stays back and
-	// everything before it goes out.
+	// everything before it goes out. As above, `>= g.sent` is the same function: an empty release
+	// and the same sent.
 	if safe := safePrefixLen(g.seen, g.stop); safe > g.sent {
 		out := g.seen[g.sent:safe]
 		g.sent = safe

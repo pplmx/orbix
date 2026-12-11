@@ -1519,3 +1519,42 @@ func TestBlockPoolRowsLength(t *testing.T) {
 		}
 	}
 }
+
+// TestAdoptRefusesACacheThatHoldsBlocksWithoutPositions covers each half of adopt's precondition.
+//
+// The guard reads `len(c.blocks) != 0 || c.len != 0`, and both halves are the invariant's point: a
+// cache holding retained blocks but no counted positions is the state a pass that failed part way
+// leaves behind, and an adopt over it would take a second reference to blocks other holders are
+// reading. As `&&` each half can be false while the other is true, so neither shape is refused.
+// The state is written directly -- this test is in package llama -- which is the only way to stand
+// on the half that a completed pass never leaves.
+func TestAdoptRefusesACacheThatHoldsBlocksWithoutPositions(t *testing.T) {
+	cfg := testConfig()
+	pool := pagedPool(t, cfg, 4)
+
+	// The adopted block has to be one the pool already holds: retain refuses an unreferenced
+	// block, so adopting a free one would fail for that reason and mask whether the precondition
+	// fired -- which is how this test passed under the `||`-to-`&&` mutation before.
+	t.Run("blocks without positions", func(t *testing.T) {
+		c := pool.New()
+		held, err := pool.acquire()
+		if err != nil {
+			t.Fatalf("acquire: %v", err)
+		}
+		c.blocks, c.len = []int32{held}, 0
+		if err := c.adopt([]int32{held}); err == nil {
+			t.Fatal("adopt accepted a cache that already holds a block")
+		}
+	})
+	t.Run("a position without blocks", func(t *testing.T) {
+		c := pool.New()
+		held, err := pool.acquire()
+		if err != nil {
+			t.Fatalf("acquire: %v", err)
+		}
+		c.blocks, c.len = nil, 1
+		if err := c.adopt([]int32{held}); err == nil {
+			t.Fatal("adopt accepted a cache that already counts a position")
+		}
+	})
+}

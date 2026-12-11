@@ -48,6 +48,11 @@ func checkBestOf(bestOf, n int) (string, bool) {
 // left to compare equal scores would depend on the slice's starting order, which is stable
 // today and would stop being obvious the moment the collection changes.
 //
+// `scores[a] < scores[b]` as `<=` survives a sweep: a tie then answers "greater" in both
+// directions instead of falling through to the index comparison, and a stable sort over that
+// answer leaves the input order -- which is the index order. Measured on three candidates tied at
+// -0.5: both spellings rank [0 1 2]. The comparison is kept for the order it states.
+//
 // A candidate with no per-token score -- no log probabilities, or none generated -- sorts last
 // rather than being dropped. Dropping it would let a shorter response come back than the
 // caller asked for, which is the failure the candidate generation exists to avoid.

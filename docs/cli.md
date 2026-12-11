@@ -275,7 +275,8 @@ the refusal has no status code left and arrives as a final chunk with `finish_re
 `serve --log-format json` writes one record per request to **stderr**, not stdout -- the
 startup banner is the thing on stdout, so a platform that captures only stdout gets the
 banner and none of the requests. The banner names the stream for that reason. `text` is the
-same record rendered for a terminal, and `off` disables it while leaving the banner alone.
+same record rendered for a terminal, and `off` disables it: the banner still prints, but the line
+naming the access log is gone, because there is no log for it to point at.
 
 ```json
 {"time":"2026-11-20T12:09:28.085356937+08:00","level":"INFO","msg":"request",

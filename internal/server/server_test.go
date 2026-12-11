@@ -6888,10 +6888,17 @@ func TestRequestLargerThanThePoolIsRefusedPermanently(t *testing.T) {
 		"3 KV cache blocks", // what the request needs, arithmetic stated in the message
 		"2 (32 positions)",  // what the pool holds
 		"context_length_exceeded",
+		// The single-choice detail clause. `candidates > 1` as `>= 1` states "times 1
+		// sequences at ... blocks each", which is the multiplication the clause exists to
+		// explain, applied to no multiplication at all.
+		"positions for the prompt and budget",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("body does not contain %q:\n%s", want, body)
 		}
+	}
+	if strings.Contains(body, "times ") {
+		t.Errorf("a single-choice refusal states a multiplication:\n%s", body)
 	}
 
 	// The same refusal with n=2 has to state the multiplication. A single-choice message

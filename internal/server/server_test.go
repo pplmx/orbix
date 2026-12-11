@@ -912,6 +912,12 @@ func TestModelRetrieveAndUnknownEndpoints(t *testing.T) {
 			{http.MethodGet, "/v1/completions", http.MethodPost},
 			{http.MethodPost, "/v1/models", http.MethodGet},
 			{http.MethodPost, "/v1/models/llama", http.MethodGet},
+			// The two routes outside /v1 answer from the mux's own method patterns, so their
+			// Allow is the mux's: HEAD comes with GET because the mux serves it without a
+			// handler. docs/usage.md names both of them in the sentence about which route
+			// answers a 405, and neither was in this table.
+			{http.MethodPost, "/healthz", "GET, HEAD"},
+			{http.MethodPost, "/metrics", "GET, HEAD"},
 		}
 		for _, c := range cases {
 			req := httptest.NewRequest(c.method, c.path, nil)

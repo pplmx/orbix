@@ -3,6 +3,7 @@ package llama
 import (
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -511,6 +512,39 @@ func TestNormalizeL2(t *testing.T) {
 		}
 		if x != 0 {
 			t.Errorf("normalizeL2 of a zero vector produced %v at %d, want 0", x, i)
+		}
+	}
+}
+
+// TestEmbedAcceptsASequenceThatFillsTheCache pins the cache bound at its boundary.
+//
+// "fit its cache's Cap" is inclusive: exactly Cap positions is what a full cache holds, and
+// Prefill accepts startPos+n == Cap. A sweep left `n > cache.Cap()` as `>=` alive, which refuses
+// that legal request, and no test embedded a sequence that reached the bound. The next length up
+// is refused with both numbers in the message, distinct so a swapped pair cannot pass.
+func TestEmbedAcceptsASequenceThatFillsTheCache(t *testing.T) {
+	m := embedFixture(t)
+	cfg := m.Config()
+
+	out, err := m.Embed([]Cache{embedCache(t, m)}, [][]int32{fixtureTokens(cfg, cfg.ContextLen)})
+	if err != nil {
+		t.Fatalf("a sequence of exactly %d tokens was refused: %v", cfg.ContextLen, err)
+	}
+	if len(out) != 1 {
+		t.Fatalf("%d vectors for one sequence", len(out))
+	}
+	if len(out[0]) != cfg.Hidden {
+		t.Fatalf("vector has %d components, want %d", len(out[0]), cfg.Hidden)
+	}
+
+	tooLong := cfg.ContextLen + 1
+	_, err = m.Embed([]Cache{embedCache(t, m)}, [][]int32{fixtureTokens(cfg, tooLong)})
+	if err == nil {
+		t.Fatalf("a sequence of %d tokens was accepted by a cache of %d", tooLong, cfg.ContextLen)
+	}
+	for _, want := range []string{strconv.Itoa(tooLong), strconv.Itoa(cfg.ContextLen)} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not carry %q", err, want)
 		}
 	}
 }

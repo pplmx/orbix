@@ -2007,3 +2007,135 @@ func TestEmbedRowRefusesATruncatedTable(t *testing.T) {
 		}
 	}
 }
+
+// TestDecodeStepCapsEveryRow covers the per-row softcap after the batched projection.
+//
+// DecodeStep applies capLogits to each row of the batch's logit buffer, and a final softcap is
+// what makes the row slicing observable: with none, Softcap answers every value unchanged and
+// any slice it is handed gives the same buffer. The comparison test against a real model is
+// skipped without one, so nothing in the default gate stood on this loop: `r*cfg.VocabSize` as
+// `r/cfg.VocabSize` caps row 0 twice and leaves every later row uncapped.
+func TestDecodeStepCapsEveryRow(t *testing.T) {
+	path := gguftest.Model{ContextLen: 64, FinalSoftcap: 30}.Write(t, t.TempDir())
+	m, err := New(path)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	cfg := m.Config()
+	if cfg.FinalSoftcap <= 0 {
+		t.Fatalf("the fixture's final softcap is %v; without one this test asserts nothing",
+			cfg.FinalSoftcap)
+	}
+
+	const seqs = 3
+	ids := fixtureTokens(cfg, 3*seqs)
+	histories := make([][]int32, seqs)
+	tokens := make([]int32, seqs)
+	for i := range seqs {
+		histories[i] = []int32{ids[0], ids[1+i]}
+		tokens[i] = ids[seqs+i]
+	}
+
+	// Reference: one Forward per sequence.
+	want := make([][]float32, seqs)
+	for i, hist := range histories {
+		cache, err := NewKVCache(cfg, cfg.ContextLen)
+		if err != nil {
+			t.Fatalf("NewKVCache: %v", err)
+		}
+		if _, err := m.Prefill(cache, hist, 0); err != nil {
+			t.Fatalf("Prefill(%d): %v", i, err)
+		}
+		last, err := m.Forward(cache, int(tokens[i]), cache.Len())
+		if err != nil {
+			t.Fatalf("Forward(%d): %v", i, err)
+		}
+		want[i] = append([]float32(nil), last...)
+	}
+
+	// Batched: one step for all sequences.
+	caches := make([]Cache, seqs)
+	for i, hist := range histories {
+		cache, err := NewKVCache(cfg, cfg.ContextLen)
+		if err != nil {
+			t.Fatalf("NewKVCache: %v", err)
+		}
+		if _, err := m.Prefill(cache, hist, 0); err != nil {
+			t.Fatalf("Prefill(%d): %v", i, err)
+		}
+		caches[i] = cache
+	}
+	got, err := m.DecodeStep(caches, tokens)
+	if err != nil {
+		t.Fatalf("DecodeStep: %v", err)
+	}
+	if len(got) != seqs*cfg.VocabSize {
+		t.Fatalf("DecodeStep returned %d values, want %d", len(got), seqs*cfg.VocabSize)
+	}
+	for i := range seqs {
+		row := got[i*cfg.VocabSize : (i+1)*cfg.VocabSize]
+		for j := range want[i] {
+			if row[j] != want[i][j] {
+				t.Fatalf("sequence %d logit[%d] = %v, want %v", i, j, row[j], want[i][j])
+			}
+		}
+	}
+}
+
+// TestPrefillNamesTheEndItRefused covers both refusals that print startPos+n.
+//
+// The arithmetic is only in the message, so a sweep's `startPos+n` as `startPos-n` leaves the
+// refusal intact and prints an end before the start. The rope one is reachable through the public
+// API: NewKVCache accepts a size larger than the model's context, and a prefill into that cache
+// passes the cache bound before the rope table bounds it.
+func TestPrefillNamesTheEndItRefused(t *testing.T) {
+	path := gguftest.Model{ContextLen: 64}.Write(t, t.TempDir())
+	m, err := New(path)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	cfg := m.Config()
+	cap := cfg.ContextLen // the rope table has one entry per context position
+
+	t.Run("past the cache", func(t *testing.T) {
+		cache, err := NewKVCache(cfg, cap)
+		if err != nil {
+			t.Fatalf("NewKVCache: %v", err)
+		}
+		start := cap - 1
+		_, err = m.Prefill(cache, make([]int32, 3), start)
+		if err == nil {
+			t.Fatal("a prefill past the cache was accepted")
+		}
+		for _, want := range []string{
+			fmt.Sprintf("[%d,%d)", start, start+3),
+			fmt.Sprintf("(%d)", cap),
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not carry %q", err, want)
+			}
+		}
+	})
+
+	t.Run("past the rope table", func(t *testing.T) {
+		big, err := NewKVCache(cfg, 2*cap)
+		if err != nil {
+			t.Fatalf("NewKVCache: %v", err)
+		}
+		if _, err := m.Prefill(big, fixtureTokens(cfg, cap), 0); err != nil {
+			t.Fatalf("Prefill: %v", err)
+		}
+		_, err = m.Prefill(big, fixtureTokens(cfg, 1), cap)
+		if err == nil {
+			t.Fatal("a prefill past the rope table was accepted")
+		}
+		for _, want := range []string{
+			fmt.Sprintf("ends at %d", cap+1),
+			fmt.Sprintf("(%d)", cap),
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not carry %q", err, want)
+			}
+		}
+	})
+}

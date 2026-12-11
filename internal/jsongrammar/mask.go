@@ -82,21 +82,53 @@ func (m *Mask) Allowed(id int32, after int) bool {
 		}
 	}
 	// One further token emits at least one byte, so an ending of n bytes costs at most n tokens.
+	if n := next.MinClose(); n >= 0 {
+		return n <= after
+	}
+	// A negative MinClose means no suffix leaves this state at all: the token stopped in the middle
+	// of something -- half a rune, an escape just opened, a \u short of its digits. Only a string
+	// can be in one, so what has to follow is the bytes still owed and then whatever the repaired
+	// state owes, which is more than the closing quote: a member's value or name, and every
+	// container still open.
 	//
-	// A negative MinClose means no suffix can leave this state -- half a character, half an
-	// escape -- and it is admitted only when there are still tokens to finish the character in.
+	// Charging all of that, rather than one token for the repair as this used to, is what keeps the
+	// promise end to end. A one-byte vocabulary could otherwise be left with an open escape and no
+	// legal token: the escape needs a byte, the byte leaves a string short of its quote, and the
+	// engine's answer to "nothing is allowed" is to finish the sequence (ConstrainedSampler.
+	// Exhausted) -- so the reply would end mid-escape and closeJSON could not repair it, which is
+	// the one thing response_format: json_object says cannot happen. Measured 2026-12-10 by walking
+	// the mask the way a sampler does: inside one open object, a \u one digit short was admitted
+	// with six tokens left and the walk then had no legal step at all.
 	//
-	// The budget-of-one case does not need an exception here: a token may write several bytes, so
-	// `null` fills the whole document in one step and leaves MinClose 0 rather than a negative
-	// number. Only a state a single token cannot recover -- half a rune, or an escape the token
-	// stopped inside of -- reaches the second branch, and with nothing left to spend it is exactly
-	// the step that would end the reply on a partial character.
-	if n := next.MinClose(); n >= 0 && n > after {
-		return false
-	} else if n < 0 && after == 0 {
+	// Counting bytes as tokens is the conservative direction. A token may write several bytes, so
+	// this refuses steps a wide-piece vocabulary could have taken; refusing a legal token changes
+	// which bytes are sampled, while admitting one that cannot be closed changes whether the reply
+	// parses.
+	owed := next.need + next.hexLeft
+	if next.esc {
+		owed++
+	}
+	if owed == 0 {
+		// No bytes are owed, so this is the number the grammar will not call complete: nothing
+		// has to be written, but a top-level number only ends when a token cannot continue it, so
+		// stopping here would leave the reply one token short of "stop".
+		return after >= 1
+	}
+	repaired := next.Clone()
+	for range next.hexLeft {
+		if !repaired.Step('0') {
+			return false
+		}
+	}
+	for range next.need {
+		if !repaired.Step(0x80) {
+			return false
+		}
+	}
+	if next.esc && !repaired.Step('"') {
 		return false
 	}
-	return true
+	return after >= owed+repaired.MinClose()
 }
 
 // Accept consumes a token that was actually emitted.

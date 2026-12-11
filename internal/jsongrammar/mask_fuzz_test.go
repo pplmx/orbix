@@ -84,25 +84,14 @@ func FuzzMask(f *testing.F) {
 			// "0.5" -- so it reports no suffix for a reply that is a document already; see
 			// TestTopLevelNumberIsAcceptedAndNeverComplete.
 			//
-			// The other is the budget rule's own approximation. Allowed charges a repairing token
-			// by asking whether one more token could carry the bytes still owed, not by enumerating
-			// pieces, so a vocabulary whose pieces are one byte wide can be left with an open escape
-			// and no legal token: the escape needs a byte and the byte leaves a string short of its
-			// quote. A sampler hits exactly that on the step before the budget runs out, and the
-			// mask's caller then closes a reply Finish cannot finish. Fixing it means deciding
-			// between the one-byte-per-token reading and the wide-piece one the current tests pin
-			// -- a behaviour change, not a bug this target should fail on.
-			//
-			// So the shape is named rather than accepted wholesale: nil is allowed when the reply is
-			// already a document, and when the state stopped inside a character or an escape. Any
-			// other nil is a state that cannot be finished for a reason this rule does not describe.
+			// The other shape would be a state Allowed should have refused: it charges the bytes a
+			// repair owes, so an open escape or half a character cannot be entered without the
+			// budget to finish it. A nil Close here therefore means the walk ended somewhere Finish
+			// cannot leave, which is the defect this target exists to catch.
 			if json.Valid(reply) {
 				return
 			}
 			st := m.State()
-			if st.need > 0 || st.esc || st.hexLeft > 0 {
-				return
-			}
 			t.Fatalf("the mask let through %q and cannot close it (%s)", reply, st.String())
 		}
 		joined := append(append([]byte{}, reply...), suffix...)

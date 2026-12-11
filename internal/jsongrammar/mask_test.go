@@ -399,14 +399,12 @@ func TestAllowedAndAcceptGuardTheirArguments(t *testing.T) {
 // TestMaskRefusesAStepThatLeavesAnUnfinishableState pins the negative-MinClose half of the budget
 // rule.
 //
-// The test pins behaviour rather than either comparison in Allowed's second branch, because
-// neither can be told apart by outcome: `n < 0` is the same test as "no suffix can finish this
-// state", since MinClose is Finish's length and Finish returns nil exactly when it has nothing to
-// append, and `after == 0` cannot be observed as `after <= 0` once the guard above rejects
-// negatives. What the branch says is "a token that lands mid-character or mid-escape is refused
-// when there is no budget left to finish it", and only the mid-character case is reachable at the
-// mask's interface: a token's bytes are replayed, so an escape's own digits arrive in the same
-// step.
+// A token that lands mid-character or mid-escape is admitted only when the budget covers the bytes
+// still owed plus the closing quote. Each of those bytes may need a token of its own, so the count
+// is an upper bound rather than an exact one: a vocabulary whose pieces carry several bytes loses a
+// step it could have taken. That is the side to err on -- refusing a legal token changes which
+// bytes are sampled, while admitting one the budget cannot repair ends the sequence on a state
+// Finish cannot close; see TestAnOpenEscapeIsRefusedWithoutRoomToRepairIt.
 func TestMaskRefusesAStepThatLeavesAnUnfinishableState(t *testing.T) {
 	// Inside a string, 0xE4 opens a three-byte character: the state after it owes two more bytes
 	// and no suffix can complete it, which is MinClose -1.
@@ -417,8 +415,10 @@ func TestMaskRefusesAStepThatLeavesAnUnfinishableState(t *testing.T) {
 		why   string
 	}{
 		{0, false, "no budget is left to finish the character, so the reply would end mid-rune"},
-		{1, true, "one token is enough to write the two remaining bytes"},
-		{2, true, "more budget than needed is still enough"},
+		{1, false, "one token writes the continuation bytes and leaves no room for the quote"},
+		{2, false, "the two bytes are owed, and the quote needs a third token of its own"},
+		{3, true, "one token per owed byte and one for the quote is enough"},
+		{4, true, "more budget than needed is still enough"},
 	} {
 		m := NewMask(vocabFrom())
 		if !m.Accept('"') {
@@ -561,45 +561,33 @@ func TestMaskRefusesACloseWhereAValueIsOwed(t *testing.T) {
 	}
 }
 
-// TestAnOpenEscapeCanStrandTheSampler records the one shape where Allowed's budget rule is an
-// approximation rather than a bound.
+// TestAnOpenEscapeIsRefusedWithoutRoomToRepairIt covers the budget rule's strict end.
 //
-// The rule charges a repairing token by asking whether one more token could carry the bytes still
-// owed, not by enumerating the vocabulary's pieces. On a one-byte vocabulary that is optimistic:
-// opening an escape with two tokens left is allowed (one token writes the escaped byte), but the
-// byte leaves a string still short of its closing quote, so the last token has nothing legal to be
-// and the walk stops with budget unspent and the document unclosable.
+// A one-byte vocabulary can be left with an open escape and no legal token: the escape needs a
+// byte, and that byte leaves a string short of its closing quote. When nothing is allowed the
+// engine finishes the sequence (ConstrainedSampler.Exhausted), Finish answers nil for the state,
+// and the reply ends mid-escape -- so closeJSON cannot repair it and the reply is not JSON, which
+// is the one thing response_format: json_object says cannot happen. Allowed therefore has to
+// refuse the step that opens the escape rather than trust a single repairing token.
 //
-// The test states the trade-off rather than asserting the ideal. The wide-piece reading is what
-// TestMaskRefusesAStepThatLeavesAnUnfinishableState pins -- "one token is enough to write the two
-// remaining bytes" -- and both cannot hold at once: making the mask charge the bytes owed would
-// refuse the step that test requires. Whoever decides between them will have to change one of the
-// two, and this is the one that says what the cost of the current choice is.
-func TestAnOpenEscapeCanStrandTheSampler(t *testing.T) {
-	// One-byte pieces only, which every byte-level vocabulary has.
+// The wide-piece reading -- one token carrying both the repair and the quote -- is what
+// TestMaskRefusesAStepThatLeavesAnUnfinishableState used to pin. It is not wrong about pieces, but
+// it cannot be relied on for a guarantee that must hold for every vocabulary.
+func TestAnOpenEscapeIsRefusedWithoutRoomToRepairIt(t *testing.T) {
 	m := NewMask(vocabFrom())
 	if !m.Accept('"') {
 		t.Fatal("the opening quote was refused")
 	}
-	// Two tokens left, and the escape is admitted on the strength of the first of them.
-	if !m.Allowed('\\', 1) {
-		t.Fatal("an escape with one token to repair it was refused; the wide-piece reading " +
-			"allows it")
+	// One token left: the escape would need a byte and then the quote, so opening it strands the
+	// sampler.
+	if m.Allowed('\\', 1) {
+		t.Fatal("an escape was allowed with one token left, which leaves the reply closable " +
+			"only if that token can write the escaped byte and the quote at once")
 	}
-	if !m.Accept('\\') {
-		t.Fatal("the backslash was refused")
-	}
-	// The repair byte is legal; the closing quote it leaves owed is not, and nothing else is
-	// either, so the sampler has no move with budget left.
-	for id := range 256 {
-		if m.Allowed(int32(id), 0) {
-			t.Fatalf("token %d (%q) was allowed with no budget left after an open escape",
-				id, []byte{byte(id)})
-		}
-	}
-	// And what the caller is left holding cannot be closed: Finish answers nil for the state.
-	if m.Close() != nil {
-		t.Fatal("a state inside an escape was closable; the stranding case is gone and this " +
-			"test's trade-off note needs rewriting")
+	// With room for the byte and the quote it is admitted, so the refusal above is about the
+	// budget rather than about the escape being impossible.
+	if !m.Allowed('\\', 2) {
+		t.Fatal("an escape was refused with two tokens left, though one byte and the closing " +
+			"quote fit")
 	}
 }

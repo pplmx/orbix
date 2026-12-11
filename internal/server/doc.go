@@ -44,7 +44,9 @@
 // one field is at fault and absent when the failure is about the body as a whole. Two more
 // codes come from the router and carry the same "error" shape, so a client needs one
 // decoder: method_not_allowed with a 405 and an Allow header, and unknown_endpoint with a
-// 404. A client that read the paragraph above as the whole set would miss the two a
+// 404. A GET route's Allow spells both methods it serves -- "GET, HEAD" -- because the mux
+// answers HEAD from a GET pattern with no body, and a client reading the header to decide
+// what it may try should not be told the bodyless verb is unsupported. A client that read the paragraph above as the whole set would miss the two a
 // mistyped path produces.
 //
 // The two routes outside /v1 are not behind that router: /healthz and /metrics answer a

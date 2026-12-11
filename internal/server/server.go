@@ -753,6 +753,20 @@ func (s *Server) v1Routes() []v1Route {
 // A pattern segment written in braces matches exactly one non-empty path segment, which is
 // what the mux does with it. Keeping the rule here rather than restating the paths means a
 // dynamic route cannot answer 405 for a path the mux would not have routed.
+// allowHeader is the Allow value for a route that takes method.
+//
+// A GET route also serves HEAD: the mux matches HEAD against a "GET ..." pattern and drops the
+// body, which is why the mux's own 405 spells it "GET, HEAD". Allow is the header a client reads
+// to decide what it may try, so leaving HEAD out would say the one bodyless method this server
+// supports is not supported -- measured: HEAD /v1/models answered 200 while the fallback's header
+// named only GET.
+func allowHeader(method string) string {
+	if method == http.MethodGet {
+		return http.MethodGet + ", " + http.MethodHead
+	}
+	return method
+}
+
 func (r v1Route) allowsMethod(path string) (string, bool) {
 	pat := strings.Split(r.path, "/")
 	got := strings.Split(path, "/")
@@ -798,7 +812,7 @@ func (s *Server) handleUnimplemented(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if known && allowed != r.Method {
-		w.Header().Set("Allow", allowed)
+		w.Header().Set("Allow", allowHeader(allowed))
 		var body errorBody
 		body.Error.Message = fmt.Sprintf("The method %s is not allowed on %s; it takes %s",
 			r.Method, r.URL.Path, allowed)

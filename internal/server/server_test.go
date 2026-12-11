@@ -917,8 +917,11 @@ func TestModelRetrieveAndUnknownEndpoints(t *testing.T) {
 		}{
 			{http.MethodOptions, "/v1/chat/completions", http.MethodPost, true},
 			{http.MethodGet, "/v1/completions", http.MethodPost, true},
-			{http.MethodPost, "/v1/models", http.MethodGet, true},
-			{http.MethodPost, "/v1/models/llama", http.MethodGet, true},
+			// The GET routes are "GET, HEAD": the mux serves HEAD from a GET pattern, so the
+			// resource supports both and the header has to say so. Measured: HEAD /v1/models
+			// answered 200 while this header named only GET.
+			{http.MethodPost, "/v1/models", "GET, HEAD", true},
+			{http.MethodPost, "/v1/models/llama", "GET, HEAD", true},
 			// The two routes outside /v1 answer from the mux's own method patterns, so their
 			// Allow is the mux's: HEAD comes with GET because the mux serves it without a
 			// handler. docs/usage.md names both of them in the sentence about which route
@@ -10766,8 +10769,8 @@ func TestEveryV1RouteIsRegisteredAndReachable(t *testing.T) {
 				wrong, concrete, w.Code)
 			continue
 		}
-		if got := w.Header().Get("Allow"); got != rt.method {
-			t.Errorf("%s %s Allow = %q, want %q", wrong, concrete, got, rt.method)
+		if got, want := w.Header().Get("Allow"), allowHeader(rt.method); got != want {
+			t.Errorf("%s %s Allow = %q, want %q", wrong, concrete, got, want)
 		}
 	}
 

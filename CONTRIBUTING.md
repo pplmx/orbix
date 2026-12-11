@@ -97,6 +97,13 @@ files only, which is why a stray whitespace line under `.github/workflows/` leav
 Run `prek install` once to make the hooks fire on every commit; it writes shims under
 `.git/hooks/`, which git does not track.
 
+`just deploy-check` parses `deploy/kubernetes` and `deploy/prometheus` and asserts the
+relationships the manifests rely on -- the selector against the pod template, probe paths and
+ports against the container, `terminationGracePeriodSeconds` against `--shutdown-grace` plus the
+server's settle, claim names against the claims, the PDB selector against the pods -- and then
+runs `promtool check rules`. Run it after editing anything under `deploy/`; it needs uv and
+promtool, so like `docs` and `hooks` it is not part of `check`.
+
 ## Fuzzing
 
 `just fuzz` searches rather than gates. Its targets cover the paths that take input this project

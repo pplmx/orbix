@@ -14,7 +14,7 @@
 
 - 改完跑 `just check`；动到 Markdown 或非 Go 文件再跑 `just docs`（Markdown 过 rumdl）、`just hooks`（会改写文件）。
 - 各配方何时跑、哪些不进 `check`：`CONTRIBUTING.md`「The gates, and where they differ」。
-- CI 的十三个 job 各自验证一件事；分工与四处例外见 `.github/workflows/ci.yml` 与本仓的历史记录。
+- CI 的十四个 job 各自验证一件事；分工与四处例外见 `.github/workflows/ci.yml` 与本仓的历史记录。
 - 配置各有单一事实源（`go.mod`、`.golangci.yml`、`.rumdl.toml`、`.pre-commit-config.yaml`、`justfile`、`.cz.toml`、两个 CI workflow），不另建副本。
 - 本地起服务、清进程、验证测试判别力的坑：`docs/troubleshooting.md`。
 

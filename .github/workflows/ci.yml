@@ -427,6 +427,43 @@ jobs:
           version: "0.3.4"
           report-type: annotations
 
+  # deploy/ is copied, edited and applied by hand, and most of what it promises is a
+  # relationship between two fields that YAML accepts either way: a selector that does not
+  # match the pod template, a probe port that names no container port, a grace period below the
+  # drain it must cover, a claim name that names no claim. scripts/validate_deploy.py asserts
+  # those and `promtool check rules` validates the PromQL a YAML parser cannot. Neither is part
+  # of `just check`, because neither PyYAML nor promtool is in the Go toolchain -- the same
+  # division as the docs and prek jobs.
+  #
+  # The runner does not ship promtool, so it is downloaded from the pinned release rather than
+  # taken from a distribution package: the version is what decides which expressions are valid,
+  # and a distro package would change it underneath a green commit. Only the binary is extracted;
+  # the rest of the tarball is the server and its consoles, which this job does not run.
+  deploy:
+    name: deploy manifests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: extractions/setup-just@v4
+
+      - uses: astral-sh/setup-uv@v10.4.1
+
+      - name: install promtool
+        env:
+          # Pinned exactly, like golangci-lint and rumdl above: a new upstream release must not
+          # turn a green branch red without a change here.
+          PROMETHEUS_VERSION: "3.13.2"
+        run: |
+          url="https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/prometheus-${PROMETHEUS_VERSION}.linux-amd64.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/prometheus.tar.gz" "$url"
+          tar -xzf "$RUNNER_TEMP/prometheus.tar.gz" --strip-components=1 -C "$RUNNER_TEMP" "prometheus-${PROMETHEUS_VERSION}.linux-amd64/promtool"
+          sudo install -m 0755 "$RUNNER_TEMP/promtool" /usr/local/bin/promtool
+          promtool --version
+
+      - name: just deploy-check
+        run: just deploy-check
+
   # gguf_xcheck parses the same file with the Python gguf package and compares every tensor's
   # type, shape and SHA-256 against this repository's reader. It is the only check that uses an
   # implementation nobody on this project wrote, so a reader that agrees with its own fixture

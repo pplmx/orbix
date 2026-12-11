@@ -333,6 +333,12 @@ Apply them with `kubectl apply -k deploy/kubernetes`, after the storage class, i
 and the checkpoint in the volume exist. The Deployment assumes the Dockerfile's entrypoint
 (`/orbix`) and overrides only the CMD, so `args` starts at `serve`.
 
+The directory is checked rather than read: `just deploy-check` parses every manifest and rule
+file and asserts the relationships this page relies on -- selector against pod template, probe
+path and port against the container, `terminationGracePeriodSeconds` against `--shutdown-grace`
+plus the settle above, claim names against the claims, PDB selector against the pods -- then runs
+`promtool check rules`. It needs uv and promtool, so it is separate from `just check`.
+
 The container is deliberately locked down: `runAsNonRoot` with uid and gid 65534, a read-only
 root filesystem, all capabilities dropped, `allowPrivilegeEscalation: false`, and the
 `RuntimeDefault` seccomp profile. The process needs none of that: it reads the checkpoint, binds
@@ -522,7 +528,8 @@ which orbix does not export. It uses `container_memory_working_set_bytes` from c
 kube-state-metrics -- adjust the label selectors to your scrape labels. Together they catch an
 OOMKill after the fact and a working set within 10% of the limit before it.
 
-Validate both files with the same Prometheus version that will load them:
+`just deploy-check` runs the rule check below; validate both files with the same Prometheus
+version that will load them:
 
 ```bash
 promtool check rules deploy/prometheus/orbix.rules.yml deploy/prometheus/container.rules.yml

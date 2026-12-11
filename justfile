@@ -265,6 +265,28 @@ xcheck-fixture:
     @test -x {{BIN}} || { echo "xcheck-fixture: {{BIN}} not found; run \`just build\` first" >&2; exit 1; }
     uv run --with gguf python3 scripts/fixture_xcheck.py
 
+# check the deployment manifests and Prometheus rules
+deploy-check:
+    @# deploy/ is applied by hand, and most of what it promises is a relationship between two
+    @# fields -- a selector that matches the pod template, a probe port that names a container
+    @# port, a grace period above the drain it covers, a claim name that names a claim. Reading
+    @# them was the check. scripts/validate_deploy.py asserts them and names the file and field
+    @# of every failure; promtool then validates the PromQL, which a YAML parser cannot.
+    @#
+    @# Separate from `check` for the same reason as `docs` and `hooks`: neither PyYAML nor
+    @# promtool is in the Go toolchain, and a Go-only contributor should not be blocked by a
+    @# check of files they did not touch. CI runs this as its own job.
+    @command -v uv >/dev/null 2>&1 || { \
+        echo "uv not found: install it (https://docs.astral.sh/uv/) or run CI's deploy job"; \
+        exit 1; \
+    }
+    @command -v promtool >/dev/null 2>&1 || { \
+        echo "promtool not found: install Prometheus (https://prometheus.io/download/) or run CI's deploy job"; \
+        exit 1; \
+    }
+    uv run --with pyyaml python3 scripts/validate_deploy.py
+    promtool check rules deploy/prometheus/*.yml
+
 # Run go vet, a subset of `check`. Narrow it with `just PKG=./internal/gguf vet`.
 vet:
     go vet {{PKG}}

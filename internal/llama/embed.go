@@ -91,6 +91,11 @@ func (m *Model) Embed(caches []Cache, sequences [][]int32) ([][]float32, error) 
 		// and never shrinks, so len(m.buf.x) can describe an earlier, longer call, and its tail
 		// still holds that call's residuals. Cutting to n rows says so at the point of use;
 		// the loop bound and the divisor below already come from n.
+		//
+		// A sweep changes the cut to n/cfg.Hidden, which for a short sequence is zero rows, and
+		// no test can see it: the loop below re-slices with explicit offsets, and a slice may
+		// extend to its capacity, so the rows it reads are the same bytes. The intent is what
+		// the expression states -- the extent is n rows -- not a behaviour the values reveal.
 		rows := m.buf.x[:n*cfg.Hidden]
 		acc := make([]float64, cfg.Hidden)
 		for r := range n {

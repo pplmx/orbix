@@ -134,7 +134,9 @@ func admit(ready []*sequence, limit int, policy Priority) []*sequence {
 // deterministic: without that, two requests with the same score would be ordered by
 // insertion into a map, and the engine's output would depend on Go's map iteration order.
 func compareForPolicy(a, b *sequence, policy Priority) int {
-	// Higher priority first, so a larger value sorts earlier.
+	// Higher priority first, so a larger value sorts earlier. The inner `>` and `>=` are the
+	// same function here -- the enclosing != has already ruled out equality -- which is why a
+	// sweep reports the inner one as a survivor.
 	if ap, bp := a.req.Priority, b.req.Priority; ap != bp {
 		if ap > bp {
 			return -1

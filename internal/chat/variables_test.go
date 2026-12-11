@@ -2,6 +2,8 @@ package chat
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -167,6 +169,24 @@ func TestVariablesRenderLikeJinja2(t *testing.T) {
 			map[string]any{"n": json.Number("1e")}, `"1e"`},
 		{"tojson of a json.Number ending in an exponent sign", `{{ n|tojson }}`,
 			map[string]any{"n": json.Number("1e+")}, `"1e+"`},
+		// The zero digit in each of the three arms. A sweep found that narrowing any arm's
+		// `>= '0'` to `> '0'` left the suite green: every number here happened to have no zero
+		// after the first position -- "0.5" starts its fraction with 5, "1e9" ends its exponent
+		// in 9 -- so a caller sending 2.0 or 1e10 would have had it quoted as a string.
+		{"tojson of a zero at the end of a fraction", `{{ n|tojson }}`,
+			map[string]any{"n": json.Number("2.0")}, "2.0"},
+		{"tojson of a zero inside a fraction", `{{ n|tojson }}`,
+			map[string]any{"n": json.Number("1.05")}, "1.05"},
+		{"tojson of a zero in the exponent", `{{ n|tojson }}`,
+			map[string]any{"n": json.Number("1e10")}, "1e10"},
+		// The two rejections the comment on jsonNumberLiteral calls reachable only from a
+		// caller's json.Number: a trailing fraction marker and an empty string. Both are quoted
+		// rather than emitted, because "1." and "" are not JSON numbers and a template that
+		// emitted them would produce a document json.loads rejects.
+		{"tojson of a json.Number ending in the fraction marker", `{{ n|tojson }}`,
+			map[string]any{"n": json.Number("1.")}, `"1."`},
+		{"tojson of an empty json.Number", `{{ n|tojson }}`,
+			map[string]any{"n": json.Number("")}, `""`},
 		// A string that looks numeric stays a JSON string. This is the case a rule of "emit
 		// anything that parses as a number" would break, and it is what isNumber distinguishes.
 		{"tojson of a numeric string", `{{ s|tojson }}`, map[string]any{"s": "5"}, `"5"`},
@@ -500,5 +520,35 @@ func TestReadsSeesFilterArguments(t *testing.T) {
 			t.Errorf("Reads(%q) is true, but that is a string literal in the template, not a "+
 				"variable a caller supplies", absent)
 		}
+	}
+}
+
+// TestVariableDepthBoundIsInclusive pins which side of maxValueDepth the conversion refuses.
+//
+// The guard reads "more than", so a value nested exactly maxValueDepth levels is converted and
+// one level more is refused with the sentinel whose text names the number. A sweep left
+// `depth > maxValueDepth` as `>=` alive: the cycle tests reach the guard through a cycle and
+// assert only that the walk returns, so the boundary itself was never observed -- and a caller's
+// JSON, which cannot contain a cycle, is the only way to stand exactly on it.
+func TestVariableDepthBoundIsInclusive(t *testing.T) {
+	nested := func(depth int) any {
+		var v any = "leaf"
+		for range depth {
+			v = []any{v}
+		}
+		return v
+	}
+	// One level per list opened, counting from zero: the leaf of an n-list value is converted at
+	// depth n.
+	if _, err := variableValue(nested(maxValueDepth)); err != nil {
+		t.Fatalf("a value nested exactly %d levels was refused: %v", maxValueDepth, err)
+	}
+	_, err := variableValue(nested(maxValueDepth + 1))
+	if !errors.Is(err, errVariableTooDeep) {
+		t.Fatalf("a value nested %d levels: %v, want the depth sentinel",
+			maxValueDepth+1, err)
+	}
+	if want := fmt.Sprintf("more than %d", maxValueDepth); !strings.Contains(err.Error(), want) {
+		t.Errorf("error %q does not name the bound (%q)", err, want)
 	}
 }

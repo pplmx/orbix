@@ -81,8 +81,8 @@ func TestEmitTakesTheCancelArmBeforeTheDeadline(t *testing.T) {
 	})
 }
 
-// TestEmitDeliversOnceTheBufferDrains covers the arm between the two that TestEmitTakesThe
-// CancelArmBeforeTheDeadline exercises.
+// TestEmitDeliversOnceTheBufferDrains covers the arm between the two that
+// TestEmitTakesTheCancelArmBeforeTheDeadline exercises.
 //
 // emit's bounded wait has three exits: a cancel, the grace deadline, and the send succeeding
 // once the reader catches up. Only the first two were tested. Flipping its `return true` to

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/pplmx/orbix/internal/gguf"
@@ -453,4 +454,50 @@ func TestChatRendererRefusesABOSIdPastTheVocabulary(t *testing.T) {
 	if got, want := okRenderer.Render([]Turn{{Role: "user", Text: "hi"}}), "[user:hi]<s>"; got != want {
 		t.Errorf("the last id in the vocabulary rendered %q, want %q", got, want)
 	}
+}
+
+// TestChatRendererRendersConcurrently pins the concurrency claim on ChatRenderer's doc comment.
+//
+// One renderer serves every request goroutine, so Render has to be safe to call from many at once
+// -- the doc comment says so, and says the template it holds is read-only after Parse. Nothing
+// exercised that: the server's own concurrency tests run requests through the engine, where a
+// single render is one step among many, and none of them runs Render itself on several goroutines
+// against one template.
+//
+// The template carries the constructs that would tempt a cache -- a namespace, `set`, and a loop
+// whose counter has to stay per-call. A cached scope or a shared buffer would race here (the race
+// detector is part of the gate) and would also make the output depend on interleaving, which the
+// equality check catches without the detector.
+func TestChatRendererRendersConcurrently(t *testing.T) {
+	tmpl := `{% set ns = namespace(n=0) %}` +
+		`{% for m in messages %}{% set ns.n = ns.n + 1 %}[{{ m.role }}:{{ m.content }}]{% endfor %}` +
+		`/{{ ns.n }}`
+	f := buildFileWithMeta([]kvPair{
+		{name: "tokenizer.chat_template", kind: gguf.TypeString, str: tmpl},
+		{name: "tokenizer.ggml.tokens", kind: gguf.TypeArray, strs: []string{"<unk>", "<s>"}},
+	})
+	r, err := NewChatRenderer(f)
+	if err != nil {
+		t.Fatalf("NewChatRenderer: %v", err)
+	}
+	turns := []Turn{{Role: "system", Text: "s"}, {Role: "user", Text: "u"}}
+	want := r.Render(turns)
+	// The counter is what proves the template actually ran: a fallback transcript would not
+	// carry it, and the equality check below would then compare two identical fallbacks.
+	if want != "[system:s][user:u]/2" {
+		t.Fatalf("the template rendered %q, not the shape this test expects", want)
+	}
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 50 {
+				if got := r.Render(turns); got != want {
+					t.Errorf("a concurrent render returned %q, want %q", got, want)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
 }

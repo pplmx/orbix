@@ -9675,13 +9675,13 @@ func TestStopGateReleasesEverythingWhenNoStopArrives(t *testing.T) {
 	g := &stopGate{stop: []string{"END"}}
 	g.push("done.")
 	g.push("E")
-	if rest := g.flush(); rest != "E" {
-		t.Errorf("flush() = %q, want the held E", rest)
+	if rest, matched := g.flush(); rest != "E" || matched {
+		t.Errorf("flush() = %q, %v; want the held E and no match", rest, matched)
 	}
 	// Flushing twice must not repeat the text: a caller does it once, but a second call
 	// returning the same bytes would duplicate output if it ever did happen.
-	if rest := g.flush(); rest != "" {
-		t.Errorf("second flush() = %q, want nothing", rest)
+	if rest, matched := g.flush(); rest != "" || matched {
+		t.Errorf("second flush() = %q, %v; want nothing and no match", rest, matched)
 	}
 }
 
@@ -9714,8 +9714,8 @@ func TestStopGateEmptyListReleasesEverythingImmediately(t *testing.T) {
 			t.Errorf("push(%q) = %q, %v; want it released with no match", s, out, found)
 		}
 	}
-	if rest := g.flush(); rest != "" {
-		t.Errorf("flush() = %q, want nothing left", rest)
+	if rest, matched := g.flush(); rest != "" || matched {
+		t.Errorf("flush() = %q, %v; want nothing left and no match", rest, matched)
 	}
 }
 
@@ -11378,5 +11378,77 @@ func TestAMultiTokenStopRunsToItsBudget(t *testing.T) {
 	if got := stopped.Usage.CompletionTokens; got != budget {
 		t.Errorf("completion_tokens = %d, want the %d-token budget: a multi-token stop truncates "+
 			"the text but does not halt the sequence", got, budget)
+	}
+}
+
+// TestStopGateHoldsALongerStopThatCouldStillStartEarlier pins the fix for a disagreement the
+// chunk-invariance fuzzer found between the two transports.
+//
+// The stop list contains one string inside another: "b" occurs at index 1 of "aba". Delivered as
+// "ab", "a", the shorter stop completes first and the gate used to report the match at index 1,
+// releasing "a" -- while the blocking body cuts at "aba", which starts at 0 and wins. The gate now
+// holds until the longer stop can be ruled out, and a stream that ends first is cut at the match
+// by flush, which also has to report that a match happened: the reply's finish reason comes from
+// there.
+func TestStopGateHoldsALongerStopThatCouldStillStartEarlier(t *testing.T) {
+	t.Run("the longer stop arrives and wins", func(t *testing.T) {
+		g := &stopGate{stop: []string{"aba", "b"}}
+		if out, found := g.push("ab"); out != "" || found {
+			t.Fatalf("push(ab) = %q, %v; the shorter stop is complete but the longer one could "+
+				"still start earlier, so nothing may be released or reported", out, found)
+		}
+		out, found := g.push("a")
+		if out != "" || !found {
+			t.Errorf("push(a) = %q, %v; want the match at index 0 reported with nothing to "+
+				"release", out, found)
+		}
+	})
+
+	t.Run("the longer stop never arrives", func(t *testing.T) {
+		// "000X" ends in "00X", the beginning of the longer stop, and contains the shorter stop
+		// at index 3. The blocking body cuts at that match; the held bytes may be released only
+		// when the stream ends, and the match has to be reported then.
+		g := &stopGate{stop: []string{"X", "00X00"}}
+		var got strings.Builder
+		found := false
+		for _, piece := range []string{"0", "0", "0", "X"} {
+			out, hit := g.push(piece)
+			got.WriteString(out)
+			found = found || hit
+		}
+		rest, matched := g.flush()
+		got.WriteString(rest)
+		if got.String() != "000" {
+			t.Errorf("streamed %q, want %q: the whole text cut at the match", got.String(), "000")
+		}
+		if !matched || found {
+			t.Errorf("matched at flush = %v and at push = %v; want the match reported once, at "+
+				"flush", matched, found)
+		}
+	})
+}
+
+// TestHeldUpToDropsTheTokenStraddlingTheCut checks the descriptions released with a stop found at
+// the end of a stream: the prose before the cut keeps its entries, the stop string's do not, and
+// the token that spans the boundary is dropped rather than split -- the blocking path's rule.
+func TestHeldUpToDropsTheTokenStraddlingTheCut(t *testing.T) {
+	held := []heldToken{
+		{described: []logprobText{{text: "ab", raw: []byte("ab"), logprob: -1}}, offset: 0},
+		{described: []logprobText{{text: "cd", raw: []byte("cd"), logprob: -2}}, offset: 2},
+		{described: []logprobText{{text: "XY", raw: []byte("XY"), logprob: -3}}, offset: 4},
+	}
+	// The cut is after "abc": the first entry fits, the second straddles, and the third is past.
+	got, offset := heldUpTo(held, 3)
+	if len(got) != 1 || got[0].text != "ab" {
+		t.Fatalf("heldUpTo(3) = %v, want only the first entry", got)
+	}
+	if offset != 0 {
+		t.Errorf("offset = %d, want the first entry's 0", offset)
+	}
+	if got, offset := heldUpTo(held, 4); len(got) != 2 || offset != 0 {
+		t.Errorf("heldUpTo(4) = %v, %d; want both whole entries from offset 0", got, offset)
+	}
+	if got, _ := heldUpTo(held, 0); got != nil {
+		t.Errorf("heldUpTo(0) = %v, want nothing", got)
 	}
 }

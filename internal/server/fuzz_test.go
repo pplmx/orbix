@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -209,6 +210,59 @@ func FuzzCloseJSON(f *testing.F) {
 		}
 		if !json.Valid([]byte(closed)) {
 			t.Fatalf("closeJSON(%q) = %q, which encoding/json cannot read", text, closed)
+		}
+	})
+}
+
+// FuzzStopGateMatchesTheWholeTextCut checks the property that makes streaming stop strings safe:
+// pushing the text in any chunks and flushing at the end produces exactly what cutting the whole
+// text produces, and reports the match at the same point.
+//
+// The gate holds back a tail that could still become a stop string, which is where a chunking
+// bug hides: a suffix held too long loses bytes the caller should have had, and one released too
+// early cannot be taken back once a stop spans the boundary. The documented promise is that
+// streaming agrees with the non-streaming body "including a stop string that spans two chunks",
+// and that sentence covers arbitrary splits rather than the two the tests happen to try.
+//
+// chunk is fuzzed too: zero and negative are clamped to one byte, which is the worst case for
+// the held tail, while a value past the text's length means a single push.
+func FuzzStopGateMatchesTheWholeTextCut(f *testing.F) {
+	f.Add("hello world", " wor", "", 3)
+	f.Add("abcXdef", "X", "", 1)
+	f.Add("aabaab", "aab", "b", 2)
+	f.Add("no match here", "zzz", "", 5)
+	f.Add("", "x", "", 1)
+	f.Add("aaaa", "aa", "aaa", 1)
+	f.Add("the quick brown fox", "quick", "brown", 4)
+
+	f.Fuzz(func(t *testing.T, text, stopA, stopB string, chunk int) {
+		stops := []string{stopA, stopB}
+		want, wantHit := cutAtStop(text, stops)
+
+		g := &stopGate{stop: stops}
+		var got strings.Builder
+		found := false
+		step := max(chunk, 1)
+		for i := 0; i < len(text); i += step {
+			release, hit := g.push(text[i:min(i+step, len(text))])
+			got.WriteString(release)
+			if hit {
+				found = true
+				break
+			}
+		}
+		if !found {
+			rest, matched := g.flush()
+			got.WriteString(rest)
+			found = matched
+		}
+		if got.String() != want {
+			t.Fatalf("chunks of %d over %q with stops %q released %q, but cutting the whole text "+
+				"gives %q", step, text, stops, got.String(), want)
+		}
+		if found != wantHit {
+			t.Fatalf("chunks of %d over %q with stops %q reported a match: %v, want %v",
+				step, text, stops, found, wantHit)
 		}
 	})
 }

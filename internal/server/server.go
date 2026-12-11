@@ -2441,9 +2441,10 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 			return generated, cancelled, false
 		}
 	}
-	// Text held back in case it began a stop string is the client's after all: no match was
-	// found, so the tail was ordinary output. Sending it is what makes a stop list that never
-	// matches cost nothing but a later chunk.
+	// The rest of the text the stop gate holds is decided here, because generation has ended.
+	// Usually no match was found and the tail was ordinary output -- sending it is what makes a
+	// stop list that never matches cost nothing but a later chunk -- but a match can also be
+	// sitting in the tail, held back while a longer stop could still have begun before it.
 	// stopMatched, not reason, is the condition: reason is the engine's own finish reason, and
 	// an ordinary completion ends with "stop" too. Gating on it meant a reply that finished
 	// normally lost whatever the gate was holding -- measured, `x y z` with stop=["zzz"]
@@ -2452,10 +2453,26 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 	// says the model stopped because it had nothing more to write, the other says this server
 	// cut the reply because it found a stop string.
 	if !stopMatched {
-		if rest := gate.flush(); rest != "" {
+		rest, matched := gate.flush()
+		if matched {
+			// The match was held back because a longer stop could still have begun before it, and
+			// the stream ended without that stop arriving. The cut is the match, so the reply ends
+			// here for a stop string, as the blocking body's does. stopMatched is not set: nothing
+			// reads it after this point, and the finish reason below is what reports the cut.
+			reason = "stop"
+		}
+		if rest != "" {
 			// The withheld tail is the client's after all, so the entries held with it go out now
-			// in the same chunk.
-			run, offset := appendHeld(stopHeld, nil, 0)
+			// in the same chunk. When a match was found just now, only the entries that describe
+			// the released part belong: the stop string's own entries describe text nobody sees,
+			// and the token straddling the cut is dropped, which is the blocking path's rule.
+			var run []logprobText
+			var offset int
+			if matched {
+				run, offset = heldUpTo(stopHeld, len(rest))
+			} else {
+				run, offset = appendHeld(stopHeld, nil, 0)
+			}
 			if !write(rest, run, offset) {
 				return generated, cancelled, false
 			}
@@ -3697,6 +3714,21 @@ type stopGate struct {
 func (g *stopGate) push(text string) (release string, found bool) {
 	g.seen += text
 	if kept, hit := cutAtStop(g.seen, g.stop); hit {
+		// A complete match is not the answer yet if a longer stop could still begin before it:
+		// the blocking path cuts at the earliest match over the whole text, so releasing bytes
+		// before that point would make the two transports disagree. Example: stops "aba" and
+		// "b" over the text "aba" delivered as "ab" then "a" -- "b" completes first, at index 1,
+		// while "aba" begins at 0 and would win. The bytes below the possible start of the
+		// longer stop go out; the rest waits for the next push to settle it, and flush cuts at
+		// this match if it never arrives.
+		if hold := earliestPartialStop(g.seen, g.stop, len(kept)); hold >= 0 {
+			if hold > g.sent {
+				out := g.seen[g.sent:hold]
+				g.sent = hold
+				return out, false
+			}
+			return "", false
+		}
 		// Only the part between what the client already has and the stop string still needs
 		// sending. Reading it after the cut rather than from the increment is what makes the
 		// held-back tail from earlier pushes come out here.
@@ -3716,12 +3748,53 @@ func (g *stopGate) push(text string) (release string, found bool) {
 //
 // It is what makes a stop list that never matches cost nothing but a later chunk: the tail was
 // ordinary output all along.
-func (g *stopGate) flush() string {
+func (g *stopGate) flush() (string, bool) {
+	// A complete match can be sitting in the held tail: push declines to report it while a longer
+	// stop could still start earlier, and the stream may end before that stop arrives. The cut is
+	// then the match, so the stop string itself must not be released -- and the caller has to hear
+	// that a match happened, or the reply would report the engine's finish reason where the
+	// blocking body reports "stop".
+	if kept, hit := cutAtStop(g.seen, g.stop); hit {
+		out := g.seen[g.sent:min(len(kept), len(g.seen))]
+		g.sent = len(g.seen)
+		return out, true
+	}
 	// No guard against a second call: advancing sent is what makes this idempotent, and a
 	// sent >= len(seen) check above it would be dead weight -- measured, removing the guard
 	// changes nothing because the slice is empty by then anyway, while removing the
 	// assignment below makes a second call repeat the tail.
 	out := g.seen[g.sent:]
 	g.sent = len(g.seen)
-	return out
+	return out, false
+}
+
+// earliestPartialStop returns the earliest index at which text ends in a proper prefix of a stop
+// string, when that index is below limit, or -1 when there is none.
+//
+// A proper prefix, because a suffix equal to the whole stop string is a complete match, which the
+// caller has already accounted for. limit is the complete match the caller is about to report:
+// only a possible start before it can change the answer, and a possible start at or after it is
+// the same cut as the match when it completes.
+func earliestPartialStop(text string, stop []string, limit int) int {
+	best := -1
+	for _, s := range stop {
+		if s == "" {
+			continue
+		}
+		// The tail is what can still grow into s, and the longest matching suffix is the earliest
+		// start, so the search runs from the longest down.
+		for n := min(len(s)-1, len(text)); n > 0; n-- {
+			i := len(text) - n
+			if i >= limit {
+				break
+			}
+			if strings.HasPrefix(s, text[i:]) {
+				if best < 0 || i < best {
+					best = i
+				}
+				break
+			}
+		}
+	}
+	return best
 }

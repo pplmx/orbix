@@ -424,6 +424,31 @@ type heldToken struct {
 	offset    int
 }
 
+// heldUpTo returns the held descriptions that describe text wholly inside the first n bytes, and
+// the reply offset the included run starts at.
+//
+// It is for the one case where the stop gate finds a match only at the end of the stream: the
+// released text is the prose before the cut, its entries were held with it, and everything from
+// the straddling token on describes text the caller never sees. Dropping that token rather than
+// splitting it is the blocking path's rule too.
+func heldUpTo(held []heldToken, n int) ([]logprobText, int) {
+	var out []logprobText
+	offset, used := 0, 0
+	for _, h := range held {
+		for _, d := range h.described {
+			if used+len(d.raw) > n {
+				return out, offset
+			}
+			if out == nil {
+				offset = h.offset
+			}
+			out = append(out, d)
+			used += len(d.raw)
+		}
+	}
+	return out, offset
+}
+
 // appendHeld prepends the token descriptions the gate was holding to the one it just released.
 //
 // The runs are contiguous in the reply, so the first held description's offset is where the

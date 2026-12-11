@@ -11333,3 +11333,50 @@ func TestBestOfOneWithSeveralChoicesIsTheSameAsOmittingIt(t *testing.T) {
 			"wait", stream.StatusCode, body.Error.Message)
 	}
 }
+
+// TestAMultiTokenStopRunsToItsBudget pins the accounting half of the stop rule.
+//
+// Only a stop string that encodes to one token halts the sequence; anything longer is matched on
+// decoded text, so the reply is truncated while the engine keeps generating to max_tokens. The
+// response therefore says finish_reason "stop" and completion_tokens equal to the budget, which
+// reads as a contradiction until the two facts are seen together -- and no test showed them
+// together: TestStopStringStops checks where the text ends and never reads usage.
+//
+// The stop string is taken from what the fixture actually says, so the test does not depend on its
+// arbitrary bytes. Its length in tokens is asserted rather than assumed: a single-token stop would
+// make the assertion below vacuous, because generation would halt at the match instead.
+func TestAMultiTokenStopRunsToItsBudget(t *testing.T) {
+	srv, tok := newTestServer(t)
+	const budget = 8
+
+	resp := post(t, srv.Handler(), "/v1/completions",
+		`{"prompt": "Once upon a time", "max_tokens": `+strconv.Itoa(budget)+`}`)
+	full := decodeBody[completionResponse](t, resp).Choices[0].Text
+	runes := []rune(full)
+	if len(runes) < 3 {
+		t.Skipf("continuation %q is too short to cut twice", full)
+	}
+	stopText := string(runes[1:3])
+	if n := len(tok.Encode(stopText, false)); n < 2 {
+		t.Fatalf("the fixture spells %q in %d token(s); this test needs a multi-token stop",
+			stopText, n)
+	}
+
+	stopped := decodeBody[completionResponse](t,
+		post(t, srv.Handler(), "/v1/completions",
+			`{"prompt": "Once upon a time", "max_tokens": `+strconv.Itoa(budget)+
+				`, "stop": `+quoteJSON(stopText)+`}`))
+	if got := stopped.Choices[0].FinishReason; got != "stop" {
+		t.Fatalf("finish_reason = %q, want stop", got)
+	}
+	// The text stopped where the string would begin.
+	if strings.Contains(stopped.Choices[0].Text, stopText) {
+		t.Errorf("output %q contains the stop string %q", stopped.Choices[0].Text, stopText)
+	}
+	// And the sequence still spent its whole budget, which is what the docs say a multi-token
+	// stop costs: "truncates correctly and still runs to its budget unread".
+	if got := stopped.Usage.CompletionTokens; got != budget {
+		t.Errorf("completion_tokens = %d, want the %d-token budget: a multi-token stop truncates "+
+			"the text but does not halt the sequence", got, budget)
+	}
+}

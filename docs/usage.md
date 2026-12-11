@@ -157,6 +157,13 @@ Three things about it are worth knowing before relying on it:
   the `gguftest` fixture and `just fixture`'s scaled checkpoint -- spell it as four single-byte
   pieces and report 4. `finish_reason` is the part that holds for every vocabulary, and it is
   what `TestJSONObjectStopsWhenTheDocumentCloses` asserts.
+
+  What the budget has to cover is the shortest completion from each prefix, not the document
+  itself, because the mask cannot see what the model is about to write. After `[` the shortest
+  legal remainder is `null]`, so a two-byte `[]` costs six tokens on a byte-level vocabulary -- one
+  for `[` and five it may never spend -- and a budget below that cannot start an array at all;
+  `{}` costs two. A caller with a tight budget therefore sees the shortest shape the mask admits
+  rather than the one the model would have written.
 - **A reply whose top level is a bare number spends its whole budget.** The grammar cannot tell
   `1` from the start of `1.5` until it sees the next byte, and a top-level number has no next
   byte, so `Complete` never becomes true for one: the sequence runs to `max_tokens` and reports

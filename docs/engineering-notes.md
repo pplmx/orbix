@@ -114,7 +114,7 @@ Go 相关 job 调用 just 配方，不另写 `go build` 命令；**四处例外�
 | docker       | 构建 `Dockerfile` 并真的启动容器等它 healthy。`scratch` 镜像没有 shell，`HEALTHCHECK` 跑的就是 `/orbix healthcheck`，所以这个 job 同时验证了镜像能建和那个命令在镜像里能用；静态读 Dockerfile 确认不了 `FROM golang:1.27` 这个 tag 能不能拉到 |
 | xcheck       | 用 Python 的 gguf 包独立解析同一个文件，逐张量比对类型、维度和 SHA-256。用它是因为这是唯一一个不是本项目写的实现对读，与自己的 fixture 构造器互相印证的 reader 遮不住问题                                                                     |
 | jinja-diff   | 用真实 Jinja2 渲染 `internal/chat` 的模板子集并逐字比对。加它是因为这个门槛之前只靠手工跑，`2605ec3` 把期望表弄红之后整整一版都没人发现                                                                                                       |
-| xcheck-parts | `just xcheck-pre`/`-quant`/`-rope`/`-fixture`，把预分词器、反量化、RoPE 和合成 fixture 各自对着仓库外的实现比一遍。四个之前也只在本地跑过；合在一个 job 里是因为每个都只要一两秒，分拆只多出四份 checkout 与 setup                            |
+| xcheck-parts | `just xcheck-pre`/`-quant`/`-rope`/`-f16`/`-fixture`，把预分词器、反量化、RoPE、binary16 转换和合成 fixture 各自对着仓库外的实现比一遍。五个之前也只在本地跑过；合在一个 job 里是因为每个都只要一两秒，分拆只多出五份 checkout 与 setup       |
 
 ## 测量的几次教训
 

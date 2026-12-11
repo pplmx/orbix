@@ -498,7 +498,7 @@ jobs:
   # xcheck-fixture needs bin/orbix to read the fixture back, so build runs first. The other
   # three dump their Go side through a `go test -run` inside their own recipe.
   xcheck-parts:
-    name: xcheck (pre, quant, rope, fixture)
+    name: xcheck (pre, quant, rope, f16, fixture)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -523,6 +523,9 @@ jobs:
 
       - name: just xcheck-rope
         run: just xcheck-rope
+
+      - name: just xcheck-f16
+        run: just xcheck-f16
 
       - name: just xcheck-fixture
         run: just xcheck-fixture

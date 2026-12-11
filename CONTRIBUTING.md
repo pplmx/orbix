@@ -130,7 +130,7 @@ disagreements.
 
 ## Cross-checking the layers below the server
 
-Four more checks are the same idea applied to the parts that feed the model, and none of them
+Five more checks are the same idea applied to the parts that feed the model, and none of them
 needs a checkpoint:
 
 | Recipe                | This side                     | The other side                            |
@@ -138,6 +138,7 @@ needs a checkpoint:
 | `just xcheck-pre`     | `internal/tokenize` pre-split | GPT-2's and Llama 3's published regexes   |
 | `just xcheck-quant`   | `internal/quant` dequantizers | ggml's `quantize.c` block layouts         |
 | `just xcheck-rope`    | `internal/llama` RoPE         | numpy, from the RoFormer definition       |
+| `just xcheck-f16`     | `internal/f16` conversions    | numpy, from IEEE 754 binary16             |
 | `just xcheck-fixture` | gguftest's synthetic model    | the Python `gguf` package reading it back |
 
 The failure these exist for is one that produces plausible output rather than an error: a

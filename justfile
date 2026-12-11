@@ -216,6 +216,24 @@ xcheck-quant:
     ORBIX_QUANTDUMP="$out/q.json" go test ./internal/quant/ -run TestDumpDequant -count=1
     uv run --with numpy python3 scripts/quant_xcheck.py "$out/q.json"
 
+# cross-check the binary16 conversions against numpy
+xcheck-f16:
+    #!/usr/bin/env bash
+    # The f16 package has a reference of its own -- a brute-force nearest-half search -- so this
+    # is the third opinion rather than the second. It earned its place: numpy showed the Go
+    # reference answering infinity for 65505 through 65519, where the nearest half is 65504.
+    # numpy is an implementation nobody here wrote, and rounding is the part of this package
+    # that cannot be checked by inspection.
+    set -euo pipefail
+    command -v uv >/dev/null 2>&1 || { \
+        echo "uv not found: install it (https://docs.astral.sh/uv/) or skip this check"; \
+        exit 1; \
+    }
+    out=$(mktemp -d)
+    trap 'rm -rf "$out"' EXIT
+    ORBIX_F16DUMP="$out/f16.json" go test ./internal/f16/ -run TestDumpF16 -count=1
+    uv run --with numpy python3 scripts/f16_xcheck.py "$out/f16.json"
+
 # cross-check RoPE against numpy, from the rotation's definition
 xcheck-rope:
     #!/usr/bin/env bash

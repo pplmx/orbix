@@ -1513,6 +1513,8 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request, p generatePara
 	//
 	// Selection needs the candidates to differ, so each one gets its own sampler exactly as it
 	// would if the caller had asked for n of them.
+	// `>` as `>=` is the same function: with best_of 1 the ranking call ranks the single
+	// result, and rankCandidates returns [0] -- the identity the loop above already built.
 	if p.bestOf > 1 {
 		if p.stream {
 			// OpenAI documents best_of as "results cannot be streamed", and that is structural
@@ -2312,6 +2314,10 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 			// the two offsets have to agree. They differ exactly when a character spans
 			// several tokens, where the decoder holds text back and attributes it all to one.
 			advance := len(text)
+			// `&&` as `||` is the same function on this path: the engine collects log
+			// probabilities only for p.logprobs or for best_of > 1, and a streamed request with
+			// best_of > 1 is refused before Submit (the message names stream=false as the way to
+			// keep it), so HasLogprob here already implies p.logprobs.
 			if p.logprobs && ev.HasLogprob {
 				// first says whether this is the token the leading-space rule applies to.
 				described := s.describeStreamedToken(ev.Token, text, ev.Logprob, ev.Top, tokenOffset == 0)
@@ -2330,6 +2336,9 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 			// The engine only knows about single tokens, so the check is on the text
 			// accumulated so far: it can only be recognised once the rune that completes it
 			// arrives, which is exactly when the client should stop seeing output.
+			// `> 0` as `>= 0` only runs the gate with nothing to hold back: with no stop
+			// strings safePrefixLen keeps no tail, so push answers this token's text and
+			// found = false, which is the else branch's output.
 			if len(p.stop) > 0 {
 				release, found := gate.push(text)
 				if found {
@@ -2366,6 +2375,8 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 					// the budget. Nothing is written while draining.
 					for ev2 := range ch {
 						if ev2.Done || ev2.Err != nil {
+							// `>` as `>=` assigns the same figure when they are equal, and the break below
+							// follows either way.
 							if ev2.Generated > generated {
 								generated = ev2.Generated
 							}

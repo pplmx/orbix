@@ -11452,3 +11452,46 @@ func TestHeldUpToDropsTheTokenStraddlingTheCut(t *testing.T) {
 		t.Errorf("heldUpTo(0) = %v, want nothing", got)
 	}
 }
+
+// TestEarliestPartialStopTakesTheEarliestStart covers the choice between two partial matches.
+//
+// Two stops can both be in play at one push: over "AB", "ABC" has a partial starting at 0 and
+// "BC" one starting at 1. Holding from the later start would release "A", and if the next byte
+// completes "ABC" the blocking body cuts before it -- so the streamed text would carry a byte the
+// other transport drops. The mutation that keeps the later start survived the fuzzer's corpus,
+// which is why the case is written down here.
+func TestEarliestPartialStopTakesTheEarliestStart(t *testing.T) {
+	cases := []struct {
+		name  string
+		text  string
+		stop  []string
+		limit int
+		want  int
+	}{
+		{"two partials, earliest wins", "AB", []string{"ABC", "BC"}, 2, 0},
+		{"the only partial", "ABC", []string{"CD"}, 3, 2},
+		{"a partial at the match is not earlier", "ABC", []string{"CD"}, 2, -1},
+		{"a complete match is not a partial", "ABC", []string{"ABC"}, 3, -1},
+		{"no partial at all", "XYZ", []string{"AB"}, 3, -1},
+		{"no stops", "XYZ", nil, 3, -1},
+		{"empty stop is skipped", "XYZ", []string{""}, 3, -1},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := earliestPartialStop(c.text, c.stop, c.limit); got != c.want {
+				t.Errorf("earliestPartialStop(%q, %q, %d) = %d, want %d", c.text, c.stop,
+					c.limit, got, c.want)
+			}
+		})
+	}
+
+	// The same shape through the gate: nothing may be released until the longer stop is ruled
+	// out, and when it completes the cut is before everything.
+	g := &stopGate{stop: []string{"ABC", "BC"}}
+	if out, found := g.push("AB"); out != "" || found {
+		t.Errorf("push(AB) = %q, %v; want nothing released and no match", out, found)
+	}
+	if out, found := g.push("C"); out != "" || !found {
+		t.Errorf("push(C) = %q, %v; want the match at 0 and nothing released", out, found)
+	}
+}

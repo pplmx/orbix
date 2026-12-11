@@ -3782,12 +3782,19 @@ func earliestPartialStop(text string, stop []string, limit int) int {
 			continue
 		}
 		// The tail is what can still grow into s, and the longest matching suffix is the earliest
-		// start, so the search runs from the longest down.
+		// start, so the search runs from the longest down. `n > 0` is the same as `n >= 0`: n == 0
+		// would put the start at len(text), which is never below limit (the match is inside text),
+		// so the loop would break on the next line anyway.
 		for n := min(len(s)-1, len(text)); n > 0; n-- {
 			i := len(text) - n
+			// A start at the match itself is not an earlier one, and it is the same cut when it
+			// completes. `>=` rather than `>` keeps that comparison out of the caller's hands.
 			if i >= limit {
 				break
 			}
+			// The earliest start wins: a partial at 0 beats one at 1, and holding from the later
+			// one would release a byte the earlier one may still claim. Both stops can be in
+			// play at once -- "ABC" and "BC" over "AB" have partials at 0 and 1.
 			if strings.HasPrefix(s, text[i:]) {
 				if best < 0 || i < best {
 					best = i

@@ -22,21 +22,17 @@ func nearestHalfSlow(v float64) uint16 {
 		}
 	}
 	if v > float64(ToFloat32(0x7bff)) {
-		// Overflow: nearest finite or inf, whichever is closer; halfway rounds to even,
-		// and 0x7c00 has an even significand, so >= the midpoint goes to inf.
-		//
-		// The midpoint is computed and then discarded -- `_ = mid` -- and the branch returns
-		// infinity for every value above 0x7bff, so 65505 through 65519 are reported as inf
-		// where FromFloat32 correctly returns 0x7bff. It is left as it is rather than fixed
-		// because the test below never reaches this branch: it walks midpoints between
-		// adjacent halves up to 0x7bff, so the largest value it encodes is 65503.5. Fixing
-		// the helper would let the test cover the boundary, which would be better, but that
-		// is a change to what the reference asserts and belongs with the test that makes use
-		// of it -- TestFromFloat32OverflowBoundary now pins those values against the standard
-		// directly instead.
-		mid := (float64(ToFloat32(0x7bff)) + math.Inf(1)) / 2
-		_ = mid
-		best = 0x7c00
+		// Overflow: the nearest finite half or infinity, whichever is closer. The midpoint is
+		// the average of 0x7bff and the value that would follow it, 2^16, so it is 65520 --
+		// written as the average rather than as the literal so the rule stays visible. A tie
+		// goes to the even significand, and 0x7c00 is even, so the midpoint itself is
+		// infinity.
+		mid := (float64(ToFloat32(0x7bff)) + 1<<16) / 2
+		if v < mid {
+			best = 0x7bff
+		} else {
+			best = 0x7c00
+		}
 	}
 	// A NaN has no nearest finite half, so bestDist stays at its initial +Inf and best stays
 	// 0: this helper reports NaN as zero, which is wrong and is why the NaN encoding is
@@ -61,9 +57,9 @@ func nearestHalfSlow(v float64) uint16 {
 // significand. That is the definition of the rounding mode with none of the bit
 // manipulation, so it cannot share a mistake with the implementation.
 //
-// Every midpoint between adjacent halves is checked. The exact half values are all
-// representable, so encoding them cannot exercise rounding; every decision is made at a
-// midpoint, which is what this walks.
+// Every midpoint between adjacent halves is checked, and then the one above 0x7bff. The exact
+// half values are all representable, so encoding them cannot exercise rounding; every decision
+// is made at a midpoint, which is what this walks.
 func TestFromFloat32RoundsLikeAReference(t *testing.T) {
 	// Midpoints between adjacent halves, which is where a tie occurs.
 	for h := 0; h < 0x7bff; h++ {
@@ -75,5 +71,23 @@ func TestFromFloat32RoundsLikeAReference(t *testing.T) {
 			t.Fatalf("midpoint between %#04x and %#04x (%v): FromFloat32 = %#04x, want %#04x",
 				h, h+1, mid, got, want)
 		}
+	}
+
+	// The last midpoint before infinity. It used to sit outside this walk because the
+	// reference answered infinity for everything above 0x7bff; with that fixed the boundary
+	// goes through the same comparison as the rest, and the values on either side of it are
+	// asserted with it.
+	const maxFinite = float64(65504)
+	for _, v := range []float64{maxFinite, maxFinite + 0.5, maxFinite + 15, maxFinite + 15.5,
+		65519.75} {
+		want := nearestHalfSlow(v)
+		if got := FromFloat32(float32(v)); got != want {
+			t.Fatalf("FromFloat32(%v) = %#04x, want %#04x (the nearest half)", v, got, want)
+		}
+	}
+	// The midpoint itself is a tie between 0x7bff and infinity, and the even significand wins.
+	if got := FromFloat32(65520); got != 0x7c00 {
+		t.Fatalf("FromFloat32(65520) = %#04x, want 0x7c00: the tie goes to the even "+
+			"significand, which is infinity's", got)
 	}
 }

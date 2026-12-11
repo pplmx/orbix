@@ -165,6 +165,10 @@ func intAs[T Scalar](n int64) (T, bool) {
 		}
 		return convert[T](uint64(n))
 	case uint:
+		// The comparison against ^uint(0) is vacuous: int and uint have the same width on every
+		// platform Go builds for, so a non-negative int always fits. A mutation sweep leaves `>`
+		// as `>=` here for that reason -- only a value no int can hold would separate them. It is
+		// kept as the same shape as the narrower arms above, where the bound is load-bearing.
 		if n < 0 || uint64(n) > uint64(^uint(0)) {
 			return zero, false
 		}

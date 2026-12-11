@@ -69,6 +69,9 @@ func TokenLogprobs(logits []float32, chosen int32, temp float32, top int) (float
 	// log-softmax, with the maximum subtracted first so exp cannot overflow. Two passes
 	// rather than an online one because the second is a plain range over a slice, which is
 	// what makes this readable in a repository whose point is being readable.
+	// `>= maxScaled` is the same function: the initial value is -Inf, and a -Inf logit either
+	// leaves it there (the loop is then a no-op) or, with `>=`, is the one value that "wins", so
+	// the all--Inf row still reaches the guard below.
 	maxScaled := float32(math.Inf(-1))
 	for _, l := range logits {
 		if v := l / scale; v > maxScaled {
@@ -180,6 +183,8 @@ func topAlternatives(logits []float32, scale float32, logSumExp float64, top int
 			return 0
 		})
 		best = slices.Insert(best, pos, a)
+		// `>= top` is the same function: an insert raises the length by one, so the slice is at
+		// top only when it was one short, and `best[:top]` on a top-length slice is the slice.
 		if len(best) > top {
 			best = best[:top]
 		}

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/pplmx/orbix/internal/gguf"
 )
@@ -500,4 +501,77 @@ func TestChatRendererRendersConcurrently(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+// TestRenderConversationWithVariablesUsesTheTemplate pins the variables guard's polarity.
+//
+// The guard refuses a vars map when there is no usable template. Inverted (`r == nil` as
+// `r != nil`), it refuses every request that sets chat_template_kwargs on a model whose template
+// this project *can* evaluate -- and the engine package's suite did not reach that path at all:
+// the server's chat_template_kwargs tests do, one package over, which is why a sweep of this
+// package reported the flip as a survivor.
+func TestRenderConversationWithVariablesUsesTheTemplate(t *testing.T) {
+	f := buildFileWithMeta([]kvPair{
+		{name: "tokenizer.chat_template", kind: gguf.TypeString, str: `[{{ x }}]`},
+	})
+	r, err := NewChatRenderer(f)
+	if err != nil {
+		t.Fatalf("NewChatRenderer: %v", err)
+	}
+	got, err := r.RenderConversation([]Turn{{Role: "user", Text: "hi"}}, nil,
+		map[string]any{"x": "value"})
+	if err != nil {
+		t.Fatalf("a template that reads the variable was refused: %v", err)
+	}
+	if !strings.Contains(got, "value") {
+		t.Errorf("rendered %q, which does not carry the variable's value", got)
+	}
+
+	// The same call against a model with no template is the refusal the guard exists for.
+	bare, err := NewChatRenderer(buildFileWithMeta(nil))
+	if err != nil {
+		t.Fatalf("NewChatRenderer: %v", err)
+	}
+	if _, err := bare.RenderConversation(nil, nil, map[string]any{"x": 1}); err == nil {
+		t.Error("variables were accepted by a model with no usable template")
+	}
+}
+
+// TestNewChatRendererFallsBackForABlankTemplate covers the trimmed emptiness check.
+//
+// A template declared as whitespace is not a template: it parses, renders nothing but spaces, and
+// would replace the neutral transcript with a prompt the model never saw. A sweep left the
+// `!ok ||` as `&&` alive -- for a present-but-blank key the first operand is false, so the second
+// has to stand on its own, and nothing sent a blank one.
+func TestNewChatRendererFallsBackForABlankTemplate(t *testing.T) {
+	r, err := NewChatRenderer(buildFileWithMeta([]kvPair{
+		{name: "tokenizer.chat_template", kind: gguf.TypeString, str: " \n\t "},
+	}))
+	if err != nil {
+		t.Fatalf("NewChatRenderer: %v", err)
+	}
+	if r.fallbackReason == "" {
+		t.Fatal("a whitespace-only template was accepted; rendering it yields a blank prompt")
+	}
+	if !strings.Contains(r.fallbackReason, "chat_template") {
+		t.Errorf("fallback reason %q does not name the key", r.fallbackReason)
+	}
+}
+
+// TestRenderChatPromptKeepsTheTranscriptValidUTF8 covers a role whose first bytes are all invalid.
+//
+// The fallback branch is for a role whose first byte is not a rune, and it rewrites the *whole*
+// role. A sweep left `size > 1` as `size >= 1` alive, which sends the one-invalid-byte shape down
+// the capitalising branch instead: the first byte is replaced, but role[1:] keeps every later
+// invalid byte, so a role like "\xff\xffa" puts raw bytes into the transcript the tokenizer reads.
+func TestRenderChatPromptKeepsTheTranscriptValidUTF8(t *testing.T) {
+	for _, role := range []string{"\xffa", "\xff\xffa"} {
+		out := RenderChatPrompt([]Turn{{Role: role, Text: "x"}})
+		if !utf8.ValidString(out) {
+			t.Errorf("role %q produced invalid UTF-8: %q", role, out)
+		}
+		if strings.ContainsRune(out, 0xff) {
+			t.Errorf("role %q left a raw 0xff byte in the transcript: %q", role, out)
+		}
+	}
 }

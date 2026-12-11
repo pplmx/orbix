@@ -101,6 +101,9 @@ func (t *Tokenizer) preSplit(text string) []string {
 	if fam.youtuScripts {
 		pieces = splitYoutuScripts(text)
 	}
+	// The two comparisons survive a sweep as `!=` and `||`: the fast path is an optimisation,
+	// and with one piece the piece is the text the split helpers returned unchanged, so `!=`
+	// never holds and `||` admits no input the `&&` did not.
 	if len(pieces) == 1 && pieces[0] == text {
 		out := splitByRule(text, fam)
 		if fam.postDigits > 0 {
@@ -174,6 +177,9 @@ func prevRuneStart(text string, end int) (int, bool) {
 		return 0, false
 	}
 	p := end - 1
+	// `p >= 0` survives a sweep because only text starting with a continuation byte can reach
+	// it: valid UTF-8 has a leading byte at 0 and runeAt-level callers never pass anything else.
+	// With one, `p > 0` stops at 0 while `>=` walks to -1 and indexes text[-1].
 	for p > 0 && text[p]&0xC0 == 0x80 {
 		p--
 	}
@@ -207,6 +213,8 @@ func splitRunsOf(text string, pred func(string) bool, spacePrefix, single bool) 
 			out = append(out, text[start:runStart])
 		}
 		runEnd := i
+		// `runEnd <= len(text)` survives a sweep: the extra turn calls pred(""), which every
+		// class predicate in this file answers false for, so the loop ends where it did.
 		for runEnd < len(text) && pred(text[runEnd:]) {
 			runEnd += runeLenAt(text[runEnd:])
 			if single {
@@ -281,6 +289,10 @@ func splitKimiK2(text string) []string {
 		// \p{Han}+ -- a Han run is its own chunk and never joins a neighbour.
 		if isHanAt(text[pos:]) {
 			start := pos
+			// This loop and the letter run's below survive a sweep as `<=`: the extra turn asks
+			// isHanAt("") or runeAt(text, n), which answer false, so the loop closes on the
+			// same iteration. (The outer loop's bound is not in that group: with `<=` it would
+			// reach the gap-text fallback with pos == n and slice past the end.)
 			for pos < n && isHanAt(text[pos:]) {
 				pos += runeLenAt(text[pos:])
 			}

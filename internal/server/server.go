@@ -774,6 +774,10 @@ func (r v1Route) allowsMethod(path string) (string, bool) {
 		return "", false
 	}
 	for i := range pat {
+		// A dynamic segment is written "{...}" and nothing else in the table is: every pattern
+		// is either literal or exactly one wildcard, so the two conditions can be joined with
+		// either operator without changing an answer. A segment that merely started or ended
+		// with a brace would be the case that tells them apart, and none exists.
 		if strings.HasPrefix(pat[i], "{") && strings.HasSuffix(pat[i], "}") {
 			if got[i] == "" {
 				return "", false

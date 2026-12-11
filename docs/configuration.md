@@ -42,13 +42,13 @@ Paged cache, on `serve`, `chat` and `bench`:
 | `--prefix-cache`           | Reuse KV blocks across requests sharing a prompt prefix             |
 | `--no-prefix-cache`        | `chat` only: turn reuse off, which is otherwise on for a REPL       |
 
-`serve` and `bench`:
+`serve`, plus `--policy`, which `bench` takes as well:
 
 | Flag               | What it controls                                                                                                     |
 | ------------------ | -------------------------------------------------------------------------------------------------------------------- |
 | `--max-active`     | Sequences advanced per round, and therefore the batch size; 8 by default, so `--max-queued` starts at 64             |
 | `--max-queued`     | Backlog accepted before new requests get 503; 0 means 8x max-active                                                  |
-| `--policy`         | Which sequences fill a round: `fifo`, `shortest`, or `fair`                                                          |
+| `--policy`         | Which sequences fill a round: `fifo`, `shortest`, or `fair`; `bench` accepts it too                                  |
 | `--addr`           | Listen address; `:8080` by default, which is every interface, not loopback -- pass `127.0.0.1:8080` to keep it local |
 | `--log-format`     | Access log to stderr: `text`, `json`, or `off`                                                                       |
 | `--otlp-endpoint`  | OTLP/HTTP collector for traces; unset means no tracing                                                               |

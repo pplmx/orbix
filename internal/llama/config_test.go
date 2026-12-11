@@ -289,7 +289,16 @@ func TestExpertUsedCountMustNotExceedExpertCount(t *testing.T) {
 				hidden: 8, layers: 1, heads: 2, kvHeads: 2, ffn: 16, ctx: 32, vocab: 11,
 				experts: c.experts, used: c.used,
 			}
-			f, err := gguf.Read(bytes.NewReader(buildFile(cfg.kvs(), cfg.tensors(), nil)))
+			kvs := cfg.kvs()
+			// The dense case's point is a stray expert_used_count key: the fixture writes the
+			// expert keys only when expert_count is positive, so without this the case sent
+			// neither key and its "no error" assertion held for a file that said nothing. The
+			// guard it means to exercise -- `cfg.Experts > 0` before the comparison -- was
+			// therefore unchecked, which is how `> 0` as `>= 0` survived a sweep.
+			if c.experts == 0 && c.used > 0 {
+				kvs = append(kvs, kv{"llama.expert_used_count", u32Val(uint32(c.used))})
+			}
+			f, err := gguf.Read(bytes.NewReader(buildFile(kvs, cfg.tensors(), nil)))
 			if err != nil {
 				t.Fatalf("Read: %v", err)
 			}

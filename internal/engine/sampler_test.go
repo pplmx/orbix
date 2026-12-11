@@ -187,3 +187,67 @@ func TestNewSamplerRandIsTheSameStreamForOneSeed(t *testing.T) {
 		t.Error("the generator is math/rand's NewSource stream, the one the CLI used to disagree on")
 	}
 }
+
+// stubConstraint is a Constraint whose Mask allows exactly the listed tokens.
+//
+// Mask reports how many tokens it left legal, which is the number ConstrainedSampler stores and
+// Exhausted reads; this stub is how both can be asserted without a grammar.
+type stubConstraint struct {
+	legal      []int32
+	lastBudget int
+}
+
+func (c *stubConstraint) Mask(logits []float32, remaining int) int {
+	c.lastBudget = remaining
+	for i := range logits {
+		logits[i] = float32(math.Inf(-1))
+	}
+	for _, id := range c.legal {
+		logits[id] = 0
+	}
+	return len(c.legal)
+}
+
+func (c *stubConstraint) Accept(int32)    {}
+func (c *stubConstraint) Satisfied() bool { return false }
+
+// TestConstrainedSamplerReportsExhaustion pins Exhausted's polarity and the budget's floor.
+//
+// The engine reads Exhausted as "the constraint left no legal token, so finish the sequence".
+// No test covered it, and a sweep left `s.lastLegal == 0` as `!=` alive: inverted, every
+// constrained reply would stop after its first token and every row with nothing legal would keep
+// generating. The server's "a JSON reply always parses" test cannot see the truncation, because
+// closeJSON appends the closing bytes whatever the reply was cut at.
+//
+// The second assertion is the budget's: `remaining > 0` as `>=` takes a spent sampler from zero
+// to -1, and the next Mask call would then be told a negative budget.
+func TestConstrainedSamplerReportsExhaustion(t *testing.T) {
+	legal := &stubConstraint{legal: []int32{2}}
+	s := NewConstrained(legal, Greedy(), 4)
+	if got := s.Next([]float32{0, 0, 0}); got != 2 {
+		t.Fatalf("Next = %d, want the only legal token, 2", got)
+	}
+	if s.Exhausted() {
+		t.Error("Exhausted is true after a step whose Mask left a legal token")
+	}
+	if legal.lastBudget != 4 {
+		t.Errorf("Mask was given budget %d, want the constructor's 4", legal.lastBudget)
+	}
+
+	none := &stubConstraint{}
+	s = NewConstrained(none, Greedy(), 4)
+	s.Next([]float32{0, 0, 0})
+	if !s.Exhausted() {
+		t.Error("Exhausted is false when Mask reported no legal token")
+	}
+
+	spent := &stubConstraint{legal: []int32{0}}
+	s = NewConstrained(spent, Greedy(), 0)
+	s.Next([]float32{0, 0, 0})
+	if s.remaining != 0 {
+		t.Errorf("remaining = %d after a step with no budget left, want 0", s.remaining)
+	}
+	if spent.lastBudget != 0 {
+		t.Errorf("Mask was given budget %d, want 0", spent.lastBudget)
+	}
+}

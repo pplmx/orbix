@@ -591,3 +591,45 @@ func TestAnOpenEscapeIsRefusedWithoutRoomToRepairIt(t *testing.T) {
 			"quote fit")
 	}
 }
+
+// TestTheRepairCostGrowsWithTheOpenContainers pins the second half of the budget rule: what a
+// token that lands mid-escape costs is the byte still owed *plus* everything the repaired state
+// owes, which is not just the closing quote.
+//
+// The first version of this rule charged one token for the repair and ignored the rest, so inside
+// an object a `\u` one digit short was admitted with six tokens left and the walk then had no legal
+// step at all. Charging the quote alone was not enough either: a member's value or name may be
+// owed, and every container is still open. Measured 2026-12-10 on the states below -- a string on
+// its own needs two tokens (the escaped byte and the quote), and each nesting level adds one.
+func TestTheRepairCostGrowsWithTheOpenContainers(t *testing.T) {
+	for _, c := range []struct {
+		prefix string
+		after  int
+		why    string
+	}{
+		{`"`, 2, "one byte for the escape and one for the quote"},
+		{`{"a":"`, 3, "the value's quote and the object's brace"},
+		{`{"a":{"b":"`, 4, "one more level of nesting"},
+		{`{"a":[{"b":"`, 5, "an array inside the object"},
+		// A member name in progress: what the repaired state owes is the rest of the name, the
+		// colon, a value and the brace -- seven bytes, not the two that the nesting alone implies.
+		// This is the case that separates "the containers still open" from "what Finish would
+		// write": the count has to come from the state, not from the stack depth.
+		{`{"a":"x","`, 8, "a name just opened, so a whole member is owed"},
+	} {
+		m := NewMask(vocabFrom())
+		for _, b := range []byte(c.prefix) {
+			if !m.Accept(int32(b)) {
+				t.Fatalf("%q: refused %q", c.prefix, string(b))
+			}
+		}
+		// One less than the cost is refused, so the assertion is about the boundary and not about
+		// "eventually".
+		if m.Allowed('\\', c.after-1) {
+			t.Errorf("%q: an escape was admitted with %d tokens left: %s", c.prefix, c.after-1, c.why)
+		}
+		if !m.Allowed('\\', c.after) {
+			t.Errorf("%q: an escape was refused with %d tokens left, though %s", c.prefix, c.after, c.why)
+		}
+	}
+}

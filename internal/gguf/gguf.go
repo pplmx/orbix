@@ -374,6 +374,12 @@ func (f *File) TensorData(path, name string) (io.ReadCloser, error) {
 	// - start` is a subtraction of two non-negative values -- rather than as a check with a
 	// reachable input. mutating it therefore leaves the suite green, which is the correct
 	// answer for a guard with no input.
+	//
+	// Two more mutations of this line are unobservable for the same kind of reason. `start < 0`
+	// as `<= 0` adds no input: start is TensorDataLoc plus a non-negative offset, and the data
+	// section begins after the header, so it is never zero. And weakening the first `||` to
+	// `&&` drops the `start > size` arm without letting anything through, because a start past
+	// the end makes `size - start` negative and the last comparison then trips on any n >= 0.
 	if ti.Offset > math.MaxInt64 {
 		return nil, fmt.Errorf("gguf: tensor %q offset %d is too large", name, ti.Offset)
 	}

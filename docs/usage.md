@@ -147,8 +147,10 @@ Three things about it are worth knowing before relying on it:
   checked: the tests hand every reply to Go's `encoding/json` rather than to a table of
   expectations written here.
 - `max_tokens` becomes a bound the reply can end before. The grammar will not let the budget run
-  out with an unclosed brace, and it stops as soon as the document completes -- so a
-  `max_tokens: 400` request that writes `true` ends at `finish_reason: "stop"` after the tokens
+  out with an unclosed brace, string, or escape: a token that lands mid-character or mid-escape is
+  admitted only when the tokens left can finish what it owes, and the reply is closed with the
+  bytes that remain owed once the budget is spent. It stops as soon as the document completes -- so
+  a `max_tokens: 400` request that writes `true` ends at `finish_reason: "stop"` after the tokens
   `true` itself needed, not `"length"` after spending the budget. How many tokens that is
   depends on the vocabulary, which is why no number is quoted: it is however many pieces the
   vocabulary spells `true` with. Measured 2026-12-09, both vocabularies in this repository --

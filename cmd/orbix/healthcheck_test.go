@@ -132,19 +132,29 @@ func TestHealthcheckFailsOnADegradedServer(t *testing.T) {
 	cases := []struct {
 		name    string
 		handler http.HandlerFunc
+		// want is the data the message has to carry. Asserting only that an error came back
+		// cannot tell "the server answered 404" from "the body did not parse", and both are
+		// in the container's log as the reason a rollout was held.
+		want []string
 	}{
 		{"wrong status", func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusServiceUnavailable)
-		}},
+		}, []string{"503", "200"}},
+		// A body that would pass, behind a status that does not: the status is checked first,
+		// so the 404 is the answer rather than a successful parse.
+		{"404 with a healthy body", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"status":"ok","model":"tiny"}`))
+		}, []string{"404", "200"}},
 		{"status not ok", func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`{"status":"loading","model":"tiny"}`))
-		}},
+		}, []string{`"loading"`, `"ok"`}},
 		{"body is not json", func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`<html>hello</html>`))
-		}},
+		}, []string{"decode body"}},
 		{"empty body", func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
-		}},
+		}, []string{"decode body"}},
 	}
 
 	for _, c := range cases {
@@ -152,8 +162,14 @@ func TestHealthcheckFailsOnADegradedServer(t *testing.T) {
 			srv := httptest.NewServer(c.handler)
 			defer srv.Close()
 			_ = captureStdout(t, func() {
-				if err := cmdHealthcheck([]string{"--addr", srv.URL, "--quiet"}); err == nil {
-					t.Error("healthcheck reported success against a server that is not healthy")
+				err := cmdHealthcheck([]string{"--addr", srv.URL, "--quiet"})
+				if err == nil {
+					t.Fatal("healthcheck reported success against a server that is not healthy")
+				}
+				for _, want := range c.want {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("error %q does not mention %q", err, want)
+					}
 				}
 			})
 		})

@@ -1569,3 +1569,47 @@ func TestServeBannerPutsTheReadinessLineLast(t *testing.T) {
 		}
 	}
 }
+
+// TestServeLogFormatOffWritesNoRecords pins the promise --log-format off makes.
+//
+// accessLogger returning nil for "off" and the server treating a nil logger as silent are each
+// tested; what is not is the wire between them, which is the one line in serve that passes the
+// logger down. A server that built a logger anyway would keep writing the paths of every request
+// after an operator asked it not to, and nothing else would notice because both halves still pass
+// on their own.
+func TestServeLogFormatOffWritesNoRecords(t *testing.T) {
+	outFile, errFile, url := startServeCapturingStreams(t,
+		"--blocks", "8", "--block-size", "16", "--log-format", "off")
+
+	for range 2 {
+		resp, err := http.Get(url + "/healthz")
+		if err != nil {
+			t.Fatalf("GET %s/healthz: %v", url, err)
+		}
+		_ = resp.Body.Close()
+	}
+
+	// A record is written when the handler returns, so a second of silence is the assertion: with
+	// logging on, both records would be there within the first milliseconds.
+	deadline := time.Now().Add(time.Second)
+	for {
+		b, _ := os.ReadFile(errFile.Name())
+		if strings.Contains(string(b), "/healthz") {
+			t.Fatalf("a request was logged with --log-format off:\n%s", b)
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	out, err := os.ReadFile(outFile.Name())
+	if err != nil {
+		t.Fatalf("read stdout: %v", err)
+	}
+	// The banner's access-log line exists to say where the records go; with the log off there is
+	// nowhere to point, so the line is absent rather than naming a stream that stays silent.
+	if strings.Contains(string(out), "access log:") {
+		t.Errorf("the banner names an access log with the log off:\n%s", out)
+	}
+}

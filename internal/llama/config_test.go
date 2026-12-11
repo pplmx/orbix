@@ -2522,3 +2522,44 @@ func TestRopeScalingTypeSpellings(t *testing.T) {
 		})
 	}
 }
+
+// TestATiedModelStillNeedsItsOtherTensors covers the output-weight exemption's other operand.
+//
+// A tied model omits output.weight by definition, and the guard exempts exactly that tensor:
+// `w.name == "output.weight" && c.TiedEmbeddings`. As `||` -- a sweep left it that way and the
+// suite stayed green -- a tied model skips *every* missing tensor, so a file that lost its
+// ffn_down loads and fails somewhere in the forward pass instead of at load with the tensor named.
+func TestATiedModelStillNeedsItsOtherTensors(t *testing.T) {
+	c := tinyConfig{hidden: 8, layers: 1, heads: 2, kvHeads: 2, ffn: 16, ctx: 32, vocab: 11,
+		tied: true}
+	all := c.tensors()
+	for _, ti := range all {
+		if ti.Name == "output.weight" {
+			t.Fatalf("the tied fixture carries output.weight; the exemption this test is about " +
+				"would never be reached")
+		}
+	}
+	// The positive control: the same fixture loads when nothing is missing.
+	if _, err := LoadConfig(parseTiny(t, c)); err != nil {
+		t.Fatalf("a tied configuration was refused: %v", err)
+	}
+
+	keep := make([]gguf.TensorInfo, 0, len(all))
+	for _, ti := range all {
+		if ti.Name != "blk.0.ffn_down.weight" {
+			keep = append(keep, ti)
+		}
+	}
+	if len(keep) == len(all) {
+		t.Fatal("the fixture has no blk.0.ffn_down.weight to remove")
+	}
+	f, err := gguf.Read(bytes.NewReader(buildFile(c.kvs(), keep, nil)))
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if _, err := LoadConfig(f); err == nil {
+		t.Fatal("a tied model missing blk.0.ffn_down.weight was accepted")
+	} else if !strings.Contains(err.Error(), "blk.0.ffn_down.weight") {
+		t.Errorf("error %q does not name the missing tensor", err)
+	}
+}

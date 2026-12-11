@@ -178,6 +178,10 @@ const (
 // projection that is too small does not start goroutines that cannot pay for
 // themselves.
 func (r *Runner) parts(work int) int {
+	// `workers <= 1` as `< 1` only changes the branch: with one worker the count below is
+	// min(1, ...) = 1, and both callers hand a count of 1 to a split that runs the whole range in
+	// one call. work/workPerWorker as a quotient in the callers is the same kind of survivor --
+	// the estimate only picks serial versus parallel, never a different answer.
 	if r == nil || r.workers <= 1 || work < minParallelWork {
 		return 1
 	}
@@ -222,6 +226,9 @@ func (r *Runner) Parallel(count int, fn func(i, slot int)) {
 	// index, so the ranges stay contiguous and cover [0,count) exactly once.
 	chunk := (count + parts - 1) / parts
 	var wg sync.WaitGroup
+	// `lo <= count` is the same function: the extra pass computes hi = min(lo+chunk, count) =
+	// count and starts a goroutine whose range [count, count) is empty, so it calls fn no times
+	// and only burns one slot number nobody reads.
 	for n, lo := 0, 0; lo < count; lo, n = lo+chunk, n+1 {
 		hi := min(lo+chunk, count)
 		// n is read from its own iteration's copy. Each pass of this loop declares n, lo and
@@ -240,6 +247,7 @@ func (r *Runner) Parallel(count int, fn func(i, slot int)) {
 
 // splitRows runs fn over the row range [0,n) in contiguous chunks.
 func (r *Runner) splitRows(parts, n int, fn func(lo, hi int)) error {
+	// `parts >= n` is the same function: at n the clamp assigns the value it holds.
 	if parts > n {
 		parts = n
 	}

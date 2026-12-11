@@ -102,12 +102,14 @@ Run `prek install` once to make the hooks fire on every commit; it writes shims 
 `just fuzz` searches rather than gates. Its targets cover the paths that take input this project
 did not produce: the GGUF container, the quantization decoders, the hyperparameters the model
 loader reads, the kernel shapes a caller chooses, the chat template parser, the request body's
-content and envelope, the tokenizer's pre-split, decode, and encode/decode round trip, and the
-JSON grammar a constrained reply is held to. Each keeps a seed corpus that `go test` replays on
-every run, so a crash found once stays fixed; reading a file or a user's text is the part that runs
-on someone else's input, and a panic during it takes the process down rather than returning an
-error. `just --list` and the `Fuzz` declarations under `internal/` are the list; neither this page
-nor any other restates how many there are.
+content and envelope, the caller's template variables, the tokenizer's pre-split, decode, and
+encode/decode round trip, the JSON grammar a constrained reply is held to, and the reply's own
+text as it is rewritten on the way out -- the stop-string gate, the tool-call gate and the span
+scanner behind it, the closer, and the boundary a logprob list is cut at. Each keeps a seed
+corpus that `go test` replays on every run, so a crash found once stays fixed; reading a file or
+a user's text is the part that runs on someone else's input, and a panic during it takes the
+process down rather than returning an error. `just --list` and the `Fuzz` declarations under
+`internal/` are the list; neither this page nor any other restates how many there are.
 
 ## Cross-checking a checkpoint
 

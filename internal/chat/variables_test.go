@@ -101,6 +101,15 @@ func TestVariablesRenderLikeJinja2(t *testing.T) {
 		// tojson is where the distinction has to survive, and it does: {{ z|tojson }} is null.
 		{"null prints nothing", `[{{ z }}]`, map[string]any{"z": nil}, "[]"},
 		{"null is falsy", `{% if z %}T{% else %}F{% endif %}`, map[string]any{"z": nil}, "F"},
+		// Container truthiness, which is Jinja's: an empty one is false and a non-empty one is
+		// true. The map arm was unasserted -- a sweep left `len(v.fields) > 0` as `>=` alive,
+		// which makes every empty object truthy and sends a template down the wrong branch.
+		{"an empty map is falsy", `{% if x %}T{% else %}F{% endif %}`,
+			map[string]any{"x": map[string]any{}}, "F"},
+		{"a map with one field is truthy", `{% if x %}T{% else %}F{% endif %}`,
+			map[string]any{"x": map[string]any{"a": 1}}, "T"},
+		{"an empty list is falsy", `{% if x %}T{% else %}F{% endif %}`,
+			map[string]any{"x": []any{}}, "F"},
 		// The Go shapes below never arrive through JSON -- encoding/json produces float64 for
 		// every number -- but variableValue documents them as what "a Go caller reaches for
 		// first", and none had a case. Making int64 render "MUTANT" left the whole tree green.

@@ -11495,3 +11495,51 @@ func TestEarliestPartialStopTakesTheEarliestStart(t *testing.T) {
 		t.Errorf("push(C) = %q, %v; want the match at 0 and nothing released", out, found)
 	}
 }
+
+// TestNoResponseCarriesCORSHeaders pins the "no CORS" promise.
+//
+// The server does not answer preflights -- OPTIONS on a known route is a 405 with Allow, which is
+// what makes a browser's preflight fail with the truth -- and it must not grant anything either.
+// An Access-Control-Allow-Origin on a response is what turns "a page cannot reach this API" into
+// "a page a user visits can read every reply", so its absence is the security property. Nothing
+// else would notice one appearing: every behaviour test still passes when a header is added, and
+// the docs' sentence about CORS is a claim about a header nobody can see in a body.
+func TestNoResponseCarriesCORSHeaders(t *testing.T) {
+	srv, _ := newTestServer(t)
+	cases := []struct{ name, method, path, body string }{
+		{"a completion", "POST", "/v1/completions", `{"prompt": "hi", "max_tokens": 1}`},
+		{"a stream", "POST", "/v1/completions", `{"prompt": "hi", "max_tokens": 1, "stream": true}`},
+		{"a refusal", "POST", "/v1/completions", `{}`},
+		{"a preflight", "OPTIONS", "/v1/completions", ""},
+		{"an unknown path", "GET", "/v1/nope", ""},
+		{"the health check", "GET", "/healthz", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			req := httptest.NewRequest(c.method, c.path, strings.NewReader(c.body))
+			// A browser only sends Origin, so the server has no way to know it needs to say no;
+			// the point is that it says nothing either way.
+			req.Header.Set("Origin", "http://example.invalid")
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			for k, vs := range rec.Header() {
+				if strings.HasPrefix(strings.ToLower(k), "access-control-") {
+					t.Errorf("%s %s answered %d with %s: %q", c.method, c.path, rec.Code, k, vs)
+				}
+			}
+		})
+	}
+
+	// The preflight's answer is the one a browser then reports to the page, so it is worth
+	// naming: 405 with the methods the route accepts, and no grant.
+	req := httptest.NewRequest("OPTIONS", "/v1/completions", nil)
+	req.Header.Set("Origin", "http://example.invalid")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("OPTIONS answered %d, want 405", rec.Code)
+	}
+	if allow := rec.Header().Get("Allow"); allow != "POST" {
+		t.Errorf("Allow = %q, want POST", allow)
+	}
+}

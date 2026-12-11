@@ -413,3 +413,37 @@ func TestQwen3CachedPrefillMatchesAFreshOne(t *testing.T) {
 		t.Errorf("a reused prompt differs from a fresh one by up to %v", worst)
 	}
 }
+
+// TestNormHeadsNamesTheSizesItNeeded covers the two refusals normHeads makes when a buffer does
+// not match the head geometry.
+//
+// Both messages print sizes, and the repo's rule is that a message's numbers have to be the
+// ones the reader needs: four heads of eight needs 32 values, not eight and not four. A sweep
+// left `heads*d` in the second message as `heads/d`, which prints 0 for that geometry and left
+// the suite green because nothing asserted either sentence.
+func TestNormHeadsNamesTheSizesItNeeded(t *testing.T) {
+	m := &Model{}
+	const eps = 1e-6
+
+	// A weight shorter than one head's width, refused before any arithmetic.
+	err := m.normHeads(make([]float32, 32), 4, make([]float32, 4), 8, eps)
+	if err == nil {
+		t.Fatal("a norm weight of 4 values for a head of 8 was accepted")
+	}
+	for _, want := range []string{"holds 4", "need 8"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("weight refusal %q does not carry %q", err, want)
+		}
+	}
+
+	// A value buffer shorter than the heads it has to cover: the needed width is the product.
+	err = m.normHeads(make([]float32, 16), 4, make([]float32, 8), 8, eps)
+	if err == nil {
+		t.Fatal("16 values for 4 heads of 8 were accepted")
+	}
+	for _, want := range []string{"4 heads of 8 needs 32", "got 16"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("width refusal %q does not carry %q", err, want)
+		}
+	}
+}

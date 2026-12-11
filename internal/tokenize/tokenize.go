@@ -679,6 +679,11 @@ func loadPreTokenization(f *gguf.File, t *Tokenizer) error {
 		}
 	}
 
+	// The type is checked, not just the key: a file carrying the key as something else is not
+	// declaring the flag, and reading its Bool word would take the wrong-typed value's zero for
+	// an answer. A mutation sweep leaves `&&` as `||` alive here, because no fixture can build
+	// the shape -- gguftest writes this key as a bool for the SentencePiece family, where the
+	// fallback differs, and a byte-level family's fallback is false either way.
 	if v, ok := f.Lookup("tokenizer.ggml.add_space_prefix"); ok && v.Type == gguf.TypeBool {
 		t.addSpacePrefix = v.Bool
 	} else {

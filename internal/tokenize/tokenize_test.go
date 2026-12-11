@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -1414,6 +1415,11 @@ func TestSpecialIDsMustFitAnInt32(t *testing.T) {
 			if err := build(t, key, gguftest.NoEOSSentinel); err != nil {
 				t.Errorf("%d was refused, but an id outside the vocabulary is legal: %v",
 					gguftest.NoEOSSentinel, err)
+			}
+			// The last representable id is the boundary: `id <= MaxInt32` as `<` refuses it,
+			// and nothing pinned that the accept side is inclusive.
+			if err := build(t, key, math.MaxInt32); err != nil {
+				t.Errorf("MaxInt32 was refused, but it fits the int32 an index uses: %v", err)
 			}
 			// 2^31 truncates to a negative int32, which reads as "no such token".
 			const tooBig = 1 << 31

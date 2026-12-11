@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -1410,5 +1411,122 @@ func TestServeBannerPoolCapacityIsTheProduct(t *testing.T) {
 	// and every assertion above still passes, because the paged line is printed either way.
 	if strings.Contains(out, "kv cache:   contiguous") {
 		t.Errorf("a paged server printed the contiguous cache's note:\n%s", out)
+	}
+}
+
+// TestServeWritesTheBannerToStdoutAndTheLogToStderr pins the split the banner itself announces.
+//
+// The claim matters because the two streams are captured by different things: several container
+// platforms keep stdout and drop stderr, so a deployment that sees the banner and no request
+// records has to be able to learn from the server that this is expected -- and a regression that
+// moved either one would leave the banner pointing at the wrong stream. The banner used to say
+// only `access log: text`; the parenthetical is there for this reason.
+//
+// A temp file per stream rather than a pipe: the writes are one syscall each, and a reader that
+// opens the same path sees them while the server is still running, which is what lets this test
+// find the port the kernel chose for --addr 127.0.0.1:0 in the banner.
+func TestServeWritesTheBannerToStdoutAndTheLogToStderr(t *testing.T) {
+	path := gguftest.Model{NoEOS: true, ContextLen: 128}.Write(t, t.TempDir())
+
+	outFile, err := os.CreateTemp(t.TempDir(), "stdout-*")
+	if err != nil {
+		t.Fatalf("create stdout file: %v", err)
+	}
+	errFile, err := os.CreateTemp(t.TempDir(), "stderr-*")
+	if err != nil {
+		t.Fatalf("create stderr file: %v", err)
+	}
+	savedOut, savedErr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = outFile, errFile
+	defer func() { os.Stdout, os.Stderr = savedOut, savedErr }()
+
+	guard := make(chan os.Signal, 1)
+	signal.Notify(guard, syscall.SIGTERM)
+	defer signal.Stop(guard)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- cmdServe([]string{"--model", path, "--addr", "127.0.0.1:0",
+			"--blocks", "8", "--block-size", "16", "--shutdown-grace", "1s",
+			"--log-format", "json"})
+	}()
+	defer func() {
+		// Whatever happened above, the server has to be stopped before the files are closed.
+		_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+		select {
+		case err := <-done:
+			_ = err // the assertion on the server's own error is above; this only waits
+		case <-time.After(60 * time.Second):
+		}
+	}()
+
+	// The banner names the address the listener got. Polling rather than one fixed sleep: the
+	// line appears as soon as the server is up, which is what this needs to know.
+	addressLine := regexp.MustCompile(`orbix serving [^\n]* on (http://[0-9a-z.:\[\]]+)`)
+	var url string
+	deadline := time.Now().Add(20 * time.Second)
+	for url == "" && time.Now().Before(deadline) {
+		if b, _ := os.ReadFile(outFile.Name()); b != nil {
+			if m := addressLine.FindSubmatch(b); m != nil {
+				url = string(m[1])
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if url == "" {
+		b, _ := os.ReadFile(outFile.Name())
+		t.Fatalf("no banner with an address on stdout within 20s; stdout so far:\n%s", b)
+	}
+
+	resp, err := http.Get(url + "/healthz")
+	if err != nil {
+		t.Fatalf("GET %s/healthz: %v", url, err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/healthz answered %d", resp.StatusCode)
+	}
+
+	// The access log is written when the request finishes, so this waits for the record rather
+	// than assuming it is there immediately.
+	var logged bool
+	deadline = time.Now().Add(10 * time.Second)
+	for !logged && time.Now().Before(deadline) {
+		b, _ := os.ReadFile(errFile.Name())
+		logged = strings.Contains(string(b), `"path":"/healthz"`)
+		if !logged {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	if !logged {
+		b, _ := os.ReadFile(errFile.Name())
+		t.Fatalf("no access-log record for /healthz on stderr; stderr so far:\n%s", b)
+	}
+
+	// Read through fresh handles: the server's own writes are unbuffered, and the files stay
+	// open until the test returns.
+	stdoutText, err := os.ReadFile(outFile.Name())
+	if err != nil {
+		t.Fatalf("read stdout: %v", err)
+	}
+	stderrText, err := os.ReadFile(errFile.Name())
+	if err != nil {
+		t.Fatalf("read stderr: %v", err)
+	}
+	if !strings.Contains(string(stdoutText), "orbix serving") {
+		t.Errorf("the banner is not on stdout:\n%s", stdoutText)
+	}
+	if !strings.Contains(string(stdoutText), "access log: json (on stderr, not stdout)") {
+		t.Errorf("stdout does not say where the access log goes:\n%s", stdoutText)
+	}
+	if strings.Contains(string(stdoutText), `"path":"/healthz"`) {
+		t.Errorf("a request record reached stdout:\n%s", stdoutText)
+	}
+	if !strings.Contains(string(stderrText), `"path":"/healthz"`) {
+		t.Errorf("the request record is not on stderr:\n%s", stderrText)
+	}
+	if strings.Contains(string(stderrText), "orbix serving") {
+		t.Errorf("the banner reached stderr:\n%s", stderrText)
 	}
 }

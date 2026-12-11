@@ -1414,18 +1414,14 @@ func TestServeBannerPoolCapacityIsTheProduct(t *testing.T) {
 	}
 }
 
-// TestServeWritesTheBannerToStdoutAndTheLogToStderr pins the split the banner itself announces.
+// startServeCapturingStreams runs serve with its two standard streams on temp files and returns
+// the files plus the address the kernel gave the listener, once the readiness line is written.
 //
-// The claim matters because the two streams are captured by different things: several container
-// platforms keep stdout and drop stderr, so a deployment that sees the banner and no request
-// records has to be able to learn from the server that this is expected -- and a regression that
-// moved either one would leave the banner pointing at the wrong stream. The banner used to say
-// only `access log: text`; the parenthetical is there for this reason.
-//
-// A temp file per stream rather than a pipe: the writes are one syscall each, and a reader that
-// opens the same path sees them while the server is still running, which is what lets this test
-// find the port the kernel chose for --addr 127.0.0.1:0 in the banner.
-func TestServeWritesTheBannerToStdoutAndTheLogToStderr(t *testing.T) {
+// Files rather than pipes: every banner write is one syscall, so a reader that opens the same path
+// sees it while the server is still running, and nothing has to be drained concurrently. args are
+// everything the command needs beyond --model, --addr and --shutdown-grace, which this supplies.
+func startServeCapturingStreams(t *testing.T, args ...string) (stdout, stderr *os.File, url string) {
+	t.Helper()
 	path := gguftest.Model{NoEOS: true, ContextLen: 128}.Write(t, t.TempDir())
 
 	outFile, err := os.CreateTemp(t.TempDir(), "stdout-*")
@@ -1438,34 +1434,35 @@ func TestServeWritesTheBannerToStdoutAndTheLogToStderr(t *testing.T) {
 	}
 	savedOut, savedErr := os.Stdout, os.Stderr
 	os.Stdout, os.Stderr = outFile, errFile
-	defer func() { os.Stdout, os.Stderr = savedOut, savedErr }()
+	t.Cleanup(func() { os.Stdout, os.Stderr = savedOut, savedErr })
 
 	guard := make(chan os.Signal, 1)
 	signal.Notify(guard, syscall.SIGTERM)
-	defer signal.Stop(guard)
+	t.Cleanup(func() { signal.Stop(guard) })
 
 	done := make(chan error, 1)
-	go func() {
-		done <- cmdServe([]string{"--model", path, "--addr", "127.0.0.1:0",
-			"--blocks", "8", "--block-size", "16", "--shutdown-grace", "1s",
-			"--log-format", "json"})
-	}()
-	defer func() {
-		// Whatever happened above, the server has to be stopped before the files are closed.
+	full := append([]string{"--model", path, "--addr", "127.0.0.1:0", "--shutdown-grace", "1s"}, args...)
+	go func() { done <- cmdServe(full) }()
+	t.Cleanup(func() {
+		// Whatever the test did, the server is stopped before the streams are restored.
 		_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
 		select {
 		case err := <-done:
-			_ = err // the assertion on the server's own error is above; this only waits
+			_ = err // the assertions are in the test body; this only waits for the shutdown
 		case <-time.After(60 * time.Second):
+			t.Error("cmdServe did not return within a minute of SIGTERM")
 		}
-	}()
+	})
 
 	// The banner names the address the listener got. Polling rather than one fixed sleep: the
 	// line appears as soon as the server is up, which is what this needs to know.
 	addressLine := regexp.MustCompile(`orbix serving [^\n]* on (http://[0-9a-z.:\[\]]+)`)
-	var url string
 	deadline := time.Now().Add(20 * time.Second)
-	for url == "" && time.Now().Before(deadline) {
+	for url == "" {
+		if time.Now().After(deadline) {
+			b, _ := os.ReadFile(outFile.Name())
+			t.Fatalf("no banner with an address on stdout within 20s; stdout so far:\n%s", b)
+		}
 		if b, _ := os.ReadFile(outFile.Name()); b != nil {
 			if m := addressLine.FindSubmatch(b); m != nil {
 				url = string(m[1])
@@ -1474,10 +1471,18 @@ func TestServeWritesTheBannerToStdoutAndTheLogToStderr(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if url == "" {
-		b, _ := os.ReadFile(outFile.Name())
-		t.Fatalf("no banner with an address on stdout within 20s; stdout so far:\n%s", b)
-	}
+	return outFile, errFile, url
+}
+
+// TestServeWritesTheBannerToStdoutAndTheLogToStderr pins the split the banner itself announces.
+//
+// The claim matters because the two streams are captured by different things: several container
+// platforms keep stdout and drop stderr, so a deployment that sees the banner and no request
+// records has to be able to learn from the server that this is expected -- and a regression that
+// moved either one would leave the banner pointing at the wrong stream.
+func TestServeWritesTheBannerToStdoutAndTheLogToStderr(t *testing.T) {
+	outFile, errFile, url := startServeCapturingStreams(t,
+		"--blocks", "8", "--block-size", "16", "--log-format", "json")
 
 	resp, err := http.Get(url + "/healthz")
 	if err != nil {
@@ -1491,10 +1496,11 @@ func TestServeWritesTheBannerToStdoutAndTheLogToStderr(t *testing.T) {
 	// The access log is written when the request finishes, so this waits for the record rather
 	// than assuming it is there immediately.
 	var logged bool
-	deadline = time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for !logged && time.Now().Before(deadline) {
-		b, _ := os.ReadFile(errFile.Name())
-		logged = strings.Contains(string(b), `"path":"/healthz"`)
+		if b, _ := os.ReadFile(errFile.Name()); b != nil {
+			logged = strings.Contains(string(b), `"path":"/healthz"`)
+		}
 		if !logged {
 			time.Sleep(20 * time.Millisecond)
 		}
@@ -1504,8 +1510,6 @@ func TestServeWritesTheBannerToStdoutAndTheLogToStderr(t *testing.T) {
 		t.Fatalf("no access-log record for /healthz on stderr; stderr so far:\n%s", b)
 	}
 
-	// Read through fresh handles: the server's own writes are unbuffered, and the files stay
-	// open until the test returns.
 	stdoutText, err := os.ReadFile(outFile.Name())
 	if err != nil {
 		t.Fatalf("read stdout: %v", err)
@@ -1528,5 +1532,40 @@ func TestServeWritesTheBannerToStdoutAndTheLogToStderr(t *testing.T) {
 	}
 	if strings.Contains(string(stderrText), "orbix serving") {
 		t.Errorf("the banner reached stderr:\n%s", stderrText)
+	}
+}
+
+// TestServeBannerPutsTheReadinessLineLast pins the banner's order, which is the only place an
+// operator can still change a flag before the first request.
+//
+// The line announcing POST is what a reader takes as "the server is ready, nothing more follows".
+// Everything that describes what was configured belongs above it -- the cache's shape, the prefix
+// cache's state, and especially the capacity warning, which says that requests longer than the
+// pool are refused. Measured before the paged lines were moved: the pool figures and the warning
+// printed below it, where a reader who had already seen the readiness line never looks.
+func TestServeBannerPutsTheReadinessLineLast(t *testing.T) {
+	// 4 blocks of 16 positions is 64, less than the fixture's 128-position context, which is what
+	// makes the capacity warning print.
+	outFile, _, _ := startServeCapturingStreams(t,
+		"--blocks", "4", "--block-size", "16", "--prefix-cache", "--log-format", "json")
+
+	out, err := os.ReadFile(outFile.Name())
+	if err != nil {
+		t.Fatalf("read stdout: %v", err)
+	}
+	lines := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
+	last := lines[len(lines)-1]
+	if !strings.HasPrefix(last, "POST http://") {
+		t.Fatalf("the last banner line is %q, want the readiness line", last)
+	}
+	before := strings.Join(lines[:len(lines)-1], "\n")
+	for _, want := range []string{
+		"kv cache:   paged, 4 blocks x 16 positions",
+		"prefix cache: on",
+		"warning:    the pool holds 64 positions but one request needs up to 128",
+	} {
+		if !strings.Contains(before, want) {
+			t.Errorf("the banner did not print %q before the readiness line:\n%s", want, out)
+		}
 	}
 }

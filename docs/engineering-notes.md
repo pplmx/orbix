@@ -175,6 +175,15 @@ case 只有一个进得去」，连续四轮都在改理由：(1)「唯一入口
 更清楚，但拿同一组差分矩阵（6 个回复 × 7 个 stop 列表 × 2 种结束原因）去比，**旧代码 6 处不一致，
 新代码 10 处**。如果只看「测试绿了、代码更对称」就提交，这是一次净退步。
 
+**空 dispatch 的成本不等于 decode 的瓶颈。** 2026-12-12 做生产化时，`Runner.Parallel`/`split` 每次
+调用最多 spawn 128 个 goroutine，Qwen 每 token 约 169 次 projection，空 dispatch 实测约 150µs，
+于是做了进程级持久 worker pool。池本身正确（测试/race/leakcheck 全绿、输出逐位不变），分配数降了
+94.5%，但 decode 吞吐没有变化：batch1 19.0 vs 19.5 tok/s、batch8 46.4 vs 46.5，全在基线波动内；
+把空 dispatch 从 150µs 降到 72µs，decode 仍是 19.0 tok/s。profile 显示 82% 的 CPU 在
+`quant.dotRowQ4_0`/`qmat.matMulColsRow`，worker 从 16 加到 128 也只快 1.31x。结论：空 microbenchmark
+只能给出上限，不能证明它在关键路径上的份额；先 profile 实际 wall-clock，再决定是否合入。池因此
+回退，只保留 `internal/kernel/dispatch_bench_test.go` 作为可复跑的调度成本基线。
+
 ## 测试方法的几次教训
 
 AGENTS.md 的「测试」一节只留判据，每条判据背后的失败案例在这里。

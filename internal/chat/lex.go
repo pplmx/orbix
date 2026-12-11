@@ -107,6 +107,9 @@ func lex(src string) ([]piece, error) {
 	}
 
 	for i := 0; i < len(src); {
+		// `i <= len(src)` is the same function: at i == len(src) the search below finds nothing,
+		// the write is of the empty string and the loop breaks.
+		//
 		// The next tag is whichever delimiter comes first. Searching for the three
 		// delimiters separately scans the rest of the template once per delimiter per tag,
 		// which is quadratic in the tag count: measured on flat templates, 5k tags parsed in
@@ -132,6 +135,9 @@ func lex(src string) ([]piece, error) {
 		text.WriteString(src[i : i+next])
 		i += next
 
+		// Unreachable from this loop: the search above accepts a delimiter only when its second
+		// byte exists, so i is never the last byte. Kept because it is what makes the two-byte
+		// slice below safe, and a future search that matched a one-byte opener would need it.
 		if i+1 >= len(src) {
 			return nil, fmt.Errorf("chat: template ends inside %q", src[i:])
 		}

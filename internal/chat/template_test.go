@@ -5389,3 +5389,64 @@ func TestForUnpackingRefusesANonPair(t *testing.T) {
 		t.Errorf("unpacking a pair rendered %q, want %q", out, "12")
 	}
 }
+
+// TestListFilterRefusesNonIterables covers the shapes `|list` cannot list.
+//
+// A number is not iterable in Jinja2 either ("'int' object is not iterable"), and this package
+// refuses the container-less shapes with a message naming which one arrived. The three are one
+// predicate: a sweep left `v.isNumber || v.isBool || v.isNone` as `&&` alive -- which no value
+// satisfies -- so a number was listed as its digit characters instead of refused. The same
+// sweep left orderShape's predicate as `&&`, which would label all three "a string".
+func TestListFilterRefusesNonIterables(t *testing.T) {
+	cases := []struct {
+		name  string
+		v     any
+		shape string
+	}{
+		{"a number", 5, "a number"},
+		{"a boolean", true, "a boolean"},
+		{"none", nil, "a none"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			tmpl, err := Parse(`{{ x|list }}`)
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			_, err = tmpl.Render(nil, Inputs{Variables: map[string]any{"x": c.v}})
+			if err == nil {
+				t.Fatalf("listing %v rendered without an error", c.v)
+			}
+			for _, want := range []string{c.shape, "only a sequence, a mapping or a string"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not contain %q", err, want)
+				}
+			}
+		})
+	}
+
+	// The iterable shapes still list, so the guard is not a blanket refusal.
+	for _, c := range []struct {
+		name, src string
+		v         any
+		want      string
+	}{
+		{"a string lists its characters", `{{ x|list|length }}`, "abc", "3"},
+		{"a map lists its keys", `{{ x|list|length }}`, map[string]any{"a": 1, "b": 2}, "2"},
+		{"a list lists itself", `{{ x|list|length }}`, []any{1, 2, 3}, "3"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tmpl, err := Parse(c.src)
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			out, err := tmpl.Render(nil, Inputs{Variables: map[string]any{"x": c.v}})
+			if err != nil {
+				t.Fatalf("listing %v failed: %v", c.v, err)
+			}
+			if out != c.want {
+				t.Errorf("listing %v gave %q, want %q", c.v, out, c.want)
+			}
+		})
+	}
+}

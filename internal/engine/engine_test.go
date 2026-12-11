@@ -1615,8 +1615,8 @@ func TestFullBufferWithLiveCancelDoesNotStallPump(t *testing.T) {
 	}
 	// The deadline's own value, checked against a literal. Comparing elapsed to abandonGrace cannot
 	// see the constant change, because both sides move together -- shortening it to 50ms passed every
-	// test. Two seconds is the documented grace and the number the README quotes for how long a
-	// stalled send waits, so a silent change would make both wrong without failing anything.
+	// test. Two seconds is the documented grace and the number docs/usage.md quotes for how long
+	// a stalled send waits, so a silent change would make both wrong without failing anything.
 	if abandonGrace != 2*time.Second {
 		t.Errorf("abandonGrace is %v, want the documented 2s", abandonGrace)
 	}
@@ -2085,8 +2085,8 @@ func TestModelEOSStopsGeneration(t *testing.T) {
 // Queued is len(active) - MaxActive clamped at zero, because a round can hold every active
 // sequence and the difference goes negative. That negative would be reported verbatim by
 // /metrics as orbix_requests_queued, so a server with one request and four slots would claim
-// it had minus three waiting -- and the gauge is the number the README tells an operator to
-// watch when latency rises.
+// it had minus three waiting -- and the gauge is what /metrics reports as
+// orbix_requests_queued, the number an operator reads when latency rises.
 //
 // Two mutations were checked. Dropping the max(0, ...) passed the whole engine, server and
 // cmd suites, because no test read Queued at all: the admission tests check how many requests

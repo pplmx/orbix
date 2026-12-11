@@ -2174,8 +2174,8 @@ func classifyAt(s string, pred func(rune) bool) bool {
 
 // knownPreNames is every tokenizer.ggml.pre value llama.cpp maps to a family, taken from
 // its llama-vocab.cpp name switch. Every name here has a rule: TestEveryKnownNameResolves
-// fails on an entry that does not, and TestImplementedNameCountPinsTheReadmeNumber keeps the
-// count equal to the one the README quotes.
+// fails on an entry that does not, and TestImplementedNameCountMatchesThePackageDoc keeps the
+// count equal to the one doc.go states.
 //
 // That invariant is what makes the name a usable answer to "is this file's pre-tokenizer
 // understood?". A typo outside the list and an unimplemented family inside it both split as
@@ -2185,7 +2185,7 @@ func classifyAt(s string, pred func(rune) bool) bool {
 //
 // A family llama.cpp adds and this package has not implemented belongs in neither place
 // until the rule exists. raon is the current example: adding it here first fails
-// TestEveryKnownNameResolves, and the count test would then have to disagree with the README.
+// TestEveryKnownNameResolves, and the count test would then have to disagree with doc.go.
 // The cost of leaving it out is that a raon file reads as a misspelled name rather than as a
 // known family that is not implemented; the benefit is that the list cannot claim coverage
 // the rules do not have.

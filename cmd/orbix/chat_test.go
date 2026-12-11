@@ -1407,7 +1407,7 @@ func TestExplainChatErrorCoversTheWindowToo(t *testing.T) {
 //
 // /clear empties the history -- that is its contract -- and nothing in the REPL touches the
 // engine or its pool, so the blocks the previous turns published stay in the prefix index and
-// stay counted. The README states this, and it is the reason /clear is offered as the way out
+// stay counted. docs/usage.md states this, and it is the reason /clear is offered as the way out
 // of a full window: the conversation restarts without costing an immediate re-prefill of
 // whatever the new prompt shares with the old one.
 //

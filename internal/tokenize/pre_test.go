@@ -1019,7 +1019,7 @@ func TestEveryHandledNameIsAKnownName(t *testing.T) {
 	}
 }
 
-// TestImplementedNameCountPinsTheReadmeNumber keeps the README's "covering all 100 names"
+// TestImplementedNameCountMatchesThePackageDoc keeps doc.go's "covering all hundred names"
 // checkable.
 //
 // It is a number a reader can compare against llama.cpp, and it changes by one every time a
@@ -1028,7 +1028,7 @@ func TestEveryHandledNameIsAKnownName(t *testing.T) {
 // for different reasons: the table grows when llama.cpp adds a family, the implemented count
 // when one is written here. Both read 100 today; the comment said "covering 63 of the 100"
 // until every family was written, and that is the drift this test exists to catch.
-func TestImplementedNameCountPinsTheReadmeNumber(t *testing.T) {
+func TestImplementedNameCountMatchesThePackageDoc(t *testing.T) {
 	// A real tokenizer per name, so the lookup under test is the one a file goes through:
 	// PreImplemented reads the parsed rule, not the name.
 	implemented := 0
@@ -1055,11 +1055,11 @@ func TestImplementedNameCountPinsTheReadmeNumber(t *testing.T) {
 		wantImplemented = 100
 	)
 	if got := len(knownPreNames); got != wantNames {
-		t.Errorf("knownPreNames has %d entries, README says %d", got, wantNames)
+		t.Errorf("knownPreNames has %d entries, doc.go says %d", got, wantNames)
 	}
 	if implemented != wantImplemented {
-		t.Errorf("%d names are implemented, README says %d: update the README count in the "+
-			"same commit as the family", implemented, wantImplemented)
+		t.Errorf("%d names are implemented, doc.go says %d: update the sentence in doc.go in "+
+			"the same commit as the family", implemented, wantImplemented)
 	}
 }
 
@@ -2880,8 +2880,8 @@ func TestPunctuationLetterRunHasNoContraction(t *testing.T) {
 	}
 }
 
-// TestEveryKnownNameResolves pins the claim the README now makes: every name llama.cpp maps to
-// a family resolves to a rule here.
+// TestEveryKnownNameResolves pins the claim doc.go makes: every name llama.cpp maps to a
+// family resolves to a rule here.
 //
 // The middle state -- a name in knownPreNames with no rule -- is the one that produces a
 // silent split as one chunk, so it is the one worth failing on directly. Without this test,

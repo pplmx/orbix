@@ -904,7 +904,7 @@ func TestModelRetrieveAndUnknownEndpoints(t *testing.T) {
 
 	// A known path with the wrong method is a 405 with Allow, not a 404. The fallback route is
 	// method-less, so it takes the path from the mux and has to reproduce the mux's own answer:
-	// OPTIONS is the CORS preflight, and README's account of why a cross-origin
+	// OPTIONS is the CORS preflight, and docs/usage.md's account of why a cross-origin
 	// application/json request never reaches the engine rests on the preflight being refused.
 	t.Run("wrong method on a known route", func(t *testing.T) {
 		cases := []struct{ method, path, allow string }{

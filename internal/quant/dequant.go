@@ -25,6 +25,96 @@ type codec struct {
 	decode func(dst []float32, src []byte)
 }
 
+// BlockCodec is one format's block layout: how many weights a block holds, its encoded size,
+// and a decoder for exactly one block.
+//
+// It is the same table Decode dispatches through, exposed because a caller that multiplies a
+// still-encoded matrix needs the block boundary in order to decode into a small scratch buffer.
+// Handing over the decoder keeps the layout knowledge here: a fused loop asks for the codec and
+// never reads a scale field or a nibble itself, so there is still one place that can be wrong
+// about a format.
+type BlockCodec struct {
+	// Block is the number of weights one encoded block holds.
+	Block int
+	// Bytes is the encoded size of one block.
+	Bytes int
+	// Decode writes exactly Block decoded weights into dst from src, which must hold at least
+	// Bytes. Neither length is validated: both are the caller's scratch buffers, and a caller
+	// that got them wrong has already made a mistake this function cannot describe better.
+	Decode func(dst []float32, src []byte)
+	// DotRow, when non-nil, computes the dot product of one whole encoded row with v.
+	//
+	// It is Decode plus a dot product in ascending weight order, in one function so the
+	// compiler can inline the block layout into the loop instead of paying a call and a
+	// scratch write per block. The contract is strict: the result must be bit-identical to
+	// decoding the row with Decode and then running the kernel's scalar dot loop, because the
+	// caller's whole reason for using it is that the numbers may not move. A format without
+	// this field uses the decode-into-scratch path instead.
+	DotRow func(src []byte, v []float32) float32
+}
+
+// BlockCodecFor returns t's block layout, and reports false for a type this build cannot
+// decode. A one-weight format such as F32 is a valid result with Block 1; a caller that walks
+// blocks will want to treat it as already widened instead.
+func BlockCodecFor(t gguf.QuantType) (BlockCodec, bool) {
+	c, ok := codecs[t]
+	if !ok {
+		return BlockCodec{}, false
+	}
+	return BlockCodec{Block: c.block, Bytes: c.size, Decode: c.decode, DotRow: rowDots[t]}, true
+}
+
+// rowDots holds the formats whose row dot product is written out block by block.
+//
+// Only the two formats the fused loader keeps are here. The generic decode-then-dot path in
+// internal/qmat covers the rest, and this table is an optimisation, not a required capability:
+// a format left out still multiplies, one block at a time.
+var rowDots = map[gguf.QuantType]func(src []byte, v []float32) float32{
+	gguf.Q4_0: dotRowQ4_0,
+	gguf.Q8_0: dotRowQ8_0,
+}
+
+// dotRowQ4_0 computes one Q4_0 row's dot product with v.
+//
+// The two nibble halves are summed in two passes, low nibbles first, because that is what
+// decoding the row and walking it in order does: weight j comes from byte j's low nibble and
+// weight j+16 from its high nibble, so an interleaved loop would add v[j+16] between v[j] and
+// v[j+1] and reassociate the sum. The per-weight arithmetic is the decoder's expression
+// verbatim -- float32(code) * scale, then times v -- so each product rounds exactly where the
+// decoded form rounds.
+func dotRowQ4_0(src []byte, v []float32) float32 {
+	const blockBytes = 18
+	var sum float32
+	for b := range len(v) / q4_0BlockSize {
+		blk := src[b*blockBytes:]
+		d := f16.ToFloat32(binary.LittleEndian.Uint16(blk[0:]))
+		base := b * q4_0BlockSize
+		for j := range q4_0BlockSize / 2 {
+			sum += float32(int(blk[2+j]&0x0f)-8) * d * v[base+j]
+		}
+		for j := range q4_0BlockSize / 2 {
+			sum += float32(int(blk[2+j]>>4)-8) * d * v[base+j+q4_0BlockSize/2]
+		}
+	}
+	return sum
+}
+
+// dotRowQ8_0 computes one Q8_0 row's dot product with v, in the order decodeQ8_0 produces the
+// weights.
+func dotRowQ8_0(src []byte, v []float32) float32 {
+	const blockBytes = 34
+	var sum float32
+	for b := range len(v) / q8_0BlockSize {
+		blk := src[b*blockBytes:]
+		d := f16.ToFloat32(binary.LittleEndian.Uint16(blk[0:]))
+		base := b * q8_0BlockSize
+		for j := range q8_0BlockSize {
+			sum += float32(int8(blk[2+j])) * d * v[base+j]
+		}
+	}
+	return sum
+}
+
 // codecs holds the types this package can decode.
 //
 // Adding a type is a two-step change: implement its block layout here, and add

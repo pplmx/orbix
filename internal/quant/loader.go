@@ -247,6 +247,13 @@ func (l *Loader) dataStart(ti gguf.TensorInfo, nbytes int64) (int64, error) {
 // ReadAt is used instead of Seek precisely so concurrent reads share one file
 // descriptor without racing on its position.
 func (l *Loader) Preload(names []string, workers int) (map[string][]float32, error) {
+	return preload(l, names, workers, l.Tensor)
+}
+
+// preload is Preload's scheduling, parameterised by how one tensor is read. Preload and
+// PreloadEach differ in what a worker returns, not in how many run or how a failure stops the
+// queue, so the cancellation logic below has one home.
+func preload[T any](l *Loader, names []string, workers int, read func(name string) (T, error)) (map[string]T, error) {
 	// `workers < 0` reaches the same answer for the only value that reaches it: with workers 0
 	// the clamp to len(names) below is skipped and the scheduling loop starts zero goroutines,
 	// so the tensors are read by the caller's goroutine and the result is identical. Measured
@@ -258,7 +265,7 @@ func (l *Loader) Preload(names []string, workers int) (map[string][]float32, err
 	if workers > len(names) {
 		workers = len(names)
 	}
-	out := make(map[string][]float32, len(names))
+	out := make(map[string]T, len(names))
 	if len(names) == 0 {
 		return out, nil
 	}
@@ -304,7 +311,7 @@ func (l *Loader) Preload(names []string, workers int) (map[string][]float32, err
 			default:
 			}
 
-			t, err := l.Tensor(name)
+			t, err := read(name)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -341,4 +348,65 @@ func (l *Loader) TensorReader(name string) (io.Reader, error) {
 		return nil, fmt.Errorf("quant: tensor %q %w", name, rerr)
 	}
 	return io.NewSectionReader(l.fh, start, nbytes), nil
+}
+
+// RawTensor is one tensor's encoded bytes together with the directory entry that describes
+// them: the format, and the dimensions in ggml order (innermost first).
+//
+// Bytes is a fresh slice owned by the caller. It is the tensor exactly as the file stores it,
+// so a caller that keeps it must know the layout's block size; that is what BlockCodecFor is
+// for.
+type RawTensor struct {
+	Info  gguf.TensorInfo
+	Bytes []byte
+}
+
+// TensorRaw reads the named tensor's encoded bytes without dequantizing.
+//
+// Unlike Tensor it does not check that this build can decode the format: the bytes of any type
+// with a known encoded size are readable, and whether they can be decoded is the caller's
+// decision -- a caller may keep them encoded for a kernel that knows more formats than Decode
+// does, or hand them to another process.
+func (l *Loader) TensorRaw(name string) (RawTensor, error) {
+	ti, ok := l.file.Tensor(name)
+	if !ok {
+		return RawTensor{}, fmt.Errorf("quant: no tensor named %q", name)
+	}
+	if n := ti.N(); n <= 0 {
+		return RawTensor{}, fmt.Errorf("quant: tensor %q has invalid element count %d", name, n)
+	}
+	nbytes, err := tensorBytes(ti)
+	if err != nil {
+		return RawTensor{}, err
+	}
+	start, rerr := l.dataStart(ti, nbytes)
+	if rerr != nil {
+		return RawTensor{}, fmt.Errorf("quant: tensor %q %w", name, rerr)
+	}
+	raw := make([]byte, nbytes)
+	if _, err := l.fh.ReadAt(raw, start); err != nil {
+		return RawTensor{}, fmt.Errorf("quant: read tensor %q: %w", name, err)
+	}
+	return RawTensor{Info: ti, Bytes: raw}, nil
+}
+
+// PreloadEach reads several tensors' encoded bytes concurrently and converts each one with
+// convert as it arrives, returning the results keyed by name.
+//
+// It is the hook for a loader that decides per tensor whether to widen or keep it: doing the
+// conversion inside this function rather than after it returns bounds the memory a widening
+// copy can add. The alternative -- read every tensor raw, then convert -- holds the whole file
+// twice at the moment the last conversion runs.
+//
+// concurrency and cancellation are Preload's: workers bounds the number of tensors in flight,
+// and the first error stops the names still queued.
+func PreloadEach[T any](l *Loader, names []string, workers int, convert func(name string, raw RawTensor) (T, error)) (map[string]T, error) {
+	return preload(l, names, workers, func(name string) (T, error) {
+		raw, err := l.TensorRaw(name)
+		if err != nil {
+			var zero T
+			return zero, err
+		}
+		return convert(name, raw)
+	})
 }

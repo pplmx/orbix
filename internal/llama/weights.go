@@ -6,7 +6,9 @@ import (
 	"math"
 	"slices"
 
+	"github.com/pplmx/orbix/internal/gguf"
 	"github.com/pplmx/orbix/internal/kernel"
+	"github.com/pplmx/orbix/internal/qmat"
 	"github.com/pplmx/orbix/internal/quant"
 )
 
@@ -60,6 +62,22 @@ type layer struct {
 	expertGate [][]float32 // [hidden, ffn] each
 	expertUp   [][]float32 // [hidden, ffn] each
 	expertDown [][]float32 // [ffn, hidden] each
+
+	// The encoded forms of the matrix fields above. Each is non-nil only when LoadWeights kept
+	// that tensor quantized, and the float32 field of the same name is then nil; the forward
+	// pass picks whichever one the tensor has, so a model can mix the two. A tensor is widened
+	// rather than kept when it is not Q4_0/Q8_0, when it is not a 2-D matrix, or when its row
+	// does not end on a block boundary.
+	//
+	// The expert stacks stay widened: they are 3-D tensors with an expert stride, and splitting
+	// the encoded bytes per expert is a separate change. Their q fields are therefore nil today,
+	// and quantExpert reads them defensively rather than assuming that stays true.
+	qwq, qwk, qwv, qwo *qmat.Matrix
+	qGate, qUp, qDown  *qmat.Matrix
+	qRouter            *qmat.Matrix
+	qExpertGate        []*qmat.Matrix
+	qExpertUp          []*qmat.Matrix
+	qExpertDown        []*qmat.Matrix
 }
 
 // Weights is a fully loaded Llama model.
@@ -77,16 +95,43 @@ type Weights struct {
 	Output []float32
 
 	Layers []layer
+
+	// quantTokenEmbedding and quantOutput are the encoded forms of the two matrices above,
+	// set only when LoadWeights kept them quantized (TokenEmbedding and Output are then nil).
+	quantTokenEmbedding *qmat.Matrix
+	quantOutput         *qmat.Matrix
+	// quantizedTensors counts the matrices kept encoded, so Quantized can answer without
+	// walking every layer.
+	quantizedTensors int
 }
 
-// LoadWeights reads every tensor the forward pass needs.
+// LoadWeights reads every tensor the forward pass needs, widening each one to float32.
 //
-// All tensors are dequantized up front. That costs the model's float32 size in
-// memory -- 4 bytes per weight instead of the quantized size -- which is the
-// wrong trade for a 7B model but the right one for a learning engine that wants
-// the forward pass to be about the math. Keeping the quantized bytes and
-// decoding per matmul is the optimization to make later.
+// This is the reference representation: every matrix arrives already dequantized, so a kernel
+// only ever sees ordinary floats. That costs the model's float32 size in memory -- 4 bytes per
+// weight instead of the quantized size -- which is the wrong trade for serving a checkpoint
+// whose weights are mostly Q4_0. NewWithOptions with Options.QuantizedWeights keeps those
+// tensors encoded instead and fuses the decode into the multiply, producing identical bits
+// (internal/qmat's tests compare patterns rather than a tolerance).
 func LoadWeights(path string) (*Weights, error) {
+	return loadWeights(path, false)
+}
+
+// loadedTensor is one tensor in the form the loader kept it: widened float32, or encoded blocks
+// with a qmat.Matrix view over them. Exactly one of the two fields is set.
+type loadedTensor struct {
+	f32 []float32
+	q   *qmat.Matrix
+}
+
+// loadWeights is LoadWeights with the representation choice made by the caller.
+//
+// The two paths share the tensor list, the rope frequencies and the finite-value check; they
+// differ only in what a tensor becomes as it is read. The quantized path keeps Q4_0/Q8_0 bytes
+// for a 2-D matrix whose rows end on a block boundary and widens everything else -- F32 norm
+// vectors, formats the fused path does not keep, and the 3-D expert stacks -- so one model can
+// legitimately hold both forms.
+func loadWeights(path string, quantized bool) (*Weights, error) {
 	l, err := quant.OpenLoader(path)
 	if err != nil {
 		return nil, err
@@ -108,10 +153,7 @@ func LoadWeights(path string) (*Weights, error) {
 
 	names := tensorNames(cfg)
 
-	// Decoding is bandwidth bound and the tensors are independent, so fan it
-	// out. Four workers is enough to keep the disk and the integer decoding
-	// units busy without oversubscribing memory bandwidth.
-	tensors, err := l.Preload(names, 4)
+	tensors, err := loadTensors(l, names, quantized)
 	if err != nil {
 		return nil, err
 	}
@@ -123,46 +165,163 @@ func LoadWeights(path string) (*Weights, error) {
 	// Checking here costs one pass over the weights that were just decoded, against a load
 	// that already read and dequantized them, and it turns that failure into a message that
 	// names the tensor.
-	if err := checkFinite(tensors); err != nil {
+	if err := checkFiniteTensors(tensors); err != nil {
 		return nil, err
 	}
 
+	w := buildWeights(cfg, tensors)
+	w.quantizedTensors = w.countQuantized()
+	return w, nil
+}
+
+// loadTensors reads the model's tensors in the requested representation.
+//
+// The widening path is the original one: every tensor is decoded by the loader's worker pool.
+// The quantized path asks every worker to make the keep-or-widen decision as the tensor
+// arrives, because that decision is what bounds memory -- a tensor kept encoded costs its file
+// bytes, a widened one replaces them -- and converting after the whole file was read would hold
+// both representations at once for a model with many tensors that cannot be kept.
+func loadTensors(l *quant.Loader, names []string, quantized bool) (map[string]loadedTensor, error) {
+	if !quantized {
+		widened, err := l.Preload(names, 4)
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[string]loadedTensor, len(widened))
+		for name, values := range widened {
+			out[name] = loadedTensor{f32: values}
+		}
+		return out, nil
+	}
+	return quant.PreloadEach(l, names, 4, materialize)
+}
+
+// materialize keeps a tensor's encoded bytes when the fused path can multiply them, and widens
+// it otherwise.
+//
+// The decision is deliberately conservative. Q4_0 and Q8_0 are the formats whose bytes dominate
+// real checkpoints; every other format goes through quant.Decode exactly as it did before, so a
+// Q4_K or F16 file still loads and only goes without the memory saving. A 3-D tensor is widened
+// because its blocks cross expert boundaries, and a row that is not a whole number of blocks is
+// widened because a fused row decode would have to share a block with the row above it.
+func materialize(name string, raw quant.RawTensor) (loadedTensor, error) {
+	ti := raw.Info
+	if quantizedTensor(ti.Type) {
+		if rows, cols, ok := matrixDims(ti); ok {
+			if codec, ok := quant.BlockCodecFor(ti.Type); ok && cols%codec.Block == 0 {
+				m, err := qmat.New(rows, cols, ti.Type, raw.Bytes)
+				if err != nil {
+					return loadedTensor{}, fmt.Errorf("llama: weight %q: %w", name, err)
+				}
+				return loadedTensor{q: m}, nil
+			}
+		}
+	}
+	if !quant.Supported(ti.Type) {
+		// TensorRaw can hand back the bytes of any layout whose encoded size is known, which
+		// includes formats this build cannot expand. Naming both the tensor and the type is
+		// what turns that into an error a reader can act on.
+		return loadedTensor{}, fmt.Errorf("llama: weight %q has unsupported type %s: this build "+
+			"cannot decode it", name, ti.Type)
+	}
+	n := ti.N()
+	if n <= 0 {
+		return loadedTensor{}, fmt.Errorf("llama: weight %q has invalid element count %d", name, n)
+	}
+	values := make([]float32, n)
+	if err := quant.Decode(ti.Type, raw.Bytes, values); err != nil {
+		return loadedTensor{}, fmt.Errorf("llama: weight %q: %w", name, err)
+	}
+	return loadedTensor{f32: values}, nil
+}
+
+// quantizedTensor reports whether the fused path keeps t encoded.
+//
+// The fused loop itself is generic over block layouts -- qmat asks quant for the codec -- so
+// adding a format here is the whole change, not a second multiply. The K-quants are left out
+// until a fixture decodes one: their 256-weight blocks and packed sub-block scales are exactly
+// what a synthetic test exists for, and a format kept without that comparison would be the one
+// path nothing checks against the widened form.
+func quantizedTensor(t gguf.QuantType) bool {
+	switch t {
+	case gguf.Q4_0, gguf.Q8_0:
+		return true
+	}
+	return false
+}
+
+// matrixDims reads a 2-D tensor's rows and columns, in ggml order.
+//
+// The dimensions come from the file and are uint64. A value that does not fit in an int cannot
+// describe a matrix this process could allocate, so it is reported as not-a-matrix and widened;
+// the loader's own size check then produces the out-of-range error.
+func matrixDims(ti gguf.TensorInfo) (rows, cols int, ok bool) {
+	if len(ti.Dims) != 2 {
+		return 0, 0, false
+	}
+	cols64, rows64 := ti.Dims[0], ti.Dims[1]
+	if cols64 > math.MaxInt || rows64 > math.MaxInt {
+		return 0, 0, false
+	}
+	return int(rows64), int(cols64), true
+}
+
+// buildWeights assembles the model from loaded tensors.
+//
+// Every name came from tensorNames and the loader refuses a missing one, so the zero-value
+// lookups below are the shape's absent tensors (a tied output projection, a layer norm a given
+// architecture does not have) rather than a tensor the load forgot.
+func buildWeights(cfg Config, tensors map[string]loadedTensor) *Weights {
 	w := &Weights{
-		Config:         cfg,
-		TokenEmbedding: tensors["token_embd.weight"],
-		OutputNorm:     tensors["output_norm.weight"],
-		Output:         tensors["output.weight"], // nil when tied
-		Layers:         make([]layer, cfg.Layers),
+		Config:              cfg,
+		TokenEmbedding:      tensors["token_embd.weight"].f32,
+		quantTokenEmbedding: tensors["token_embd.weight"].q,
+		OutputNorm:          tensors["output_norm.weight"].f32,
+		Output:              tensors["output.weight"].f32, // nil when tied
+		quantOutput:         tensors["output.weight"].q,
+		Layers:              make([]layer, cfg.Layers),
 	}
 	for i := range cfg.Layers {
 		p := fmt.Sprintf("blk.%d.", i)
-		w.Layers[i] = layer{
-			attnNorm:     tensors[p+"attn_norm.weight"],
-			wq:           tensors[p+"attn_q.weight"],
-			wk:           tensors[p+"attn_k.weight"],
-			wv:           tensors[p+"attn_v.weight"],
-			wo:           tensors[p+"attn_output.weight"],
-			ffnNorm:      tensors[p+"ffn_norm.weight"],
-			qNorm:        tensors[p+"attn_q_norm.weight"],
-			kNorm:        tensors[p+"attn_k_norm.weight"],
-			attnPostNorm: tensors[p+"post_attention_norm.weight"],
-			ffnPostNorm:  tensors[p+"post_ffw_norm.weight"],
-			qBias:        tensors[p+"attn_q.bias"],
-			kBias:        tensors[p+"attn_k.bias"],
-			vBias:        tensors[p+"attn_v.bias"],
+		t := func(suffix string) loadedTensor { return tensors[p+suffix] }
+		l := layer{
+			attnNorm:     t("attn_norm.weight").f32,
+			wq:           t("attn_q.weight").f32,
+			qwq:          t("attn_q.weight").q,
+			wk:           t("attn_k.weight").f32,
+			qwk:          t("attn_k.weight").q,
+			wv:           t("attn_v.weight").f32,
+			qwv:          t("attn_v.weight").q,
+			wo:           t("attn_output.weight").f32,
+			qwo:          t("attn_output.weight").q,
+			ffnNorm:      t("ffn_norm.weight").f32,
+			qNorm:        t("attn_q_norm.weight").f32,
+			kNorm:        t("attn_k_norm.weight").f32,
+			attnPostNorm: t("post_attention_norm.weight").f32,
+			ffnPostNorm:  t("post_ffw_norm.weight").f32,
+			qBias:        t("attn_q.bias").f32,
+			kBias:        t("attn_k.bias").f32,
+			vBias:        t("attn_v.bias").f32,
 		}
 		if cfg.Experts > 0 {
-			w.Layers[i].router = tensors[p+"ffn_gate_inp.weight"]
-			w.Layers[i].expertGate = splitExperts(tensors[p+"ffn_gate_exps.weight"], cfg.Experts)
-			w.Layers[i].expertUp = splitExperts(tensors[p+"ffn_up_exps.weight"], cfg.Experts)
-			w.Layers[i].expertDown = splitExperts(tensors[p+"ffn_down_exps.weight"], cfg.Experts)
+			l.router = t("ffn_gate_inp.weight").f32
+			l.qRouter = t("ffn_gate_inp.weight").q
+			// The stacked expert tensors are 3-D, so materialize widens them today and the
+			// qExpert fields stay nil. splitExperts still has to see the widened stack.
+			l.expertGate = splitExperts(t("ffn_gate_exps.weight").f32, cfg.Experts)
+			l.expertUp = splitExperts(t("ffn_up_exps.weight").f32, cfg.Experts)
+			l.expertDown = splitExperts(t("ffn_down_exps.weight").f32, cfg.Experts)
 		} else {
-			w.Layers[i].wGate = tensors[p+"ffn_gate.weight"]
-			w.Layers[i].wUp = tensors[p+"ffn_up.weight"]
-			w.Layers[i].wDown = tensors[p+"ffn_down.weight"]
+			l.wGate = t("ffn_gate.weight").f32
+			l.qGate = t("ffn_gate.weight").q
+			l.wUp = t("ffn_up.weight").f32
+			l.qUp = t("ffn_up.weight").q
+			l.wDown = t("ffn_down.weight").f32
+			l.qDown = t("ffn_down.weight").q
 		}
+		w.Layers[i] = l
 	}
-	return w, nil
+	return w
 }
 
 // checkFinite reports the first tensor holding a NaN or an infinity.
@@ -204,6 +363,19 @@ func (m *Model) embedRow(dst []float32, token int) error {
 	if token < 0 || token >= cfg.VocabSize {
 		return fmt.Errorf("llama: token %d outside vocabulary of %d", token, cfg.VocabSize)
 	}
+	if q := m.W.quantTokenEmbedding; q != nil {
+		// The row is decoded straight into dst, then scaled the way embedInto scales a widened
+		// row: one multiply per element, in the same order, so the result is bit-identical.
+		if err := q.Row(dst, token); err != nil {
+			return fmt.Errorf("llama: token %d embedding: %w", token, err)
+		}
+		if cfg.EmbedScale != 1 {
+			for i := range cfg.Hidden {
+				dst[i] *= cfg.EmbedScale
+			}
+		}
+		return nil
+	}
 	off := token * cfg.Hidden
 	if off+cfg.Hidden > len(m.W.TokenEmbedding) {
 		return fmt.Errorf("llama: token %d embedding outside %d values", token, len(m.W.TokenEmbedding))
@@ -217,12 +389,42 @@ func checkFinite(tensors map[string][]float32) error {
 		values := tensors[name]
 		for i, v := range values {
 			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
-				return fmt.Errorf("llama: weight %q has a non-finite value %v at index %d of %d;"+
-					" the file is corrupt or truncated", name, v, i, len(values))
+				return nonFinite(name, int64(i), v, int64(len(values)))
 			}
 		}
 	}
 	return nil
+}
+
+// checkFiniteTensors is checkFinite over either representation.
+//
+// A quantized tensor is decoded a block at a time into a scratch buffer to be checked, which is
+// the load-time price of the fused path: the same decode work the widening path did once, but
+// without keeping the result. Names are sorted here for the same reason they are in checkFinite
+// -- a user comparing two load attempts should see the same tensor named each time.
+func checkFiniteTensors(tensors map[string]loadedTensor) error {
+	for _, name := range slices.Sorted(maps.Keys(tensors)) {
+		t := tensors[name]
+		if t.q != nil {
+			if index, value, ok := t.q.FirstNonFinite(); ok {
+				return nonFinite(name, index, value, t.q.Elems())
+			}
+			continue
+		}
+		for i, v := range t.f32 {
+			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				return nonFinite(name, int64(i), v, int64(len(t.f32)))
+			}
+		}
+	}
+	return nil
+}
+
+// nonFinite is the message both checks produce. It is one function so the two representations
+// cannot drift into different reports of the same corrupt file.
+func nonFinite(name string, index int64, value float32, total int64) error {
+	return fmt.Errorf("llama: weight %q has a non-finite value %v at index %d of %d;"+
+		" the file is corrupt or truncated", name, value, index, total)
 }
 
 // splitExperts cuts a stacked expert tensor into one contiguous slice per expert.
@@ -256,12 +458,15 @@ func splitExperts(stacked []float32, experts int) [][]float32 {
 // by `orbix run --stats` and `orbix bench`, which makes it a claim about the model rather than an
 // internal counter.
 func (w *Weights) Params() int64 {
-	n := int64(len(w.TokenEmbedding)) + int64(len(w.OutputNorm)) + int64(len(w.Output))
+	n := paramsOf(w.TokenEmbedding, w.quantTokenEmbedding) + int64(len(w.OutputNorm)) +
+		paramsOf(w.Output, w.quantOutput)
 	for _, l := range w.Layers {
-		n += int64(len(l.attnNorm) + len(l.wq) + len(l.wk) + len(l.wv) + len(l.wo))
+		n += int64(len(l.attnNorm)) + paramsOf(l.wq, l.qwq) + paramsOf(l.wk, l.qwk) +
+			paramsOf(l.wv, l.qwv) + paramsOf(l.wo, l.qwo)
 		n += int64(len(l.qBias) + len(l.kBias) + len(l.vBias))
-		n += int64(len(l.ffnNorm) + len(l.wGate) + len(l.wUp) + len(l.wDown))
-		n += int64(len(l.router))
+		n += int64(len(l.ffnNorm)) + paramsOf(l.wGate, l.qGate) + paramsOf(l.wUp, l.qUp) +
+			paramsOf(l.wDown, l.qDown)
+		n += paramsOf(l.router, l.qRouter)
 		for _, e := range l.expertGate {
 			n += int64(len(e))
 		}
@@ -270,6 +475,91 @@ func (w *Weights) Params() int64 {
 		}
 		for _, e := range l.expertDown {
 			n += int64(len(e))
+		}
+	}
+	return n
+}
+
+// ResidentBytes is the memory the loaded weights occupy: four bytes per widened float32 and
+// the encoded byte count for a matrix kept in its block form.
+//
+// It is the figure a deployment plans around, and it differs from Params()*4 exactly when
+// QuantizedWeights kept something encoded. The banner used to print Params()*4 unconditionally,
+// which over-reported a quantized load by the widening ratio of every matrix it kept (5.97x on
+// Qwen2.5-0.5B Q4_0): the operator saw 2.3 GiB next to a process whose RSS was 0.53 GiB.
+func (w *Weights) ResidentBytes() int64 {
+	n := w.Params() * 4
+	saved := func(q *qmat.Matrix) {
+		if q != nil {
+			n -= q.Elems()*4 - int64(q.Bytes())
+		}
+	}
+	saved(w.quantTokenEmbedding)
+	saved(w.quantOutput)
+	for i := range w.Layers {
+		l := &w.Layers[i]
+		saved(l.qwq)
+		saved(l.qwk)
+		saved(l.qwv)
+		saved(l.qwo)
+		saved(l.qGate)
+		saved(l.qUp)
+		saved(l.qDown)
+		saved(l.qRouter)
+		for _, q := range l.qExpertGate {
+			saved(q)
+		}
+		for _, q := range l.qExpertUp {
+			saved(q)
+		}
+		for _, q := range l.qExpertDown {
+			saved(q)
+		}
+	}
+	return n
+}
+
+// paramsOf counts one tensor's weights from whichever form the loader kept it in.
+//
+// The float32 path still counts len, so Params remains a reading of the slices the model holds;
+// the encoded form is asked for its element count because the raw bytes do not divide by four.
+func paramsOf(f []float32, q *qmat.Matrix) int64 {
+	if q != nil {
+		return q.Elems()
+	}
+	return int64(len(f))
+}
+
+// Quantized reports whether the model keeps at least one matrix encoded.
+//
+// A caller that asked for Options.QuantizedWeights can use this to tell "the option took" from
+// "the checkpoint had nothing this build keeps encoded": an all-F32 or Q4_K file loads through
+// the same widening path with the option set.
+func (w *Weights) Quantized() bool { return w.quantizedTensors > 0 }
+
+// countQuantized counts the matrices kept encoded, once, at load.
+func (w *Weights) countQuantized() int {
+	n := 0
+	for _, q := range []*qmat.Matrix{w.quantTokenEmbedding, w.quantOutput} {
+		if q != nil {
+			n++
+		}
+	}
+	for i := range w.Layers {
+		l := &w.Layers[i]
+		for _, q := range []*qmat.Matrix{
+			l.qwq, l.qwk, l.qwv, l.qwo, l.qGate, l.qUp, l.qDown, l.qRouter,
+		} {
+			if q != nil {
+				n++
+			}
+		}
+		for _, qs := range [][]*qmat.Matrix{l.qExpertGate, l.qExpertUp, l.qExpertDown} {
+			for _, q := range qs {
+				if q != nil {
+					n++
+				}
+			}
 		}
 	}
 	return n
@@ -285,6 +575,54 @@ func (m *Model) outputWeight() []float32 {
 		return m.W.Output
 	}
 	return m.W.TokenEmbedding
+}
+
+// outputQuant returns the encoded form of the matrix outputWeight selects, or nil when that
+// matrix was widened.
+//
+// The selection is by the config's tied flag rather than by Output being nil, because an untied
+// model whose output tensor stayed encoded has a nil Output too. Getting that wrong would project
+// the logits through the embedding matrix, which has the same shape and would only show up as
+// different text.
+func (m *Model) outputQuant() *qmat.Matrix {
+	if !m.W.Config.TiedEmbeddings {
+		return m.W.quantOutput
+	}
+	return m.W.quantTokenEmbedding
+}
+
+// matVec computes dst = w @ v, through the encoded form when q is set.
+//
+// This is the one place the forward pass chooses a representation per tensor, which is what lets
+// one model mix them: a Q4_0 projection, a widened F32 norm vector and an unwidened 3-D expert
+// stack all live in the same layer. The two arms return the same bits -- internal/qmat decodes a
+// block to the values quant.Decode would produce and accumulates in the kernel's order.
+func (m *Model) matVec(dst, w []float32, q *qmat.Matrix, v []float32, n, k int) error {
+	if q != nil {
+		return q.MatVec(m.run, dst, v, n, k)
+	}
+	return m.run.MatVec(dst, w, v, n, k)
+}
+
+// matMulTransposed computes dst = a @ wᵀ for rows activation rows, through the encoded form when
+// q is set. It is matVec's counterpart for the batched paths and exists for the same reason.
+func (m *Model) matMulTransposed(dst, w []float32, q *qmat.Matrix, a []float32, rows, n, k int) error {
+	if q != nil {
+		return q.MatMulTransposed(m.run, dst, a, rows, n, k)
+	}
+	return m.run.MatMulTransposed(dst, a, w, rows, n, k)
+}
+
+// quantExpert returns expert e's encoded matrix, or nil when that expert's tensor was widened.
+//
+// The stacked expert tensors are 3-D and stay widened today, so the nil arm is the only one in
+// production. Reading the slice defensively means enabling them later is a loader change rather
+// than a change to every forward path.
+func quantExpert(mats []*qmat.Matrix, e int) *qmat.Matrix {
+	if e < 0 || e >= len(mats) {
+		return nil
+	}
+	return mats[e]
 }
 
 // capLogits applies the output softcap, if the architecture declares one.

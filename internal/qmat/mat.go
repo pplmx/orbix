@@ -1,0 +1,360 @@
+package qmat
+
+import (
+	"fmt"
+	"math"
+	"sync"
+
+	"github.com/pplmx/orbix/internal/gguf"
+	"github.com/pplmx/orbix/internal/kernel"
+	"github.com/pplmx/orbix/internal/quant"
+)
+
+// maxBlock bounds the scratch a fused row decode needs. It is qkK, the 256-weight super-block
+// of the K-quants, which is the largest block internal/quant defines. New refuses a format with
+// a larger block rather than sizing the scratch to it: a silent short decode would read past the
+// bytes of every block and produce plausible weights.
+const maxBlock = 256
+
+// Matrix is a weight matrix kept in its encoded GGUF block form.
+//
+// It is laid out like the float32 matrix a kernel takes -- ggml's row-major order, one row per
+// output feature -- but each row is a whole number of encoded blocks. New owns the raw slice:
+// the caller must not modify or reuse it.
+//
+// A Matrix is read-only after New and safe for concurrent use by several goroutines, which is
+// what lets one forward pass split its rows across workers.
+type Matrix struct {
+	format gguf.QuantType
+	rows   int
+	cols   int
+	codec  quant.BlockCodec
+	raw    []byte
+}
+
+// New returns a matrix of rows x cols weights encoded as format in raw.
+//
+// cols is the contiguous dimension, so every row must be a whole number of format blocks and
+// len(raw) must be exactly the encoded size of rows*cols weights. A matrix whose row does not
+// end on a block boundary is refused rather than decoded with a shifted block: a block spans the
+// end of one row and the start of the next, and a caller that split it would compute plausible
+// but wrong products. Callers that need such a shape widen it instead.
+func New(rows, cols int, format gguf.QuantType, raw []byte) (*Matrix, error) {
+	if rows <= 0 || cols <= 0 {
+		return nil, fmt.Errorf("qmat: matrix shape %dx%d is not positive", rows, cols)
+	}
+	codec, ok := quant.BlockCodecFor(format)
+	if !ok {
+		return nil, fmt.Errorf("qmat: %s has no block decoder in this build", format)
+	}
+	if codec.Block < 1 || codec.Bytes < 1 {
+		return nil, fmt.Errorf("qmat: %s has an invalid block layout (%d weights, %d bytes)",
+			format, codec.Block, codec.Bytes)
+	}
+	if codec.Block > maxBlock {
+		return nil, fmt.Errorf("qmat: %s blocks hold %d weights, more than the %d this build can decode at once",
+			format, codec.Block, maxBlock)
+	}
+	if cols%codec.Block != 0 {
+		return nil, fmt.Errorf("qmat: a %dx%d matrix of %s has rows of %d weights, which is not a "+
+			"multiple of the format's %d-weight block", rows, cols, format, cols, codec.Block)
+	}
+	// The division is the overflow guard: converting the comparison to a product first can wrap
+	// for a shape large enough to be lying, and a wrapped product can equal a real length.
+	rowBytes := int64(cols) / int64(codec.Block) * int64(codec.Bytes)
+	if rowBytes <= 0 || int64(rows) > int64(len(raw))/rowBytes ||
+		int64(rows)*rowBytes != int64(len(raw)) {
+		return nil, fmt.Errorf("qmat: %dx%d of %s needs %d bytes, got %d",
+			rows, cols, format, int64(rows)*rowBytes, len(raw))
+	}
+	return &Matrix{format: format, rows: rows, cols: cols, codec: codec, raw: raw}, nil
+}
+
+// Rows returns the number of output features, one per encoded row.
+func (m *Matrix) Rows() int { return m.rows }
+
+// Cols returns the number of input features, the contiguous dimension.
+func (m *Matrix) Cols() int { return m.cols }
+
+// Format returns the tensor's quantization format.
+func (m *Matrix) Format() gguf.QuantType { return m.format }
+
+// Elems returns the number of weights the matrix holds.
+//
+// It is int64 because the encoded slice it was built from can be larger than a 32-bit int
+// counts when the block holds several weights.
+func (m *Matrix) Elems() int64 { return int64(m.rows) * int64(m.cols) }
+
+// Bytes returns the number of encoded bytes the matrix holds resident.
+func (m *Matrix) Bytes() int { return len(m.raw) }
+
+// rowBytes returns the encoded size of one row.
+func (m *Matrix) rowBytes() int { return m.cols / m.codec.Block * m.codec.Bytes }
+
+// MatVec computes dst = m @ v, splitting output rows across the runner's workers.
+//
+// n and k are the caller's shape, and are checked against the matrix rather than used: they
+// exist so a caller written against the float32 kernel can pass the same arguments, and a
+// mismatch is an error instead of a partial result. Passing the shapes in also means a
+// mistaken smaller matrix cannot silently leave the tail of dst unchanged.
+//
+// Bit-identical to kernel.MatVec over the widened matrix; see the package comment.
+func (m *Matrix) MatVec(run *kernel.Runner, dst, v []float32, n, k int) error {
+	if err := m.checkShape(n, k); err != nil {
+		return err
+	}
+	if len(v) < k {
+		return fmt.Errorf("qmat: v has %d values, need %d", len(v), k)
+	}
+	if len(dst) < n {
+		return fmt.Errorf("qmat: dst has %d values, need %d", len(dst), n)
+	}
+	dst, v = dst[:n], v[:k]
+	parts := min(run.Parts(n*k), n)
+	// The generic arm decodes a block into scratch; the row arm decodes inside the dot product.
+	// Allocating the scratch only for the first is what keeps the common formats from adding a
+	// per-call allocation the float32 kernel does not have.
+	var scratch []float32
+	if m.codec.DotRow == nil {
+		scratch = make([]float32, max(parts, 1)*m.codec.Block)
+	}
+	if parts <= 1 {
+		m.matVecRows(dst, v, 0, n, scratch)
+		return nil
+	}
+	chunk := (n + parts - 1) / parts
+	run.Parallel(parts, func(c, slot int) {
+		lo := c * chunk
+		hi := min(lo+chunk, n)
+		if lo >= hi {
+			return
+		}
+		var workerScratch []float32
+		if scratch != nil {
+			workerScratch = scratch[slot*m.codec.Block : (slot+1)*m.codec.Block]
+		}
+		m.matVecRows(dst, v, lo, hi, workerScratch)
+	})
+	return nil
+}
+
+// matVecRows computes output rows [lo,hi), one complete dot product per row.
+//
+// Each row is decoded a block at a time into scratch, and the block's weights are accumulated
+// immediately in ascending order. Keeping the scratch at one block is what bounds the memory
+// this path adds over the kernel: it is 128 bytes for Q4_0, against the row itself at 3.5 KiB
+// widened.
+func (m *Matrix) matVecRows(dst, v []float32, lo, hi int, scratch []float32) {
+	rowBytes := m.rowBytes()
+	if dot := m.codec.DotRow; dot != nil {
+		for row := lo; row < hi; row++ {
+			dst[row] = dot(m.raw[row*rowBytes:], v)
+		}
+		return
+	}
+	block, blockBytes := m.codec.Block, m.codec.Bytes
+	for row := lo; row < hi; row++ {
+		src := m.raw[row*rowBytes:]
+		var sum float32
+		for b := range m.cols / block {
+			m.codec.Decode(scratch, src[b*blockBytes:])
+			base := b * block
+			for l := range block {
+				sum += scratch[l] * v[base+l]
+			}
+		}
+		dst[row] = sum
+	}
+}
+
+// MatMulTransposed computes dst = a @ mᵀ where m is stored as n x k and a is rows x k,
+// splitting output columns across the runner's workers.
+//
+// n and k are the caller's shape and are checked against the matrix; rows is the number of
+// activation rows and is returned in the shape check as well.
+//
+// Bit-identical to kernel.MatMulTransposed over the widened matrix.
+func (m *Matrix) MatMulTransposed(run *kernel.Runner, dst, a []float32, rows, n, k int) error {
+	if err := m.checkShape(n, k); err != nil {
+		return err
+	}
+	if rows < 0 {
+		return fmt.Errorf("qmat: negative row count %d", rows)
+	}
+	if len(a) < rows*k {
+		return fmt.Errorf("qmat: a has %d values, need %d", len(a), rows*k)
+	}
+	if len(dst) < rows*n {
+		return fmt.Errorf("qmat: dst has %d values, need %d", len(dst), rows*n)
+	}
+	dst, a = dst[:rows*n], a[:rows*k]
+	parts := min(run.Parts(rows*n*k), n)
+	if parts <= 1 {
+		m.matMulCols(dst, a, rows, n, 0, n)
+		return nil
+	}
+	chunk := (n + parts - 1) / parts
+	// A one-row batch takes the row dot product and needs no decoded-row scratch.
+	rowDot := rows == 1 && m.codec.DotRow != nil
+	run.Parallel(parts, func(c, slot int) {
+		lo := c * chunk
+		hi := min(lo+chunk, n)
+		if lo >= hi {
+			return
+		}
+		if rowDot {
+			rowBytes := m.rowBytes()
+			for j := lo; j < hi; j++ {
+				dst[j] = m.codec.DotRow(m.raw[j*rowBytes:], a)
+			}
+			return
+		}
+		buf := getScratch(m.cols)
+		defer putScratch(buf)
+		m.matMulColsRow(dst, a, rows, n, lo, hi, buf)
+	})
+	return nil
+}
+
+// scratchFree lists, per column count, decoded-row buffers that are not in use.
+//
+// One pool for the package rather than one per Matrix: a checkpoint has hundreds of matrices,
+// and a pool per matrix retains a worker's worth of buffers for every one of them -- 128 rows of
+// 896 weights for each attention projection alone is 57 MB, most of the memory this package
+// exists to save. Keyed by column count because that is the only dimension a decoded row has.
+var scratchFree = struct {
+	mu sync.Mutex
+	m  map[int][][]float32
+}{m: make(map[int][][]float32)}
+
+// scratchCapPerSize bounds what the pool keeps for one column count. A batched decode uses at
+// most one buffer per worker; the cap only matters when a process serves models of many widths,
+// where the alternative is that every width ever seen stays resident.
+const scratchCapPerSize = 512
+
+// getScratch returns a buffer of exactly cols float32s, reusing a returned one when available.
+func getScratch(cols int) []float32 {
+	scratchFree.mu.Lock()
+	free := scratchFree.m[cols]
+	if len(free) > 0 {
+		buf := free[len(free)-1]
+		scratchFree.m[cols] = free[:len(free)-1]
+		scratchFree.mu.Unlock()
+		return buf
+	}
+	scratchFree.mu.Unlock()
+	return make([]float32, cols)
+}
+
+// putScratch returns a buffer obtained from getScratch.
+func putScratch(buf []float32) {
+	scratchFree.mu.Lock()
+	cols := len(buf)
+	if free := scratchFree.m[cols]; len(free) < scratchCapPerSize {
+		scratchFree.m[cols] = append(free, buf)
+	}
+	scratchFree.mu.Unlock()
+}
+
+// matMulCols computes columns [jlo,jhi) of dst = a @ mᵀ.
+//
+// Every column is a weight row, so a column range is a range of encoded rows and the split
+// never mixes two workers in one dot product. The loop is j outermost: one weight row is
+// decoded once into buf, then dotted against every activation row. That order is the reason the
+// batch cost stays flat: the decode is paid once per weight row, not once per activation row.
+// An accumulator per activation row with a block-at-a-time decode measures slower, because its
+// inner update strides through a by the column count (BenchmarkMatMulTransposed).
+func (m *Matrix) matMulCols(dst, a []float32, rows, n, jlo, jhi int) {
+	if rows == 1 && m.codec.DotRow != nil {
+		// One activation row is the single-sequence decode case, and it is a MatVec with the
+		// output indexed differently. The row routine is bit-identical to the block loop below,
+		// so taking it here is not a numerical change.
+		rowBytes := m.rowBytes()
+		for j := jlo; j < jhi; j++ {
+			dst[j] = m.codec.DotRow(m.raw[j*rowBytes:], a)
+		}
+		return
+	}
+	buf := getScratch(m.cols)
+	defer putScratch(buf)
+	m.matMulColsRow(dst, a, rows, n, jlo, jhi, buf)
+}
+
+// matMulColsRow computes columns [jlo,jhi) by decoding each weight row into buf once and then
+// taking one dot product per activation row.
+//
+// Each output element is still a sum over p in ascending order, so this is the same arithmetic
+// as decoding the whole matrix and calling the kernel; the only thing shared between rows is the
+// decoded weight row, which is read-only during the dots.
+//
+// buf must hold Cols floats; the decode writes the whole row into it before the dots read it.
+func (m *Matrix) matMulColsRow(dst, a []float32, rows, n, jlo, jhi int, buf []float32) {
+	block, blockBytes, rowBytes := m.codec.Block, m.codec.Bytes, m.rowBytes()
+	for j := jlo; j < jhi; j++ {
+		src := m.raw[j*rowBytes:]
+		for b := range m.cols / block {
+			m.codec.Decode(buf[b*block:b*block+block], src[b*blockBytes:])
+		}
+		for i := range rows {
+			aRow := a[i*m.cols : (i+1)*m.cols]
+			var sum float32
+			for p := range m.cols {
+				sum += aRow[p] * buf[p]
+			}
+			dst[i*n+j] = sum
+		}
+	}
+}
+
+// Row decodes one row -- one output feature's weights -- into dst.
+//
+// dst must hold at least Cols values and only the first Cols are written. The row is validated
+// against the matrix, so an out-of-range token index is an error here rather than a read from
+// another row's bytes.
+func (m *Matrix) Row(dst []float32, row int) error {
+	if row < 0 || row >= m.rows {
+		return fmt.Errorf("qmat: row %d outside a matrix of %d rows", row, m.rows)
+	}
+	if len(dst) < m.cols {
+		return fmt.Errorf("qmat: dst has %d values, need %d for one row", len(dst), m.cols)
+	}
+	block, blockBytes := m.codec.Block, m.codec.Bytes
+	src := m.raw[row*m.rowBytes():]
+	for b := range m.cols / block {
+		m.codec.Decode(dst[b*block:b*block+block], src[b*blockBytes:])
+	}
+	return nil
+}
+
+// FirstNonFinite returns the index and value of the first decoded weight that is NaN or an
+// infinity, and reports false when every weight is finite.
+//
+// The index is counted over weights in row-major order, which is the order the decoder fills
+// them in, so it can be compared with the position a widened slice would name. Decoding each
+// block into a small scratch buffer is what keeps the load-time check from materialising the
+// matrix it is checking.
+func (m *Matrix) FirstNonFinite() (index int64, value float32, ok bool) {
+	block, blockBytes, rowBytes := m.codec.Block, m.codec.Bytes, m.rowBytes()
+	scratch := make([]float32, block)
+	for row := range m.rows {
+		src := m.raw[row*rowBytes:]
+		for b := range m.cols / block {
+			m.codec.Decode(scratch, src[b*blockBytes:])
+			base := b * block
+			for l, w := range scratch {
+				if math.IsNaN(float64(w)) || math.IsInf(float64(w), 0) {
+					return int64(row*m.cols + base + l), w, true
+				}
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+// checkShape reports the matrix's shape when the caller's differs.
+func (m *Matrix) checkShape(n, k int) error {
+	if n != m.rows || k != m.cols {
+		return fmt.Errorf("qmat: matrix is %dx%d, caller asked for %dx%d", m.rows, m.cols, n, k)
+	}
+	return nil
+}

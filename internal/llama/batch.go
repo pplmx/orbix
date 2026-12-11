@@ -260,13 +260,13 @@ func (m *Model) attentionBatch(b *batch, cache Cache, l, startPos int) error {
 	if err := m.normRowWise(rowsFromBatch(b, cfg), layer.attnNorm); err != nil {
 		return err
 	}
-	if err := m.run.MatMulTransposed(b.q, b.xn, layer.wq, n, qdim, cfg.Hidden); err != nil {
+	if err := m.matMulTransposed(b.q, layer.wq, layer.qwq, b.xn, n, qdim, cfg.Hidden); err != nil {
 		return err
 	}
-	if err := m.run.MatMulTransposed(b.k, b.xn, layer.wk, n, kvdim, cfg.Hidden); err != nil {
+	if err := m.matMulTransposed(b.k, layer.wk, layer.qwk, b.xn, n, kvdim, cfg.Hidden); err != nil {
 		return err
 	}
-	if err := m.run.MatMulTransposed(b.v, b.xn, layer.wv, n, kvdim, cfg.Hidden); err != nil {
+	if err := m.matMulTransposed(b.v, layer.wv, layer.qwv, b.xn, n, kvdim, cfg.Hidden); err != nil {
 		return err
 	}
 	if err := m.addBiasTo(layer, b.q, b.k, b.v, n); err != nil {
@@ -369,7 +369,7 @@ func (m *Model) attentionBatch(b *batch, cache Cache, l, startPos int) error {
 		return attErr
 	}
 
-	if err := m.run.MatMulTransposed(b.attnOut, b.attn, layer.wo, n, cfg.Hidden, qdim); err != nil {
+	if err := m.matMulTransposed(b.attnOut, layer.wo, layer.qwo, b.attn, n, cfg.Hidden, qdim); err != nil {
 		return err
 	}
 	if err := m.postNormRows(b.attnOut, layer.attnPostNorm, n); err != nil {
@@ -397,7 +397,7 @@ func (m *Model) finishBatch(b *batch) error {
 	if err := kernel.RMSNorm(xn, last, m.W.OutputNorm, cfg.RMSNormEps); err != nil {
 		return err
 	}
-	if err := m.run.MatVec(b.logits, m.outputWeight(), xn, cfg.VocabSize, cfg.Hidden); err != nil {
+	if err := m.matVec(b.logits, m.outputWeight(), m.outputQuant(), xn, cfg.VocabSize, cfg.Hidden); err != nil {
 		return err
 	}
 	m.capLogits(b.logits)
@@ -596,13 +596,13 @@ func (b *decodeBatch) attention(m *Model, caches []Cache, l int) error {
 		return err
 	}
 	// The projections are the batched part: [n, hidden] x [hidden, out].
-	if err := m.run.MatMulTransposed(b.q, b.xn, layer.wq, n, qdim, cfg.Hidden); err != nil {
+	if err := m.matMulTransposed(b.q, layer.wq, layer.qwq, b.xn, n, qdim, cfg.Hidden); err != nil {
 		return err
 	}
-	if err := m.run.MatMulTransposed(b.k, b.xn, layer.wk, n, kvdim, cfg.Hidden); err != nil {
+	if err := m.matMulTransposed(b.k, layer.wk, layer.qwk, b.xn, n, kvdim, cfg.Hidden); err != nil {
 		return err
 	}
-	if err := m.run.MatMulTransposed(b.v, b.xn, layer.wv, n, kvdim, cfg.Hidden); err != nil {
+	if err := m.matMulTransposed(b.v, layer.wv, layer.qwv, b.xn, n, kvdim, cfg.Hidden); err != nil {
 		return err
 	}
 	if err := m.addBiasTo(layer, b.q, b.k, b.v, n); err != nil {
@@ -660,7 +660,7 @@ func (b *decodeBatch) attention(m *Model, caches []Cache, l int) error {
 		}
 	}
 
-	if err := m.run.MatMulTransposed(b.attnOut, b.attn, layer.wo, n, cfg.Hidden, qdim); err != nil {
+	if err := m.matMulTransposed(b.attnOut, layer.wo, layer.qwo, b.attn, n, cfg.Hidden, qdim); err != nil {
 		return err
 	}
 	if err := m.postNormRows(b.attnOut, layer.attnPostNorm, n); err != nil {
@@ -686,7 +686,7 @@ func (b *decodeBatch) finish(m *Model) error {
 			return err
 		}
 	}
-	if err := m.run.MatMulTransposed(b.logits, b.xn, m.outputWeight(), n, cfg.VocabSize, cfg.Hidden); err != nil {
+	if err := m.matMulTransposed(b.logits, m.outputWeight(), m.outputQuant(), b.xn, n, cfg.VocabSize, cfg.Hidden); err != nil {
 		return err
 	}
 	for r := range n {
@@ -714,7 +714,7 @@ func (m *Model) feedForwardMoERows(r ffnRows, layer *layer, cfg Config) error {
 	var assigned []expertAssignment
 	for row := range n {
 		in := r.xn[row*hidden : (row+1)*hidden]
-		if err := m.run.MatVec(m.routerLogits, layer.router, in, cfg.Experts, hidden); err != nil {
+		if err := m.matVec(m.routerLogits, layer.router, layer.qRouter, in, cfg.Experts, hidden); err != nil {
 			return err
 		}
 		selected, weights := selectExperts(m.routerLogits, cfg.ExpertUsed)
@@ -752,10 +752,10 @@ func (m *Model) feedForwardMoERows(r ffnRows, layer *layer, cfg Config) error {
 			copy(r.up[i*hidden:(i+1)*hidden], r.xn[row*hidden:(row+1)*hidden])
 		}
 
-		if err := m.run.MatMulTransposed(r.gate, r.up, layer.expertGate[e], len(rows), ffn, hidden); err != nil {
+		if err := m.matMulTransposed(r.gate, layer.expertGate[e], quantExpert(layer.qExpertGate, e), r.up, len(rows), ffn, hidden); err != nil {
 			return err
 		}
-		if err := m.run.MatMulTransposed(r.proj, r.up, layer.expertUp[e], len(rows), ffn, hidden); err != nil {
+		if err := m.matMulTransposed(r.proj, layer.expertUp[e], quantExpert(layer.qExpertUp, e), r.up, len(rows), ffn, hidden); err != nil {
 			return err
 		}
 		// Through the dispatch rather than SiLU directly: no Gemma mixture exists today, but a
@@ -765,7 +765,7 @@ func (m *Model) feedForwardMoERows(r ffnRows, layer *layer, cfg Config) error {
 		if err := kernel.MulInPlace(r.proj[:len(rows)*ffn], r.gate[:len(rows)*ffn]); err != nil {
 			return err
 		}
-		if err := m.run.MatMulTransposed(r.out, r.proj, layer.expertDown[e], len(rows), hidden, ffn); err != nil {
+		if err := m.matMulTransposed(r.out, layer.expertDown[e], quantExpert(layer.qExpertDown, e), r.proj, len(rows), hidden, ffn); err != nil {
 			return err
 		}
 
@@ -819,17 +819,17 @@ func (m *Model) feedForwardRows(r ffnRows, layer *layer, cfg Config) error {
 	if cfg.Experts > 0 {
 		return m.feedForwardMoERows(r, layer, cfg)
 	}
-	if err := m.run.MatMulTransposed(r.gate, r.xn, layer.wGate, n, ffn, hidden); err != nil {
+	if err := m.matMulTransposed(r.gate, layer.wGate, layer.qGate, r.xn, n, ffn, hidden); err != nil {
 		return err
 	}
-	if err := m.run.MatMulTransposed(r.up, r.xn, layer.wUp, n, ffn, hidden); err != nil {
+	if err := m.matMulTransposed(r.up, layer.wUp, layer.qUp, r.xn, n, ffn, hidden); err != nil {
 		return err
 	}
 	cfg.activateGate(r.gate[:n*ffn])
 	if err := kernel.MulInPlace(r.up[:n*ffn], r.gate[:n*ffn]); err != nil {
 		return err
 	}
-	if err := m.run.MatMulTransposed(r.scatter, r.up, layer.wDown, n, hidden, ffn); err != nil {
+	if err := m.matMulTransposed(r.scatter, layer.wDown, layer.qDown, r.up, n, hidden, ffn); err != nil {
 		return err
 	}
 	if err := m.postNormRows(r.scatter, layer.ffnPostNorm, n); err != nil {

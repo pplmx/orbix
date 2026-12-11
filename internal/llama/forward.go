@@ -90,6 +90,23 @@ type Options struct {
 	// has its own parallelism sets this lower, so the two do not oversubscribe
 	// the machine fighting each other.
 	Workers int
+
+	// QuantizedWeights keeps Q4_0 and Q8_0 projections in their GGUF block form and decodes
+	// them inside each matvec/matmul instead of widening them at load.
+	//
+	// Memory drops by the ratio between float32 and the encoded block (4/0.5625 = 7.11x for
+	// Q4_0, 4/1.0625 = 3.76x for Q8_0). Throughput is a smaller and narrower result: the fused
+	// loop decodes every weight on every call, so it wins only while the weight read dominates,
+	// as it does for one sequence reading a large matrix; a batch that amortises one widened
+	// read over several rows can be faster than the fused form. internal/qmat's package comment
+	// has the measured figures and the command that produces them. The numbers never change:
+	// the fused path decodes each block to the same float32 values the widening path holds and
+	// accumulates in the same order, and its tests compare bit patterns.
+	//
+	// Only 2-D Q4_0/Q8_0 tensors whose row ends on a block boundary are kept; everything else
+	// (F32 norms and biases, other formats, the 3-D expert stacks) is widened exactly as before.
+	// False selects the float32 reference path, which is what every existing test runs.
+	QuantizedWeights bool
 }
 
 // New loads a model from a GGUF file and prepares its scratch buffers.
@@ -99,7 +116,7 @@ func New(path string) (*Model, error) {
 
 // NewWithOptions is New with explicit run options.
 func NewWithOptions(path string, opts Options) (*Model, error) {
-	w, err := LoadWeights(path)
+	w, err := loadWeights(path, opts.QuantizedWeights)
 	if err != nil {
 		return nil, err
 	}
@@ -245,13 +262,13 @@ func (m *Model) attention(cache Cache, l int, pos int) error {
 	}
 	// Three projections of the same normalized input. wq is [hidden, qDim] and
 	// MatVec produces one output per row, which is exactly the layout.
-	if err := m.run.MatVec(m.q, layer.wq, m.xn, cfg.Heads*cfg.HeadDim, cfg.Hidden); err != nil {
+	if err := m.matVec(m.q, layer.wq, layer.qwq, m.xn, cfg.Heads*cfg.HeadDim, cfg.Hidden); err != nil {
 		return err
 	}
-	if err := m.run.MatVec(m.k, layer.wk, m.xn, cfg.kvDim(), cfg.Hidden); err != nil {
+	if err := m.matVec(m.k, layer.wk, layer.qwk, m.xn, cfg.kvDim(), cfg.Hidden); err != nil {
 		return err
 	}
-	if err := m.run.MatVec(m.v, layer.wv, m.xn, cfg.kvDim(), cfg.Hidden); err != nil {
+	if err := m.matVec(m.v, layer.wv, layer.qwv, m.xn, cfg.kvDim(), cfg.Hidden); err != nil {
 		return err
 	}
 	if err := m.addBias(layer, 1); err != nil {
@@ -307,7 +324,7 @@ func (m *Model) attention(cache Cache, l int, pos int) error {
 		}
 	}
 
-	if err := m.run.MatVec(m.attnOut, layer.wo, m.attn, cfg.Hidden, cfg.Heads*cfg.HeadDim); err != nil {
+	if err := m.matVec(m.attnOut, layer.wo, layer.qwo, m.attn, cfg.Hidden, cfg.Heads*cfg.HeadDim); err != nil {
 		return err
 	}
 	if err := m.postNorm(m.attnOut, layer.attnPostNorm); err != nil {
@@ -367,10 +384,10 @@ func (m *Model) feedForward(l int) error {
 		return err
 	}
 	// Llama's FFN is gated: up(x) * silu(gate(x)), then down().
-	if err := m.run.MatVec(m.gate, layer.wGate, m.xn, cfg.FFN, cfg.Hidden); err != nil {
+	if err := m.matVec(m.gate, layer.wGate, layer.qGate, m.xn, cfg.FFN, cfg.Hidden); err != nil {
 		return err
 	}
-	if err := m.run.MatVec(m.up, layer.wUp, m.xn, cfg.FFN, cfg.Hidden); err != nil {
+	if err := m.matVec(m.up, layer.wUp, layer.qUp, m.xn, cfg.FFN, cfg.Hidden); err != nil {
 		return err
 	}
 	m.W.Config.activateGate(m.gate)
@@ -378,7 +395,7 @@ func (m *Model) feedForward(l int) error {
 		return err
 	}
 	// wDown is [ffn, hidden], so the output width is hidden.
-	if err := m.run.MatVec(m.attnOut, layer.wDown, m.up, cfg.Hidden, cfg.FFN); err != nil {
+	if err := m.matVec(m.attnOut, layer.wDown, layer.qDown, m.up, cfg.Hidden, cfg.FFN); err != nil {
 		return err
 	}
 	if err := m.postNorm(m.attnOut, layer.ffnPostNorm); err != nil {
@@ -393,7 +410,7 @@ func (m *Model) finish() error {
 	if err := kernel.RMSNorm(m.xn, m.x, m.W.OutputNorm, cfg.RMSNormEps); err != nil {
 		return err
 	}
-	if err := m.run.MatVec(m.logits, m.outputWeight(), m.xn, cfg.VocabSize, cfg.Hidden); err != nil {
+	if err := m.matVec(m.logits, m.outputWeight(), m.outputQuant(), m.xn, cfg.VocabSize, cfg.Hidden); err != nil {
 		return err
 	}
 	m.capLogits(m.logits)
@@ -427,7 +444,7 @@ func (m *Model) feedForwardMoE(l int) error {
 
 	// Score every expert. The router is small -- one row per expert -- so this is
 	// cheap next to the experts it selects between.
-	if err := m.run.MatVec(m.routerLogits, layer.router, m.xn, cfg.Experts, cfg.Hidden); err != nil {
+	if err := m.matVec(m.routerLogits, layer.router, layer.qRouter, m.xn, cfg.Experts, cfg.Hidden); err != nil {
 		return err
 	}
 	selected, weights := selectExperts(m.routerLogits, cfg.ExpertUsed)
@@ -436,10 +453,10 @@ func (m *Model) feedForwardMoE(l int) error {
 	// each expert adds in.
 	clear(m.expertOut)
 	for i, e := range selected {
-		if err := m.run.MatVec(m.gate, layer.expertGate[e], m.xn, cfg.FFN, cfg.Hidden); err != nil {
+		if err := m.matVec(m.gate, layer.expertGate[e], quantExpert(layer.qExpertGate, e), m.xn, cfg.FFN, cfg.Hidden); err != nil {
 			return err
 		}
-		if err := m.run.MatVec(m.up, layer.expertUp[e], m.xn, cfg.FFN, cfg.Hidden); err != nil {
+		if err := m.matVec(m.up, layer.expertUp[e], quantExpert(layer.qExpertUp, e), m.xn, cfg.FFN, cfg.Hidden); err != nil {
 			return err
 		}
 		m.W.Config.activateGate(m.gate)
@@ -448,7 +465,7 @@ func (m *Model) feedForwardMoE(l int) error {
 		}
 		// Reuse attnOut as this expert's hidden-width output, then scale it by the
 		// routing weight and add it to the running sum.
-		if err := m.run.MatVec(m.attnOut, layer.expertDown[e], m.up, cfg.Hidden, cfg.FFN); err != nil {
+		if err := m.matVec(m.attnOut, layer.expertDown[e], quantExpert(layer.qExpertDown, e), m.up, cfg.Hidden, cfg.FFN); err != nil {
 			return err
 		}
 		for j := range m.attnOut {

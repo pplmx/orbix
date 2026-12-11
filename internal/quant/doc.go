@@ -3,8 +3,10 @@
 // GGUF stores quantized tensors as sequences of fixed-size blocks. Each block packs a
 // small number of scale factors together with the quantized weights, so a decoded value
 // depends on data from neighbouring bytes: a nibble in one byte is meaningless without
-// the scale stored elsewhere in the block. This package turns those blocks into plain
-// float32 slices, which is the form the compute kernels work in.
+// the scale stored elsewhere in the block. This package is the one place that knows a block's
+// layout: it can widen a tensor into plain float32 slices, which is the form the compute
+// kernels work in, and it can hand a fused caller the block decoder so a matrix is multiplied
+// without ever being widened.
 //
 // Layouts implemented here are documented in ggml's ggml-quants.c, which is the reference
 // this package is written against.
@@ -12,10 +14,17 @@
 // # Decisions worth knowing about
 //
 // Decoding is separate from the kernels. It is the part that mirrors the file format
-// and can be checked against ggml byte for byte, while the kernels only ever see ordinary
-// floats. Keeping them apart is what lets the numerics be tested against a reference
+// and can be checked against ggml byte for byte, while the arithmetic kernels only ever see
+// ordinary floats. Keeping them apart is what lets the numerics be tested against a reference
 // implementation rather than against output text, which was how several decoder bugs here
 // were found.
+//
+// A matrix that is never widened still goes through this package. BlockCodecFor exposes one
+// format's block layout and DotRow exposes a whole-row dot product for Q4_0 and Q8_0; a fused
+// caller in internal/qmat uses them rather than reading a scale field itself, so there is still
+// one implementation to compare against ggml. DotRow's contract is that it equals decoding the
+// row and then dotting it in ascending order, bit for bit -- the decoded value is rounded once,
+// before the multiply, exactly as the widened form rounds it.
 //
 // One format at a time, behind a table. Each format is a decoder function in a map
 // keyed by gguf.QuantType. A decode with an unknown type reports the type rather than

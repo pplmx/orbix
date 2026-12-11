@@ -345,11 +345,20 @@ type Options struct {
 	// It has no effect without Blocks, because a contiguous cache has no blocks to
 	// share.
 	PrefixCache bool
+	// QuantizedWeights keeps Q4_0/Q8_0 matrices in their encoded form instead of
+	// widening them at load. See llama.Options.QuantizedWeights: memory falls by
+	// about the file-to-float32 ratio, single-stream decode improves a few percent,
+	// and batched decode is slower on current hardware -- the two are a trade, not
+	// a free win. False is the float32 reference path.
+	QuantizedWeights bool
 }
 
 // New loads a model and returns an engine for it.
 func New(path string, opts Options) (*Engine, error) {
-	m, err := llama.NewWithOptions(path, llama.Options{Workers: opts.Workers})
+	m, err := llama.NewWithOptions(path, llama.Options{
+		Workers:          opts.Workers,
+		QuantizedWeights: opts.QuantizedWeights,
+	})
 	if err != nil {
 		return nil, err
 	}

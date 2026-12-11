@@ -46,6 +46,16 @@ func (r *Runner) Workers() int {
 	return r.workers
 }
 
+// Parts reports how many pieces the runner would split a kernel of work multiply-adds into.
+//
+// It is the same decision MatVec and MatMulTransposed make internally, exported for a caller
+// that schedules its own loop over the same independent outputs: a fused decode does, and it
+// must use the same crossover or the two paths would disagree about when parallelism pays. The
+// count is a scheduling hint and never changes an arithmetic result.
+func (r *Runner) Parts(work int) int {
+	return r.parts(work)
+}
+
 // MatVec computes dst = a @ v for a weight matrix stored as n x k, splitting the
 // rows of a across the workers.
 //

@@ -259,7 +259,7 @@ func (m *Model) attentionCached(cache *PagedKVCache, l, pos int) error {
 	if err := kernel.RMSNorm(m.xn, m.x, layer.attnNorm, cfg.RMSNormEps); err != nil {
 		return err
 	}
-	if err := m.run.MatVec(m.q, layer.wq, m.xn, cfg.Heads*cfg.HeadDim, cfg.Hidden); err != nil {
+	if err := m.matVec(m.q, layer.wq, layer.qwq, m.xn, cfg.Heads*cfg.HeadDim, cfg.Hidden); err != nil {
 		return err
 	}
 	// The query bias applies even though the key and value are already stored: the
@@ -302,7 +302,7 @@ func (m *Model) attentionCached(cache *PagedKVCache, l, pos int) error {
 		}
 	}
 
-	if err := m.run.MatVec(m.attnOut, layer.wo, m.attn, cfg.Hidden, cfg.Heads*cfg.HeadDim); err != nil {
+	if err := m.matVec(m.attnOut, layer.wo, layer.qwo, m.attn, cfg.Hidden, cfg.Heads*cfg.HeadDim); err != nil {
 		return err
 	}
 	if err := m.postNorm(m.attnOut, layer.attnPostNorm); err != nil {

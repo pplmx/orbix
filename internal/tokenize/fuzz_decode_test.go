@@ -2,6 +2,7 @@ package tokenize
 
 import (
 	"encoding/binary"
+	"strings"
 	"testing"
 	"unicode/utf8"
 )
@@ -83,6 +84,49 @@ func FuzzEncodeDecodeRoundTrip(f *testing.F) {
 			if !utf8.ValidString(out) {
 				t.Fatalf("Encode(%q, %v) -> Decode = %q, not valid UTF-8", text, addSpecial, out)
 			}
+		}
+	})
+}
+
+// FuzzStreamDecoderMatchesDecode checks the property that makes a streamed reply equal to the
+// blocking one for the same tokens: feeding the ids one at a time and flushing yields exactly
+// what Decode returns for the whole sequence.
+//
+// The split-byte tests cover the shapes someone thought of -- a character's bytes in separate
+// tokens, a leading space mid-run. The ids here are arbitrary, including control tokens, out-of-
+// range values and bytes that never form a character, which is where the pending-buffer rule and
+// its flush are easy to get wrong: too eager and a replacement character is emitted where the
+// whole-sequence decode would not have one, too lazy and Flush has to undo it.
+func FuzzStreamDecoderMatchesDecode(f *testing.F) {
+	seed := func(ids ...int32) []byte {
+		out := make([]byte, len(ids)*4)
+		for i, id := range ids {
+			binary.LittleEndian.PutUint32(out[i*4:], uint32(id))
+		}
+		return out
+	}
+	f.Add([]byte{})
+	f.Add(seed(1, 2, 3))
+	f.Add(seed(13, 10, 14, 23))
+	f.Add(seed(0, -1, 2147483647))
+	f.Add(seed(5, 2, 200, 201, 202))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		ids := make([]int32, len(data)/4)
+		for i := range ids {
+			ids[i] = int32(binary.LittleEndian.Uint32(data[i*4:]))
+		}
+		tok := newTestTokenizer(t)
+		want := tok.Decode(ids)
+
+		d := tok.Seq()
+		var got strings.Builder
+		for _, id := range ids {
+			got.WriteString(d.Token(id))
+		}
+		got.WriteString(d.Flush())
+		if got.String() != want {
+			t.Fatalf("streaming %v gave %q, but Decode gives %q", ids, got.String(), want)
 		}
 	})
 }

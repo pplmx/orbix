@@ -401,7 +401,7 @@ func TestFinalSoftcapBoundsTheLogits(t *testing.T) {
 // bounding attention changes the logits by 1e-6 and a window that was silently dropped looks
 // identical to one that was applied. On gemma-2-2b-it the difference is 10.93 logits and a
 // different argmax, which is what makes the window worth getting right and what makes the
-// architecture default in TestGemma2HasAWindowWhenTheFileOmitsTheKey worth having.
+// architecture default in TestLoadConfigGemma2WindowComesFromTheArchitecture worth having.
 //
 // Set GEMMA2_MODEL to a Gemma 2 GGUF. The window is set to 32 rather than left at the file's 4096
 // so the prompt can be short: 32 binds at position 32, and a 122-token prompt crosses it five

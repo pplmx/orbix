@@ -58,8 +58,8 @@ type Config struct {
 	//
 	// Note which field this is: `MaxTokens int` here is the *default* for a request that
 	// names no budget, while the request's own `max_tokens` is a `*int` on the wire. The two
-	// are easy to confuse, and a sentence that reasons from one type about the other is what
-	// TestNoCommentClaimsATypeThePackageDoesNotUse refuses.
+	// are easy to confuse, and a sentence that reasons from one type about the other is the way
+	// this comment has gone wrong before.
 	MaxTokens int
 
 	// ContextLen caps prompt+output tokens for one request. It comes from the

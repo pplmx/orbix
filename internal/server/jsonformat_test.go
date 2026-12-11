@@ -150,7 +150,8 @@ func TestJSONObjectStopsWhenTheDocumentCloses(t *testing.T) {
 	}
 }
 
-// TestJSONObjectIsRefusedByNothingElse checks the interaction the precedence rule encodes.
+// TestJSONObjectSurvivesABiasThatWouldBreakIt checks the interaction the precedence rule
+// encodes.
 //
 // A logit_bias can raise any token, including ones the grammar forbids. The constraint is applied
 // outside the bias, so the promise wins -- and the reply is still a document. The reverse order

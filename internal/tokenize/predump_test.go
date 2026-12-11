@@ -45,9 +45,8 @@ func TestDumpPreSplit(t *testing.T) {
 //
 // It is separated from the dump test so the counts it holds can be checked without writing a file:
 // the two figures engineering-notes.md quotes about this corpus -- "10 families, 1200 inputs" --
-// are the lengths of these two collections, multiplied, and nothing reproduced them until
-// TestPreCorpusMatchesTheDocumentedFigures did. The dump test stays skipped in an ordinary run;
-// this is the part that does not need ORBIX_PREDUMP.
+// are the lengths of these two collections, multiplied. The dump test stays skipped in an
+// ordinary run; this is the part that does not need ORBIX_PREDUMP.
 func preCorpus() (map[string]preType, []string) {
 	// One entry per family the script has a published pattern for. Adding a family here means
 	// adding its pattern there; the script fails on a name it does not know rather than skipping

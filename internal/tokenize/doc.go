@@ -84,7 +84,7 @@
 // does not: bailingmoe, gpt2, llama3 and qwen2. Naming those four matters, because they are also
 // among the eighteen the table covers: a page that lists llama3, qwen2 and gpt2 as examples of
 // families with no external reference would be naming the three best-checked ones. The count and
-// the families are read out of the script by TestTokenizeDocStatesTheCrossCheckFamilies.
+// the families are what `just xcheck-pre` compares, and it fails on a name it does not know.
 //
 // Measured by changing the digit grouping: preGPT2's 0 to 2 gives ['12','34','5'] for "12345" against GPT-2's ['12345'], and preLlama3's 3
 // to 0 gives ['12345'] against the published ['123','45'] — each reported by name, and neither

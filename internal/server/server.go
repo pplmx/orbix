@@ -3711,6 +3711,9 @@ type stopGate struct {
 //
 // On a match the returned text is the part between what the client holds and the cut, and the
 // gate is left with nothing more to send: everything after the stop string belongs to nobody.
+// One case answers false with a match present: a longer stop could still begin before it, and
+// releasing past that point would cut the streamed text later than the blocking body does. The
+// bytes below the possible start go out and the match is settled by a later push or by flush.
 func (g *stopGate) push(text string) (release string, found bool) {
 	g.seen += text
 	if kept, hit := cutAtStop(g.seen, g.stop); hit {
@@ -3747,10 +3750,13 @@ func (g *stopGate) push(text string) (release string, found bool) {
 	return "", false
 }
 
-// flush returns text still held back when no stop string matched.
+// flush returns the text still held back, and whether a stop string matched in it.
 //
 // It is what makes a stop list that never matches cost nothing but a later chunk: the tail was
-// ordinary output all along.
+// ordinary output all along. It also settles a match push declined to report: the released text
+// then stops at the cut and the second result is true, which the caller turns into the reply's
+// finish reason -- the engine's own reason says why generation ended, not why this server cut the
+// text.
 func (g *stopGate) flush() (string, bool) {
 	// A complete match can be sitting in the held tail: push declines to report it while a longer
 	// stop could still start earlier, and the stream may end before that stop arrives. The cut is

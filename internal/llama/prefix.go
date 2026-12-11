@@ -219,6 +219,11 @@ func (x *PrefixIndex) evictTail() bool {
 		return false
 	}
 	// An entry is a tail when no other entry names it as parent.
+	//
+	// `&&` as `||` survives a sweep and is effectively the same: an absent key answers both
+	// false (the zero entry has hasParent false), and a present entry without a parent would
+	// mark key 0 as having one. Only an entry whose hash is 0 could then be skipped as a tail,
+	// and the fallback below still picks the oldest entry, so the eviction stays safe.
 	hasChild := make(map[uint64]bool, len(x.order))
 	for _, key := range x.order {
 		if e, ok := x.entries[key]; ok && e.hasParent {
@@ -236,6 +241,8 @@ func (x *PrefixIndex) evictTail() bool {
 		pick = i
 		break
 	}
+	// `<= 0` is the same function: pick is either an index or -1, and the arm below assigns 0
+	// in both cases, so a found index 0 and the not-found -1 end up the same.
 	if pick < 0 {
 		// Every entry has a child, which a finite chain cannot satisfy; fall back to the
 		// oldest entry rather than reporting no progress.
@@ -283,7 +290,9 @@ func (x *PrefixIndex) Len() int {
 // index needs, because a block's keys and values depend on the positions its tokens sat at.
 func chainKey(parent, own uint64) uint64 {
 	// A cheap two-round mix. Callers compare the stored tokens as well, so this only has to
-	// spread the values, not resist an adversary.
+	// spread the values, not resist an adversary. That is also why a sweep finds `+` as `-`
+	// unobservable: the mix changes which keys collide, and collisions are resolved by the token
+	// comparison rather than by trusting the hash.
 	h := parent * 0x9e3779b97f4a7c15
 	h ^= own + 0x9e3779b97f4a7c15 + (h << 6) + (h >> 2)
 	return h

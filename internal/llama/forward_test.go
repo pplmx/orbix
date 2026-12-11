@@ -59,3 +59,51 @@ func TestForwardAllocatesPerToken(t *testing.T) {
 			"If it went up, something on the decode path started allocating.", got, want)
 	}
 }
+
+// TestForwardFillsAShortLayerTrace covers the bound on the layer-trace hook.
+//
+// layerTrace exists for the comparison against the numpy reference, and the guard is what lets a
+// caller hand over fewer rows than the model has layers. Nil in production, so nothing else
+// reaches it: `l < len(...)` as `<=` indexes the row past the end on the last layer, and as `||`
+// does the same as soon as one row exists, while `!= nil` as `== nil` turns tracing off entirely.
+// The reference tests that would notice only run with a model file, so nothing in the default
+// gate does.
+func TestForwardFillsAShortLayerTrace(t *testing.T) {
+	path := gguftest.Model{ContextLen: 64}.Write(t, t.TempDir())
+	m, err := New(path)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	cfg := m.Config()
+	if cfg.Layers < 2 {
+		t.Skipf("the fixture has %d layers, too few to leave the trace one short", cfg.Layers)
+	}
+	trace := make([][]float32, cfg.Layers-1)
+	for l := range trace {
+		trace[l] = make([]float32, cfg.Hidden)
+	}
+	m.layerTrace = trace
+	defer func() { m.layerTrace = nil }()
+
+	cache, err := NewKVCache(cfg, cfg.ContextLen)
+	if err != nil {
+		t.Fatalf("NewKVCache: %v", err)
+	}
+	for pos, id := range fixtureTokens(cfg, 3) {
+		if _, err := m.Forward(cache, int(id), pos); err != nil {
+			t.Fatalf("Forward at %d: %v", pos, err)
+		}
+	}
+	for l, row := range trace {
+		filled := false
+		for _, v := range row {
+			if v != 0 {
+				filled = true
+				break
+			}
+		}
+		if !filled {
+			t.Errorf("trace row %d is still zero, so the hook did not copy the residual stream", l)
+		}
+	}
+}

@@ -1017,6 +1017,26 @@ func TestKernelShapeErrorsStateTheNumbers(t *testing.T) {
 		}
 	})
 
+	t.Run("MatMul", func(t *testing.T) {
+		// The three shapes are all different, so a slot swapped for its neighbour -- or a
+		// product written as a quotient -- changes the message: m*k = 8, k*n = 12, m*n = 6.
+		const m, nn, kk = 2, 3, 4
+		err := MatMul(make([]float32, m*nn), make([]float32, m*kk-1), make([]float32, kk*nn), m, nn, kk)
+		if err == nil {
+			t.Fatal("MatMul accepted a short left operand")
+		}
+		if want := "a has 7 values, need 8"; !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not state %q", err, want)
+		}
+		err = MatMul(make([]float32, m*nn), make([]float32, m*kk), make([]float32, kk*nn-1), m, nn, kk)
+		if err == nil {
+			t.Fatal("MatMul accepted a short right operand")
+		}
+		if want := "b has 11 values, need 12"; !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not state %q", err, want)
+		}
+	})
+
 	t.Run("RMSNorm", func(t *testing.T) {
 		err := RMSNorm(make([]float32, 3), make([]float32, 4), make([]float32, 4), 1e-6)
 		if err == nil {
@@ -1292,6 +1312,19 @@ func TestSoftcapValue(t *testing.T) {
 	const c = 30
 	near := func(got, want float32) bool { return math.Abs(float64(got-want)) < 1e-5 }
 
+	// A non-positive cap is "no softcap", and the caller in internal/llama relies on that: the
+	// attention path calls SoftcapValue directly with a per-head cap that is zero for every
+	// model without one. `c <= 0` as `c < 0` turns zero into 0*tanh(v/0) -- 0 for a nonzero
+	// score and NaN for a zero one -- which no kernel test noticed because the only cap here was
+	// positive.
+	for _, cap := range []float32{0, -1} {
+		for _, v := range []float32{0, 1, -7, 1e6} {
+			if got := SoftcapValue(v, cap); got != v {
+				t.Errorf("softcap(%v, cap %v) = %v, want it unchanged", v, cap, got)
+			}
+		}
+	}
+
 	// Odd, and zero at zero.
 	if got := SoftcapValue(0, c); got != 0 {
 		t.Errorf("softcap(0) = %v, want 0", got)
@@ -1416,8 +1449,14 @@ func TestMatMulRefusesANilOperandItWouldRead(t *testing.T) {
 	dst := make([]float32, 4)
 	a := []float32{1, 2, 3, 4}
 
-	if err := MatMul(dst, a, nil, 2, 2, 2); err == nil {
+	err := MatMul(dst, a, nil, 2, 2, 2)
+	if err == nil {
 		t.Fatal("MatMul accepted a nil b with k*n = 4")
+	}
+	// The count it needs, not the factors: `k*n` as `k/n` prints 0, which reads as "need
+	// nothing" for the one request that must supply a matrix.
+	if want := "need 4"; !strings.Contains(err.Error(), want) {
+		t.Errorf("error %q does not state %q", err, want)
 	}
 
 	// The zero case still works: nothing is read, so nothing is required.

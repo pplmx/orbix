@@ -51,6 +51,11 @@ const MaxTopLogprobs = 20
 //
 // The cost is two passes over the vocabulary plus a bounded selection, and it runs only for
 // tokens a caller asked to have described -- the sampling path itself is untouched.
+//
+// A row with no distribution to describe -- empty, every logit -Inf, or one of them NaN or +Inf --
+// answers zero and no alternatives rather than a NaN. A log probability JSON cannot encode makes
+// the whole response fail to encode, which is what the caller sees instead of a reply; the chosen
+// token's own value is held to the same rule.
 func TokenLogprobs(logits []float32, chosen int32, temp float32, top int) (float32, []Alternative) {
 	if len(logits) == 0 {
 		return 0, nil
@@ -80,10 +85,29 @@ func TokenLogprobs(logits []float32, chosen int32, temp float32, top int) (float
 		sum += math.Exp(float64(l/scale - maxScaled))
 	}
 	logSumExp := float64(maxScaled) + math.Log(sum)
+	if math.IsInf(logSumExp, 0) || math.IsNaN(logSumExp) {
+		// The normaliser is not a number, so nothing derived from it is: a +Inf logit makes
+		// maxScaled infinite, and a NaN one makes exp(NaN) - max NaN, either of which leaves the
+		// sum without a value. Reporting any of it puts a NaN or an infinity in the response, and
+		// encoding/json refuses both -- the same failure the -Inf alternatives caused before they
+		// were skipped, from the other end of the range. A row like this has no distribution to
+		// describe, which is the answer the all-NaN case above already gives.
+		return 0, nil
+	}
 
 	chosenLogprob := float32(0)
 	if chosen >= 0 && int(chosen) < len(logits) {
-		chosenLogprob = float32(float64(logits[chosen]/scale) - logSumExp)
+		// Checked after the narrowing, not before: the difference of two finite values can still
+		// leave float32's range, and the field is a float32 whatever float64 thought of it.
+		lp := float32(float64(logits[chosen]/scale) - logSumExp)
+		if math.IsInf(float64(lp), 0) || math.IsNaN(float64(lp)) {
+			// The chosen token's own value is not representable. In production the sampler cannot
+			// pick a token whose logit is -Inf -- a mask writes that and the draw only reaches
+			// allowed entries -- but the answer still has to be encodable, and a probability of
+			// exactly zero (or a meaningless one) is not something this field can say.
+			return 0, nil
+		}
+		chosenLogprob = lp
 	}
 
 	if top <= 0 {
@@ -102,7 +126,9 @@ func TokenLogprobs(logits []float32, chosen int32, temp float32, top int) (float
 // Tokens whose logit is negative infinity are skipped. A constraint sets every forbidden entry to
 // that value, so a masked row is mostly -Inf, and including one would report a "most likely token"
 // whose probability is exactly zero -- and whose log probability is a float JSON cannot encode,
-// which made a constrained request asking for alternatives answer 200 with an empty body.
+// which made a constrained request asking for alternatives answer 200 with an empty body. A finite
+// logit far enough below the row's maximum reaches the same place once it is scaled, so the check
+// is on the log probability rather than on the logit alone.
 func topAlternatives(logits []float32, scale float32, logSumExp float64, top int) []Alternative {
 	best := make([]Alternative, 0, top)
 	// worst is the logit of the last entry, the cutoff a new candidate has to beat to enter.
@@ -116,7 +142,14 @@ func topAlternatives(logits []float32, scale float32, logSumExp float64, top int
 			// touching the slice.
 			continue
 		}
-		a := Alternative{ID: int32(i), Logprob: float32(float64(l/scale) - logSumExp)}
+		lp := float32(float64(l/scale) - logSumExp)
+		if math.IsInf(float64(lp), 0) || math.IsNaN(float64(lp)) {
+			// A finite logit can still be so far below the row's maximum that dividing by a small
+			// temperature overflows float32 to -Inf, which is the same zero-probability entry a
+			// -Inf logit produces and is left out for the same reason.
+			continue
+		}
+		a := Alternative{ID: int32(i), Logprob: lp}
 		pos, _ := slices.BinarySearchFunc(best, l, func(existing Alternative, want float32) int {
 			// Descending by logit, so the slice stays ordered for the next search.
 			switch other := logits[existing.ID]; {

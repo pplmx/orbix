@@ -235,6 +235,14 @@ endpoint because OpenAI documents different maxima -- `logprobs` at most 5 on co
 naming the bound rather than clamped. Streaming carries a logprobs object on each delta chunk,
 and the streamed and non-streaming lists are equal for the same request, offsets included.
 
+**A row with no distribution reports zero and no alternatives.** A NaN or +Inf logit, or a row
+where every logit is -Inf, leaves nothing a probability can be computed from, and JSON cannot
+carry a NaN or an infinity in any case: `token_logprobs` is `0` with `top_logprobs` null rather
+than a body that fails to encode. A finite logit far enough below the row's maximum reaches the
+same place once it is divided by a small temperature, and it is left out of the alternatives the
+way a masked one is -- the masked entries, which a constrained reply is mostly made of, are
+already skipped for the same reason.
+
 The lists describe the text the response shows and nothing else, on both transports. A stop string
 removes the end of the reply and a parsed tool call removes a hole in the middle, and in either case
 the entries stop where the text does: `"Hi. <tool_call>{...}</tool_call> Done."` reports entries

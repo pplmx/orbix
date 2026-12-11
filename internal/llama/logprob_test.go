@@ -1,6 +1,7 @@
 package llama
 
 import (
+	"encoding/json"
 	"math"
 	"testing"
 )
@@ -271,5 +272,59 @@ func TestTopAlternativesSkipsMaskedTokens(t *testing.T) {
 	allMasked := []float32{masked, masked, masked}
 	if got := topAlternatives(allMasked, 1, 0, 2); len(got) != 0 {
 		t.Errorf("a fully masked row produced %v, want no alternatives", got)
+	}
+}
+
+// TestTokenLogprobsOnARowWithNoDistribution pins what a request for logprobs answers when the
+// forward pass hands the sampler a row it cannot build a distribution from.
+//
+// The values have to be encodable, because an unencodable one fails the whole response rather
+// than the field: the -Inf alternatives a mask produces were fixed for exactly this reason, and
+// the fuzzer found three more ways to reach it from the other end of the range -- a NaN or +Inf
+// logit makes the normaliser meaningless, a finite logit far below the row's maximum overflows
+// when divided by a small temperature, and a finite chosen value can leave float32's range after
+// the subtraction. Each answers zero and no alternatives, which is what the empty and all-NaN
+// rows already did.
+func TestTokenLogprobsOnARowWithNoDistribution(t *testing.T) {
+	nan := float32(math.NaN())
+	inf := float32(math.Inf(1))
+	cases := []struct {
+		name   string
+		logits []float32
+		chosen int32
+		temp   float32
+		top    int
+		// wantAlts is how many alternatives survive: a row with no distribution has none, and a
+		// row whose only unrepresentable entry is one alternative keeps the rest.
+		wantAlts int
+	}{
+		// A NaN in the row makes every exp NaN, so the normaliser has no value.
+		{"nan logit", []float32{nan, 1, 2}, 1, 1, 2, 0},
+		// +Inf makes the maximum infinite, and the difference from it NaN.
+		{"inf logit", []float32{inf, 1, 2}, 1, 1, 2, 0},
+		// The scaled value of a finite logit overflows float32 to -Inf, the same zero-probability
+		// entry a masked token produces; the representable candidate stays.
+		{"scaled underflow in an alternative", []float32{-2.34e38, 6e-10}, 1, 1.0 / 9, 2, 1},
+		// The chosen token's own value overflows at the float32 narrowing, not before it.
+		{"chosen value below float32", []float32{-2.34e38, 2.34e38}, 0, -24, -15, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			lp, alts := TokenLogprobs(c.logits, c.chosen, c.temp, c.top)
+			if math.IsNaN(float64(lp)) || math.IsInf(float64(lp), 0) {
+				t.Fatalf("logprob = %v, which JSON cannot encode", lp)
+			}
+			if len(alts) != c.wantAlts {
+				t.Fatalf("alternatives = %v, want %d of them", alts, c.wantAlts)
+			}
+			for _, a := range alts {
+				if math.IsNaN(float64(a.Logprob)) || math.IsInf(float64(a.Logprob), 0) {
+					t.Fatalf("alternative %d has logprob %v, which JSON cannot encode", a.ID, a.Logprob)
+				}
+			}
+			if _, err := json.Marshal(map[string]any{"lp": lp, "alts": alts}); err != nil {
+				t.Fatalf("the answer does not encode: %v", err)
+			}
+		})
 	}
 }

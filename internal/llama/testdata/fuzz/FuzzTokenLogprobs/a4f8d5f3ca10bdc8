@@ -1,0 +1,5 @@
+go test fuzz v1
+[]byte("\x00\x000\xff0000")
+rune('\x01')
+float32(0.11111111)
+int(2)

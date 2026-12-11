@@ -429,8 +429,9 @@ No. Against the machine-wide bandwidth this host actually delivered, a single st
 than 128 cores of this kernel can issue. The largest speed-up on the audited inference path is a
 19.3x kernel microbenchmark, and it applies to a shape whose split uses every worker; the
 audited workload gets 1.28x from widening the kernels and 2.00x from putting eight requests in
-flight. One component outside that path, the JSON grammar mask, is 22-35x faster (see below); it
-runs only for `response_format: json_object` and does not move the token-generation roofline.
+flight. One component outside that path, the JSON grammar mask, is 22-35x faster per step (see
+below), 1.27x end to end on a 0.5B checkpoint; it runs only for `response_format: json_object`
+and does not move the token-generation roofline.
 
 **Conditions.** Two AMD EPYC 7742 sockets (128 cores, 2 NUMA nodes, 512 MiB L3), 2 TiB RAM,
 Go 1.27.4 linux/amd64. `nproc` is 128. The host is shared: its load average was 9.4 to 9.8 for
@@ -665,14 +666,43 @@ matrix of vocabularies, parser positions, token budgets and row lengths and requ
 masked logits and the same allowed counts (`TestApplyMatchesReference`,
 `TestAllowedMatchesReference`, `TestWalkMatchesReferenceAndParses`).
 
-What that buys end to end depends on the model's own decode time. On a 152k-entry vocabulary the
-mask used to add 7-15 ms to every JSON step: against a 25 ms decode step that is 32-40 ms before
-and 25.3-25.4 ms after, 1.3-1.6x; against a 4 ms step it is 11-19 ms before and 4.3-4.4 ms after,
-2.5-4.4x. Those are arithmetic from the measured mask cost and a hypothetical decode cost, not
-end-to-end measurements. The mask itself cannot be 100x faster: 0.329 ms over 152k entries is
-2.2 ns per entry, so another 100x would be 0.02 ns per entry, below one CPU cycle each. Only an
-algorithm that stopped visiting nearly every entry could get there, which is a different
-algorithm rather than a faster version of this one.
+The end-to-end effect was measured on a real checkpoint, not inferred. Qwen2.5-0.5B-Instruct
+Q4_0 has the same 151,936-entry vocabulary and 2.3 GiB of resident float32 weights; one request
+at a time, 72 prompt tokens and 128 generated tokens at temperature 0, with the binary from the
+parent of this change (`3a0d521`) and the current one serving the same file on two ports:
+
+| request                                    | old, seconds                  | new, seconds                  | speed-up   |
+| ------------------------------------------ | ----------------------------- | ----------------------------- | ---------- |
+| `response_format: json_object`, three each | 9.329 / 9.236 / 8.912 (9.236) | 7.278 / 7.413 / 7.283 (7.283) | **1.268x** |
+| no constraint, control                     | 7.313 / 7.485 / 7.414 (7.414) | 7.385 / 7.184 / 7.254 (7.254) | 1.022x     |
+
+The control is what the shared host did between runs; beyond it the constrained runs gain 1.24x.
+The two builds returned byte-identical content in both modes (JSON
+`f1a8764328e83e00a111d57415ea1c5ed9b8cbd340f6d996c8e4db349e7282c1`, plain
+`4b4615d9e952a687b3e5c0e5dc91cc054a2458a3fcba1dadefbf8fedb0c86246`), so the difference is
+the mask and not a different sample. The constrained minus unconstrained time is the mask's
+in-situ cost: 14.2 ms per token before, 0.23 ms after, a 62x reduction in the component against
+22-35x for the synthetic benchmark rows. The end-to-end gain is smaller than the earlier
+arithmetic predicted because this model's decode step is 58 ms, not the 25 ms the arithmetic
+assumed: the mask was 20% of the step, and Amdahl's law leaves 1.27x.
+
+```sh
+git worktree add /tmp/orbix-baseline 3a0d521
+(cd /tmp/orbix-baseline && CGO_ENABLED=0 go build -o /tmp/orbix-baseline-bin ./cmd/orbix)
+CGO_ENABLED=0 go build -o /tmp/orbix-head-bin ./cmd/orbix
+/tmp/orbix-baseline-bin serve --model /path/to/qwen2.5-0.5b-instruct-q4_0.gguf \
+  --addr 127.0.0.1:18081 --blocks 2048 --block-size 16 --max-active 1 --max-tokens 160 &
+/tmp/orbix-head-bin serve --model /path/to/qwen2.5-0.5b-instruct-q4_0.gguf \
+  --addr 127.0.0.1:18082 --blocks 2048 --block-size 16 --max-active 1 --max-tokens 160 &
+python3 scripts/bench_json_mode.py --addr http://127.0.0.1:18081 --mode json --count 3
+python3 scripts/bench_json_mode.py --addr http://127.0.0.1:18082 --mode json --count 3
+```
+
+The mask itself cannot be 100x faster than it is now: 0.329 ms over 152k entries is 2.2 ns per
+entry, so another 100x would be 0.02 ns per entry, below one CPU cycle each. Only an algorithm
+that stopped visiting nearly every entry could get there, which is a different algorithm rather
+than a faster version of this one. The engine as a whole is bounded by the bandwidth and
+multiply-add arithmetic above, where the same request moves 2.3 GiB of weights per token.
 
 **Conclusion.** A 100x speed-up is not reachable for this code path on this host. One stream
 cannot exceed 20.3x against the best bandwidth measured on weights alone (18.3x once the reply's

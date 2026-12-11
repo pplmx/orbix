@@ -436,3 +436,57 @@ func TestWriteJSONReportsAnEncodingFailure(t *testing.T) {
 		t.Errorf("the log does not name the unencodable value: %q", buf.String())
 	}
 }
+
+// TestJSONSuffixClosesWhatIsOpenAndNothingElse pins the two sentences closeJSON's doc comment
+// turns on: a complete document is given nothing more, and a text the grammar cannot parse is
+// returned unchanged rather than repaired by guesswork.
+//
+// Both are visible to a caller -- a second closing brace is an invalid reply, and content the
+// model never wrote is worse -- but nothing tested them at this level: the request tests see the
+// suffix only after a whole reply has been assembled, so a rule that happened to be right for the
+// shape they generate would pass. The last loop is the idempotence claim itself, checked on every
+// case rather than argued from the sampler's behaviour.
+func TestJSONSuffixClosesWhatIsOpenAndNothingElse(t *testing.T) {
+	cases := []struct{ text, suffix string }{
+		// Complete documents: nothing is owed.
+		{`{"a":1}`, ""},
+		{`[1,2]`, ""},
+		{`"s"`, ""},
+		{`true`, ""},
+		{`null`, ""},
+		// Open containers, whose shortest completion is the closing byte alone.
+		{`{"a":1`, "}"},
+		{`[1,2`, "]"},
+		{`{"a":[1,2`, "]}"},
+		// An open string and an open string member, which need the quote before the brace.
+		{`"s`, `"`},
+		{`{"a":"x`, `"}`},
+		{`{"a":"x"`, "}"},
+		// A member with no value gets the shortest one.
+		{`{"a":`, "null}"},
+		// Nothing written at all: the grammar's initial state still has to close, and its
+		// shortest document is null rather than an empty reply.
+		{``, "null"},
+		// Not JSON: the text comes back untouched, because a repair here would invent content.
+		{`xx`, ""},
+	}
+	for _, c := range cases {
+		if got := jsonSuffix(c.text); got != c.suffix {
+			t.Errorf("jsonSuffix(%q) = %q, want %q", c.text, got, c.suffix)
+		}
+		closed := closeJSON(c.text)
+		if got := closeJSON(closed); got != closed {
+			t.Errorf("closeJSON(%q) = %q, but closing the result again gives %q: the suffix has to "+
+				"be idempotent", c.text, closed, got)
+		}
+		if c.text == "xx" {
+			if closed != "xx" {
+				t.Errorf("closeJSON(%q) = %q, want it unchanged", c.text, closed)
+			}
+			continue
+		}
+		if !json.Valid([]byte(closed)) {
+			t.Errorf("closeJSON(%q) = %q, which is not valid JSON", c.text, closed)
+		}
+	}
+}

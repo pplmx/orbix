@@ -471,8 +471,18 @@ func TestEmbeddingsDimensionsAtTheFullWidthNeedsNoTruncation(t *testing.T) {
 	if len(a) != len(b) {
 		t.Fatalf("asking for the full width changed the length: %d vs %d", len(a), len(b))
 	}
+	// Exact, not within a tolerance: the two responses carry float32 values widened to float64,
+	// so "the same path" means the same numbers. Renormalising an already-unit vector moves each
+	// component by a rounding step at most, which a 1e-6 tolerance hides -- and that is the
+	// branch the `dim < len(v)` comparison exists to skip.
+	//
+	// A sweep of the handler leaves one survivor here: `dim < len(v)` as `<=`. On this fixture
+	// the renormalisation is bit-identical (the narrowed vector's sum of squares rounds to one),
+	// so no request through a fixture can tell the two apart. The branch stays because the
+	// difference is data-dependent, and the documented promise is that the full width *takes the
+	// same path* rather than that it happens to round to the same numbers.
 	for i := range a {
-		if math.Abs(a[i]-b[i]) > 1e-6 {
+		if a[i] != b[i] {
 			t.Fatalf("component %d is %.9f with dimensions=%d and %.9f without; the full width "+
 				"should take the same path as no dimensions member", i, a[i], h, b[i])
 		}

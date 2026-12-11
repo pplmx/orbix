@@ -199,7 +199,11 @@ implemented now, and the model's own template is what renders it:
   back, so a multi-turn exchange works. `tool_call_id` is checked against the ids the conversation
   actually declared.
 - Streaming holds back exactly the bytes that could still become a call, so a streamed reply never
-  shows the marker or the JSON as content; the parsed call arrives on the terminal chunk.
+  shows the marker or the JSON as content; the parsed call arrives on the terminal chunk. The ends
+  of the prose are the one place the two transports do not agree: the non-streaming body trims the
+  whitespace there and the stream releases the bytes as they arrive, so a reply whose prose begins
+  with two spaces reports them on the stream and not in the non-streaming body. The prose between
+  the ends, and the calls themselves, are identical.
 
 Three things are still refused, each with a reason rather than a blanket "not implemented":
 `tool_choice: "required"` and a named `tool_choice` (no template in the supported subset has a

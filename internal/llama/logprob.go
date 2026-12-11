@@ -92,6 +92,12 @@ func TokenLogprobs(logits []float32, chosen int32, temp float32, top int) (float
 		// encoding/json refuses both -- the same failure the -Inf alternatives caused before they
 		// were skipped, from the other end of the range. A row like this has no distribution to
 		// describe, which is the answer the all-NaN case above already gives.
+		//
+		// The two checks below would reach the same answer on their own, one value at a time:
+		// every logit minus a non-finite normaliser is non-finite, so the chosen value is caught
+		// there and every alternative is skipped. This one is kept because it says the reason
+		// once, and because a later edit that loosens either value check should not have to
+		// rediscover that the row had no normaliser at all.
 		return 0, nil
 	}
 
@@ -139,7 +145,9 @@ func topAlternatives(logits []float32, scale float32, logSumExp float64, top int
 		}
 		if len(best) == top && l <= worst {
 			// The common case by a wide margin: most of a 32k vocabulary loses here without
-			// touching the slice.
+			// touching the slice. `<=` keeps the first of equal logits, and since the walk runs
+			// in token order that is the lower id -- which is also what the tie-break below
+			// would decide, so a candidate that ties at the cutoff changes nothing either way.
 			continue
 		}
 		lp := float32(float64(l/scale) - logSumExp)
@@ -158,7 +166,11 @@ func topAlternatives(logits []float32, scale float32, logSumExp float64, top int
 			case other < want:
 				return 1
 			}
-			// Equal logits keep token order, so the output is deterministic.
+			// Equal logits keep token order, so the output is deterministic. This is the only
+			// comparison whose equality case matters, which is why the two above can be written
+			// either way: a candidate always carries a higher id than everything already in the
+			// slice (the walk is in token order), so an equal logit sorts after them here just as
+			// it would there.
 			switch {
 			case existing.ID < int32(i):
 				return -1

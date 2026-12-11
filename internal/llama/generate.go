@@ -94,6 +94,13 @@ type Temperature struct {
 //
 // A model cannot reach here with an empty row: LoadConfig refuses a zero-width vocabulary
 // because this is what an empty row would panic in.
+//
+// A sweep reports several comparisons in this path as survivors, and none is a test gap: the
+// two tie-breaks in the sorts (equal logits) and the top-k bound at len(logits) only change which
+// of two equally likely tokens a given draw maps to, and `r < acc` as `<=` and `acc >= p` as `>`
+// only differ when a float lands exactly on a cumulative boundary, which has probability zero.
+// The distribution is unchanged in every case; asserting one draw's token index would pin the
+// mapping rather than the contract.
 func (s Temperature) Next(logits []float32) int32 {
 	// A temperature that is not a finite positive number cannot mean anything here, and each
 	// way of being wrong produces silently wrong text rather than an error.

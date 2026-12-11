@@ -52,11 +52,12 @@ func NewKVCache(cfg Config, nCtx int) (*KVCache, error) {
 	// A wrapped negative length does not return an error -- make() panics on it -- so the failure
 	// this prevents is a crash on a corrupt file rather than a message about one.
 	kvDim := int64(cfg.KVHeads) * int64(cfg.HeadDim)
-	// Load-bearing for two distinct reasons, which is why it repeats the line above rather than
-	// trusting it. A factor of zero makes kvDim zero, and the division below would panic on it; a
-	// pair whose product overflows int64 makes it negative, which reaches make() as a length. The
-	// factors are positive-valued ints in both cases, so the three-field check lets them through.
-	// TestNewKVCacheRejectsZeroWidthsWithoutPanicking covers the first.
+	// Load-bearing because a pair of positive factors cannot make it negative -- only a product
+	// that wraps can, and the division below would then be given a negative divisor while the
+	// length reaches make() as a negative. The zero arm is not reachable from NewKVCache: the
+	// three-field check above refuses a zero factor first, which is what
+	// TestNewKVCacheRejectsZeroWidthsWithoutPanicking covers. It is written <= so a future caller
+	// that skips that check still cannot divide by zero.
 	if kvDim <= 0 {
 		return nil, fmt.Errorf("llama: cache needs a valid config, got %s", cfg)
 	}

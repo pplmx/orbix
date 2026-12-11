@@ -59,7 +59,7 @@ def main() -> int:
             with urllib.request.urlopen(request, timeout=600) as response:
                 raw = response.read()
         except urllib.error.HTTPError as err:
-            print(f"orbit bench: {err.code} {err.read().decode(errors='replace')}", file=sys.stderr)
+            print(f"orbix bench: {err.code} {err.read().decode(errors='replace')}", file=sys.stderr)
             return 1
         elapsed = time.perf_counter() - started
 
@@ -86,7 +86,7 @@ def main() -> int:
             "sha256": hashlib.sha256(content.encode()).hexdigest(),
         }), flush=True)
         if args.mode == "json" and not parses:
-            print("orbit bench: JSON mode returned content that does not parse", file=sys.stderr)
+            print("orbix bench: JSON mode returned content that does not parse", file=sys.stderr)
             return 1
     return 0
 

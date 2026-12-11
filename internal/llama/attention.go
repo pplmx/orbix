@@ -111,6 +111,10 @@ func windowFor(cfg Config, l int) int {
 	// all local or all global cannot be described by "every second one". The array is what the file
 	// says; the alternating rule below is the shape Gemma 2 was assumed to have.
 	if len(cfg.LocalLayers) > 0 {
+		// The loader fills LocalLayers with one entry per layer (an array is checked for that
+		// length, a period is expanded, and the gemma3 default is built that way), and the layer
+		// loop here stops before cfg.Layers, so `l <= len(...)` reaches no extra entry: the guard
+		// is for a Config built by hand, and a sweep reports the flip as a survivor.
 		if l < len(cfg.LocalLayers) && cfg.LocalLayers[l] {
 			return reach(cfg.WindowLen)
 		}
@@ -352,6 +356,12 @@ func (m *Model) addBiasTo(layer *layer, q, k, v []float32, rows int) error {
 // The returned spans alias the originals. A partially-trimmed span keeps its row stride
 // and starts at the first surviving row, so one span may be split at a block boundary
 // without copying anything.
+//
+// Three comparisons here survive a sweep and none changes a row: `keep >= total` as `>` is
+// followed by drop = 0, which keeps every span (a zero-row span is skipped by the first test in
+// the loop, and contributes no rows either way); `keep <= 0` as `<` reaches drop = total, which
+// skips every span and returns an empty list rather than nil; and `drop > 0` as `>=` reslices at
+// offset 0 and subtracts nothing.
 func trimSpans(spans []span, keep int) []span {
 	total := spanRows(spans)
 	if keep >= total {

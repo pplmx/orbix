@@ -1770,7 +1770,11 @@ func TestCallExpressionsAreRefused(t *testing.T) {
 
 	t.Run("syntax errors", func(t *testing.T) {
 		cases := []struct{ src, want string }{
-			// The argument list never closes.
+			// The argument list never closes. The identifier argument is the one that reaches
+			// isKeywordArg's bound: with a number there the identifier test fails before the
+			// lookahead indexes, so `f(1` passes through a different path -- a sweep left
+			// `p.pos+1 >= len(p.toks)` as `>` alive, and `f(x` then panics on toks[3].
+			{`{{ f(x }}`, `is not closed`},
 			{`{{ f(1 }}`, `is not closed`},
 			// Two arguments with no separator.
 			{`{{ f(1 2) }}`, `expected "," or ")"`},

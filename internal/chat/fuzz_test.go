@@ -28,6 +28,10 @@ func FuzzParse(f *testing.F) {
 		"{% if %}",
 		"{% for x in %}{% endfor %}",
 		"{{ x[ }}",
+		// An identifier as the last token of an unclosed call: the shape that makes the
+		// keyword-argument lookahead stand on its bound (a number there fails the identifier
+		// test first). A panic on this seed is a parse-time crash on a template typo.
+		"{{ f(x }}",
 		"{{ a.b.c }}",
 		"{% filter upper %}x{% endfilter %}",
 		"{% macro m() %}x{% endmacro %}",

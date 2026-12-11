@@ -871,6 +871,12 @@ func (q *bigramQueue) pop() (bigram, bool) {
 // vocabulary fills with log probabilities, and a file carrying a NaN there is corrupt in a
 // way this package cannot diagnose better than the merge order it produces. A test would
 // record the behaviour of a corrupt file rather than of the encoder.
+//
+// The two `<` comparisons survive a mutation sweep as `<=`: a queued pair's left index is
+// unique (a bigram is (i, i+1)), and equal ranks mean two occurrences of the same rule, whose
+// pop order does not change which merge happens first. Measured with a byte-level vocabulary
+// and merges "a a" and "a b": "aaa", "aaaa", "aaab", "abab" and "aba" tokenize to the same ids
+// with either spelling, so no input this package can be given separates them.
 func (q bigramQueue) less(i, j int) bool {
 	if q[i].byRank != q[j].byRank {
 		// Two orderings in one heap would be meaningless; it cannot happen because

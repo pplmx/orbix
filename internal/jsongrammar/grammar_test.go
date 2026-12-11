@@ -487,6 +487,14 @@ func TestHexDigitsCoverBothCasesAndTheRuneBoundaries(t *testing.T) {
 			{"last surrogate", []byte{0xED, 0xBF, 0xBF}, false},                        // U+DFFF
 			{"first past the range", []byte{0xF4, 0x90, 0x80, 0x80}, false},            // U+110000
 			{"four bytes of ones", []byte{0xF7, 0xBF, 0xBF, 0xBF}, false},              // U+1FFFFF
+			// A byte that begins nothing. 0x80 is a continuation byte and every other
+			// non-ASCII lead it is not part of a rune -- these are the pieces a byte-level
+			// vocabulary spells as raw bytes, so a string can receive one, and admitting it
+			// would put invalid UTF-8 in a reply the endpoint promises json.loads reads. A
+			// sweep left `< utf8.RuneSelf` as `<=` (which admits 0x80 as ASCII) and the
+			// final rejection as `return true` alive; no case above reaches either.
+			{"a lone continuation byte", []byte{0x80}, false},
+			{"a byte that starts no rune", []byte{0xFF}, false},
 		}
 		for _, c := range cases {
 			t.Run(c.name, func(t *testing.T) {

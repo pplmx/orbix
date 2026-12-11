@@ -297,14 +297,13 @@ func TestToFloat32QuietsEveryNaN(t *testing.T) {
 // TestFromFloat32OverflowBoundary pins where a value stops rounding to the largest finite
 // half and starts rounding to infinity.
 //
-// The reference test walks midpoints between adjacent halves up to 0x7bff, so the largest
-// value it ever encodes is (0x7bfe + 0x7bff)/2 -- just below 65504. Everything above the
-// largest finite half is outside its range, which is exactly where this decision is made, so
-// nothing exercised it. Two bugs in the reference helper are hidden by the same gap: its
-// overflow branch computes a midpoint and discards it (`_ = mid`, then unconditionally
-// returns infinity), and it returns zero for a NaN because no finite candidate is within any
-// distance of one. Neither is a defect in FromFloat32, but both mean the helper cannot be
-// consulted near this boundary.
+// The reference test walks midpoints between adjacent halves, and now the one above 0x7bff
+// as well. This test states the rule directly anyway: the reference reaches the same decision
+// through nearestHalfSlow's arithmetic, while the numbers here -- a ULP of 2^5 at the boundary
+// and a midpoint of 65520 -- are what a reader checking against the standard needs. The
+// reference helper still returns zero for a NaN, because no finite candidate is within any
+// distance of one; that is not a defect in FromFloat32 either, and it is why the NaN encoding
+// is asserted here rather than there.
 //
 // The rule: 65504 is 0x7bff and the next value up is infinity, so the midpoint is one half
 // ULP above 65504. ULP there is 2^5 = 32, so values below 65520 round down and 65520 rounds

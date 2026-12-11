@@ -1001,7 +1001,10 @@ properties came out of the same run. Methods are split per route rather than ans
 uniformly: `POST` to `/metrics`, `/healthz` or `/v1/models` is a `405`, `GET` to
 `/v1/completions` is a `405` whose body names the method it does take, and a path that does not
 exist is a `404` -- that three-way split is what the CORS note above rests on, since a `404` for
-`OPTIONS` would tell a browser the route is missing instead of not-allowed. And a `POST {}` to
+`OPTIONS` would tell a browser the route is missing instead of not-allowed. The shape of that
+`405` follows the route: the ones under `/v1` answer the API's error envelope with
+`method_not_allowed`, while `/healthz` and `/metrics` are not behind that router and answer with
+Go's plain-text `Method Not Allowed` and an `Allow` header. And a `POST {}` to
 `/v1/completions` answers `400 prompt is required` naming the parameter, rather than a body
 error, which is the same "say which field" rule the rest of this section follows.
 

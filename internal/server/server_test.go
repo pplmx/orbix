@@ -907,17 +907,24 @@ func TestModelRetrieveAndUnknownEndpoints(t *testing.T) {
 	// OPTIONS is the CORS preflight, and docs/usage.md's account of why a cross-origin
 	// application/json request never reaches the engine rests on the preflight being refused.
 	t.Run("wrong method on a known route", func(t *testing.T) {
-		cases := []struct{ method, path, allow string }{
-			{http.MethodOptions, "/v1/chat/completions", http.MethodPost},
-			{http.MethodGet, "/v1/completions", http.MethodPost},
-			{http.MethodPost, "/v1/models", http.MethodGet},
-			{http.MethodPost, "/v1/models/llama", http.MethodGet},
+		cases := []struct {
+			method, path, allow string
+			// envelope says the body is the API's error shape with method_not_allowed. The two
+			// routes outside /v1 are not behind the router, so theirs is the mux's plain text --
+			// the same split a path outside the API gets, and the reason doc.go scopes the "one
+			// decoder" claim to /v1.
+			envelope bool
+		}{
+			{http.MethodOptions, "/v1/chat/completions", http.MethodPost, true},
+			{http.MethodGet, "/v1/completions", http.MethodPost, true},
+			{http.MethodPost, "/v1/models", http.MethodGet, true},
+			{http.MethodPost, "/v1/models/llama", http.MethodGet, true},
 			// The two routes outside /v1 answer from the mux's own method patterns, so their
 			// Allow is the mux's: HEAD comes with GET because the mux serves it without a
 			// handler. docs/usage.md names both of them in the sentence about which route
 			// answers a 405, and neither was in this table.
-			{http.MethodPost, "/healthz", "GET, HEAD"},
-			{http.MethodPost, "/metrics", "GET, HEAD"},
+			{http.MethodPost, "/healthz", "GET, HEAD", false},
+			{http.MethodPost, "/metrics", "GET, HEAD", false},
 		}
 		for _, c := range cases {
 			req := httptest.NewRequest(c.method, c.path, nil)
@@ -928,6 +935,22 @@ func TestModelRetrieveAndUnknownEndpoints(t *testing.T) {
 			}
 			if got := w.Header().Get("Allow"); got != c.allow {
 				t.Errorf("%s %s Allow = %q, want %q", c.method, c.path, got, c.allow)
+			}
+			isJSON := strings.HasPrefix(w.Header().Get("Content-Type"), "application/json")
+			if isJSON != c.envelope {
+				t.Errorf("%s %s answered with Content-Type %q; the envelope is expected: %v",
+					c.method, c.path, w.Header().Get("Content-Type"), c.envelope)
+			}
+			if c.envelope {
+				var body errorBody
+				if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+					t.Errorf("%s %s body is not the error envelope: %q", c.method, c.path, w.Body)
+				} else if body.Error.Code != "method_not_allowed" {
+					t.Errorf("%s %s code = %q, want method_not_allowed", c.method, c.path,
+						body.Error.Code)
+				}
+			} else if !strings.Contains(w.Body.String(), "Method Not Allowed") {
+				t.Errorf("%s %s body = %q, want the mux's plain text", c.method, c.path, w.Body)
 			}
 		}
 	})

@@ -47,6 +47,12 @@
 // 404. A client that read the paragraph above as the whole set would miss the two a
 // mistyped path produces.
 //
+// The two routes outside /v1 are not behind that router: /healthz and /metrics answer a
+// method they do not take with the mux's own plain-text "Method Not Allowed" and an Allow
+// header, in the same spirit as the plain-text 404 a path outside the API gets. A client
+// that only talks to /v1 needs one decoder; one that probes /healthz with the wrong method
+// gets the text Go writes.
+//
 // invalid_type is separate from invalid_json because they ask different things of the
 // caller: a body that did not parse has to be re-sent, while a field of the wrong type has
 // to be edited, and the answer names which field -- {"max_tokens": "8"} is 400

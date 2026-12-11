@@ -2471,3 +2471,45 @@ func TestANegativeExpertCountNamesItself(t *testing.T) {
 		t.Errorf("expert_count = 0 was refused with %v; it means the file is dense", err)
 	}
 }
+
+// TestRopeScalingTypeSpellings pins which values of rope.scaling.type a file may carry.
+//
+// An empty string means the key says nothing and is ignored, as "linear" and "none" are: only a
+// scaling scheme this build does not implement has to be refused, because applying the plain
+// rotation to a model trained with one produces plausible text instead of an error. A sweep of
+// the parser left the conjunction as `||` alive -- the empty string then matched "unsupported"
+// before the two known spellings were considered, and a loadable file became an error.
+func TestRopeScalingTypeSpellings(t *testing.T) {
+	cases := []struct {
+		typ     string
+		wantErr bool
+	}{
+		{"", false},
+		{"linear", false},
+		{"none", false},
+		{"yarn", true},
+	}
+	for _, c := range cases {
+		t.Run("type "+c.typ, func(t *testing.T) {
+			cfg := tinyConfig{hidden: 8, layers: 1, heads: 2, kvHeads: 2, ffn: 16, ctx: 32, vocab: 11}
+			kvs := append(cfg.kvs(), kv{"llama.rope.scaling.type", strVal(c.typ)})
+			f, err := gguf.Read(bytes.NewReader(buildFile(kvs, cfg.tensors(), nil)))
+			if err != nil {
+				t.Fatalf("Read: %v", err)
+			}
+			_, err = LoadConfig(f)
+			if c.wantErr {
+				if err == nil {
+					t.Fatalf("rope scaling type %q was accepted", c.typ)
+				}
+				if want := "unsupported rope scaling type " + strconv.Quote(c.typ); !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not name %q", err, want)
+				}
+				return
+			}
+			if err != nil {
+				t.Errorf("rope scaling type %q was refused: %v", c.typ, err)
+			}
+		})
+	}
+}

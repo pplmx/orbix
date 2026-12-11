@@ -104,6 +104,9 @@ func (m *Mask) Allowed(id int32, after int) bool {
 	// this refuses steps a wide-piece vocabulary could have taken; refusing a legal token changes
 	// which bytes are sampled, while admitting one that cannot be closed changes whether the reply
 	// parses.
+	// need and hexLeft cannot both be non-zero -- a \u escape accepts only hex digits, and need is
+	// a multi-byte character in the middle of being spelled -- so this sum is the same as a
+	// subtraction for every state that reaches it.
 	owed := next.need + next.hexLeft
 	if next.esc {
 		owed++
@@ -114,6 +117,10 @@ func (m *Mask) Allowed(id int32, after int) bool {
 		// stopping here would leave the reply one token short of "stop".
 		return after >= 1
 	}
+	// The repairs are the only bytes each state accepts, so every Step below succeeds and the
+	// refusals are unreachable -- they are written out because dropping the result silently would
+	// leave the clone short of the state Finish is about to measure. Flipping any of them changes
+	// no answer for that reason, which is why no test separates them.
 	repaired := next.Clone()
 	for range next.hexLeft {
 		if !repaired.Step('0') {

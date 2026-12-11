@@ -245,3 +245,27 @@ func TestRenderedCoveringConvertsUnitsAtAnEntryBoundary(t *testing.T) {
 		}
 	}
 }
+
+// TestDescribeStreamedTokenHandlesATokenWithNoBytes covers the empty-piece shape.
+//
+// describeStreamedToken's first-token rule reads raw[0] after checking the length, and the length
+// can be zero: PieceBytes answers nil for a Control token and for an id outside the vocabulary,
+// and the end-of-sequence id is a Control one. A sweep left `len(raw) > 0` as `>= 0` alive, which
+// indexes the empty slice and takes the response down -- reachable if a sampler ever emits a
+// special token mid-reply, which nothing but the stop set prevents.
+func TestDescribeStreamedTokenHandlesATokenWithNoBytes(t *testing.T) {
+	srv, _ := newTestServerModel(t, gguftest.Model{NoEOS: true, ContextLen: 512})
+	cfg := srv.eng.Model().Config()
+	eos := int32(cfg.EOSID)
+	if raw := srv.tok.PieceBytes(eos); len(raw) != 0 {
+		t.Fatalf("token %d has bytes %q; this test needs an id whose piece is empty",
+			eos, string(raw))
+	}
+	got := srv.describeStreamedToken(eos, "", 0, nil, true)
+	if len(got) != 1 {
+		t.Fatalf("%d entries, want 1", len(got))
+	}
+	if len(got[0].raw) != 0 || got[0].text != "" {
+		t.Errorf("raw %q text %q, want both empty", string(got[0].raw), got[0].text)
+	}
+}

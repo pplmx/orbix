@@ -560,3 +560,46 @@ func TestMaskRefusesACloseWhereAValueIsOwed(t *testing.T) {
 		t.Error("the mask allowed ']' where a member's value is owed; the object is still open")
 	}
 }
+
+// TestAnOpenEscapeCanStrandTheSampler records the one shape where Allowed's budget rule is an
+// approximation rather than a bound.
+//
+// The rule charges a repairing token by asking whether one more token could carry the bytes still
+// owed, not by enumerating the vocabulary's pieces. On a one-byte vocabulary that is optimistic:
+// opening an escape with two tokens left is allowed (one token writes the escaped byte), but the
+// byte leaves a string still short of its closing quote, so the last token has nothing legal to be
+// and the walk stops with budget unspent and the document unclosable.
+//
+// The test states the trade-off rather than asserting the ideal. The wide-piece reading is what
+// TestMaskRefusesAStepThatLeavesAnUnfinishableState pins -- "one token is enough to write the two
+// remaining bytes" -- and both cannot hold at once: making the mask charge the bytes owed would
+// refuse the step that test requires. Whoever decides between them will have to change one of the
+// two, and this is the one that says what the cost of the current choice is.
+func TestAnOpenEscapeCanStrandTheSampler(t *testing.T) {
+	// One-byte pieces only, which every byte-level vocabulary has.
+	m := NewMask(vocabFrom())
+	if !m.Accept('"') {
+		t.Fatal("the opening quote was refused")
+	}
+	// Two tokens left, and the escape is admitted on the strength of the first of them.
+	if !m.Allowed('\\', 1) {
+		t.Fatal("an escape with one token to repair it was refused; the wide-piece reading " +
+			"allows it")
+	}
+	if !m.Accept('\\') {
+		t.Fatal("the backslash was refused")
+	}
+	// The repair byte is legal; the closing quote it leaves owed is not, and nothing else is
+	// either, so the sampler has no move with budget left.
+	for id := range 256 {
+		if m.Allowed(int32(id), 0) {
+			t.Fatalf("token %d (%q) was allowed with no budget left after an open escape",
+				id, []byte{byte(id)})
+		}
+	}
+	// And what the caller is left holding cannot be closed: Finish answers nil for the state.
+	if m.Close() != nil {
+		t.Fatal("a state inside an escape was closable; the stranding case is gone and this " +
+			"test's trade-off note needs rewriting")
+	}
+}

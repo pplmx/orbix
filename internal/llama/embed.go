@@ -9,10 +9,9 @@ import (
 
 // Embed returns one pooled vector per input sequence.
 //
-// This is the representation an embeddings endpoint serves: a fixed-width float32 vector per
-// input, comparable to another vector by cosine similarity. No production code calls this --
-// /v1/embeddings answers unknown_endpoint today -- so the contract below is what a caller
-// would be written against.
+// This is what POST /v1/embeddings serves: the server's handler calls Engine.Embed, which runs
+// this on the pump. The vector is a fixed-width float32 sequence per input, comparable to
+// another by cosine similarity, and the contract below is what a caller is written against.
 //
 // Each sequence is prefilled on its own cache, and its vector is pooled from the residual
 // stream that pass leaves in the batch scratch:

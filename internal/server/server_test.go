@@ -11602,3 +11602,40 @@ func TestNoResponseCarriesCORSHeaders(t *testing.T) {
 		t.Errorf("Allow = %q, want POST", allow)
 	}
 }
+
+// TestPromptStartsWithABOSZeroToken covers the inclusive form of the BOS check.
+//
+// A model may declare BOS id 0: the fixture writes it, LoadConfig accepts it, and a negative id
+// is the spelling that means "no BOS at all". So `cfg.BOSID >= 0` is the check, and as `>` it
+// drops the token for exactly that model -- the prompt then starts one token late, silently,
+// because 0 is also a legal ordinary token. Both prompt paths are checked: completions encodes
+// text and chat encodes markup with its control markers matched whole.
+func TestPromptStartsWithABOSZeroToken(t *testing.T) {
+	srv, _ := newTestServerModel(t, gguftest.Model{
+		NoEOS: true, ContextLen: 512, BOSID: 0, EOSID: 3,
+	})
+	cfg := srv.eng.Model().Config()
+	if cfg.BOSID != 0 {
+		t.Fatalf("the fixture's BOS id is %d; this test needs the zero spelling", cfg.BOSID)
+	}
+
+	for _, c := range []struct {
+		name string
+		chat bool
+	}{{"completions", false}, {"chat", true}} {
+		t.Run(c.name, func(t *testing.T) {
+			p := &generateParams{prompt: "hi", chat: c.chat}
+			w := httptest.NewRecorder()
+			tokens, _, _, ok := srv.resolvePrompt(w, p)
+			if !ok {
+				t.Fatalf("resolvePrompt refused the prompt: %s", w.Body.String())
+			}
+			if len(tokens) == 0 {
+				t.Fatal("the prompt encoded to no tokens")
+			}
+			if tokens[0] != 0 {
+				t.Errorf("the prompt starts with token %d, want the BOS 0", tokens[0])
+			}
+		})
+	}
+}

@@ -958,6 +958,26 @@ func TestModelRetrieveAndUnknownEndpoints(t *testing.T) {
 		}
 	})
 
+	// A trailing slash is the most common way a caller mistypes a route, and the answer has to
+	// be the documented 404 rather than a redirect: a 301 on a POST makes most clients replay it
+	// as a GET, so the request would silently change shape instead of being reported. Measured:
+	// POST /v1/completions/ answers 404 with unknown_endpoint, not a redirect.
+	t.Run("a trailing slash is not the route", func(t *testing.T) {
+		resp := post(t, srv.Handler(), "/v1/completions/", `{"prompt": "hi", "max_tokens": 1}`)
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("POST /v1/completions/ = %d, want 404", resp.StatusCode)
+		}
+		if loc := resp.Header.Get("Location"); loc != "" {
+			t.Errorf("POST /v1/completions/ redirected to %q; a POST that follows a redirect is "+
+				"usually replayed as a GET", loc)
+		}
+		body := decodeBody[errorBody](t, resp)
+		if body.Error.Code != "unknown_endpoint" {
+			t.Errorf("code = %q, want unknown_endpoint", body.Error.Code)
+		}
+	})
+
 	// A path outside the API keeps the plain-text 404: it is not an API route, and a probe
 	// or a browser hitting it should not be told JSON it never asked for.
 	t.Run("path outside the api", func(t *testing.T) {

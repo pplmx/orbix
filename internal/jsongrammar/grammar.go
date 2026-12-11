@@ -545,6 +545,92 @@ func (s *State) MinClose() int {
 	return len(c)
 }
 
+// finishLen is MinClose without the suffix: the number of bytes the shortest ending needs, or -1
+// when no suffix can complete the state.
+//
+// It exists because the mask asks the question on every vocabulary entry: Finish allocates the
+// bytes a caller would emit, while the mask only compares their length against a token budget.
+// The two must answer identically -- MinClose is len(Finish) -- which is why the cases below are
+// the switch in Finish rather than a second reading of JSON's grammar.
+func (s *State) finishLen() int {
+	if s.done {
+		// An empty suffix: a complete document needs nothing.
+		return 0
+	}
+	if s.need > 0 || s.esc || s.hexLeft > 0 {
+		// Half a character, an escape, or a \u sequence: no suffix is decided yet. Finish
+		// returns nil for these, and so does this.
+		return -1
+	}
+	n := len(s.stack)
+	switch s.next {
+	case classLiteral:
+		n += len(s.lit) - s.litAt
+	case classNumber:
+		if !s.numCanEnd() {
+			// A fraction or exponent still owes a digit, and '0' is the shortest one.
+			n++
+		} else if n == 0 {
+			// A top-level number that may be complete: Finish has nothing to append and no
+			// container to close, so it returns nil rather than an empty suffix -- the number
+			// may still continue, and only a byte that cannot continue it proves it ended.
+			return -1
+		}
+	case classString:
+		n++
+		if s.key {
+			// A member name owes ':' and a value before any closer.
+			n += 5
+		}
+	case classColon:
+		n += 5
+	case classValue:
+		n += 4
+	case classKey:
+		if s.afterComma {
+			// A comma between members needs a member, and the shortest one is the empty name.
+			n += 7
+		}
+	}
+	return n
+}
+
+// minFinishTokens reports the fewest tokens that can still complete the document from s, counting
+// each byte a repair or an ending needs as one token, or -1 when no suffix can complete it.
+//
+// This is the budget side of Mask.Allowed, and the rules are the ones Allowed's comments state:
+// a non-negative finishLen is its own count (a suffix of n bytes costs at most n tokens, because
+// every token emits at least one byte); a negative one means the state owes the bytes of a
+// half-written escape or character, which have to be charged before the repaired state's ending.
+// The one state where a negative finishLen is not "bytes owed" is a top-level number that may
+// already be complete: it needs one further token to end, not zero and not a suffix.
+func (s *State) minFinishTokens() int {
+	if n := s.finishLen(); n >= 0 {
+		return n
+	}
+	if s.need == 0 && !s.esc && s.hexLeft == 0 {
+		return 1
+	}
+	owed := s.need + s.hexLeft
+	if s.esc {
+		owed++
+	}
+	// The repairs are 0x80 continuation bytes, '0' hex digits and one escaped byte. A repaired
+	// character is only valid if its last continuation byte completes a code point UTF-8 can
+	// carry: a 0xF5-0xF7 start byte builds a rune past U+10FFFF, so no repair exists and the
+	// token that entered the state has to be refused.
+	if s.need > 0 && !validRune(s.runeSoFar<<(6*uint(s.need))) {
+		return -1
+	}
+	repaired := *s
+	repaired.need, repaired.hexLeft = 0, 0
+	repaired.esc = false
+	if n := repaired.finishLen(); n >= 0 {
+		return owed + n
+	}
+	return -1
+}
+
 // numCanEnd reports whether the number read so far is a complete one.
 func (s *State) numCanEnd() bool {
 	switch s.num {

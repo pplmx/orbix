@@ -422,6 +422,278 @@ and read the second.
 
 The intended comparison is not "Orbix vs vLLM on an A100". It is "what does it take to make LLM inference work in pure Go, and what do I learn by building it?"
 
+## Is a 100x speed-up reachable?
+
+No. Against the machine-wide bandwidth this host actually delivered, a single stream tops out at
+16.5x to 20.3x, and 100x of the sixteen-slot throughput needs 1.55x more multiply-adds per second
+than 128 cores of this kernel can issue. The largest speed-up on the audited inference path is a
+19.3x kernel microbenchmark, and it applies to a shape whose split uses every worker; the
+audited workload gets 1.28x from widening the kernels and 2.00x from putting eight requests in
+flight. One component outside that path, the JSON grammar mask, is 22-35x faster (see below); it
+runs only for `response_format: json_object` and does not move the token-generation roofline.
+
+**Conditions.** Two AMD EPYC 7742 sockets (128 cores, 2 NUMA nodes, 512 MiB L3), 2 TiB RAM,
+Go 1.27.4 linux/amd64. `nproc` is 128. The host is shared: its load average was 9.4 to 9.8 for
+the table below, 7.5 to 15.7 for the sessions quoted later, and each figure names the session
+when two were taken. The checkpoint is `.cache/stress.gguf`, written by `just fixture`: 4
+layers, 256 hidden, 64 ffn, 2 heads, 2 KV heads, head dim 128, 4096 positions, vocabulary 363,
+F32 -- 39 tensors and 5,733,376 bytes of tensor data. `orbix bench` prints the same shape and
+the 1,433,344 parameters.
+
+The two baselines are medians of three runs:
+
+| command setting                 | tok/s, three runs      | median |
+| ------------------------------- | ---------------------- | ------ |
+| `--concurrency 1 --requests 8`  | 836.4, 896.4, 856.4    | 856.4  |
+| `--concurrency 16 --requests 8` | 1685.2, 1714.0, 1875.4 | 1714.0 |
+
+```sh
+go build -o /tmp/orbix-perf ./cmd/orbix
+/tmp/orbix-perf bench --model .cache/stress.gguf --concurrency 1 --max-tokens 128 --requests 8
+/tmp/orbix-perf bench --model .cache/stress.gguf --concurrency 16 --max-tokens 128 --requests 8
+```
+
+`--repeat` is refused here: without `--suite` it controls how many samples a suite row takes, not
+how many times the single measurement runs, so three runs of the whole command is the same thing
+done explicitly. A second session at load average 7.5 read 891.4/868.8/925.7 tok/s at one stream
+and 1659.3/1696.3/1653.3 at sixteen -- 4% above and 3% below the table, in opposite directions,
+which is the drift these figures have.
+
+**Bytes per token.** A decode step reads every weight that takes part in a matrix-vector product
+once, plus the K/V positions attention scans. For this checkpoint the count is arithmetic, not a
+reading:
+
+- tensor data is 5,733,376 bytes;
+- the embedding matrix is 363 x 256 and a token reads one row, not the tensor: subtract 371,712
+  bytes and add 1,024, so a token reads 5,362,688 bytes of weights;
+- K/V is 8,192 bytes per position (4 layers x 2 KV heads x 128 head dim x 2 for keys and values x
+  4 bytes); the audited reply covers positions 11 through 138, mean 74.5, so its mean K/V read is
+  610,304 bytes;
+- mean bytes per decoded token: 5,972,992 (5.70 MiB).
+
+The tensor sizes come from
+
+```sh
+orbix model inspect --json .cache/stress.gguf | python3 -c '
+import json, sys
+b = {t["name"]: t["bytes"] for t in json.load(sys.stdin)["tensors"]}
+print(sum(b.values()) - b["token_embd.weight"] + 256 * 4)'
+```
+
+**Bandwidth.** The floor a kernel cannot go below is bytes divided by measured read bandwidth.
+`BenchmarkDRAMRead` sums a 512 MiB `[]float32` with eight accumulators per worker, so the loop is
+bound by the loads rather than by the latency of one accumulator:
+
+```sh
+go test -run '^$' -bench '^BenchmarkDRAMRead$' -benchtime=3x -count=3 ./internal/kernel/
+```
+
+Measured one worker read 8.6-9.3 GB/s (best sample 9.34, session medians 8.88-9.08); 32 workers
+read 90.0-93.4 GB/s in one session and 49.8-79.4 GB/s in the others; 128 workers never exceeded
+51 GB/s, so more goroutines than the memory system can feed make it worse, not better. The other two
+denominators are the kernel's own achieved read rate -- 84.1 GB/s, derived below from
+`BenchmarkRunnerCrossover` -- and the theoretical DDR4 peak: two sockets x eight DDR4-3200
+channels x 8 bytes x 3.2 GT/s = 409.6 GB/s. That last number is arithmetic from the processor
+model, not a measurement, which is why it is the one used to close the question.
+
+With the current 1.168 ms per token (1 / 856.4 s, the single-stream median above):
+
+| read bandwidth                 | min time/token, weights | min time/token, with K/V | max multiple, 1 stream |
+| ------------------------------ | ----------------------- | ------------------------ | ---------------------- |
+| 9.34 GB/s, one worker          | 574 us                  | 640 us                   | 2.03x / 1.83x          |
+| 84.1 GB/s, kernel at 32000x288 | 63.8 us                 | 70.9 us                  | 18.3x / 16.5x          |
+| 93.4 GB/s, 32-worker probe     | 57.4 us                 | 64.0 us                  | 20.3x / 18.3x          |
+| 409.6 GB/s, DDR4 arithmetic    | 13.1 us                 | 14.6 us                  | 89.2x / 80.1x          |
+
+The two multipliers in each row use the two byte counts above; they are not a range. The row the
+100x question turns on is the last: for one stream, 100x is 11.68 us/token, or 5,362,688 B /
+11.68 us = 459.3 GB/s of weight reads (511.5 GB/s with K/V). That is 4.9x the best bandwidth
+measured here and 12% above the theoretical DRAM peak, so a single stream cannot reach 100x even
+with a kernel that read at the hardware's advertised maximum and did no arithmetic at all.
+
+**Aggregate throughput is bounded from the other side.** At the `--concurrency 16` setting above
+(eight requests in flight), 100x is 171,400 tok/s. A token costs 1,340,672 multiply-adds against
+the weights -- one per weight -- so 100x needs 229.8 GMAC/s. The kernel evaluates one output row
+per serial dot product, and the serial rows of `BenchmarkRunnerCrossover` measure 1.09-1.17
+GMAC/s on one core (288x288: 82,944 MACs in 71.2 us; 768x288: 221,184 in 190.4 us; 32000x288:
+9,216,000 in 8.45 ms). Perfect scaling over 128 cores at the best of those rates is 148.5 GMAC/s,
+or 110,750 tok/s: 129x the single-stream baseline and still 1.55x short of 229.8 GMAC/s. The
+missing factor is not scheduling. It is that a row's dependent `float32` additions cannot be
+reassociated without changing the numbers, so the per-core multiply-add rate is fixed by the
+contract that keeps parallel results bit-identical to the serial ones.
+
+**The microbenchmark and the end-to-end number measure different shapes.**
+`BenchmarkRunnerCrossover` on 32000x288 is the fastest use of the machine measured anywhere:
+
+```sh
+go test -run '^$' -bench 'BenchmarkRunnerCrossover' -benchtime=2s -count=3 ./internal/kernel/
+```
+
+serial 8.97/8.45/8.36 ms against parallel 434.8/438.4/450.9 us, a 19.3x speed-up at the median.
+The 164-170 GB/s in its `MB/s` column is twice the bytes it really reads: `SetBytes(work*8)`
+counts a multiply and an add as two bytes per element, while each call reads 36,864,000 bytes of
+weights, so 36,864,000 B / 438.4 us = 84.1 GB/s. That is the rate the roofline's third row uses.
+The end-to-end gain is lower because the split rule is written in multiply-adds, and this
+checkpoint's projections are small:
+
+| projection                  | multiply-adds | `parts()` |
+| --------------------------- | ------------- | --------- |
+| attn q/k/v/o, 256 x 256     | 65,536        | 4         |
+| ffn gate/up/down, 64 x 256  | 16,384        | 1         |
+| output, 363 x 256           | 92,928        | 5         |
+| vocabulary case, 32000x288  | 9,216,000     | 128       |
+
+`parts()` is `min(workers, work/16384)` with `minParallelWork = 32768` (`internal/kernel/pool.go`),
+so the vocabulary-shaped kernel uses every worker, while a decode token uses four or five at most,
+leaves the three FFN projections serial, and pays a spawn-and-join barrier for each of the 28
+projections inside the four layers (and one more for the output projection). The worker sweep over
+the audited shape is the same ceiling:
+
+```sh
+MODEL=$PWD/.cache/stress.gguf go test -run '^$' -bench '^BenchmarkDecodeShortContextWorkers$' \
+  -benchtime=2s -count=3 ./internal/llama/
+```
+
+one worker 710.6-716.5 tok/s, four 915.3-970.2, eight 931.2-962.0, sixteen 925.2-948.1, 128
+928.8-937.4. The median gain from parallelism is 1.34x (959.5 tok/s at eight workers against
+715.7 at one), and every row above four is inside the spread of the four-worker row. The same
+widths through the CLI (`orbix bench --model .cache/stress.gguf --concurrency 1 --max-tokens 128
+--requests 8 --workers N`, three runs each) read 665.7/824.3/853.4/850.1 tok/s at 1/2/4/128
+workers, so the end-to-end gain is 1.28x and the plateau is in the same place.
+
+**Where the time goes.** `-cpuprofile` over `BenchmarkDecode` and `BenchmarkPrefillBatched`
+(3 s each, `-count=1`, at load 9-10):
+
+```sh
+MODEL=$PWD/.cache/stress.gguf go test -run '^$' -bench '^BenchmarkDecode$' -benchtime=3s \
+  -cpuprofile /tmp/decode.prof -o /tmp/llama.test ./internal/llama/
+go tool pprof -top -nodecount=15 /tmp/llama.test /tmp/decode.prof
+
+MODEL=$PWD/.cache/stress.gguf go test -run '^$' -bench '^BenchmarkPrefillBatched$' -benchtime=3s \
+  -cpuprofile /tmp/prefill.prof -memprofile /tmp/prefill.mem -o /tmp/llama.test ./internal/llama/
+go tool pprof -top -nodecount=15 /tmp/llama.test /tmp/prefill.prof
+go tool pprof -top -nodecount=15 -sample_index=alloc_space /tmp/llama.test /tmp/prefill.mem
+```
+
+`BenchmarkDecode` is dominated by `llama.attend` at 64.4%, then `kernel.matVecRows` at 19.2% and
+`math.archExp` at 3.0%. That is the shape of a decode whose cache has walked to the window's end:
+attention over the context, not the weight read, and it is why that benchmark's ns/op is not the
+short-reply cost. A serial short-context run instead puts 78.0% in `matVecRows` and 9.5% in
+`attend`; its command is the worker sweep above with
+`-bench '^BenchmarkDecodeShortContextWorkers$/workers=1$'` and the same `-cpuprofile` flags.
+`BenchmarkPrefillBatched` is 61.4% `matMulTransposedCols` and 5.3% `attend`, with the rest spread
+over runtime scheduling -- `lock2` 4.9%, `futex` 3.0%, `runqgrab` 2.8%, `stealWork` 2.0% --
+because that pass averages 10.5 cores busy (50.7 s of samples in 4.8 s wall).
+
+Two per-token costs that are easy to mistake for the weight read:
+
+- a 128-token request allocates 27,648 objects (1.78 MB, about 216 per generated token) in
+  `BenchmarkDecodeShortContext`;
+- a 64-token prefill allocates 4.44 MB in 7,519 objects per op, of which the per-layer score
+  buffers are 4 layers x 64 workers x 4096 positions x 4 B = 4.19 MB. The allocation profile
+  attributes 86% of that run's allocation to the `scoreBuffers` line; the source of the second
+  figure is documented next to that function, including why hoisting the buffers onto the model
+  has not been done.
+
+```sh
+MODEL=$PWD/.cache/stress.gguf go test -run '^$' -bench '^BenchmarkDecodeShortContext$' \
+  -benchtime=3s -count=3 ./internal/llama/
+MODEL=$PWD/.cache/stress.gguf go test -run '^$' -bench '^BenchmarkPrefillBatched$' \
+  -benchtime=1s -count=1 -benchmem ./internal/llama/
+```
+
+Neither is the reason a stream is where it is; both are the kind of number that a change has to
+move before it is worth making.
+
+**Two suspected hotspots, both measured small.** The streaming stop gate (`stopGate` in
+`internal/server`) keeps every byte it has seen and rescans the whole prefix for every stop
+string on every push, which is quadratic in the text. `BenchmarkStopGatePush` and
+`BenchmarkStopGateReply` measure it: a 512-byte reply pushed four bytes at a time costs 47.4 us,
+2 KiB costs 473 us, 32 KiB in 64-byte pushes 4.84 ms and 128 KiB 65.5 ms. Four times the text
+costs 10x to 13.5x the time, which is the quadratic term, so the term is real:
+
+```sh
+go test -run '^$' -bench '^BenchmarkStopGate' -benchtime=1s -count=3 ./internal/server/
+```
+
+At the audited shape it is also 0.03% of the 149.5 ms the 128 tokens take to generate, and even a
+full 4096-position window (about 16 KiB of text, 48 ms extrapolated from the 512-byte row) is 1%
+of the generation it accompanies. The tokenizer is linear at 4.1 MB/s: 1 KiB in 238 us, 16 KiB in
+4.0 ms, 256 KiB in 64 ms.
+
+```sh
+MODEL=$PWD/.cache/stress.gguf go test -run '^$' -bench '^BenchmarkEncodeLargeInput$' \
+  -benchtime=2s -count=3 ./internal/tokenize/
+```
+
+The benchmark's 11-token prompt tokenizes in a few microseconds, and a 16 KiB prompt is 4 ms
+against a prefill whose 64-token row is already 10.4 ms and grows with prompt length, so neither
+the gate nor the tokenizer is where a large factor could come from.
+
+**The one large factor: the JSON mask.** Constrained decoding calls `jsongrammar.Mask.Apply`
+once per generated token over the whole vocabulary. The implementation before this audit cloned
+the parser position for every entry, replayed the token's bytes, and asked `MinClose` -- which
+allocates the suffix -- how many bytes the ending still needed. On a 152,000-entry vocabulary
+built from 1-4 byte pieces over JSON's alphabet, that measured 7.381 ms per step at the start of
+a document and 15.388 ms after `{"a": [1, 2, `, with 22,488 and 190,005 allocations.
+
+The replacement walks a byte trie of the vocabulary: a prefix the grammar refuses prunes every
+token under it, the per-token state copy is a private arena, and the budget question is answered
+by a length count rather than an allocated suffix. The same two steps measure 0.329 ms and
+0.445 ms, 22.4x and 34.6x faster, with the scratch buffers reused after the first step (the
+benchmark's steady-state allocation count is zero):
+
+```sh
+go test -run '^$' -bench 'BenchmarkMaskApply' -benchtime=2s -count=3 ./internal/jsongrammar/
+```
+
+The trie costs 14.2-14.5 ms and 10.7 MB to build, so it is built once per server -- the
+tokenizer cannot change after `server.New` -- and shared by every constrained request. A mask
+built on a shared index costs 0.139 us instead of 14.2 ms (`BenchmarkNewMask` versus
+`BenchmarkNewMaskReuse`); on the 363-token fixture, `BenchmarkNewJSONConstraintUncached` takes
+55.0 us against `BenchmarkNewJSONConstraintCached` at 0.223 us, 242x:
+
+```sh
+go test -run '^$' -bench 'BenchmarkNewMask' -benchtime=2s -count=3 ./internal/jsongrammar/
+go test -run '^$' -bench 'BenchmarkNewJSONConstraint|BenchmarkJSONConstraintMask' \
+  -benchtime=2s -count=3 ./internal/server/
+```
+
+The pre-optimisation figures came from the tree before this change (`HEAD` was then `3a0d521`);
+the old algorithm is kept verbatim in `mask_optimization_test.go`, which compares the two on a
+matrix of vocabularies, parser positions, token budgets and row lengths and requires the same
+masked logits and the same allowed counts (`TestApplyMatchesReference`,
+`TestAllowedMatchesReference`, `TestWalkMatchesReferenceAndParses`).
+
+What that buys end to end depends on the model's own decode time. On a 152k-entry vocabulary the
+mask used to add 7-15 ms to every JSON step: against a 25 ms decode step that is 32-40 ms before
+and 25.3-25.4 ms after, 1.3-1.6x; against a 4 ms step it is 11-19 ms before and 4.3-4.4 ms after,
+2.5-4.4x. Those are arithmetic from the measured mask cost and a hypothetical decode cost, not
+end-to-end measurements. The mask itself cannot be 100x faster: 0.329 ms over 152k entries is
+2.2 ns per entry, so another 100x would be 0.02 ns per entry, below one CPU cycle each. Only an
+algorithm that stopped visiting nearly every entry could get there, which is a different
+algorithm rather than a faster version of this one.
+
+**Conclusion.** A 100x speed-up is not reachable for this code path on this host. One stream
+cannot exceed 20.3x against the best bandwidth measured on weights alone (18.3x once the reply's
+K/V is counted), 18.3x against the kernel's own achieved read (16.5x with K/V), 1.83x against one
+core, and 89.2x/80.1x even against the theoretical DRAM peak, because 100x would need
+459.3-511.5 GB/s and the host's memory system tops out at 409.6 GB/s. Aggregate throughput
+cannot either: 100x of the sixteen-slot baseline needs 229.8 GMAC/s against a bit-identical
+ceiling of 148.5 GMAC/s. The largest parallelism gain measured is the 19.3x microbenchmark, which
+moves 21.0 GMAC/s against the 148.5 GMAC/s the same arithmetic allows if every core runs at the
+serial rate; and it is one large projection, not a token -- the end-to-end path spends its time
+in 28 small projections per token, four or five workers wide. A future attempt at large factors
+would have to change the execution model (persistent workers, a batched matrix multiply that
+reads weights once for many rows, attention split over heads) and would still face the 409.6
+GB/s and 148.5 GMAC/s arithmetic above. It would not be a tuning change.
+
+**Limits.** The checkpoint is a synthetic F32 fixture: it is small enough that per-token fixed
+costs are a large share, and its quantization is not the quantized path a real model takes. The
+bandwidth probe is a sum over an array, not the kernel's own access pattern, and its peak moved
+by 2x between sessions on a shared host. The DDR4 peak and the 128-core sum are arithmetic, not
+measurements. The figures are snapshots with the commands above; they are not thresholds.
+
 ## Roadmap
 
 The roadmap is a learning path as much as a feature list. Each version adds one conceptual layer.

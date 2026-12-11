@@ -38,6 +38,7 @@ import (
 	"time"
 
 	"github.com/pplmx/orbix/internal/engine"
+	"github.com/pplmx/orbix/internal/jsongrammar"
 	"github.com/pplmx/orbix/internal/otel"
 	"github.com/pplmx/orbix/internal/tokenize"
 )
@@ -145,6 +146,14 @@ type Server struct {
 	// A template that compiles but cannot render every conversation falls back on every one of
 	// them, so an unguarded warning would fill the log with the same line.
 	chatFallbackOnce sync.Once
+
+	// jsonOnce and jsonIndex cache the JSON constraint's vocabulary: each token's bytes and the
+	// trie over them. The tokenizer is fixed for the life of the Server -- see jsonVocabulary --
+	// so both halves are immutable and shared by every constrained request; a request builds
+	// only its own mask. jsonIndex is written inside jsonOnce.Do and read after it, which is the
+	// happens-before edge concurrent requests need.
+	jsonOnce  sync.Once
+	jsonIndex *jsongrammar.Index
 
 	// refused counts requests turned away for lack of capacity, by status. It lives here
 	// rather than in the engine because that is where the decision is made: Submit returns
@@ -1558,7 +1567,7 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request, p generatePara
 		// sharing one would have the second choice's grammar start where the first stopped.
 		for i := range samplers {
 			samplers[i] = engine.NewConstrained(
-				newJSONConstraint(s.tok, s.eng.Model().Config().VocabSize),
+				s.newJSONConstraint(),
 				samplers[i], maxTokens)
 		}
 	}

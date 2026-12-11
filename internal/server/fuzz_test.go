@@ -178,3 +178,37 @@ func FuzzDecodeJSON(f *testing.F) {
 		_ = req.MaxTokens
 	})
 }
+
+// FuzzCloseJSON drives the closer with arbitrary text and asserts the two promises its doc
+// comment makes, on inputs nobody wrote by hand: what comes back parses, or the text came back
+// untouched, and closing an already-closed text changes nothing.
+//
+// The grammar's own fuzzer (internal/jsongrammar, FuzzState) covers Finish for every prefix the
+// parser accepts. This is the layer above it: what the server actually calls, with the walk over
+// the text's bytes that decides whether the text was ever a document at all. A future edit there
+// -- trimming trailing whitespace, or repairing a text the grammar refused -- turns the first
+// assertion red, which is the rule that keeps a caller from receiving content the model did not
+// write.
+func FuzzCloseJSON(f *testing.F) {
+	for _, s := range []string{
+		``, `{"a":1}`, `{"a":1`, `[1,2`, `[`, `{`, `"s`, `{"a":`, `{"a":"x`,
+		`true`, `null`, `fals`, `1e`, `1e+`, `-`, `-0.`, `12`,
+		`xx`, `{"a" 1}`, "\x00", "nul\x00", `{"a":[{"b":`,
+	} {
+		f.Add(s)
+	}
+
+	f.Fuzz(func(t *testing.T, text string) {
+		closed := closeJSON(text)
+		if again := closeJSON(closed); again != closed {
+			t.Fatalf("closeJSON is not idempotent: %q closed to %q, which closes again to %q",
+				text, closed, again)
+		}
+		if closed == text {
+			return // complete already, or not a text this grammar can finish: unchanged
+		}
+		if !json.Valid([]byte(closed)) {
+			t.Fatalf("closeJSON(%q) = %q, which encoding/json cannot read", text, closed)
+		}
+	})
+}

@@ -1,0 +1,15 @@
+# The namespace the rest of these manifests live in. The pod-security labels are the
+# "restricted" profile, which is what the Deployment's securityContext is written to satisfy:
+# a non-root user, no privilege escalation, all capabilities dropped, and a sealed seccomp
+# profile. Enforcing it here means a future edit that loosens one of those is refused by the
+# API server rather than discovered by an auditor.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: orbix
+  labels:
+    app.kubernetes.io/name: orbix
+    app.kubernetes.io/part-of: orbix
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted

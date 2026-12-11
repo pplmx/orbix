@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -393,6 +394,11 @@ func (s *Server) hiddenSize() int {
 // flags that change them.
 func (s *Server) writeEmbedError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(r.Context().Err(), context.DeadlineExceeded):
+		// A deadline is not the client leaving: it is this server giving up on the pass and
+		// cancelling the engine's copy of it, so the caller gets a status instead of silence.
+		writeErrorParam(w, http.StatusGatewayTimeout, s.requestTimeoutMessage(),
+			"", "request_timeout")
 	case r.Context().Err() != nil:
 		// The client is gone; writing a body would be writing to a closed connection.
 		return

@@ -1,0 +1,204 @@
+# One orbix process, one model, one container.
+#
+# Every number below is an example for the 0.5B-class checkpoint the capacity model in
+# docs/deployment.md works through (630,167,424 parameters, 24 layers, 2 KV heads, head dim 64,
+# 32768 positions). Recompute the memory request, the limit, --blocks and --shutdown-grace for
+# the checkpoint you actually mount; the formulas and the commands that read them are in that
+# page, and the values here are not a default that fits another model.
+#
+# What the manifest assumes about the image (verified against the repository's Dockerfile):
+#   * ENTRYPOINT is /orbix, so `args` below replace only the CMD and still run `serve`.
+#   * The process is uid 65534 and there is no shell, curl or package manager in the image.
+#   * The binary writes nothing to disk: it reads the checkpoint, holds a port above 1024, and
+#     logs to stderr. That is why readOnlyRootFilesystem is safe and why no writable emptyDir
+#     is mounted.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orbix
+  namespace: orbix
+  labels:
+    app.kubernetes.io/name: orbix
+    app.kubernetes.io/component: inference
+    app.kubernetes.io/part-of: orbix
+spec:
+  # Two replicas so a node drain is survivable and the PodDisruptionBudget below has something
+  # to protect. Each replica loads its own copy of the weights; this is throughput scaling, not
+  # shared-state scaling. One replica is also a valid deployment -- drop this to 1, set the PDB
+  # to maxUnavailable: 1 (or remove it), and use a ReadWriteOnce claim.
+  replicas: 2
+  revisionHistoryLimit: 3
+  # A checkpoint that takes a minute to load is normal, so a rollout that has not made progress
+  # in 15 minutes is a failure rather than a slow load.
+  progressDeadlineSeconds: 900
+  # Do not count a pod as available the instant its readiness probe passes: give the endpoints
+  # controller and the kubelet a moment to settle, so a rollout does not churn.
+  minReadySeconds: 10
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # No capacity loss during a rollout, at the cost of a third copy of the weights having to
+      # fit somewhere while the surge pod starts. On a node with room for exactly two model
+      # copies, set maxUnavailable: 1 and maxSurge: 0 instead -- a surge pod that cannot be
+      # scheduled is a rollout that never starts.
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: orbix
+      app.kubernetes.io/component: inference
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: orbix
+        app.kubernetes.io/component: inference
+        app.kubernetes.io/part-of: orbix
+    spec:
+      automountServiceAccountToken: false
+      # --shutdown-grace is 25s below, and serve gives a cancelled handler 2 seconds to write
+      # its answer after the drain expires (shutdownSettle in cmd/orbix/serve.go). 30 = 25 + 2
+      # leaves three seconds for the process to exit. Keep the inequality when changing either
+      # value: a grace longer than this period is never reached, because the kubelet sends
+      # SIGKILL first. docs/usage.md, "Behind a reverse proxy", measures what that looks like
+      # to a client.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      # Spread the replicas where the scheduler can. ScheduleAnyway rather than DoNotSchedule:
+      # these pods are memory-heavy, and refusing to schedule a second replica is worse than
+      # placing both on one node.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: orbix
+              app.kubernetes.io/component: inference
+      containers:
+        - name: orbix
+          # Tags are <version> and <major>.<minor> (release.yml), so this is the same spelling
+          # the README's `docker run` uses. The latest published tag, 0.4.0, predates /readyz
+          # and the hardening flags: with that image the readiness probe below answers 404 and
+          # the pod never becomes Ready. Build and publish an image from the commit you are
+          # deploying (the Dockerfile is the build), replace this tag, and pin its digest --
+          # a tag is mutable, and a rollout that silently changes server code is the one thing
+          # an incident review cannot reconstruct.
+          image: ghcr.io/pplmx/orbix:0.4.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - serve
+            - --model
+            - /models/model.gguf
+            - --addr
+            - :8080
+            # Paging is what turns the KV cache into a bound instead of a per-request
+            # reservation. 2048 blocks x 16 positions = 32768 positions, the example
+            # checkpoint's whole window, so a request that runs to the context limit is not
+            # refused with the 400 that a smaller pool produces. Concurrent long requests still
+            # contend for those blocks; raise --blocks for concurrency, not for context.
+            - --blocks
+            - "2048"
+            - --block-size
+            - "16"
+            # Reuse is a per-process cache. It makes repeated system prompts and chat history
+            # cheap; it does not survive a restart, and another replica cannot use it.
+            - --prefix-cache
+            - --max-active
+            - "8"
+            - --max-queued
+            - "64"
+            # fair is the policy with a stated bound (no sequence waits more than about
+            # len(active)/MaxActive rounds), which is what a long-running service wants. fifo is
+            # the default and is the right choice when admission order is a contract.
+            - --policy
+            - fair
+            # One JSON record per request on stderr. A platform that collects only stdout gets
+            # the startup banner and no access log; docs/cli.md, "The access log", says why.
+            - --log-format
+            - json
+            # Must stay below terminationGracePeriodSeconds. A 128-token reply is more than 5
+            # seconds on a 1B model, and a batch of eight such streams is tens of seconds; 25s
+            # is a starting point for this size, not a target. The cut is what a client sees as
+            # a stream that ends without [DONE].
+            - --shutdown-grace
+            - 25s
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          resources:
+            # requests: what the pod needs to be scheduled and what the scheduler reserves.
+            # limits: what it may burst to. The weight figure for this checkpoint is
+            # 630,167,424 params x 4 bytes = 2.35 GiB; the pool reserves 2048 x 16 positions
+            # x 24 KiB = 768 MiB; the rest is Go runtime and transient batch state. A 4 GiB
+            # request covers that with headroom, and the 6 GiB limit leaves room for a GC peak
+            # rather than turning a burst into an OOMKill.
+            #
+            # CPU is both request and limit, so the pod gets a fixed quota. Go's default
+            # --workers is GOMAXPROCS, which follows that quota rather than the node's core
+            # count (docs/configuration.md measures the difference on a 128-core host); there is
+            # therefore no need to pass --workers.
+            requests:
+              cpu: "4"
+              memory: 4Gi
+            limits:
+              cpu: "4"
+              memory: 6Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            privileged: false
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: models
+              mountPath: /models
+              readOnly: true
+          # Startup is separate from liveness so a slow checkpoint load is not mistaken for a
+          # dead process: 60 failures x 5s = 5 minutes to answer /healthz once. Liveness does
+          # not run until this succeeds. Raise it for a model that takes longer than that on
+          # cold storage.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 60
+          # /healthz is answered only after the engine -- and therefore the weights -- exists,
+          # because serve builds the engine before net.Listen. A 200 here is "weights resident",
+          # not merely "process started".
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          # Readiness uses /healthz because the image tag below (0.4.0) predates /readyz, which
+          # would answer 404 and leave the pod NotReady forever. `serve` builds the engine before
+          # it listens, so /healthz already means "weights resident"; switch this path to
+          # /readyz once an image built from this tree is published. Both routes are exempt from
+          # --api-key and --rate-limit, so kubelet needs no Secret and a probe never consumes a
+          # rate-limit token.
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: orbix-models
+            readOnly: true

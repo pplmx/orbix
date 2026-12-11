@@ -22,6 +22,7 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -108,6 +109,34 @@ type Config struct {
 	// built here for the same reason the chat renderer is: the server does not own the
 	// process lifetime that decides where traces go.
 	Trace *otel.Exporter
+
+	// APIKeys are the bearer tokens this server accepts. Empty disables authentication,
+	// which is the behaviour the server had before the flag existed: a deployment that
+	// terminates auth at a proxy does not need a second key here.
+	//
+	// The values are secrets. Nothing in this package logs or echoes them: the 401 body
+	// names the header to send and never the value presented, and the rate-limit identity
+	// derived from an accepted key is the key itself, held only in the limiter's table.
+	APIKeys []string
+
+	// RateLimit is requests per second allowed per caller; 0 disables limiting. See
+	// RateBurst for the bucket's size and rateLimitIdentity for what a caller is.
+	RateLimit float64
+
+	// RateBurst is the token bucket's capacity in requests. Zero means DefaultRateBurst,
+	// which is one second of RateLimit, at least one.
+	RateBurst int
+
+	// RequestTimeout bounds one request from the moment it enters the handler; 0 disables
+	// the deadline. A non-streaming request that exceeds it answers 504 and its engine
+	// sequence is cancelled. A streaming request has already sent its status by the time
+	// most of the work happens, so its deadline ends the stream in band instead.
+	RequestTimeout time.Duration
+
+	// Clock is the rate limiter's time source; nil means time.Now. Tests pass a fake so a
+	// refill can be observed without sleeping, which is the difference between a
+	// deterministic test and one whose timing depends on the machine.
+	Clock func() time.Time
 }
 
 // Server serves one loaded model over HTTP.
@@ -168,6 +197,27 @@ type Server struct {
 	// the capacity signal an operator acts on, and it needs its own number.
 	refusedQueueFull atomic.Uint64
 	refusedPool      atomic.Uint64
+
+	// apiKeyHashes is the SHA-256 of each configured key. Hashed once here so the per-request
+	// comparison never touches the secret's own length and every comparison is the same width.
+	apiKeyHashes [][sha256.Size]byte
+
+	// limiter is nil when rate limiting is off, and requestTimeout is zero when there is no
+	// deadline; both are read by Handler when it builds the middleware chain, so the checks
+	// happen once at startup rather than per request.
+	limiter        *bucketLimiter
+	requestTimeout time.Duration
+
+	// ready backs /readyz. It starts false because an unready server must fail closed.
+	ready atomic.Bool
+
+	// authFailures and rateLimited back the two hardening counters in /metrics.
+	authFailures atomic.Uint64
+	rateLimited  atomic.Uint64
+
+	// metrics holds the HTTP-layer SLO series, which are exported whether or not any hardening
+	// flag is set. It is created by New and never nil; see httpmetrics.go.
+	metrics *httpMetrics
 }
 
 // New builds a server around a loaded engine and tokenizer.
@@ -187,8 +237,49 @@ func New(eng *engine.Engine, tok *tokenize.Tokenizer, cfg Config) (*Server, erro
 	if cfg.ContextLen <= 0 {
 		cfg.ContextLen = eng.Model().Config().ContextLen
 	}
+	// The guard settings are validated here rather than trusted from the caller: a negative
+	// rate would make the bucket's refill arithmetic mean "always refuse", and a negative
+	// deadline would turn every request into an immediate 504 while the banner named the value
+	// the operator wrote. cmd/orbix checks the flags before the model is loaded so the error
+	// arrives without that wait; this is the same contract for an embedded caller.
+	if cfg.RateLimit < 0 || math.IsNaN(cfg.RateLimit) || math.IsInf(cfg.RateLimit, 0) {
+		return nil, fmt.Errorf("server: RateLimit must be a finite, non-negative number (0 disables it)")
+	}
+	if cfg.RateBurst < 0 {
+		return nil, fmt.Errorf("server: RateBurst must not be negative (0 means one second of RateLimit)")
+	}
+	if cfg.RateLimit == 0 && cfg.RateBurst > 0 {
+		return nil, fmt.Errorf("server: RateBurst needs a RateLimit (a burst alone bounds nothing)")
+	}
+	if cfg.RequestTimeout < 0 {
+		return nil, fmt.Errorf("server: RequestTimeout must not be negative (0 disables it)")
+	}
 
-	s := &Server{eng: eng, tok: tok, cfg: cfg, log: cfg.Logger, stop: make(chan struct{})}
+	s := &Server{
+		eng:     eng,
+		tok:     tok,
+		cfg:     cfg,
+		log:     cfg.Logger,
+		stop:    make(chan struct{}),
+		metrics: newHTTPMetrics(),
+	}
+	// An empty key is refused rather than kept: bearerToken never returns an empty token, so a
+	// configuration made only of empty strings would turn authentication on and then reject
+	// every request -- a server that starts and answers 401 to its own operator.
+	for _, key := range cfg.APIKeys {
+		if key == "" {
+			return nil, fmt.Errorf("server: APIKeys must not contain an empty key")
+		}
+		s.apiKeyHashes = append(s.apiKeyHashes, sha256.Sum256([]byte(key)))
+	}
+	if cfg.RateLimit > 0 {
+		now := cfg.Clock
+		if now == nil {
+			now = time.Now
+		}
+		s.limiter = newBucketLimiter(cfg.RateLimit, cfg.RateBurst, now)
+	}
+	s.requestTimeout = cfg.RequestTimeout
 	mux := http.NewServeMux()
 	// One table drives the registration and the fallback's route lookup, so the two cannot
 	// disagree about which paths exist or which method each takes. See v1Routes.
@@ -197,6 +288,13 @@ func New(eng *engine.Engine, tok *tokenize.Tokenizer, cfg Config) (*Server, erro
 	}
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
+	// /readyz is a separate route from /healthz because the two answer different questions:
+	// liveness is "is this process alive", readiness is "can it serve a request". The model is
+	// loaded before the listener exists today, so they agree in a normal start; the route
+	// exists so a caller that changes that -- an async load, a warm-up pass -- has somewhere to
+	// report it, and so a deployment's readiness gate does not have to be /healthz, which must
+	// stay 200 for a process that is merely not ready yet.
+	mux.HandleFunc("GET /readyz", s.handleReady)
 	// Everything else under /v1 answers in the API's own error envelope. Without this, a Go
 	// mux writes its plain-text "404 page not found", and the SDKs decode the body as JSON
 	// before they raise: a request to an endpoint this server does not implement fails with a
@@ -215,8 +313,29 @@ func New(eng *engine.Engine, tok *tokenize.Tokenizer, cfg Config) (*Server, erro
 }
 
 // Handler returns the server's routes, wrapped so each request produces one record when a
-// logger is configured. It is the entry point for serving and for tests.
-func (s *Server) Handler() http.Handler { return s.logRequest(s.mux) }
+// logger is configured and reaches /metrics's status and latency series either way. It is the
+// entry point for serving and for tests.
+//
+// Each hardening layer is installed only when it is configured. A server with no keys, no
+// limiter and no deadline therefore serves the exact chain it served before they existed,
+// rather than three wrappers that each decide to do nothing.
+func (s *Server) Handler() http.Handler {
+	var h http.Handler = s.mux
+	if s.requestTimeout > 0 {
+		h = s.withRequestTimeout(h)
+	}
+	if s.limiter != nil {
+		h = s.withRateLimit(h)
+	}
+	if len(s.apiKeyHashes) > 0 {
+		h = s.withAPIKey(h)
+	}
+	// The HTTP series are recorded inside the access log and outside the hardening layers: the
+	// duration is the request's own handling time rather than the log sink's, while the 401,
+	// 429 and 504 those layers write are still counted. See withHTTPMetrics.
+	h = s.withHTTPMetrics(h)
+	return s.logRequest(h)
+}
 
 // run pumps the engine until the context is cancelled or Shutdown is called. It is
 // unexported because calling it without accounting for it first panics: the deferred
@@ -1779,6 +1898,27 @@ func (c *choiceResult) score() float64 {
 	return sum / float64(len(c.samples))
 }
 
+// timedOutBeforeAnswer reports whether the collected results must be answered as a timeout
+// rather than with the output or the ordinary abandonment error.
+//
+// Two shapes mean timeout. An unfinished choice is the direct case: the drain returned because
+// the deadline fired. A finished choice whose reason is "cancel" is the indirect one: the engine
+// stops a sequence at the start of its next round and reports that reason, so by the time the
+// drain returns, a timed-out request has the same closed channel as a completed one. The reason
+// is what separates them -- a sequence that genuinely stopped or ran out of budget keeps "stop"
+// or "length", so a deadline that expires just after a complete generation is answered normally.
+func timedOutBeforeAnswer(results []choiceResult, timedOut bool) bool {
+	if !timedOut {
+		return false
+	}
+	for i := range results {
+		if !results[i].closed || results[i].reason == "cancel" {
+			return true
+		}
+	}
+	return false
+}
+
 // blockingResponse collects the whole output and writes one JSON body.
 //
 // chans holds one event channel per requested choice, in choice order, so the response's
@@ -1857,6 +1997,11 @@ func (s *Server) blockingResponse(w http.ResponseWriter, r *http.Request, chans 
 			writeError(w, http.StatusInternalServerError, f.Error())
 			return
 		}
+	}
+	if timedOutBeforeAnswer(results, errors.Is(r.Context().Err(), context.DeadlineExceeded)) {
+		writeErrorParam(w, http.StatusGatewayTimeout, s.requestTimeoutMessage(),
+			"", "request_timeout")
+		return
 	}
 	for i := range results {
 		if !results[i].closed {
@@ -2010,6 +2155,14 @@ func (s *Server) streamResponse(w http.ResponseWriter, r *http.Request, chans []
 	}
 	send := ew.send
 
+	// markFirstToken feeds orbix_time_to_first_token_seconds. The observer is the writer
+	// withHTTPMetrics installed in front of the routes; a handler called directly with an
+	// httptest recorder has none, and then no sample is recorded.
+	markFirstToken := func() {}
+	if o, ok := w.(firstTokenObserver); ok {
+		markFirstToken = o.observeFirstToken
+	}
+
 	// writeItem is the one place a streamItem becomes bytes, so the inline and the fan-in
 	// paths cannot disagree about the shape of a chunk.
 	writeItem := func(it streamItem) bool {
@@ -2041,15 +2194,28 @@ func (s *Server) streamResponse(w http.ResponseWriter, r *http.Request, chans []
 			})
 		}
 		if it.reason != "" {
-			return send(finalChoice(p.chat, it.index, finishReasonFor(it.reason), it.calls))
+			ok := send(finalChoice(p.chat, it.index, finishReasonFor(it.reason), it.calls))
+			// A reply made only of tool calls has no text delta at all, so its terminal chunk
+			// is where the model's first output reaches the client.
+			if ok && len(it.calls) > 0 {
+				markFirstToken()
+			}
+			return ok
 		}
-		return send(chunkPayload(p.chat, it.index, it.delta, it.logprobs))
+		ok := send(chunkPayload(p.chat, it.index, it.delta, it.logprobs))
+		if ok && it.delta != "" {
+			markFirstToken()
+		}
+		return ok
 	}
 
 	// echo returns the prompt ahead of the generated text, so it has to arrive before any
 	// generated delta. One chunk per choice, because with n>1 every choice's text includes
 	// the prompt and a single shared chunk would land in whichever index the client happened
 	// to be accumulating. Nothing is read from the engine until this has been written.
+	//
+	// The echoed prompt does not move the TTFT histogram: it is prompt rendering, not the
+	// model's first token.
 	if p.echo && !p.chat {
 		for i := range chans {
 			if !send(chunkPayload(p.chat, i, p.prompt, nil)) {
@@ -2063,6 +2229,23 @@ func (s *Server) streamResponse(w http.ResponseWriter, r *http.Request, chans []
 		// The client is gone, or a choice reported a failure that was already written. Either
 		// way there is nobody left to read a usage chunk or a sentinel, and writing one after a
 		// broken pipe is the case the write error already covered.
+		return
+	}
+	if cancelled && errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+		// The 200 and the headers are already on the wire, so --request-timeout cannot answer
+		// 504 on this transport. It says so in band instead, in the same shape a mid-stream
+		// engine failure uses, and withholds [DONE]: a client that sees the sentinel treats a
+		// truncated reply as complete. cancelled is required because a stream that completed
+		// normally just before the deadline expired is a complete reply, not a timeout. The
+		// timeout is not counted as a pool refusal; it has its own reason, and the access log
+		// records the 200 this stream was already committed to.
+		_ = send(map[string]any{
+			"choices": []map[string]any{{
+				"index": 0, "delta": map[string]string{}, "finish_reason": "error",
+			}},
+			"error": s.requestTimeoutMessage(),
+		})
+		ew.flusher.Flush()
 		return
 	}
 

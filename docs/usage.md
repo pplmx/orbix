@@ -28,9 +28,9 @@ that page name a file per family, and stories15M q4_0 is enough to watch a reque
 19 MB, which is the same file `docs/configuration.md` measures as 18 MiB.
 
 The server implements `/v1/chat/completions`, `/v1/completions` (streaming and not),
-`/v1/embeddings`, `/v1/models` plus `/v1/models/{id}` for `models.retrieve`, `/healthz` and
-`/metrics`. An unimplemented path under `/v1` answers 404 in the API's JSON envelope rather
-than Go's plain-text one, because the SDKs decode the body before raising.
+`/v1/embeddings`, `/v1/models` plus `/v1/models/{id}` for `models.retrieve`, `/healthz`,
+`/readyz` and `/metrics`. An unimplemented path under `/v1` answers 404 in the API's JSON
+envelope rather than Go's plain-text one, because the SDKs decode the body before raising.
 
 Those two router answers carry a `code` like every validation error, so a client needs one
 decoder: `unknown_endpoint` with the 404, and `method_not_allowed` with a 405 and an `Allow`
@@ -52,6 +52,13 @@ makes them useful as probes and is worth being precise about:
 - **A failed `/healthz` means the process is gone**, not that a model is missing: the model is
   loaded before the socket exists, so that failure happens at startup and exits rather than
   showing up as an unhealthy instance later.
+
+`/readyz` is the loading-aware sibling: it answers 503 with `{"status":"loading"}` until `serve`
+marks the pump ready, and 200 with `{"status":"ok"}` after. `serve` already creates the engine
+before it listens, so the window is short; a deployment that wants the distinction can use
+`/readyz` for readiness and `/healthz` for liveness. Both routes are exempt from `--api-key` and
+`--rate-limit`, and a probe does not spend a rate-limit token -- otherwise a readiness probe
+would turn its own 429 into a NotReady pod.
 
 A request-validation error carries a `code`, and `param` names the field at fault when there is
 one. Branch on `code`, not on message text -- OpenAI's guidance, and the reason is that the codes
@@ -974,7 +981,7 @@ inner tier. HAProxy and Envoy forward bytes as they arrive and need nothing; Cad
 `text/event-stream` regardless. All of them still need timeouts sized for a response that can
 outlive the default.
 
-## No CORS and no authentication
+## No CORS, and authentication that is off by default
 
 The server sends no `Access-Control-Allow-*` headers, so a browser page on another origin
 cannot read a response -- and because the request body is JSON decoded without a Content-Type
@@ -991,8 +998,34 @@ curl http://127.0.0.1:8080/v1/completions \
 
 This is a property of an unauthenticated API that also performs work, not a bug in the CORS
 decision: CORS governs who may read a response, not who may cause one, and checking the
-Content-Type would break the `curl -d` form above. What closes it is binding to loopback or
-authenticating in front -- `--addr :8080` listens on every interface by default.
+Content-Type would break the `curl -d` form above. What closes it is binding to loopback,
+`--api-key`, or an authenticating proxy -- `--addr :8080` listens on every interface by default.
+
+### Authentication, TLS and request limits
+
+All three are opt-in; a server started without them behaves exactly as the sections above
+describe, including the default-deny gap. `--api-key` requires `Authorization: Bearer <key>`
+(repeatable or comma-separated; `ORBIX_API_KEY` is the fallback) and uses a constant-time
+comparison over fixed-width digests. A missing or wrong key answers 401 in the API's error
+envelope with `code=invalid_api_key` and a `WWW-Authenticate: Bearer` challenge. `/healthz` and
+`/readyz` are exempt because an orchestrator probes them before it can project a Secret;
+`/metrics` is **not** exempt, so a Prometheus scrape has to carry the bearer token. Auth runs
+before the limiter: an unauthenticated flood is refused but not throttled, which is the price of
+keying the bucket on the authenticated key rather than on an attacker-controlled header.
+
+`--tls-cert` and `--tls-key` serve HTTPS from Go's `crypto/tls` with TLS 1.2 as the floor. The
+pair is loaded and validated at startup and never reloaded, so rotating a certificate is a
+restart. `--rate-limit` (requests per second) and `--rate-burst` install a token bucket per
+authenticated key, or per client address when auth is off; an over-limit request answers 429
+with `Retry-After`. `--request-timeout` applies a context deadline to one request: a blocking
+reply or an embeddings call that expires answers 504 with `code=request_timeout` and cancels the
+engine sequence. A stream that has already sent 200 cannot change its status; it ends in band
+with `finish_reason: "error"` and deliberately **without** `[DONE]`, because the reply was cut
+rather than finished.
+
+The access log and `/metrics` record `orbix_auth_failures_total` and `orbix_rate_limited_total`
+only while the corresponding feature is on: a counter that is present but always zero because
+the feature is disabled is a number an alert would trust and nobody should.
 
 Re-checked 2026-12-03 on a fresh server, because a security note that stops matching the code
 is worse than none: the request above answers `200` and generates text, the response carries no

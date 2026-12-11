@@ -1,0 +1,640 @@
+# Deploying Orbix
+
+Orbix is one static Go binary that serves one GGUF checkpoint over an OpenAI-compatible HTTP API.
+A deployment is therefore a set of independent processes: each holds its own copy of the widened
+weights and its own KV cache, keeps no state a replica could need, and uses no GPU. This page
+covers running that process: the capacity arithmetic, the model volume, the Kubernetes manifests
+under [`deploy/kubernetes/`](../deploy/kubernetes), the scrape and alert files under
+[`deploy/prometheus/`](../deploy/prometheus), rollout and drain, and what each failure looks like.
+The flag reference is [Configuration](configuration.md), the request contract is
+[Usage](usage.md), and the speed of one process on a given model is
+[Performance](performance.md).
+
+Two numbers decide whether a deployment works at all: the weight footprint -- **four bytes per
+parameter** in the default load path -- and a KV cache whose size follows the checkpoint's shape
+and what is in flight. Both are arithmetic, not measurements, and both are printed by `orbix
+serve` at startup in the `weights:` and `kv cache:` lines (with the `weights:` caveat for
+`--quantized-weights` below). The rest of the page is about applying them.
+
+## Capacity model
+
+### The default weight footprint is four bytes per parameter
+
+The default load path (`llama.LoadWeights` without `--quantized-weights`) widens every tensor to
+`[]float32` once, and the forward pass never decodes a block again. The consequence is the figure
+to plan with:
+
+```text
+weights_resident_bytes = parameters × 4
+```
+
+The file size predicts this badly, because every quantization format expands by a different
+factor. [Configuration](configuration.md#the-weights-are-held-as-float32-by-default-which-is-the-memory-figure-to-plan-with)
+has the measured expansion factors. The parameter count is not in the banner, but these commands
+print it:
+
+```bash
+orbix run --model ./model.gguf --max-tokens 1 --stats "hi"
+# for the example checkpoint: params: 630167424
+```
+
+or, without generating a token, from the tensor directory:
+
+```bash
+orbix model inspect --json ./model.gguf |
+  jq '[.tensors[].dims | reduce .[] as $n (1; . * $n)] | add'
+```
+
+The example checkpoint used throughout this page, Qwen2.5-0.5B-Instruct Q4_0, reports
+`630167424` parameters, which is 2,520,669,696 bytes, or 2.35 GiB of weights. In the default path,
+`orbix serve` prints the same figure rounded as
+`weights: 2.3 GiB resident (4 bytes per parameter, widened from the file at load)`.
+
+`--quantized-weights` (on `serve` and `bench`) changes the trade. It keeps 2-D Q4_0/Q8_0 matrices
+in their encoded blocks and decodes each block inside the multiply; every other tensor -- F32
+norms and biases, other quantization formats, and 3-D expert stacks -- is still widened. The
+loader keeps a row encoded only when it is two-dimensional and the row ends on a 32-weight block
+boundary. The resident figure then becomes:
+
+```text
+quantized_resident_bytes =
+    encoded bytes of the tensors the flag keeps
+  + 4 × elements of the tensors it widens
+```
+
+The bytes the flag keeps come from the tensor directory by the command below; the measured RSS,
+load and throughput trade is in [Performance](performance.md). That trade -- memory for batched
+throughput -- makes the flag useful for a memory-bound or low-concurrency deployment, not a free
+win. The startup
+`weights:` line reports the resident figure for the representation actually loaded -- parameters
+× 4 on the default path, the encoded bytes plus the widened tail with the flag -- so it is the
+weights' share, not the whole process. Add the KV cache below and the runtime's own footprint, or
+read RSS, before setting a container limit.
+
+To recompute the encoded part from the file:
+
+```bash
+orbix model inspect --json ./model.gguf |
+  jq '[.tensors[] | select((.dims | length) == 2)
+       | select(.type == "Q4_0" or .type == "Q8_0") | .bytes] | add'
+```
+
+### The KV cache is per position, then per block
+
+For the paged layout that a deployment should use:
+
+```text
+head_dim         = hidden / attention_heads
+bytes_per_position = layers × kv_heads × head_dim × 2 × 4
+bytes_per_block    = bytes_per_position × block_size
+pool_bytes         = bytes_per_block × blocks
+```
+
+The `2` is one K and one V tensor, and `4` is the float32 width. `kv_heads`, not
+`attention_heads`, is the multiplier in a grouped-query model. The banner gives every input to
+the formula:
+
+```text
+orbix serving qwen2: 24 layers, 896 hidden, 14 heads (2 kv), head dim 64, ffn 4864, ctx 32768,
+vocab 151936, ... on http://127.0.0.1:8080
+```
+
+For this checkpoint: `24 × 2 × 64 × 2 × 4 = 24,576` bytes per position, or 24 KiB. The whole
+32768-position window is 768 MiB for one sequence, and one 16-position block is `24,576 × 16 =
+393,216` bytes, or 384 KiB. The Deployment's example pool, 2048 blocks of 16 positions, is
+`2048 × 16 × 24,576 = 805,306,368` bytes, or 768 MiB, and holds exactly one full window.
+
+A request needs blocks as it generates:
+
+```text
+blocks_for_a_request = ceil((prompt_tokens + max_tokens) / block_size)
+```
+
+The two failures this produces are different and are answered differently, which is why the
+metrics split them. A request that arrives while the pool is momentarily empty is admitted and
+waits for blocks to come back; a running sequence that cannot get the block it needs is refused
+with a 503 and `Retry-After`; and a request whose own prompt and budget need more blocks than the
+pool can ever hold is refused up front with a 400. The boundary is arithmetic:
+[Configuration](configuration.md) works through an example
+where 32 positions fit two blocks of 16 and 33 need a third.
+
+The contiguous layout, the default without `--blocks`, reserves a whole context per accepted
+request: `context × bytes_per_position` times `--max-active + --max-queued`. That reservation is
+virtual, and Linux commits pages only as they are written, so it is the right number to size
+`--max-active` by and the wrong number to compare against `free`. A paged pool is bounded and its
+blocks are written only as sequences fill them, which is why the manifests use `--blocks`.
+
+### Concurrency, throughput and latency
+
+`--max-active` is the number of sequences one round advances, and therefore the batch size;
+`--max-queued` is the backlog accepted behind it (default `8 × --max-active`). Raising
+`--max-active` raises total throughput until the CPU is saturated and lowers each request's
+speed, because the model is one shared resource; `--max-queued` changes only how large a burst is
+queued before it is refused. [Performance](performance.md) measures the shape on two checkpoints:
+total throughput rises with concurrency while per-request latency rises with it.
+
+Do not set `--workers` from a node's core count. Its default is `GOMAXPROCS`, and Go's
+container-aware default follows the cgroup CPU quota, so a pod with `limits.cpu: 4` gets four
+workers even on a 128-core node. [Configuration](configuration.md) measures the `NumCPU` and
+`GOMAXPROCS` difference in a four-CPU scope. Set it only when several server processes share one
+pod or one CPU quota.
+
+### Sizing a pod
+
+The plan is the sum of three things, with the third measured rather than guessed:
+
+```text
+pod_memory = weights_resident_bytes
+           + pool_bytes (or the contiguous reservation)
+           + Go runtime and transient batch state
+```
+
+Use `requests.memory` for the planned figure plus headroom, and `limits.memory` a step above it.
+A limit below the weights is an OOMKill on every start; a request below the planned figure makes
+the scheduler place the pod on a node that will evict it. The Go runtime's heap does not return
+everything to the OS at once, so leave more than the arithmetic needs -- the manifest's 4 GiB
+request against 3.1 GiB of weights and pool leaves the rest as runtime headroom, and the 6 GiB
+limit is for a GC peak rather than a second model.
+
+CPU is the other half. Inference is CPU-bound, so `requests.cpu` is throughput and
+`limits.cpu` is a hard ceiling; a CPU limit that equals the request gives a fixed quota and
+(after adding `requests.memory` equal to the limit) Guaranteed QoS -- the example manifest keeps
+its memory request below the limit, so it is Burstable, which is a deliberate trade of eviction
+protection for schedulability. More cores help until the kernel's weight reads saturate the
+memory bus, and the three numbers that decide the useful point -- tokens per second, first-token
+latency and per-request latency -- come from [`orbix bench`](#baseline-before-a-rollout), not from
+a table here.
+
+### The example deployment
+
+The manifests in [`deploy/kubernetes/`](../deploy/kubernetes) are sized for the Qwen2.5-0.5B
+checkpoint above, in the default (widened) weight path:
+
+| Item                | Value              | Where it comes from                    |
+| ------------------- | ------------------ | -------------------------------------- |
+| Weights             | 2.35 GiB           | 630,167,424 × 4 bytes                  |
+| KV pool             | 768 MiB            | 2048 × 16 × 24 KiB                     |
+| Memory request      | 4 GiB              | planned 3.1 GiB plus runtime headroom  |
+| Memory limit        | 6 GiB              | room for a GC peak, not a second model |
+| CPU request/limit   | 4 cores            | choose from `orbix bench`              |
+| Replicas            | 2                  | availability, not throughput           |
+| `--shutdown-grace`  | 25s                | below the pod's 30s termination grace  |
+
+Change the checkpoint and every number changes. A 7B Q4_0 file advertised as 7.6B parameters
+multiplies to `7.6e9 × 4 = 30.4e9` bytes, or 28.3 GiB of weights **before any KV cache**, which
+is more than most single nodes should hand to one pod; [Configuration](configuration.md) gives
+the 26-29 GiB band for checkpoints advertised as 7B. That is a property of the default widening
+path, not a misconfiguration, and it is why this project runs small checkpoints. A memory-bound
+7B deployment can try `--quantized-weights` instead: it removes most of the expansion for 2-D
+Q4_0/Q8_0 matrices, but pays the batched-throughput cost above, so measure it on the node class
+before changing the manifest. If you do enable it, lower `requests.memory` to the encoded figure
+plus the cache and the widened remainder -- the 4 GiB in the table is for the default path.
+
+## The model volume
+
+The image contains no model. A GGUF checkpoint belongs in a volume (or a derived image), and the
+`Dockerfile`'s default `CMD` names `/models/model.gguf` as a placeholder so a run without `--model`
+fails on a path rather than starting a server with nothing to serve.
+
+The manifests mount a PersistentVolumeClaim read-only at `/models`. Three properties matter:
+
+- **Readable by uid 65534.** The image runs as `nobody` (the Dockerfile's `ARG UID=65534`). A
+  checkpoint owned by `root` with mode `600` is not readable, and the process exits before it
+  binds a port -- a CrashLoop whose log names the path it could not read. Either leave the file
+  world-readable or `chown` it to 65534.
+- **Populated before the first rollout.** Nothing in these manifests downloads a checkpoint.
+  Copy it in, then verify the copy: a truncated GGUF fails at load, and a wrong one serves the
+  wrong model. `sha256sum` on the host that produced the file is the check.
+- **One claim, two replicas.** The example claim uses `ReadWriteMany` because the pods may land on
+  different nodes; both mount it read-only. A storage class with only `ReadWriteOnce` forces one
+  replica (or a local volume pinned to a node). The access mode describes how nodes mount the
+  volume, not what the process may write: the pod's mount and the Deployment's volume are both
+  `readOnly: true`.
+
+The checkpoint's `general.name` becomes the model name the server reports and accepts; when the
+file has no such key the server answers as `orbix`. A request naming a different model gets
+`404 model_not_found`, so a second model is a second Deployment, Service and volume, not a second
+`--model` flag on the same process.
+
+## One model per process, and replicas
+
+A process serves exactly one checkpoint. Horizontal scaling is therefore simple in the API sense
+-- the endpoints are stateless, and a client may be routed to any replica -- and expensive in the
+resource sense: every replica pays the full weights, the full pool and the load time. There is no
+shared KV cache and no cross-replica prefix reuse; `--prefix-cache` is a per-process cache that a
+restart discards. This is why a replica is a throughput unit, not a high-availability freebie.
+
+The Deployment ships two replicas for node drains and rolling updates. A single replica is a
+valid deployment for a lab, but a voluntary disruption then takes the service down; use
+`maxUnavailable: 1` (or no PDB) with one replica rather than a PDB that blocks every drain.
+
+### Horizontal Pod Autoscaling is a weak fit
+
+HPA is not part of the manifests on purpose. The reasons are specific to a CPU inference server:
+
+- **CPU utilization is not a demand signal.** A loaded inference process pins its CPU quota
+  whenever it has work, so a utilization target is reached by any nontrivial traffic and the
+  autoscaler runs at its maximum, not at the load that actually needs another replica.
+- **Scale-up is not cheap.** A new pod reads a multi-gigabyte checkpoint and builds the engine
+  before it can answer; the readiness probe's first success is the end of that work, not the
+  start of it. A traffic spike is over before a replica that had to load the weights is useful.
+- **Memory, not CPU, is often the constraint.** Each replica needs the weights plus its pool;
+  two replicas need two copies. A node that fits one 7B model cannot be made to fit two by an
+  autoscaler.
+- **The useful signal is not an HPA resource metric.** The server exports `orbix_requests_queued`
+  and the HTTP duration and TTFT histograms, but HPA v2 cannot read a Prometheus gauge or
+  histogram without Prometheus Adapter or KEDA, and CPU is the only resource metric it reads
+  natively.
+
+If you still need elasticity, scale on a queue or concurrency metric through Prometheus Adapter
+or KEDA, keep `minReplicas` at the availability floor (2), give the autoscaler a long scale-down
+stabilization window, and make sure the node pool has room for the extra copy of the weights. The
+one CPU-target HPA worth writing down is a fallback for a homogeneous, model-size-fixed fleet:
+
+```yaml
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: orbix
+  namespace: orbix
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: orbix
+  minReplicas: 2
+  maxReplicas: 4
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 600
+```
+
+This is a sketch, not a recommendation: with CPU pinned by construction, 70% is a traffic switch
+more than a capacity measurement.
+
+## Rolling upgrades and draining
+
+A rollout creates a new pod, waits for its readiness probe, then sends `SIGTERM` to the old one.
+`serve` stops accepting, lets in-flight responses finish for `--shutdown-grace`, and only then
+stops the engine pump; the ordering is in `cmd/orbix/serve.go` and
+[Usage](usage.md#behind-a-reverse-proxy) measures what a client sees when it is wrong.
+
+Two timeouts must be ordered, and the pod spec makes both explicit:
+
+```text
+terminationGracePeriodSeconds  ≥  --shutdown-grace  +  shutdownSettle (2s)
+30s                            ≥  25s               +  2s
+```
+
+The kubelet sends `SIGKILL` when the pod grace expires. A `--shutdown-grace` at or above it is
+never reached: the process dies mid-drain, the `grace expired` line is never printed, and a
+stream ends without `[DONE]`. [Usage](usage.md#behind-a-reverse-proxy) records a controlled pair
+showing that this is the ordering of the two numbers, not the length of the generation.
+
+The drain grace must cover a batch, not one reply. Concurrent streams share the engine, so their
+remaining time is the batch's; eight 128-token streams on a 1B model need tens of seconds. Size
+the pair from the largest `--max-tokens` and `--max-active` you allow, or accept that the last
+batch is cut and let clients retry. A cut stream carries `finish_reason: "length"` and no
+`[DONE]`; a cut non-streaming request answers 503. Treat "no `[DONE]`" as incomplete, not as a
+finished response.
+
+There is no pre-stop sleep in the manifests because the image is `scratch` and has no shell or
+`sleep`. Endpoint removal and `SIGTERM` race therefore: a request the network routes to the pod
+after the drain has started may be refused or dropped rather than drained. Clients should retry
+503s and connection errors, and a stream that ends without `[DONE]` should be re-established
+rather than resumed. If your platform needs a delay, add a sidecar or an `exec` pre-stop with a
+binary that can wait -- do not assume `/bin/sh` exists.
+
+`maxSurge: 1` with `maxUnavailable: 0` keeps full capacity during a rollout at the price of a
+third copy of the weights fitting somewhere while the new pod starts. On a node pool sized for
+exactly two copies, use `maxUnavailable: 1` and `maxSurge: 0`: a surge pod that cannot be
+scheduled is a rollout that never starts.
+
+## The Kubernetes manifests
+
+[`deploy/kubernetes/`](../deploy/kubernetes) contains a kustomization and five objects:
+
+| File                         | What it is                                                   |
+| ---------------------------- | ------------------------------------------------------------ |
+| `namespace.yaml`             | the `orbix` namespace, with restricted pod-security labels   |
+| `persistentvolumeclaim.yaml` | the model volume, mounted read-only by the pod               |
+| `deployment.yaml`            | one container, one model, probes, resources, securityContext |
+| `service.yaml`               | ClusterIP on port 80 to the container's 8080                 |
+| `poddisruptionbudget.yaml`   | one voluntary disruption at a time                           |
+
+Apply them with `kubectl apply -k deploy/kubernetes`, after the storage class, image pull access
+and the checkpoint in the volume exist. The Deployment assumes the Dockerfile's entrypoint
+(`/orbix`) and overrides only the CMD, so `args` starts at `serve`.
+
+The container is deliberately locked down: `runAsNonRoot` with uid and gid 65534, a read-only
+root filesystem, all capabilities dropped, `allowPrivilegeEscalation: false`, and the
+`RuntimeDefault` seccomp profile. The process needs none of that: it reads the checkpoint, binds
+a port above 1024, and writes only to stdout and stderr. If a future feature needs a writable
+path, add a small `emptyDir` at that path rather than dropping `readOnlyRootFilesystem`.
+
+**The image tag is the release, and a release is not this tree.** The repository's release
+workflow builds `ghcr.io/pplmx/orbix:<version>` and `<major>.<minor>` from a version tag, for
+linux/amd64 and linux/arm64; `0.4.0` is the latest published release. It predates `/readyz`,
+`--api-key`, the other hardening flags and the three HTTP SLO families, so a Deployment that
+points readiness at `/readyz` and pulls `0.4.0` stays NotReady forever, and this page's alerts
+have no HTTP series to read. Build and publish an image from the commit
+you are deploying (the Dockerfile is the build), replace the Deployment's image tag, and pin the
+digest; or, while deploying `0.4.0`, point the readiness probe at `/healthz` (startup and
+liveness already use it) and accept that authentication is the ingress's job. There is no
+immutable tag for an unreleased tree, and inventing one here would be a tag that does not pull.
+
+### Probes
+
+| Probe     | Path       | Why that path                                                                                                  |
+| --------- | ---------- | -------------------------------------------------------------------------------------------------------------- |
+| startup   | `/healthz` | a slow load must not be mistaken for a dead process                                                            |
+| liveness  | `/healthz` | only "the process can answer" should trigger a restart                                                         |
+| readiness | `/healthz` | the shipped manifest pins `0.4.0`, which has no `/readyz`; `/healthz` already implies the weights are resident |
+
+`serve` builds the engine before it calls `net.Listen`, so a `200` from `/healthz` already means
+the weights are resident. `/readyz` is the loading-aware route added after `0.4.0`: it answers 503
+with `{"status":"loading"}` until the server calls `MarkReady`, then 200. `serve` marks itself
+ready before the HTTP server starts accepting, so a normal process answers 200 from its first
+request; the 503 branch exists for an embedded caller that has not marked the server ready, or
+for a future asynchronous load. The manifest uses `/healthz` for readiness because its pinned
+image predates `/readyz`; switch the probe path to `/readyz` in the same commit that republishes
+the image.
+
+Both routes are exempt from `--api-key` and from `--rate-limit`, so the kubelet needs no Secret
+and a probe never spends a bucket token. The startup probe allows 5 minutes (`60 × 5s`) -- raise
+it for a checkpoint on cold or network storage.
+
+The image has no shell, so use `httpGet` probes as above or an `exec` probe that runs
+`/orbix healthcheck --addr http://127.0.0.1:8080 --quiet`. The exec form is what
+[Usage](usage.md#probing-it) documents for a loopback-bound server and it checks the body's
+`status`, not just the status code. The `httpGet` form checks the status code only, which is
+enough because nothing else should be listening on the pod's port.
+
+## Authentication, TLS and rate limiting
+
+The server has four independent, opt-in controls: authentication, TLS, rate limiting and a
+per-request deadline. With none of them set, it behaves exactly as it did before they existed.
+`orbix help serve` is the authority for the spelling and the current defaults; this table is the
+deployment reading.
+
+| Flag                      | Default | What it does                                                                                                      |
+| ------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------- |
+| `--api-key`               | empty   | require `Authorization: Bearer <key>`; repeatable or comma-separated; `ORBIX_API_KEY` is the environment fallback |
+| `--tls-cert`, `--tls-key` | empty   | serve HTTPS (TLS 1.2+); both or neither; loaded once, so rotation is a restart                                    |
+| `--rate-limit`            | 0       | token bucket in requests per second, per API key or per client IP                                                 |
+| `--rate-burst`            | 0       | bucket size; 0 means one second of the rate, at least one                                                         |
+| `--request-timeout`       | 0       | per-request deadline; non-streaming answers 504, a stream ends in band                                            |
+
+When authentication is enabled the surface is default-deny: `/healthz` and `/readyz` are exempt,
+**`/metrics` is not**. A Prometheus scrape with `--api-key` set must carry a bearer token or it
+receives 401 with `WWW-Authenticate: Bearer` and `invalid_api_key`. The 401 response does not echo the presented
+key, and neither does the log.
+
+For a Kubernetes deployment, inject the key from a Secret rather than a flag so it does not
+appear in the pod spec:
+
+```yaml
+env:
+  - name: ORBIX_API_KEY
+    valueFrom:
+      secretKeyRef:
+        name: orbix-api-key
+        key: api-key
+```
+
+The manifests in this repository leave authentication off and terminate TLS at an ingress: the
+server has no built-in authorization model (one key grants every endpoint), no per-key quota
+beyond the global bucket, and no certificate hot reload. If the ingress is not an option, use
+`--tls-cert`/`--tls-key` and change the Service protocol and the probes' scheme together, then
+test the pair on a staging cluster; a probe that speaks HTTP to a TLS port fails closed and a
+restart loop follows.
+
+When a stream has already sent its 200 and headers, `--request-timeout` cannot answer 504. The
+engine request is cancelled and the stream ends with an in-band chunk carrying
+`finish_reason: "error"` and no `[DONE]`; non-streaming completions and embeddings answer 504.
+A client must read the in-band error rather than infer success from the 200.
+
+## Metrics and alerting
+
+`/metrics` carries the engine families and three HTTP families in Prometheus text format. The
+full list is in the [CLI reference](cli.md#metrics); the HTTP families are the ones an SLO is
+written against:
+
+- `orbix_http_responses_total{status="<code>"}` -- every finished HTTP response, split by the
+  status the handler wrote, including the 401, 429 and 504 written by the auth, rate-limit and
+  deadline layers. A `/metrics` scrape is not counted.
+- `orbix_http_request_duration_seconds` -- a histogram of whole-handler time; for a stream this
+  is the whole stream, not a first-token figure. Bounds are 1, 2.5, 5, 10, 25, 50, 100, 250,
+  500ms and 1, 2.5, 5, 10, 30, 60, 120s.
+- `orbix_time_to_first_token_seconds` -- a histogram fed only by a stream that wrote its first
+  content chunk. A blocking (`stream=false`) request and a stream that ended before its first
+  chunk record no sample at all. Bounds are 10, 25, 50, 100, 250, 500ms and 1, 2.5, 5, 10, 20,
+  30, 60s.
+
+The three HTTP families are always present, so a zero is a measurement rather than "the feature
+is off"; they are exported by `internal/server/httpmetrics.go`. `/metrics` is excluded on
+purpose: a scrape would make every sample a function of the scrape interval, and a scrape's
+latency is the scraper's, not a client's. Health probes are *not* excluded -- `/healthz` and
+`/readyz` are ordinary counted requests -- which matters on a low-traffic deployment where the
+kubelet's 200s can dominate the denominator and the p95.
+
+The engine families are still conditional: the pool gauges without `--blocks`, the trace counter
+without `--otlp-endpoint`, and the auth and rate-limit counters without those flags. An omitted
+family is not a zero: a dashboard that treats "no data" as "zero" reports a healthy server that is
+not being measured.
+
+A minimal scrape configuration against the Service, with authentication enabled:
+
+```yaml
+scrape_configs:
+  - job_name: orbix
+    scrape_interval: 15s
+    metrics_path: /metrics
+    scheme: http
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/orbix-api-key
+    static_configs:
+      - targets: ["orbix.orbix.svc:80"]
+```
+
+Without `--api-key`, delete the `authorization` block. With TLS at the server, change `scheme` and
+the target as well. The alert rules group by `namespace` and `pod`; a Kubernetes service-discovery
+scrape supplies both through relabeling, while a static target has only `instance` and the rules
+still evaluate with empty grouping labels. `/metrics` is not one of the probe paths, so it is
+subject to `--rate-limit`:
+a 15-second interval is well inside any sensible bucket, and the probes do not spend tokens, but
+size the bucket with the scrape in mind or terminate limiting at the ingress.
+
+### The rules
+
+[`deploy/prometheus/orbix.rules.yml`](../deploy/prometheus/orbix.rules.yml) contains the alerts
+whose expressions use only orbix families:
+
+| Alert                             | Fires when                                                   |
+| --------------------------------- | ------------------------------------------------------------ |
+| `OrbixHTTP5xxRatioHigh`           | 5xx responses exceed 1% of all HTTP responses over 10m       |
+| `OrbixHTTPRequestDurationP95High` | whole-handler p95 above 10s over 15m                         |
+| `OrbixHTTPRequestDurationP99High` | whole-handler p99 above 60s over 15m                         |
+| `OrbixTTFTP95High`                | stream TTFT p95 above 2.5s over 10m                          |
+| `OrbixQueueFullRefusals`          | the queue-full counter is moving -- 503s with `Retry-After`  |
+| `OrbixKVPoolRefusals`             | the pool counter is moving -- 503 or an in-band stream error |
+| `OrbixServerErrorRatioHigh`       | `reason="error"` exceeds 0.2% of submitted sequences         |
+| `OrbixQueueBacklog`               | the backlog is longer than one full scheduling round         |
+| `OrbixActiveSaturated`            | every scheduling slot has been busy for fifteen minutes      |
+| `OrbixKVPoolNearlyFull`           | less than 5% of the pool is free (paged servers only)        |
+| `OrbixAuthFailures`               | the 401 counter is moving (only with `--api-key`)            |
+| `OrbixRateLimited`                | the 429 counter is moving (only with `--rate-limit`)         |
+| `OrbixTraceSpansDropped`          | traces are incomplete (only with `--otlp-endpoint`)          |
+
+`OrbixHTTP5xxRatioHigh` is the SLO symptom rule. Its denominator is every finished HTTP response
+(probes included, `/metrics` excluded), and `clamp_min(..., 1e-9)` guards the division by zero:
+with no traffic the numerator has no series either, so the rule is absent rather than `0/0`. The
+threshold is 1%, twice the 99.5% availability target below. The `status` label says what to do:
+503 points at OrbixQueueFullRefusals or OrbixKVPoolRefusals, 504 at `--request-timeout`, and 500
+at the access log. Status 401 and 429 are 4xx and deliberately outside the ratio; they have their
+own counters and their own rules.
+
+The three latency alerts use `histogram_quantile` over the two histograms above. A quantile that
+lands inside a wide bucket is only as precise as that bucket, so the shipped thresholds sit on
+bucket boundaries where possible: TTFT at 2.5s, duration at 10s and 60s. The duration histogram
+has no path, method or stream label and a stream contributes its whole duration, so the p95/p99
+rules are fleet-wide regression signals rather than per-endpoint SLOs; per-endpoint latency needs
+the ingress or the access log. The TTFT rule has samples only from streams that delivered
+content: a blocking request, or a stream that ended before its first chunk, is absent rather than
+zero, and a deployment serving only blocking requests has no TTFT data and never fires it.
+
+`OrbixServerErrorRatioHigh` is the engine's view, not a second copy of the HTTP ratio. A
+non-streaming failure usually appears in both; a stream that already sent its 200 appears only
+here, and in OrbixKVPoolRefusals when the cause is capacity. The cause rules intentionally fire
+beside the 5xx ratio -- they name the flag to change while the ratio names the symptom.
+
+[`deploy/prometheus/container.rules.yml`](../deploy/prometheus/container.rules.yml) covers memory,
+which orbix does not export. It uses `container_memory_working_set_bytes` from cAdvisor and
+`kube_pod_container_resource_limits` and `kube_pod_container_status_last_terminated_reason` from
+kube-state-metrics -- adjust the label selectors to your scrape labels. Together they catch an
+OOMKill after the fact and a working set within 10% of the limit before it.
+
+Validate both files with the same Prometheus version that will load them:
+
+```bash
+promtool check rules deploy/prometheus/orbix.rules.yml deploy/prometheus/container.rules.yml
+```
+
+## Failure modes
+
+| What you see                                    | What it is                                                | What to do                                                                                          |
+| ----------------------------------------------- | --------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| Pod restarts, `OOMKilled` in `kubectl describe` | weights plus pool exceeded the memory limit               | raise the limit, lower `--blocks`, or use a smaller checkpoint; recompute weights as parameters × 4 |
+| CrashLoop with `no such file`                   | the checkpoint is not at `--model`                        | fix the volume and the path; check the file is readable by uid 65534                                |
+| CrashLoop with a permission error               | the GGUF is root-owned mode 600                           | chmod or chown it to 65534                                                                          |
+| Readiness never turns green                     | the model is still loading, or `/readyz` is 404           | raise the startup allowance; use an image with `/readyz` or probe `/healthz`                        |
+| `OrbixHTTP5xxRatioHigh` firing                  | 500, 503 or 504 in `http_responses_total`                 | split by `status`; 503 -> queue/pool rules, 504 -> `--request-timeout`, 500 -> access log           |
+| TTFT or duration p95/p99 alert                  | queue wait, prefill/decode slowdown, or a long stream     | check queue and pool first, then `orbix bench`; TTFT covers streams only                            |
+| 503 with `Retry-After`, queue counter moving    | the backlog is full                                       | raise `--max-queued`/`--max-active`, add replicas, or shed load                                     |
+| 503 or an in-band error, pool counter moving    | a running sequence could not get a block                  | raise `--blocks`, lower `--block-size`, shorten prompts or `max_tokens`                             |
+| 400 naming "blocks"                             | the request needs more blocks than the pool can ever hold | raise `--blocks` or make the request smaller; retrying does not help                                |
+| A stream ends without `[DONE]`                  | the drain grace expired or the pod was killed             | raise `--shutdown-grace` below the pod grace; have clients retry                                    |
+| 504 `request_timeout`                           | `--request-timeout` expired                               | raise it, lower `--max-tokens`, or shrink the batch                                                 |
+| 401 next to a new client                        | auth is on and the token is missing or stale              | fix the client; check the access log for the path and source                                        |
+| 429 with `Retry-After`                          | the rate bucket for that key or IP is empty               | raise `--rate-limit`/`--rate-burst`, or move limiting to the ingress                                |
+| `OrbixTraceSpansDropped` firing                 | collector down, slow, or rejecting inside a 200           | check the collector's own metrics first; requests keep succeeding                                   |
+| CPU throttling while latency climbs             | `limits.cpu` is below what the batch needs                | remove the limit or raise it and add CPU; check `--max-active`                                      |
+
+Two of these deserve a second sentence. An OOMKill after a deploy is usually a copied
+`--blocks`: the pool's size follows the block count, not the checkpoint. And a stream cut on a
+rolling update is expected to be *silent* to a client that only reads the status: the response is
+a 200 whose body stops before `[DONE]`, so clients must treat the sentinel as the completion
+signal.
+
+## SLOs without a GPU
+
+Orbix is CPU-only; there is no CUDA, device plugin or GPU resource to request. That is a
+positioning statement as much as a deployment fact: for a 7B model at high concurrency, a CPU
+deployment is not a cheaper version of a GPU one, it is a different scale. The capacity plan and
+the SLOs should say so. A reasonable starting shape:
+
+| SLO                 | Suggested target                      | Where the number comes from                                                                                          |
+| ------------------- | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Availability        | 99.5% of responses answer without 5xx | `30 × 24 × 0.005 = 3.6` hours of budget a month; `orbix_http_responses_total{status=~"5.."}`; probes included        |
+| Capacity refusals   | < 0.25% of requests over 30 days      | `OrbixQueueFullRefusals`/`OrbixKVPoolRefusals` and `status="503"`; the 5xx alert fires at 1%, twice the total budget |
+| In-band errors      | < 0.1% of sequences                   | `reason="error"` counter; the alert fires at 0.2%                                                                    |
+| First-token latency | p95 from `orbix bench`                | `orbix_time_to_first_token_seconds` p95; streams only, blocking replies have no sample                               |
+| Request duration    | p95/p99 from `orbix bench`            | `orbix_http_request_duration_seconds`; whole handler, whole stream, no path label                                    |
+| Inter-token latency | client-side only                      | Not derivable from `/metrics`; use the client or the bench                                                           |
+| Throughput          | peak measured tokens/s × 0.5 headroom | `orbix bench` median                                                                                                 |
+
+The percentages are policy choices, not measurements. The latency and throughput targets must be
+set on the host and checkpoint that will run; the histograms give you p95/p99 and TTFT once there
+is traffic, but the duration histogram mixes blocking and streaming requests and carries no path
+label, so a per-endpoint SLO still needs the ingress or the access log. TTFT is stream-only: a
+blocking-only deployment has no samples and the TTFT alert cannot fire, so write its latency SLO
+against request duration. The shipped thresholds are starting points -- 2.5s for TTFT and 10s/60s
+for duration, all on bucket boundaries -- and should be moved to the baseline from the next
+section. The practical reading of the CPU-only constraint is to keep the model small, keep
+`--max-active` below the point where per-request latency misses the target, and add replicas for
+throughput rather than expecting a bigger node to behave like a GPU.
+
+## Baseline before a rollout
+
+Run the benchmark on the deployment's own node class and checkpoint before choosing resources or
+SLO targets. `orbix bench` prints the conditions it ran under; the first sample of a session reads
+lower than the rest, so discard it or run twice and read the second
+([Performance](performance.md#performance-expectations) records the gap).
+
+```bash
+# Every scenario in one table, with medians over three samples.
+orbix bench --model /models/model.gguf --suite --repeat 3
+
+# The concurrency levels the deployment will actually serve at, one run each,
+# then repeat the command three times and compare medians.
+orbix bench --model /models/model.gguf --concurrency 1 --max-tokens 128 --requests 8
+orbix bench --model /models/model.gguf --concurrency 4 --max-tokens 128 --requests 16
+orbix bench --model /models/model.gguf --concurrency 8 --max-tokens 128 --requests 16
+```
+
+Record the node's CPU model, `nproc`, memory, load average and the Go version with the numbers.
+The suite's absolute figures age; its paired rows -- paged against contiguous, reuse against
+none, shortest against FIFO -- are the comparisons to carry into a sizing decision. A benchmark
+run outside the cluster answers a different question from one inside the pod: run the same command
+in a one-off pod or Job with the production image, model volume and CPU limit, so `GOMAXPROCS` and
+the memory ceiling are the deployment's. The image is `scratch`, so the command is `/orbix` itself
+rather than a shell wrapper; do not run it against a pod that is serving traffic, where the
+benchmark and the server compete for the same quota.
+
+Finally, size the pool from the baseline and the request mix, not from the context window alone.
+The pool must hold at least `ceil(context_length / block_size)` blocks for one request to be able
+to use the whole window, and enough blocks for the concurrent requests the SLO assumes. With
+`--prefix-cache`, add the index's retained prefixes: the pool is the working set for in-flight
+requests plus the index, and sizing it for concurrency alone leaves the free-block floor near a
+handful ([Configuration](configuration.md) measures the paged cache's floor).
+
+## Limits
+
+- **CPU only.** No GPU support, and no plan for it here; a GPU deployment belongs to a different
+  engine.
+- **One checkpoint per process.** Multi-model serving is several Deployments and Services, not a
+  router inside orbix.
+- **The weight footprint depends on the load path.** `serve` widens to float32 by default: four
+  bytes per parameter at rest, whatever the file size. `--quantized-weights` keeps 2-D Q4_0/Q8_0
+  matrices encoded (about 5.6x less RSS on the example) at a batched-throughput cost; it is not a
+  drop-in default.
+- **HTTP latency has no endpoint label.** The duration histogram is whole-handler and includes
+  an entire stream; per-route SLOs need ingress or access-log data. TTFT covers streams only, and
+  a blocking-only deployment has no TTFT samples.
+- **Probe traffic is in the HTTP SLO.** `/healthz` and `/readyz` are counted in the status and
+  duration families; only `/metrics` is excluded. On a low-traffic deployment the kubelet's 200s
+  are a material share of the denominator.
+- **No memory metric in `/metrics`.** The container rules use cAdvisor and kube-state-metrics.
+- **Authentication is one global key set.** Every key may call every endpoint; there is no
+  per-tenant model or token quota, and no certificate reload.
+- **HPA cannot see queue depth without an adapter.** CPU is a poor proxy; see the section above.
+- **This is a learning project.** The API is pre-alpha and may change; pin the image by digest
+  for anything that has to be reproducible.

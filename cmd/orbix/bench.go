@@ -32,6 +32,9 @@ func cmdBench(args []string) error {
 	concurrency := fs.Int("concurrency", 1, "requests in flight at once")
 	cache := registerCacheFlags(fs, true)
 	prefixCache := fs.Bool("prefix-cache", false, "reuse KV blocks across requests that share a prompt prefix")
+	quantizedWeights := fs.Bool("quantized-weights", false,
+		"keep Q4_0/Q8_0 matrices encoded instead of widening them at load; compare this "+
+			"before choosing it, because batched decode is slower even though memory is lower")
 	policy := fs.String("policy", "fifo", "admission policy when more requests are ready than --concurrency: fifo, shortest, or fair")
 	requests := fs.Int("requests", 0, "total requests; 0 means one per concurrency slot")
 	prompt := fs.String("prompt", "Once upon a time", "prompt for each request")
@@ -100,12 +103,13 @@ func cmdBench(args []string) error {
 		return err
 	}
 	eng, err := engine.New(*model, engine.Options{
-		MaxActive:   *concurrency,
-		Policy:      schedPolicy,
-		Workers:     *cache.workers,
-		BlockSize:   plan.blockSize,
-		Blocks:      plan.blocks,
-		PrefixCache: *prefixCache,
+		MaxActive:        *concurrency,
+		Policy:           schedPolicy,
+		Workers:          *cache.workers,
+		BlockSize:        plan.blockSize,
+		Blocks:           plan.blocks,
+		PrefixCache:      *prefixCache,
+		QuantizedWeights: *quantizedWeights,
 	})
 	if err != nil {
 		return err

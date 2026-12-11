@@ -123,6 +123,21 @@ func newTestServerConfig(t *testing.T, model gguftest.Model, extra Config) (*Ser
 	if extra.Trace != nil {
 		conf.Trace = extra.Trace
 	}
+	if len(extra.APIKeys) > 0 {
+		conf.APIKeys = extra.APIKeys
+	}
+	if extra.RateLimit != 0 {
+		conf.RateLimit = extra.RateLimit
+	}
+	if extra.RateBurst != 0 {
+		conf.RateBurst = extra.RateBurst
+	}
+	if extra.RequestTimeout != 0 {
+		conf.RequestTimeout = extra.RequestTimeout
+	}
+	if extra.Clock != nil {
+		conf.Clock = extra.Clock
+	}
 	srv, err := New(eng, tok, conf)
 	if err != nil {
 		t.Fatalf("New: %v", err)

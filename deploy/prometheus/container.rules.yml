@@ -1,0 +1,69 @@
+# Container memory alerts for an orbix pod.
+#
+# These are NOT orbix /metrics families. orbix exports engine counters, table counts and the
+# model name; it deliberately does not run a process-memory exporter. The numbers used here come
+# from the kubelet's cAdvisor endpoint and kube-state-metrics, which every standard Prometheus
+# Kubernetes setup scrapes:
+#
+#   container_memory_working_set_bytes          cAdvisor (via kubelet)
+#   kube_pod_container_resource_limits          kube-state-metrics
+#   kube_pod_container_status_last_terminated_reason  kube-state-metrics
+#
+# If your relabeling drops the namespace/pod/container labels or your scrape selects a different
+# kube-state-metrics namespace, adjust the selectors. Validate with:
+#
+#   promtool check rules deploy/prometheus/container.rules.yml
+#
+# The memory limit these rules compare against is the Deployment's 6Gi. If you change that limit
+# (because you changed checkpoint, pool size or concurrency -- see docs/deployment.md), the
+# percentage rule follows automatically; the OOMKilled rule does not need the limit at all.
+groups:
+  - name: orbix-container-memory
+    rules:
+      - alert: OrbixContainerMemoryNearLimit
+        expr: |
+          max by (namespace, pod, container) (
+            container_memory_working_set_bytes{namespace="orbix", container="orbix"}
+          )
+          /
+          max by (namespace, pod, container) (
+            kube_pod_container_resource_limits{
+              namespace="orbix", container="orbix", resource="memory"
+            }
+          )
+          > 0.9
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Orbix's working set is within 10% of its memory limit"
+          description: >-
+            The widened weights plus the KV pool are the planned part; the remaining headroom is
+            for the Go runtime and transient batches. A working set this close to the limit for
+            ten minutes is a cgroup OOM waiting for the next concurrent request. Either raise
+            the limit (and the request, or the pod becomes unschedulable) or lower --blocks /
+            --max-active. Do not lower the limit to force the process to shrink: weights are
+            four bytes per parameter and do not shrink.
+
+      - alert: OrbixContainerOOMKilled
+        expr: |
+          max by (namespace, pod, container) (
+            kube_pod_container_status_last_terminated_reason{
+              namespace="orbix", container="orbix", reason="OOMKilled"
+            }
+          ) == 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "An Orbix container was OOMKilled"
+          description: >-
+            The container's last termination was the cgroup OOM killer, not a graceful exit. The
+            series keeps the last reason, so this stays true after the pod restarts: it says the
+            most recent exit was an OOM, not that the container is failing right now. The pod
+            reloads the checkpoint after such a restart, so its throughput is gone for the length
+            of that load. Check `kubectl -n orbix describe pod <pod>` for the limit and the actual
+            usage, and compare the limit against weights (parameters x 4 bytes) plus the pool
+            (blocks x block_size x per-position bytes, see docs/deployment.md). The usual cause
+            is a checkpoint larger than the manifest's 0.5B sizing, or a --blocks value copied
+            from a smaller model.

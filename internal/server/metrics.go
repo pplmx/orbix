@@ -13,7 +13,8 @@ import (
 // unrelated exporter in the same process.
 const metricsNamespace = "orbix"
 
-// handleMetrics serves the engine's counters in Prometheus's text exposition format.
+// handleMetrics serves the engine's counters and the HTTP layer's SLO series in Prometheus's
+// text exposition format.
 //
 // The format is written by hand rather than pulled in as a client library, for the same
 // reason the GGUF parser is: it is four lines of syntax, and a dependency that
@@ -25,10 +26,16 @@ const metricsNamespace = "orbix"
 // Prometheus is the de-facto convention here; the same numbers are what any other
 // collector would want, so a different system only needs a different encoder, not
 // different counters.
+//
+// The HTTP families (responses by status, request duration, time to first token) are exported
+// first and always, unlike the refusal, pool and tracing families below: they are transport
+// facts, so a zero is a measurement rather than "the feature is off". Their buckets and the
+// reason a /metrics scrape is excluded from them are in httpmetrics.go.
 func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	st := s.eng.Stats()
 
 	var b metricsBuilder
+	s.metrics.export(&b)
 	b.help("requests_submitted_total", "Requests accepted into the engine, in cumulative total.",
 		"counter", st.RequestsSubmitted)
 	b.help("requests_finished_total", "Requests that reached their end, whatever the reason.",
@@ -95,6 +102,25 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 			"pool was found exhausted before the response started, or a stream ended with "+
 			"finish_reason error when it ran out after the response had begun.",
 		"counter", s.refusedPool.Load())
+
+	// The hardening counters follow the same rule as tracing and the pool gauges: exported only
+	// when the feature is on. A zero auth-failure count on a server without authentication
+	// would read as "nobody has tried the wrong key" when the truth is that no key exists --
+	// and a deployment alerting on it would page for a metric that is structurally always zero.
+	if len(s.apiKeyHashes) > 0 {
+		b.help("auth_failures_total",
+			"Requests refused with 401 because the Authorization header carried no key "+
+				"matching the configured --api-key, in cumulative total. /healthz and /readyz "+
+				"are exempt and never counted.",
+			"counter", s.authFailures.Load())
+	}
+	if s.limiter != nil {
+		b.help("rate_limited_total",
+			"Requests refused with 429 because the caller's token bucket was empty, in "+
+				"cumulative total. Refilling the bucket admits the next request, so this is a "+
+				"rate signal rather than a sign of a broken client.",
+			"counter", s.rateLimited.Load())
+	}
 
 	// The pool block counts are only meaningful for a paged engine. Exporting zeros for
 	// a contiguous one would make "the pool is empty" indistinguishable from "there is no
@@ -190,6 +216,27 @@ func (b *metricsBuilder) labeledSeries(name, doc, typ, label string, values []la
 		fmt.Fprintf(&b.buf, "%s_%s{%s=\"%s\"} %s\n", metricsNamespace, name, label,
 			escapeLabelValue(v.label), formatFloat(v.value))
 	}
+}
+
+// histogram writes a fixed-bucket histogram's samples.
+//
+// httpHistogram stores non-cumulative bucket counts, while every _bucket sample has to be
+// cumulative -- the +Inf bucket is the total count -- so the running total is added up here.
+// Keeping the addition in the encoder means the observation path stores the bucket it landed
+// in and nothing else, and there is one place for the cumulative rule to be wrong.
+func (b *metricsBuilder) histogram(name, doc string, h histogramSnapshot) {
+	fmt.Fprintf(&b.buf, "# HELP %s_%s %s\n", metricsNamespace, name, doc)
+	fmt.Fprintf(&b.buf, "# TYPE %s_%s histogram\n", metricsNamespace, name)
+	var cumulative uint64
+	for i, bound := range h.bounds {
+		cumulative += h.counts[i]
+		fmt.Fprintf(&b.buf, "%s_%s_bucket{le=\"%s\"} %d\n", metricsNamespace, name,
+			formatFloat(bound), cumulative)
+	}
+	cumulative += h.counts[len(h.bounds)]
+	fmt.Fprintf(&b.buf, "%s_%s_bucket{le=\"+Inf\"} %d\n", metricsNamespace, name, cumulative)
+	fmt.Fprintf(&b.buf, "%s_%s_sum %s\n", metricsNamespace, name, formatFloat(h.sum))
+	fmt.Fprintf(&b.buf, "%s_%s_count %d\n", metricsNamespace, name, h.count)
 }
 
 // labeledValue is one label value and its number.

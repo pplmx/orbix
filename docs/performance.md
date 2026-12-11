@@ -704,6 +704,35 @@ that stopped visiting nearly every entry could get there, which is a different a
 than a faster version of this one. The engine as a whole is bounded by the bandwidth and
 multiply-add arithmetic above, where the same request moves 2.3 GiB of weights per token.
 
+**Quantized weights: memory for throughput.** The default load path widens every tensor to
+float32, which is why a 0.5B checkpoint is 2.3 GiB resident. `--quantized-weights` (serve and
+bench) instead keeps 2-D Q4_0/Q8_0 matrices in their encoded blocks and decodes each block
+inside the multiply; `internal/qmat` does that with the same float32 values and accumulation
+order, and the two paths are compared bit for bit in `internal/llama/quantized_test.go`. On
+Qwen2.5-0.5B Q4_0, three runs each:
+
+| figure               |         float32 |      `--quantized-weights` |
+| -------------------- | --------------: | -------------------------: |
+| resident weights     | 2,520,383,488 B | 422,496,256 B (5.97x less) |
+| RSS after load       |         2.99 GB |       0.53 GB (5.61x less) |
+| load time            |         2.547 s |            2.782 s (+9.2%) |
+| single-stream decode |     18.81 tok/s |        19.91 tok/s (+5.8%) |
+| batch-8 decode       |     45.34 tok/s |       40.49 tok/s (-10.7%) |
+
+The trade is explicit and the flag is off by default: it buys memory, gives a small
+single-stream gain, and costs batched throughput, because a batched pass amortises each widened
+weight across eight rows while the fused path still decodes it per row. It is for
+memory-bound or low-concurrency deployments; a throughput-bound server should keep the float32
+path until the per-projection dispatch overhead is addressed. Only 2-D Q4_0/Q8_0 tensors whose
+row ends on a 32-weight block boundary are kept encoded; other formats, 3-D expert stacks and
+F32 norms and biases are widened exactly as before.
+
+```sh
+MODEL=/path/to/qwen2.5-0.5b-instruct-q4_0.gguf ORBIX_BENCH_WORKERS=128 \
+  go test -run '^$' -bench BenchmarkDecodeStepQuantized -benchtime=2s -count=3 \
+  -timeout 30m ./internal/llama/
+```
+
 **Conclusion.** A 100x speed-up is not reachable for this code path on this host. One stream
 cannot exceed 20.3x against the best bandwidth measured on weights alone (18.3x once the reply's
 K/V is counted), 18.3x against the kernel's own achieved read (16.5x with K/V), 1.83x against one

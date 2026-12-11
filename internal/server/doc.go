@@ -49,11 +49,24 @@
 // what it may try should not be told the bodyless verb is unsupported. A client that read the paragraph above as the whole set would miss the two a
 // mistyped path produces.
 //
-// The two routes outside /v1 are not behind that router: /healthz and /metrics answer a
-// method they do not take with the mux's own plain-text "Method Not Allowed" and an Allow
+// The three routes outside /v1 are not behind that router: /healthz, /readyz and /metrics
+// answer a method they do not take with the mux's own plain-text "Method Not Allowed" and an Allow
 // header, in the same spirit as the plain-text 404 a path outside the API gets. A client
 // that only talks to /v1 needs one decoder; one that probes /healthz with the wrong method
 // gets the text Go writes.
+//
+// /healthz and /readyz answer different questions. Liveness says the process is alive and stays
+// 200 even while the server is not ready to serve; readiness says a request will be accepted, is
+// 503 until MarkReady, and is the route a deployment's readiness probe should use. MarkReady is
+// called by whoever owns the load -- cmd/orbix does after the engine and pump exist -- because
+// only that caller knows when the model is resident.
+//
+// Authentication, rate limiting and a per-request deadline are opt-in through Config and are
+// installed as middleware only when configured, so a server with none of them serves exactly the
+// chain it served before they existed. The health routes are exempt from both authentication and
+// the limiter: an orchestrator's probe cannot carry an application secret, and a throttled probe
+// would report a healthy process as unready. /metrics is not exempt -- it is a scraper's request
+// and carries the bearer token when authentication is on.
 //
 // invalid_type is separate from invalid_json because they ask different things of the
 // caller: a body that did not parse has to be re-sent, while a field of the wrong type has

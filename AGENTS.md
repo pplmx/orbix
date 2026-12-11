@@ -124,8 +124,8 @@ done | awk 'NR==1{p=$0;n=1;next}{n++; if($0!=p)ch++; p=$0}
 外部依赖逐个判断，不是禁令。`go.mod` 目前没有 require 行，这是结论不是前提。判据：**库替我们承担的复杂度，是否大于它自身的复杂度**。
 
 1. 标准库已覆盖的用标准库：`flag`、`encoding/json`、`net/http`、`crypto/rand`，服务端访问日志用 `log/slog`（`serve --log-format`）。
-2. 库的能力要有实际去处。本项目 0 个配置文件、只有 `ORBIX_MODEL` 一个环境变量，配置合并类库无从发挥。
-3. 规模匹配。**8** 个命令（`run`/`bench`/`chat`/`serve`/`healthcheck`/`model`/`version`/`help`），`serve` 的 **13** 个 flag 是单命令最多；`flag` 加 `cmd/orbix/flags.go` 的共用注册已够。命令数或单命令参数数显著增长时重新评估。
+2. 库的能力要有实际去处。本项目 0 个配置文件、只有 `ORBIX_MODEL` 与 `ORBIX_API_KEY` 两个环境变量（后者仅 `serve` 认证用），配置合并类库无从发挥。
+3. 规模匹配。**8** 个命令（`run`/`bench`/`chat`/`serve`/`healthcheck`/`model`/`version`/`help`），`serve` 的 **20** 个 flag 是单命令最多（2026-12-12 新增 6 个 opt-in 生产 flag 与 `--quantized-weights`）；`flag` 加 `cmd/orbix/flags.go` 的共用注册已够，新增项由 `cmd/orbix/serve_guard.go` 单独注册与校验，仍未需要框架。命令数或单命令参数数显著增加时重新评估。
 4. 维护状态看**默认分支的最新提交**，不看 `pushed_at`（会被无关推送刷新）。低提交量的成熟库不等于不可用。
 
 已评估、不采用：

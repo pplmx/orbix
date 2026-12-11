@@ -1,0 +1,317 @@
+# Alerting rules for an orbix deployment, using only the metric families orbix serves itself.
+#
+# Every name below was checked against internal/server/metrics.go, internal/server/httpmetrics.go
+# and a live `/metrics` scrape (2026-12-12):
+#
+#   orbix_http_responses_total, orbix_http_request_duration_seconds,
+#   orbix_time_to_first_token_seconds, orbix_requests_submitted_total,
+#   orbix_requests_finished_by_reason_total, orbix_requests_active, orbix_requests_queued,
+#   orbix_round_max_active, orbix_requests_refused_queue_full_total,
+#   orbix_requests_refused_pool_total, orbix_kv_pool_free, orbix_kv_pool_blocks,
+#   orbix_trace_spans_dropped_total, orbix_auth_failures_total and orbix_rate_limited_total.
+#
+# The three HTTP families are exported always: a server with no keys, no limiter and no deadline
+# still answers requests, so a zero is a measurement rather than "the feature is off". They count
+# every request the HTTP handler finishes except `/metrics` itself -- a scrape would otherwise
+# make each sample a function of the scrape interval, and a scrape's latency is the scraper's.
+# The status counter includes the 401, 429 and 504 written by the auth, rate-limit and deadline
+# layers; the duration histogram covers the whole handler (for a stream, the whole stream); the
+# TTFT histogram only gets a sample when a stream writes its first content chunk, so a blocking
+# request and a stream that ends before its first token have no TTFT sample at all.
+#
+# The conditional families keep the rule they had: kv_pool_* exists only on a paged server
+# (`--blocks`), trace_spans_dropped_total only with `--otlp-endpoint`, auth_failures_total only
+# with `--api-key` (or ORBIX_API_KEY), and rate_limited_total only with `--rate-limit`. A rule
+# over an absent series has no data and does not fire.
+#
+# The refusal counters are cause-specific alerts: they name what to change, while the 5xx ratio
+# is the symptom an SLO is written against. Keep both -- one routes an incident, the other defines
+# whether the service is meeting its target.
+#
+# Validate with:
+#
+#   promtool check rules deploy/prometheus/orbix.rules.yml
+groups:
+  - name: orbix-http
+    rules:
+      # The denominator is every finished HTTP response, probes included and /metrics excluded.
+      # clamp_min guards a zero denominator; with no traffic the numerator has no series either,
+      # so the ratio is absent rather than 0/0.
+      #
+      # Status 401 and 429 are 4xx and are deliberately outside this ratio -- see
+      # OrbixAuthFailures and OrbixRateLimited. A stream that has already sent its 200 and then
+      # fails in band stays a 200 here; OrbixServerErrorRatioHigh and OrbixKVPoolRefusals are the
+      # rules that see those.
+      - alert: OrbixHTTP5xxRatioHigh
+        expr: |
+          (
+            sum by (namespace, pod) (
+              rate(orbix_http_responses_total{status=~"5.."}[5m])
+            )
+            /
+            clamp_min(
+              sum by (namespace, pod) (
+                rate(orbix_http_responses_total[5m])
+              ),
+              1e-9
+            )
+          ) > 0.01
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 1% of Orbix HTTP responses are 5xx"
+          description: >-
+            The 5xx numerator counts 500, 503 and 504; the 401 and 429 refusals are 4xx, stay in
+            the denominator, and have their own counters. The threshold is twice the 99.5%
+            availability SLO in docs/deployment.md.
+            Read the `status` label to route: 503 means the queue or KV pool, 504 means
+            --request-timeout, and anything else is an internal failure the access log names.
+            The cause-specific rules OrbixQueueFullRefusals and OrbixKVPoolRefusals fire beside
+            this one; use them to decide what to change, not this ratio.
+
+  - name: orbix-latency
+    rules:
+      # histogram_quantile interpolates inside the bucket the quantile lands in. A threshold on a
+      # bucket boundary is exact; anything else is only as precise as its neighbours. The bounds
+      # are 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60,
+      # 120 seconds.
+      #
+      # The duration histogram has no path, method or stream label: it measures the whole handler,
+      # so a streaming request contributes its entire stream. That makes this a fleet-wide
+      # regression signal, not a per-endpoint SLO; per-endpoint latency has to come from the
+      # ingress. The 10s and 60s thresholds are starting points and both are bucket boundaries --
+      # `orbix bench` on the deployed checkpoint is the authority, and a 7B model on CPU can
+      # exceed both normally.
+      - alert: OrbixHTTPRequestDurationP95High
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (namespace, pod, le) (
+              rate(orbix_http_request_duration_seconds_bucket[5m])
+            )
+          ) > 10
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Orbix's p95 request duration is above 10 seconds"
+          description: >-
+            Whole-handler time, including the complete duration of a stream; blocking and
+            streaming requests share the histogram. The threshold is a starting point, not a
+            universal target: set it from the `orbix bench` section of docs/deployment.md and
+            remember that a quantile inside a wide bucket is only as precise as that bucket.
+            Queueing, a long prompt and a large --max-active all raise this without a fault.
+
+      - alert: OrbixHTTPRequestDurationP99High
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum by (namespace, pod, le) (
+              rate(orbix_http_request_duration_seconds_bucket[5m])
+            )
+          ) > 60
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Orbix's p99 request duration is above 60 seconds"
+          description: >-
+            One in a hundred requests took longer than a minute. The same caveats as the p95
+            rule apply: this is whole-handler time, a stream contributes its whole duration, and
+            the threshold is a starting point from a baseline. A p99 this high with a normal p95
+            points at a tail -- a long prompt, a request waiting for the pool, or a stalled
+            client -- rather than at the mean.
+
+      # The TTFT histogram is fed only by a stream that writes content. A blocking completion has
+      # no sample (its whole duration is not a first-token wait), and neither has a stream that
+      # ended before its first chunk -- both are documented by the /metrics help text and
+      # docs/cli.md. A p95 over zero samples is NaN, so an idle or blocking-only server does not
+      # fire this rule.
+      #
+      # Bounds are 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 30, 60 seconds. The
+      # threshold sits on 2.5s, which is therefore exact; the p95 estimate between 1s and 2.5s
+      # is interpolated.
+      - alert: OrbixTTFTP95High
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (namespace, pod, le) (
+              rate(orbix_time_to_first_token_seconds_bucket[5m])
+            )
+          ) > 2.5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Orbix's p95 time to first token is above 2.5 seconds"
+          description: >-
+            Only streaming requests that delivered content have a TTFT sample; a blocking
+            completion and a stream that ended before its first chunk are absent rather than
+            zero. The threshold is a starting point from `orbix bench`, and the first token is
+            prompt tokenization, queue wait, prefill and one sampled token, so a long prompt or
+            a full queue moves it without any server fault. Compare the queue and pool gauges
+            before changing a flag; a sustained rise with an idle queue points at prefill or
+            the model, not at admission.
+
+  - name: orbix-capacity
+    rules:
+      - alert: OrbixQueueFullRefusals
+        expr: |
+          sum by (namespace, pod) (rate(orbix_requests_refused_queue_full_total[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Orbix is turning requests away because its backlog is full"
+          description: >-
+            Every one of these is a 503 with Retry-After, decided before a response existed;
+            the same requests are in orbix_http_responses_total{status="503"}. Raise
+            --max-queued or --max-active, add replicas, or lower the offered load. A backlog
+            that fills repeatedly at a steady round rate is under-provisioned rather than slow:
+            compare orbix_requests_queued with orbix_round_max_active and with
+            orbix_rounds_total.
+
+      - alert: OrbixKVPoolRefusals
+        expr: |
+          sum by (namespace, pod) (rate(orbix_requests_refused_pool_total[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Orbix is refusing requests because the KV pool has no room"
+          description: >-
+            A running sequence could not get a block. Before the response started this is a 503
+            with Retry-After (also in orbix_http_responses_total{status="503"}); after a stream
+            began there is no status left, so the failure arrives as a chunk with finish_reason
+            "error" and no [DONE] and the HTTP status stays 200. Raise --blocks, lower
+            --block-size, shorten prompts or max_tokens, or add replicas. A request that needs
+            more blocks than the pool will ever hold is a 400 instead, and is not counted here;
+            watch the 4xx rate at the ingress if that is the failure you are seeing.
+
+      # This is the engine's view, not a second copy of the HTTP 5xx ratio. A non-streaming
+      # failure usually appears in both; a stream that already sent 200 appears only here (and in
+      # the pool counter when the cause is capacity). The 0.2% threshold is twice the 0.1%
+      # in-band error budget in docs/deployment.md.
+      - alert: OrbixServerErrorRatioHigh
+        expr: |
+          sum by (namespace, pod) (
+            rate(orbix_requests_finished_by_reason_total{reason="error"}[5m])
+          )
+          /
+          clamp_min(
+            sum by (namespace, pod) (rate(orbix_requests_submitted_total[5m])),
+            1e-9
+          )
+          > 0.002
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 0.2% of Orbix sequences are ending with an error"
+          description: >-
+            reason="error" is a sequence's failure end: a prefill or decode error, and the
+            in-band stream failure the server reports after a response has started. It counts
+            sequences, not HTTP requests, so a request with n > 1 can contribute more than one.
+            A stream that sent 200 and failed in band is the case this rule sees and
+            OrbixHTTP5xxRatioHigh does not. The threshold is twice the 0.1% error budget in
+            docs/deployment.md; read the access log for the status and message.
+
+      - alert: OrbixQueueBacklog
+        expr: orbix_requests_queued > orbix_round_max_active
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Orbix has more than a full round of requests waiting"
+          description: >-
+            orbix_requests_queued is accepted work waiting for a slot. More than one full round
+            (orbix_round_max_active) of backlog for ten minutes means the arrival rate exceeds
+            the round rate: throughput is capped and latency is growing. Scale out, raise
+            --max-active if the CPU can take it, or shed load. The queue is a gauge and the
+            backlog limit is --max-queued, which /metrics does not export.
+
+      - alert: OrbixActiveSaturated
+        expr: (orbix_requests_active - orbix_requests_queued) >= orbix_round_max_active
+        for: 15m
+        labels:
+          severity: info
+        annotations:
+          summary: "Every Orbix scheduling slot has been busy for 15 minutes"
+          description: >-
+            The advancing count -- active minus queued -- has stayed at the round limit. On its
+            own this is a loaded server, not a failing one; it becomes actionable with
+            OrbixQueueBacklog or OrbixHTTP5xxRatioHigh firing beside it. The pair says the model
+            is spending all its time on accepted work and new work cannot start.
+
+      - alert: OrbixKVPoolNearlyFull
+        expr: (orbix_kv_pool_free / orbix_kv_pool_blocks) < 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Less than 5% of Orbix's KV pool is free"
+          description: >-
+            Only a paged server exports these gauges. A pool near empty is not yet a failure --
+            a request that arrives with the pool empty waits for a block instead of being
+            refused, and --prefix-cache evicts remembered prefixes before reporting exhaustion.
+            It is the leading indicator for OrbixKVPoolRefusals: raise --blocks or reduce the
+            concurrency and prompt sizes. With --prefix-cache, remember that the pool is the
+            working set for in-flight requests plus the index's retained prefixes, so sizing it
+            for concurrency alone leaves the floor near a handful of blocks.
+
+  - name: orbix-hardening
+    rules:
+      # Both counters exist only when the feature is enabled. A sustained auth-failure rate is
+      # usually a client with a stale key or a scanner, but it is also what a key rotation looks
+      # like before the clients are updated -- read the access log for the status and the path.
+      - alert: OrbixAuthFailures
+        expr: |
+          sum by (namespace, pod) (rate(orbix_auth_failures_total[5m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Orbix is rejecting API keys"
+          description: >-
+            Requests are arriving with no bearer token or one that matches no configured key.
+            /healthz and /readyz are exempt and are not counted. If this started at a deploy,
+            suspect the client configuration or a rotated key; if it is a single source and the
+            deployment is reachable from outside the cluster, suspect scanning. The counter is
+            per pod; the access log has the source address and path. The same requests are 401s
+            in orbix_http_responses_total but are outside the 5xx ratio.
+
+      - alert: OrbixRateLimited
+        expr: |
+          sum by (namespace, pod) (rate(orbix_rate_limited_total[5m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Orbix is rate limiting callers"
+          description: >-
+            Requests are being refused with 429 and a Retry-After; they are also 4xx in
+            orbix_http_responses_total, not part of the 5xx ratio. A sustained rate means a
+            caller's offered load exceeds --rate-limit or, with the bucket keyed on the client
+            IP, several callers are sharing an address (a proxy or NAT). Raise
+            --rate-limit/--rate-burst for legitimate load, or move the limit to the ingress. Do
+            not use this as a capacity signal: the limiter refuses before the engine sees the
+            request.
+
+  - name: orbix-tracing
+    rules:
+      - alert: OrbixTraceSpansDropped
+        expr: |
+          sum by (namespace, pod) (rate(orbix_trace_spans_dropped_total[5m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Orbix is dropping traces"
+          description: >-
+            The counter exists only with --otlp-endpoint. A non-zero rate means the trace is
+            incomplete: the export queue was full, a send failed, the collector answered 200 but
+            rejected spans inside the response, or a span could not be built. Check the collector
+            before blaming the network -- a healthy collector under quota or a sampler still
+            rejects, and that is invisible in the HTTP status. Requests keep succeeding; only
+            the traces have gaps.

@@ -258,7 +258,7 @@ func parseMetrics(t *testing.T, body string) map[string]string {
 	t.Helper()
 	values := map[string]string{}
 	helped := map[string]bool{}
-	typed := map[string]bool{}
+	types := map[string]string{}
 	sampled := map[string]bool{}
 	labelShape := map[string]string{}
 
@@ -287,17 +287,18 @@ func parseMetrics(t *testing.T, body string) map[string]string {
 				t.Fatalf("line %d: TYPE has no type: %q", lineno, line)
 			}
 			switch typ {
-			case "counter", "gauge":
+			case "counter", "gauge", "histogram":
 			default:
-				t.Errorf("line %d: %s has type %q, want counter or gauge", lineno, name, typ)
+				t.Errorf("line %d: %s has type %q, want counter, gauge or histogram",
+					lineno, name, typ)
 			}
-			// helped rejects a second HELP for one name; typed is the parallel map and
+			// helped rejects a second HELP for one name; types is the parallel map and
 			// used to accept a second TYPE, which Prometheus rejects the same way. Measured:
 			// a body with two TYPE lines for orbix_a parsed green before this check.
-			if typed[name] {
+			if _, dup := types[name]; dup {
 				t.Errorf("line %d: duplicate TYPE for %s", lineno, name)
 			}
-			typed[name] = true
+			types[name] = typ
 			if !helped[name] {
 				t.Errorf("line %d: TYPE for %s came before its HELP", lineno, name)
 			}
@@ -309,8 +310,13 @@ func parseMetrics(t *testing.T, body string) map[string]string {
 				t.Fatalf("line %d: sample has no value: %q", lineno, line)
 			}
 			name, labelPart, hasLabel := strings.Cut(sample, "{")
-			if !typed[name] {
+			family, declared := metricFamily(name, types)
+			if !declared {
 				t.Errorf("line %d: sample %s has no preceding TYPE", lineno, name)
+			}
+			if types[name] == "histogram" {
+				t.Errorf("line %d: histogram %s has a sample under the base name; a histogram "+
+					"exposes only _bucket, _sum and _count", lineno, name)
 			}
 			// Prometheus requires every sample of a family to carry the same label names,
 			// and a family may not mix labeled and unlabeled samples. Both shapes were
@@ -329,6 +335,9 @@ func parseMetrics(t *testing.T, body string) map[string]string {
 						"set cannot be read and a scraper rejects the whole scrape", lineno, bad)
 				}
 			}
+			// Keyed by the sample name rather than the family: a histogram's _bucket series
+			// carry le and its _sum/_count do not, and Prometheus allows exactly that much
+			// mixing within one histogram family.
 			if prev, seen := labelShape[name]; seen && prev != shape {
 				t.Errorf("line %d: %s appears with labels %s and with labels %s, so the family "+
 					"has no single label set and a scraper rejects the whole scrape",
@@ -342,7 +351,7 @@ func parseMetrics(t *testing.T, body string) map[string]string {
 				t.Errorf("line %d: duplicate sample %s", lineno, sample)
 			}
 			values[sample] = value
-			sampled[name] = true
+			sampled[family] = true
 		}
 	}
 	if len(values) == 0 {
@@ -353,13 +362,102 @@ func parseMetrics(t *testing.T, body string) map[string]string {
 	// matches nothing. parseMetrics used to accept that, because it only ever looked at
 	// whether the body had *some* sample -- measured by feeding it a body that declared
 	// orbix_a and orbix_b and only sampled orbix_b, which passed.
-	for name := range typed {
+	for name, typ := range types {
 		if !sampled[name] {
+			if typ == "histogram" {
+				t.Errorf("%s declares HELP and TYPE histogram but has no _bucket, _sum or "+
+					"_count sample, so a scraper reads the family as absent while the encoder "+
+					"meant to export it", name)
+				continue
+			}
 			t.Errorf("%s declares HELP and TYPE but has no sample line, so a scraper reads the "+
 				"family as absent while the encoder meant to export it", name)
+			continue
+		}
+		if typ == "histogram" {
+			if problem := histogramProblems(values, name); problem != "" {
+				t.Errorf("%s", problem)
+			}
 		}
 	}
 	return values
+}
+
+// metricFamily maps a sample name to the family its TYPE line declares. A histogram's samples
+// are <name>_bucket, <name>_sum and <name>_count, and only the base name has a TYPE.
+func metricFamily(sample string, types map[string]string) (string, bool) {
+	if _, ok := types[sample]; ok {
+		return sample, true
+	}
+	for _, suffix := range []string{"_bucket", "_sum", "_count"} {
+		if base, ok := strings.CutSuffix(sample, suffix); ok && types[base] == "histogram" {
+			return base, true
+		}
+	}
+	return sample, false
+}
+
+// histogramProblems checks the invariants a scraper relies on for a histogram family: le values
+// ascend, bucket counts never fall, +Inf is present, and the +Inf bucket equals _count. Without
+// them a cumulative-counting bug would still produce a syntactically valid body, and every test
+// that only looked at the format would stay green.
+func histogramProblems(values map[string]string, name string) string {
+	prefix := name + `_bucket{le="`
+	byLE := map[float64]float64{}
+	var les []float64
+	for sample, raw := range values {
+		rest, ok := strings.CutPrefix(sample, prefix)
+		if !ok {
+			continue
+		}
+		le, _, ok := strings.Cut(rest, `"}`)
+		if !ok {
+			return fmt.Sprintf("%s has a malformed le label: %q", name, sample)
+		}
+		bound, err := strconv.ParseFloat(le, 64)
+		if err != nil {
+			return fmt.Sprintf("%s has a non-numeric le %q: %v", name, le, err)
+		}
+		n, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			return fmt.Sprintf("%s bucket le=%s is not a number: %v", name, le, err)
+		}
+		les = append(les, bound)
+		byLE[bound] = n
+	}
+	if len(les) == 0 {
+		return fmt.Sprintf("%s has no _bucket samples", name)
+	}
+	slices.Sort(les)
+	for i, bound := range les {
+		if i > 0 && bound <= les[i-1] {
+			return fmt.Sprintf("%s has a duplicate or unordered le=%g after %g",
+				name, bound, les[i-1])
+		}
+		if i > 0 && byLE[bound] < byLE[les[i-1]] {
+			return fmt.Sprintf("%s bucket le=%g counts %g, fewer than le=%g's %g; bucket counts "+
+				"must be cumulative", name, bound, byLE[bound], les[i-1], byLE[les[i-1]])
+		}
+	}
+	last := les[len(les)-1]
+	if !math.IsInf(last, 1) {
+		return fmt.Sprintf("%s has no +Inf bucket; its last le is %g", name, last)
+	}
+	raw, ok := values[name+"_count"]
+	if !ok {
+		return fmt.Sprintf("%s has no _count sample", name)
+	}
+	count, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return fmt.Sprintf("%s _count %q is not a number: %v", name, raw, err)
+	}
+	if byLE[last] != count {
+		return fmt.Sprintf("%s +Inf bucket is %g but _count is %g", name, byLE[last], count)
+	}
+	if _, ok := values[name+"_sum"]; !ok {
+		return fmt.Sprintf("%s has no _sum sample", name)
+	}
+	return ""
 }
 
 // labelNames reduces a `{a="x",b="y"}` suffix to its sorted label names, so two samples

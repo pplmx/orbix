@@ -1456,7 +1456,7 @@ func startServeCapturingStreams(t *testing.T, args ...string) (stdout, stderr *o
 
 	// The banner names the address the listener got. Polling rather than one fixed sleep: the
 	// line appears as soon as the server is up, which is what this needs to know.
-	addressLine := regexp.MustCompile(`orbix serving [^\n]* on (http://[0-9a-z.:\[\]]+)`)
+	addressLine := regexp.MustCompile(`orbix serving [^\n]* on (https?://[0-9a-z.:\[\]]+)`)
 	deadline := time.Now().Add(20 * time.Second)
 	for url == "" {
 		if time.Now().After(deadline) {

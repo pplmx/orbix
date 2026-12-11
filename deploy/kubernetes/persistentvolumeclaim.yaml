@@ -1,0 +1,34 @@
+# A claim for the directory that holds the GGUF checkpoint. It is mounted read-only by the pod;
+# the claim itself has to be writable because a ReadWriteOnce volume cannot be mounted by
+# replicas on two nodes, which is what the Deployment's two replicas need. If your storage class
+# offers only ReadWriteOnce, run one replica (and change the PodDisruptionBudget) or use a
+# local volume pinned to one node.
+#
+# Nothing here downloads the model. Populate the volume before the first rollout, and make the
+# file readable by uid 65534 -- the image runs as nobody, and a checkpoint owned by root with
+# mode 600 is unreadable to it.
+#
+#   kubectl -n orbix cp ./your-model.gguf <a-pod-that-mounts-the-volume>:/models/model.gguf
+#
+# is the one-off way to do that if the storage class has no other ingress. Verify the copy from
+# the host that built it with sha256sum; a truncated GGUF fails at load, and a wrong one serves
+# the wrong model.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: orbix-models
+  namespace: orbix
+  labels:
+    app.kubernetes.io/name: orbix
+    app.kubernetes.io/part-of: orbix
+spec:
+  accessModes:
+    - ReadWriteMany
+  # Set the class that backs the claim. An RWX class (NFS, CephFS, EFS, ...) is what two pods on
+  # different nodes need; leaving the key out asks the cluster's default class.
+  # storageClassName: ""
+  resources:
+    requests:
+      # The checkpoint itself. A 7B Q4_0 file is around 3.7 GiB and the deployment's memory
+      # requirement is driven by the widened weights instead -- see docs/deployment.md.
+      storage: 8Gi

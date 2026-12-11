@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -111,16 +112,27 @@ func cmdServe(args []string) error {
 		"requests accepted but not yet active before new ones are refused with 503 (0 = 8x --max-active)")
 	cache := registerCacheFlags(fs, true)
 	prefixCache := fs.Bool("prefix-cache", false, "reuse KV blocks across requests that share a prompt prefix (needs --blocks)")
+	quantizedWeights := fs.Bool("quantized-weights", false,
+		"keep Q4_0/Q8_0 matrices encoded instead of widening them at load. Measured on "+
+			"Qwen2.5-0.5B Q4_0: 5.6x less resident memory and 5.8% faster single-stream "+
+			"decode, but 10.7% slower at batch 8; use for memory-bound or low-concurrency "+
+			"deployments. Only 2-D Q4_0/Q8_0 tensors are kept encoded")
 	otlpEndpoint := fs.String("otlp-endpoint", "", "OTLP/HTTP collector for traces, e.g. http://localhost:4318; empty disables tracing")
 	logFormat := fs.String("log-format", defaultLogFormat, "access log format: "+logFormatChoices)
 	shutdownGraceFlag := fs.Duration("shutdown-grace", shutdownGrace,
 		"how long a SIGTERM or SIGINT waits for in-flight responses before cutting them; "+
 			"a cut stream ends without [DONE]")
 	policy := fs.String("policy", "fifo", "admission policy when more requests are ready than --max-active: fifo, shortest, or fair")
+	guard := registerGuardFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if err := resolveModel(fs, model); err != nil {
+		return err
+	}
+	// Resolved after Parse so the flag wins over the environment; see resolveAPIKeys.
+	apiKeys, err := resolveAPIKeys(guard.apiKeys.keys, os.Getenv)
+	if err != nil {
 		return err
 	}
 	// The policy is parsed here rather than after the model is opened: a typo used to cost a
@@ -136,18 +148,41 @@ func cmdServe(args []string) error {
 	// value while the drain used the default, and nothing would notice.
 	grace := *shutdownGraceFlag
 	if err := validateServeFlags(serveFlags{
-		model:         *model,
-		addr:          *addr,
-		maxTokens:     *maxTokens,
-		maxActive:     *maxActive,
-		maxQueued:     *maxQueued,
-		cache:         cache,
-		prefixCache:   *prefixCache,
-		otlpEndpoint:  *otlpEndpoint,
-		logFormat:     *logFormat,
-		shutdownGrace: grace,
+		model:          *model,
+		addr:           *addr,
+		maxTokens:      *maxTokens,
+		maxActive:      *maxActive,
+		maxQueued:      *maxQueued,
+		cache:          cache,
+		prefixCache:    *prefixCache,
+		otlpEndpoint:   *otlpEndpoint,
+		logFormat:      *logFormat,
+		shutdownGrace:  grace,
+		tlsCert:        *guard.tlsCert,
+		tlsKey:         *guard.tlsKey,
+		rateLimit:      *guard.rateLimit,
+		rateBurst:      *guard.rateBurst,
+		requestTimeout: *guard.requestTimeout,
 	}); err != nil {
 		return err
+	}
+	// The certificate pair is read before the model is opened. This is the one validation that
+	// needs the files themselves, and it lives here rather than in validateServeFlags because
+	// that function is pure flag checking; the ordering is the contract, not the location.
+	var tlsConfig *tls.Config
+	if *guard.tlsCert != "" {
+		tlsConfig, err = loadServeTLS(*guard.tlsCert, *guard.tlsKey)
+		if err != nil {
+			return err
+		}
+	}
+	// DefaultRateBurst is resolved once so the banner and the bucket describe the same number.
+	burst := 0
+	if *guard.rateLimit > 0 {
+		burst = server.DefaultRateBurst(*guard.rateLimit)
+		if *guard.rateBurst > 0 {
+			burst = *guard.rateBurst
+		}
 	}
 	// Timed from the same point `run --stats` times from: the metadata open, not the listen
 	// call. A deployment sizing its readiness timeout is asking how long the process sits
@@ -177,13 +212,14 @@ func cmdServe(args []string) error {
 	tok, renderer := m.tok, m.renderer
 
 	eng, err := engine.New(*model, engine.Options{
-		MaxActive:   *maxActive,
-		MaxQueued:   *maxQueued,
-		Policy:      schedPolicy,
-		Workers:     *cache.workers,
-		BlockSize:   plan.blockSize,
-		Blocks:      plan.blocks,
-		PrefixCache: *prefixCache,
+		MaxActive:        *maxActive,
+		MaxQueued:        *maxQueued,
+		Policy:           schedPolicy,
+		Workers:          *cache.workers,
+		BlockSize:        plan.blockSize,
+		Blocks:           plan.blocks,
+		PrefixCache:      *prefixCache,
+		QuantizedWeights: *quantizedWeights,
 	})
 	if err != nil {
 		return err
@@ -224,18 +260,22 @@ func cmdServe(args []string) error {
 		ChatFallbackAnnounced: !renderer.UsesModelTemplate(),
 		Trace:                 traceExporter,
 		Logger:                accessLog,
+		APIKeys:               apiKeys,
+		RateLimit:             *guard.rateLimit,
+		RateBurst:             burst,
+		RequestTimeout:        *guard.requestTimeout,
 	})
 	if err != nil {
 		return err
 	}
 
-	ln, err := net.Listen("tcp", *addr)
+	ln, err := listenForServe(*addr, tlsConfig)
 	if err != nil {
 		return err
 	}
 	// The listener's real address is what to print: :0 means the kernel picked a
 	// port, and a caller (or a test) needs the one it got.
-	url := "http://" + ln.Addr().String()
+	url := serveScheme(tlsConfig) + "://" + ln.Addr().String()
 
 	// Requests get a context of their own so a drain that runs out of grace can cancel them.
 	// It is separate from the pump's context, which has to keep the engine advancing until the
@@ -247,10 +287,19 @@ func cmdServe(args []string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	srv.StartPump(ctx)
+	// Readiness is published only now: the engine exists, the pump that advances sequences is
+	// running, and the listener is bound. /readyz answering 200 is therefore the same promise
+	// /healthz makes today -- a request will be served -- while staying a separate route so a
+	// future async load has somewhere to report "not yet" without failing a liveness probe.
+	srv.MarkReady()
 
 	fmt.Printf("orbix serving %s on %s\n", cfg, url)
 	queued := defaultQueued(*maxQueued, *maxActive)
 	fmt.Printf("scheduling: %d active, %d queued max, %s policy\n", *maxActive, queued, schedPolicy)
+	for _, line := range serveHardeningBanner(len(apiKeys), *guard.tlsCert, *guard.rateLimit, burst,
+		*guard.requestTimeout) {
+		fmt.Println(line)
+	}
 	fmt.Printf("%s", shutdownNote(grace))
 	// The weights, before any cache exists. LoadWeights widens every tensor to float32 once,
 	// so this figure follows the parameter count and not the file size -- and it is usually
@@ -258,8 +307,12 @@ func cmdServe(args []string) error {
 	// summary above gives no count, and `run --stats` reports params only to a caller who asked
 	// for stats on a one-shot generation. On Llama 3.2 1B it is 4.6 GiB, which a 553 MiB file
 	// gives no hint of.
-	fmt.Printf("weights:    %s resident (4 bytes per parameter, widened from the file at load)\n",
-		humanBytes(weightsResidentBytes(eng.Model().W)))
+	weightForm := "4 bytes per parameter, widened from the file at load"
+	if eng.Model().W.Quantized() {
+		weightForm = "encoded Q4_0/Q8_0 matrices, other tensors widened"
+	}
+	fmt.Printf("weights:    %s resident (%s)\n",
+		humanBytes(weightsResidentBytes(eng.Model().W)), weightForm)
 	// Beside the weights because the two answer one question together: what this process costs,
 	// and how long it took to cost it. Printed after the listener is up, since the engine is
 	// built before net.Listen -- so the figure is already complete when it is printed, and a
@@ -552,19 +605,20 @@ func poolCapacityWarning(capacity, contextLen int) string {
 		capacity, contextLen, capacity)
 }
 
-// weightsResidentBytes is what the loaded weights occupy, and it is exactly 4 bytes per
-// parameter.
+// weightsResidentBytes is what the loaded weights occupy.
 //
 // The name says "resident" rather than "size" because those differ here: a 553 MiB Llama 3.2
 // file holds 4.6 GiB once every tensor has been widened to float32, and the file size predicts
 // neither this figure nor the peak the process reaches. Params counts every float32 the model
 // holds -- including all of a mixture-of-experts model's experts, not just the ones a token
-// routes to -- so multiplying by the width of a float32 is the whole calculation.
+// routes to -- so multiplying by the width of a float32 is the whole calculation on the default
+// path. A quantized load keeps some matrices encoded, and Weights.ResidentBytes subtracts the
+// widening saved for each of them.
 //
-// A function rather than an inline `Params() * 4` so the arithmetic has a name a test can call.
+// A function rather than an inline expression so the arithmetic has a name a test can call.
 // It was inline for one round, and the banner line it fed had no test at all.
 func weightsResidentBytes(w *llama.Weights) int64 {
-	return w.Params() * 4
+	return w.ResidentBytes()
 }
 
 // humanBytes renders a byte count the way an operator reads it: whole kibibytes below a
@@ -628,16 +682,21 @@ func defaultQueued(maxQueued, maxActive int) int {
 // a request no longer steps over a hundred lines of flag validation, and the checks have one exit
 // point instead of eight.
 type serveFlags struct {
-	model         string
-	addr          string
-	maxTokens     int
-	maxActive     int
-	maxQueued     int
-	cache         cacheFlags
-	prefixCache   bool
-	otlpEndpoint  string
-	logFormat     string
-	shutdownGrace time.Duration
+	model          string
+	addr           string
+	maxTokens      int
+	maxActive      int
+	maxQueued      int
+	cache          cacheFlags
+	prefixCache    bool
+	otlpEndpoint   string
+	logFormat      string
+	shutdownGrace  time.Duration
+	tlsCert        string
+	tlsKey         string
+	rateLimit      float64
+	rateBurst      int
+	requestTimeout time.Duration
 }
 
 // validateServeFlags checks every flag that can be wrong before anything is loaded.
@@ -648,6 +707,11 @@ type serveFlags struct {
 // what the check was measured doing before it existed.
 func validateServeFlags(v serveFlags) error {
 	if err := v.cache.validate("serve", false); err != nil {
+		return err
+	}
+	// The hardening flags are checked by the same function here and in their own tests, so a
+	// rule added there cannot be used by one command and forgotten by serve.
+	if err := validateGuardFlags(v.tlsCert, v.tlsKey, v.rateLimit, v.rateBurst, v.requestTimeout); err != nil {
 		return err
 	}
 	if v.maxActive < 1 {

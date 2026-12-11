@@ -1,0 +1,18 @@
+# One voluntary disruption at a time. With two replicas this allows a node drain to take one
+# pod, and refuses to take both before the replacement is Ready. minAvailable must stay below
+# the replica count or the drain blocks forever; with one replica use maxUnavailable: 1 (or
+# remove the PDB, which is the honest answer for a single pod).
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: orbix
+  namespace: orbix
+  labels:
+    app.kubernetes.io/name: orbix
+    app.kubernetes.io/part-of: orbix
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: orbix
+      app.kubernetes.io/component: inference

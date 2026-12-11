@@ -1,0 +1,25 @@
+# A plain ClusterIP Service. orbix keeps no per-client state, so round-robin is correct; the
+# prefix cache is a per-process optimisation, not a correctness requirement. If most traffic
+# re-sends a long system prompt, ClientIP affinity raises the reuse rate at the cost of an
+# uneven share when one client has many connections -- measure it, do not assume it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: orbix
+  namespace: orbix
+  labels:
+    app.kubernetes.io/name: orbix
+    app.kubernetes.io/component: inference
+    app.kubernetes.io/part-of: orbix
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: orbix
+    app.kubernetes.io/component: inference
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+      appProtocol: http
+  sessionAffinity: None

@@ -31,12 +31,12 @@ is 19 MB and enough to see a reply come back.
 **Size it by parameter count, not by file size.** Weights are widened to float32 once at load,
 so a deployment needs about four bytes per parameter however small the file is: the 7B name
 above is a 3.7 GiB download that needs 26-29 GiB resident for the weights alone, before any KV
-cache, and the 19 MB stories model peaks at 136 MiB. [Configuration](docs/configuration.md#the-weights-are-held-as-float32-which-is-the-memory-figure-to-plan-with)
+cache, and the 19 MB stories model peaks at 136 MiB. [Configuration](docs/configuration.md#the-weights-are-held-as-float32-by-default-which-is-the-memory-figure-to-plan-with)
 has the measured figures and says why every quantized file grows by a different factor.
 
 The server implements `/v1/chat/completions`, `/v1/completions` (streaming and not),
-`/v1/embeddings`, and `/v1/models` plus `/v1/models/{id}` for `models.retrieve`, with `/healthz`
-and `/metrics` beside them.
+`/v1/embeddings`, and `/v1/models` plus `/v1/models/{id}` for `models.retrieve`, with
+`/healthz`, `/readyz` and `/metrics` beside them.
 
 **What "OpenAI-compatible" means here is a field list, not a slogan.** A client works against this
 server when it sends the members below; a member belonging to the other endpoint is an unknown one
@@ -111,6 +111,7 @@ read to do something, what you look things up in, and what records how a decisio
 | Document                                   | What it covers                                               |
 | ------------------------------------------ | ------------------------------------------------------------ |
 | [Usage](docs/usage.md)                     | Serving, reverse proxies, CORS, cross-compiling              |
+| [Deployment](docs/deployment.md)           | Kubernetes, capacity model, rollout, failure modes           |
 | [Troubleshooting](docs/troubleshooting.md) | Downloads, stopping servers, verifying a test actually tests |
 
 **Look up**

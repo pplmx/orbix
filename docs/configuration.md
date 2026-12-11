@@ -1,7 +1,8 @@
 # Configuration
 
 Every setting is a flag today; there is no config file. `ORBIX_MODEL` is the one
-environment variable, so a shell can point every command at the same checkpoint.
+environment variable shared by every command, so a shell can point every command at the same
+checkpoint. `serve` also reads `ORBIX_API_KEY` when `--api-key` is not given.
 
 **Figures marked "measured" in this document are snapshots, not thresholds.** They came from one
 machine at one time and move with the checkpoint, the host's load and the allocator. What does
@@ -44,15 +45,22 @@ Paged cache, on `serve`, `chat` and `bench`:
 
 `serve`, plus `--policy`, which `bench` takes as well:
 
-| Flag               | What it controls                                                                                                     |
-| ------------------ | -------------------------------------------------------------------------------------------------------------------- |
-| `--max-active`     | Sequences advanced per round, and therefore the batch size; 8 by default, so `--max-queued` starts at 64             |
-| `--max-queued`     | Backlog accepted before new requests get 503; 0 means 8x max-active                                                  |
-| `--policy`         | Which sequences fill a round: `fifo`, `shortest`, or `fair`; `bench` accepts it too                                  |
-| `--addr`           | Listen address; `:8080` by default, which is every interface, not loopback -- pass `127.0.0.1:8080` to keep it local |
-| `--log-format`     | Access log to stderr: `text`, `json`, or `off`                                                                       |
-| `--otlp-endpoint`  | OTLP/HTTP collector for traces; unset means no tracing                                                               |
-| `--shutdown-grace` | SIGTERM/SIGINT drain time for in-flight replies; 5s, 0 means none                                                    |
+| Flag                  | What it controls                                                                                                                                                                                   |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--max-active`        | Sequences advanced per round, and therefore the batch size; 8 by default, so `--max-queued` starts at 64                                                                                           |
+| `--max-queued`        | Backlog accepted before new requests get 503; 0 means 8x max-active                                                                                                                                |
+| `--policy`            | Which sequences fill a round: `fifo`, `shortest`, or `fair`; `bench` accepts it too                                                                                                                |
+| `--addr`              | Listen address; `:8080` by default, which is every interface, not loopback -- pass `127.0.0.1:8080` to keep it local                                                                               |
+| `--log-format`        | Access log to stderr: `text`, `json`, or `off`                                                                                                                                                     |
+| `--otlp-endpoint`     | OTLP/HTTP collector for traces; unset means no tracing                                                                                                                                             |
+| `--shutdown-grace`    | SIGTERM/SIGINT drain time for in-flight replies; 5s, 0 means none                                                                                                                                  |
+| `--api-key`           | Require `Authorization: Bearer <key>`; repeatable or comma-separated. Unset means no authentication; `ORBIX_API_KEY` is the fallback. `/healthz` and `/readyz` stay exempt, `/metrics` requires it |
+| `--tls-cert`          | PEM certificate chain for HTTPS; must be paired with `--tls-key`. Unset means plain HTTP, loaded once at startup                                                                                   |
+| `--tls-key`           | PEM private key matching `--tls-cert`                                                                                                                                                              |
+| `--rate-limit`        | Per-caller requests per second; 0 (the default) disables limiting. The bucket is keyed by API key, else client IP                                                                                  |
+| `--rate-burst`        | Token-bucket burst in requests; 0 means one second of `--rate-limit`, at least 1. Needs `--rate-limit`                                                                                             |
+| `--request-timeout`   | Per-request deadline (`30s`, `500ms`); 0 disables it. Expiry answers 504 and cancels the engine request                                                                                            |
+| `--quantized-weights` | `serve` and `bench`: keep 2-D Q4_0/Q8_0 matrices encoded instead of widening them. Trades memory for batched throughput; default off. See [Performance](performance.md)                            |
 
 `healthcheck`:
 
@@ -291,7 +299,7 @@ for every accepted request on arrival: `context x KV width x layers`, times the 
 slots. A paged cache takes blocks as a sequence generates, so memory follows what is in flight.
 The server prints the figure it computed at startup and warns past a gibibyte. It prints a
 `weights:` line beside it for the part that exists before any request arrives -- see
-[the weights section](#the-weights-are-held-as-float32-which-is-the-memory-figure-to-plan-with),
+[the weights section](#the-weights-are-held-as-float32-by-default-which-is-the-memory-figure-to-plan-with),
 which is usually the larger of the two.
 
 Three capacity failures look alike from the client and are not the same, so they are answered
@@ -415,7 +423,7 @@ That 8 GiB is `window x layers x kv_heads x head_dim x 2 x 4` = 131072 x 16 x 8 
 of this line ended `x 16` with the 16 meaning layers, right after a paragraph about
 `--block-size`, where a trailing 16 reads as a block size.
 
-## The weights are held as float32, which is the memory figure to plan with
+## The weights are held as float32 by default, which is the memory figure to plan with
 
 The KV cache is not the only resident cost, and on a small quantized model it is not the
 largest one. `llama.LoadWeights` widens every tensor into a `[]float32` once at load, so the
@@ -434,6 +442,11 @@ Measured peak RSS, one request, `orbix run --max-tokens 1`:
 
 The exact resident figure is four bytes times the parameter count, which is the column to
 read; the file-size column is there only to show how little it predicts.
+
+`serve --quantized-weights` (and `bench --quantized-weights`) keeps 2-D Q4_0/Q8_0 matrices in
+their encoded block form instead, decoding each block inside the multiply. It is off by default
+because it trades resident memory for batched throughput, and which side matters depends on the
+workload; [Performance](performance.md) has the measured three-run table and the command.
 
 **The `--max-tokens 1` in the caption is part of the measurement, not a throwaway.** The KV cache
 grows with what is generated, so a longer budget peaks higher: re-measured 2026-11-29 on the

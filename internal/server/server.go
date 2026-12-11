@@ -616,6 +616,11 @@ type stopField []string
 // As in chatContent's decoder, the bytes here are already valid JSON, so the type error is
 // the only failure these arms can see and the bare `return err` arms are a fallback.
 func (f *stopField) UnmarshalJSON(b []byte) error {
+	// `||` as `&&` is the same function: the decoder never calls an unmarshaller with no value,
+	// so the empty-bytes half cannot arrive, and null decoded into the string arm below leaves
+	// one empty -- which makes the field []string{""}, a list every consumer skips (cutAtStop,
+	// safePrefixLen, stopTokenIDs and earliestPartialStop each continue on ""). The arm is kept
+	// because it is the one that says null means no stop strings.
 	if len(b) == 0 || string(b) == "null" {
 		return nil
 	}

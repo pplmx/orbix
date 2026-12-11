@@ -5343,3 +5343,45 @@ func TestIsDefinedOnAListIndexSitsOnItsBounds(t *testing.T) {
 		t.Errorf("xs[0] is not defined rendered %q, want %q", got, "bound")
 	}
 }
+
+// TestForUnpackingRefusesANonPair covers bindForNames' refusal for two loop names.
+//
+// A two-name loop is how a mapping's items() is unpacked, so the item has to be a two-element
+// sequence. A caller's variable is the shape that can break that: JSON cannot carry a tuple, but
+// `[[1]]` or `[[1,2,3]]` arrive as lists of the wrong length, and a sweep left the guard as
+// `!isList && len != 2` alive -- which for a one-element list falls through to item.list[1] and
+// panics the render goroutine, and for a longer one binds the first two silently.
+func TestForUnpackingRefusesANonPair(t *testing.T) {
+	tmpl, err := Parse(`{% for a, b in x %}{{ a }}{{ b }}{% endfor %}`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	cases := []struct {
+		name string
+		x    any
+	}{
+		{"a one-element list", []any{[]any{1}}},
+		{"a three-element list", []any{[]any{1, 2, 3}}},
+		{"a string item", []any{"ab"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := tmpl.Render(nil, Inputs{Variables: map[string]any{"x": c.x}})
+			if err == nil {
+				t.Fatalf("%v was unpacks as a pair without an error", c.x)
+			}
+			if !strings.Contains(err.Error(), "unpacks a two-element sequence") {
+				t.Errorf("error %q does not say what the loop needed", err)
+			}
+		})
+	}
+
+	// The path it exists for still works, so the guard did not become a blanket refusal.
+	out, err := tmpl.Render(nil, Inputs{Variables: map[string]any{"x": []any{[]any{1, 2}}}})
+	if err != nil {
+		t.Fatalf("a real pair was refused: %v", err)
+	}
+	if out != "12" {
+		t.Errorf("unpacking a pair rendered %q, want %q", out, "12")
+	}
+}

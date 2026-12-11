@@ -98,16 +98,29 @@ func TestNamespaceTakesKeywordArgumentsOnly(t *testing.T) {
 // looks right while the assignment went nowhere -- the class of failure this package refuses
 // rather than rounds off.
 func TestNamespaceRefusesAssignmentThroughSomethingElse(t *testing.T) {
-	for _, src := range []string{
-		`{% set s = 'text' %}{% set s.field = 1 %}{{ s.field }}`,
-		`{% set undefined_ns.field = 1 %}{{ undefined_ns.field }}`,
-	} {
-		tpl, err := Parse(src)
+	// The templates stop at the assignment on purpose. With a trailing `{{ s.field }}` the test
+	// passed for the wrong reason -- a render that silently made the plain assignment errored
+	// later, reading a field of a number -- so the assertion now names the refusal and the
+	// message has to say which construct failed.
+	cases := []struct {
+		src  string
+		want string
+	}{
+		{`{% set s = 'text' %}{% set s.field = 1 %}`, "is not a namespace"},
+		{`{% set undefined_ns.field = 1 %}`, "is not defined"},
+	}
+	for _, c := range cases {
+		tpl, err := Parse(c.src)
 		if err != nil {
 			continue // refusing at parse time is also fine
 		}
-		if _, err := tpl.Render(nil, Inputs{}); err == nil {
-			t.Errorf("%q rendered without an error, so the assignment went nowhere silently", src)
+		_, err = tpl.Render(nil, Inputs{})
+		if err == nil {
+			t.Errorf("%q rendered without an error, so the assignment went nowhere silently", c.src)
+			continue
+		}
+		if !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%q failed with %q, which does not say %q", c.src, err, c.want)
 		}
 	}
 }

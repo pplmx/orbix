@@ -266,3 +266,52 @@ func FuzzStopGateMatchesTheWholeTextCut(f *testing.F) {
 		}
 	})
 }
+
+// FuzzKeptTokens checks the boundary the logprob list is cut at, for arbitrary entry texts and
+// budgets.
+//
+// keptTokens decides how many entries describe the text the caller actually receives, and the
+// boundary is where the mistakes live: one entry too many describes text the response does not
+// show, one too few leaves a visible token without a log probability, and a straddling entry is
+// dropped by design. The entries here are arbitrary strings, including empty ones and invalid
+// UTF-8, because a byte-level vocabulary renders those as replacement characters and the budget is
+// counted over the rendered text.
+func FuzzKeptTokens(f *testing.F) {
+	f.Add(0, "a", "b", "c")
+	f.Add(0, "", "", "")
+	f.Add(1, "ab", "", "c")
+	f.Add(0, "", "cd", "")
+	f.Add(0, "abc", "def", "ghi")
+	f.Add(-1, "a", "b", "c")
+
+	f.Fuzz(func(t *testing.T, retained int, a, b, c string) {
+		described := []logprobText{{text: a}, {text: b}, {text: c}}
+		keep, used := keptTokens(described, retained)
+
+		if keep < 0 || keep > len(described) {
+			t.Fatalf("keptTokens(%d, %v) kept %d entries", retained, []string{a, b, c}, keep)
+		}
+		sum := 0
+		for i := 0; i < keep; i++ {
+			sum += len(described[i].text)
+		}
+		if used != sum {
+			t.Fatalf("keptTokens(%d, %v) reports %d bytes used for %d kept entries", retained,
+				[]string{a, b, c}, used, keep)
+		}
+		if retained >= 0 && used > retained {
+			t.Fatalf("keptTokens(%d, %v) kept %d bytes", retained, []string{a, b, c}, used)
+		}
+		// It may only stop where the next entry would not fit. An empty entry always fits, so
+		// the check applies only when there is something left to fit.
+		if keep < len(described) && len(described[keep].text) > 0 &&
+			used+len(described[keep].text) <= retained {
+			t.Fatalf("keptTokens(%d, %v) stopped after %d entries with room for the next", retained,
+				[]string{a, b, c}, keep)
+		}
+		// A reply with nothing retained shows no text, so no entry may describe it.
+		if retained == 0 && keep != 0 {
+			t.Fatalf("keptTokens(0, %v) kept %d entries", []string{a, b, c}, keep)
+		}
+	})
+}

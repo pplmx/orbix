@@ -331,6 +331,11 @@ func truncateAndNormalize(v []float32, dim int) []float32 {
 	for _, x := range out {
 		sumSquares += float64(x) * float64(x)
 	}
+	// The floor keeps the scale finite when the surviving components are all zero: without it the
+	// factor is 1/0, every component becomes 0*Inf = NaN, and the response cannot be encoded. What
+	// it does not do is invent a direction -- a zero vector stays zero, so `dimensions` cutting
+	// away every nonzero component returns one that has no angle to compare, which is the one
+	// shape the unit-length promise does not cover.
 	scale := float32(1 / math.Max(math.Sqrt(sumSquares), 1e-12))
 	for i := range out {
 		out[i] *= scale

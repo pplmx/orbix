@@ -580,3 +580,42 @@ func TestEncodeEmbeddingRefusesANonFiniteVector(t *testing.T) {
 		t.Errorf("encodeEmbedding(%v, base64) = %v", v, got)
 	}
 }
+
+// TestTruncateAndNormalizeOfAZeroPrefix pins the guard on the renormalisation factor.
+//
+// Truncating a vector to components that are all zero leaves nothing to normalise. Without the
+// floor on the factor the sum of squares is zero, the scale is infinite and every component comes
+// back as 0*Inf = NaN, which the encoders now refuse with a 500 -- a request that should have been
+// answered with a (degenerate) vector. With it the answer is zeros: not a direction, but finite,
+// encodable, and the same length the caller asked for.
+func TestTruncateAndNormalizeOfAZeroPrefix(t *testing.T) {
+	got := truncateAndNormalize([]float32{0, 0, 1, 2}, 2)
+	if len(got) != 2 {
+		t.Fatalf("truncateAndNormalize to 2 gave %d components", len(got))
+	}
+	for i, x := range got {
+		if x != 0 {
+			t.Errorf("component %d is %v, want 0", i, x)
+		}
+		if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
+			t.Errorf("component %d is %v, which no encoding can carry", i, x)
+		}
+	}
+	for _, format := range []string{"float", "base64"} {
+		if _, err := encodeEmbedding(got, format); err != nil {
+			t.Errorf("encodeEmbedding(%v, %q) = %v; the degenerate vector still has to encode",
+				got, format, err)
+		}
+	}
+
+	// A vector with a nonzero component still normalises to unit length, so the guard did not
+	// become a no-op.
+	unit := truncateAndNormalize([]float32{3, 4, 0}, 2)
+	var sum float64
+	for _, x := range unit {
+		sum += float64(x) * float64(x)
+	}
+	if math.Abs(sum-1) > 1e-6 {
+		t.Errorf("truncateAndNormalize([3 4 0], 2) = %v, whose norm squared is %v, want 1", unit, sum)
+	}
+}

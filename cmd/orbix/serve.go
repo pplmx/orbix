@@ -119,6 +119,7 @@ func cmdServe(args []string) error {
 			"slower; measure your checkpoint")
 	gpuDevice := gpuDeviceFlag(fs)
 	gpuFast := gpuFastFlag(fs)
+	gpuFull := gpuFullFlag(fs)
 	otlpEndpoint := fs.String("otlp-endpoint", "", "OTLP/HTTP collector for traces, e.g. http://localhost:4318; empty disables tracing")
 	logFormat := fs.String("log-format", defaultLogFormat, "access log format: "+logFormatChoices)
 	shutdownGraceFlag := fs.Duration("shutdown-grace", shutdownGrace,
@@ -167,6 +168,7 @@ func cmdServe(args []string) error {
 		requestTimeout: *guard.requestTimeout,
 		gpuDevice:      *gpuDevice,
 		gpuFast:        *gpuFast,
+		gpuFull:        *gpuFull,
 	}); err != nil {
 		return err
 	}
@@ -230,6 +232,7 @@ func cmdServe(args []string) error {
 		QuantizedWeights: *quantizedWeights,
 		GPUDevice:        gpuDeviceOption(*gpuDevice),
 		GPUFast:          *gpuFast,
+		GPUFull:          *gpuFull,
 	})
 	if err != nil {
 		return err
@@ -360,9 +363,18 @@ func cmdServe(args []string) error {
 			"(single-row Q4_0/Q8_0 projections; prefill and batches stay on the CPU)\n",
 			st.Device, matrixCount(st.Matrices), humanBytes(st.WeightBytes))
 		if st.FastMatrices > 0 {
-			fmt.Printf("gpu fast:   %s, %s dequantized to FP32 for cuBLAS "+
-				"(non-bit-exact; attention, prefill and batches stay on the CPU)\n",
-				matrixCount(st.FastMatrices), humanBytes(st.FastWeightBytes))
+			if *gpuFull {
+				fmt.Printf("gpu fast:   %s, %s dequantized to FP32 for cuBLAS (non-bit-exact)\n",
+					matrixCount(st.FastMatrices), humanBytes(st.FastWeightBytes))
+			} else {
+				fmt.Printf("gpu fast:   %s, %s dequantized to FP32 for cuBLAS "+
+					"(non-bit-exact; attention, prefill and batches stay on the CPU)\n",
+					matrixCount(st.FastMatrices), humanBytes(st.FastWeightBytes))
+			}
+		}
+		if *gpuFull {
+			fmt.Printf("gpu-full:   device KV/attention + FFN gate/up to SiLU to down " +
+				"(single sequence; non-bit-exact; CPU prefill and sampling)\n")
 		}
 	}
 	// Beside the weights because the two answer one question together: what this process costs,
@@ -758,6 +770,7 @@ type serveFlags struct {
 	requestTimeout time.Duration
 	gpuDevice      int
 	gpuFast        bool
+	gpuFull        bool
 }
 
 // validateServeFlags checks every flag that can be wrong before anything is loaded.
@@ -780,6 +793,12 @@ func validateServeFlags(v serveFlags) error {
 	// operator who typed -2 believes they selected something.
 	if v.gpuDevice < -1 {
 		return fmt.Errorf("serve: --gpu-device must be -1 (CPU) or a non-negative device index, got %d", v.gpuDevice)
+	}
+	if v.gpuFull && !v.gpuFast {
+		return fmt.Errorf("serve: --gpu-full requires --gpu-fast (device KV/attention and FFN need the fast backend)")
+	}
+	if v.gpuFull && v.gpuDevice < 0 {
+		return fmt.Errorf("serve: --gpu-full requires --gpu-device (device KV/attention runs on a CUDA device)")
 	}
 	if v.gpuFast && v.gpuDevice < 0 {
 		return fmt.Errorf("serve: --gpu-fast requires --gpu-device (the fast path runs on a CUDA device)")

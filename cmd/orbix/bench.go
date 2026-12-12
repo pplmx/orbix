@@ -37,6 +37,7 @@ func cmdBench(args []string) error {
 			"paths before choosing, because only some tensor formats are kept and load is slower")
 	gpuDevice := gpuDeviceFlag(fs)
 	gpuFast := gpuFastFlag(fs)
+	gpuFull := gpuFullFlag(fs)
 	policy := fs.String("policy", "fifo", "admission policy when more requests are ready than --concurrency: fifo, shortest, or fair")
 	requests := fs.Int("requests", 0, "total requests; 0 means one per concurrency slot")
 	prompt := fs.String("prompt", "Once upon a time", "prompt for each request")
@@ -59,6 +60,7 @@ func cmdBench(args []string) error {
 		cache:       cache,
 		gpuDevice:   *gpuDevice,
 		gpuFast:     *gpuFast,
+		gpuFull:     *gpuFull,
 		visit:       fs.Visit,
 	}); err != nil {
 		return err
@@ -116,6 +118,7 @@ func cmdBench(args []string) error {
 		QuantizedWeights: *quantizedWeights,
 		GPUDevice:        gpuDeviceOption(*gpuDevice),
 		GPUFast:          *gpuFast,
+		GPUFull:          *gpuFull,
 	})
 	if err != nil {
 		return err
@@ -143,6 +146,10 @@ func cmdBench(args []string) error {
 		if st.FastMatrices > 0 {
 			fmt.Printf("gpu fast:    %s, %s dequantized to FP32 for cuBLAS (non-bit-exact)\n",
 				matrixCount(st.FastMatrices), humanBytes(st.FastWeightBytes))
+		}
+		if *gpuFull {
+			fmt.Printf("gpu-full:    device KV/attention + FFN gate/up to SiLU to down " +
+				"(single sequence; non-bit-exact)\n")
 		}
 	}
 	if pool := eng.Pool(); pool != nil {
@@ -320,6 +327,7 @@ type benchFlags struct {
 	cache       cacheFlags
 	gpuDevice   int
 	gpuFast     bool
+	gpuFull     bool
 	// visit reports the flags that were set explicitly, which the suite check needs: a
 	// default is indistinguishable from an explicit equal value, and the point there is to
 	// tell the operator their flag did nothing.
@@ -337,6 +345,12 @@ type benchFlags struct {
 func validateBenchFlags(v benchFlags) error {
 	if v.gpuDevice < -1 {
 		return fmt.Errorf("bench: --gpu-device must be -1 (CPU) or a non-negative device index, got %d", v.gpuDevice)
+	}
+	if v.gpuFull && !v.gpuFast {
+		return fmt.Errorf("bench: --gpu-full requires --gpu-fast (device KV/attention and FFN need the fast backend)")
+	}
+	if v.gpuFull && v.gpuDevice < 0 {
+		return fmt.Errorf("bench: --gpu-full requires --gpu-device (device KV/attention runs on a CUDA device)")
 	}
 	if v.gpuFast && v.gpuDevice < 0 {
 		return fmt.Errorf("bench: --gpu-fast requires --gpu-device (the fast path runs on a CUDA device)")

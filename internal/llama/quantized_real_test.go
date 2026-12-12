@@ -463,7 +463,7 @@ func TestGPUDeviceAttentionMatchesFast(t *testing.T) {
 		t.Fatalf("fast load: %v", err)
 	}
 	t.Cleanup(func() { _ = fast.Close() })
-	dev, err := NewWithOptions(path, Options{Workers: 8, GPUDevice: &device, GPUFast: true, deviceAttention: true})
+	dev, err := NewWithOptions(path, Options{Workers: 8, GPUDevice: &device, GPUFast: true, GPUFull: true})
 	if err != nil {
 		t.Fatalf("device-attention load: %v", err)
 	}
@@ -698,7 +698,7 @@ func BenchmarkDecodeStepQuantized(b *testing.B) {
 func benchmarkDecodeStepGPUArm(b *testing.B, path string, workers, device int, all, fast, serial, fastSessionOff, deviceAttn bool) {
 	b.Helper()
 	m, err := NewWithOptions(path, Options{Workers: workers, GPUDevice: &device, gpuAll: all, GPUFast: fast,
-		serialAttention: serial, gpuFastSessionOff: fastSessionOff, deviceAttention: deviceAttn})
+		serialAttention: serial, gpuFastSessionOff: fastSessionOff, GPUFull: deviceAttn})
 	if err != nil {
 		b.Fatalf("load: %v", err)
 	}

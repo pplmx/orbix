@@ -1334,8 +1334,9 @@ Layouts and kernels:
 - `attention_decode`: one block per head; scores, max/sum softmax and weighted value sum in
   float32, with the 1/sqrt(headDim) scale the CPU `attnParams` applies.
 
-The device path is an unexported `Options.deviceAttention` experiment, enabled only with
-`GPUFast`; it is not a CLI flag. It refuses QK normalization, attention softcap and sliding
+The device path is exposed as `--gpu-full` on `serve` and `bench`, with the exported
+`llama.Options.GPUFull` / `engine.Options.GPUFull` underneath. It requires `--gpu-fast` and
+`--gpu-device`. It refuses QK normalization, attention softcap and sliding
 windows, and it supports one sequence: the CPU prefill cache is uploaded once, and the device
 cache appends during decode. qmat exposes `InitDeviceAttention`, `UploadDeviceKV` and
 `DeviceAttention` on its worker; the backend reuses the projection fast stream and cuBLAS handle.
@@ -1408,6 +1409,12 @@ eight decoded logits against the CPU-attention fast path: max absolute differenc
 relative 7.7e-6, identical greedy tokens. `TestSiLUMulKernel` checks the activation against the
 same expression on the CPU; `TestAttentionKernels` covers the attention path. The exact row-dot
 and CPU paths are unchanged.
+
+The device path is available to users as `serve --gpu-fast --gpu-full --gpu-device N` and the same
+flags on `bench`; both print a `gpu-full:` banner line after the `gpu fast:` weights line. It
+remains non-bit-exact and refuses QK normalization, softcap, sliding windows and mixture-of-experts
+models. The measured 167.9 tok/s median is the whole user-visible path, not the unexported test
+hook.
 
 The next step, if the target moves again, is the whole-layer device path: keep the hidden row on
 the device across attention and FFN, add RMSNorm and residual kernels, and download only logits.

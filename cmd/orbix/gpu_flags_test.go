@@ -71,6 +71,12 @@ func TestGPUDeviceFlagIsDocumentedInHelp(t *testing.T) {
 			if !strings.Contains(out, "bit-exact") {
 				t.Errorf("%s help does not say the fast path is not bit-exact:\n%s", command, out)
 			}
+			if !strings.Contains(out, "-gpu-full") {
+				t.Errorf("%s help does not list --gpu-full:\n%s", command, out)
+			}
+			if !strings.Contains(out, "device KV") {
+				t.Errorf("%s help does not say what --gpu-full keeps on the device:\n%s", command, out)
+			}
 		})
 	}
 }
@@ -86,6 +92,39 @@ func TestGPUFastRequiresADevice(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), "--gpu-fast") || !strings.Contains(err.Error(), "--gpu-device") {
 				t.Fatalf("error = %v, want it to name both flags", err)
+			}
+			if strings.Contains(err.Error(), "no such file") {
+				t.Fatalf("the model was opened before the flags were validated: %v", err)
+			}
+		})
+	}
+}
+
+// TestGPUFullRequiresFastAndDevice checks both prerequisites before a checkpoint is read. The
+// flag is a larger opt-in than --gpu-fast and must not silently run on the CPU or without the
+// cuBLAS weights.
+func TestGPUFullRequiresFastAndDevice(t *testing.T) {
+	for _, command := range []string{"serve", "bench"} {
+		t.Run(command+"/no-fast", func(t *testing.T) {
+			err := run([]string{command, "--model", "/nonexistent/gpu-full-check.gguf", "--gpu-full"})
+			if err == nil {
+				t.Fatal("the command accepted --gpu-full without --gpu-fast")
+			}
+			if !strings.Contains(err.Error(), "--gpu-full") || !strings.Contains(err.Error(), "--gpu-fast") {
+				t.Fatalf("error = %v, want it to name --gpu-full and --gpu-fast", err)
+			}
+			if strings.Contains(err.Error(), "no such file") {
+				t.Fatalf("the model was opened before the flags were validated: %v", err)
+			}
+		})
+		t.Run(command+"/no-device", func(t *testing.T) {
+			err := run([]string{command, "--model", "/nonexistent/gpu-full-check.gguf",
+				"--gpu-full", "--gpu-fast"})
+			if err == nil {
+				t.Fatal("the command accepted --gpu-full without --gpu-device")
+			}
+			if !strings.Contains(err.Error(), "--gpu-full") || !strings.Contains(err.Error(), "--gpu-device") {
+				t.Fatalf("error = %v, want it to name --gpu-full and --gpu-device", err)
 			}
 			if strings.Contains(err.Error(), "no such file") {
 				t.Fatalf("the model was opened before the flags were validated: %v", err)

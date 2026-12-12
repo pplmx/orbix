@@ -193,10 +193,13 @@ type Options struct {
 	// still use the CPU path. The exact row-dot path is unaffected and remains the default.
 	GPUFast bool
 
-	// deviceAttention keeps qkv/attention/output projection on the device for a single
-	// sequence, after a CPU prefill whose KV cache is uploaded once. It requires GPUFast and is
-	// an unexported experiment switch; the exact and CPU paths do not see it.
-	deviceAttention bool
+	// GPUFull keeps qkv/attention/output projection, the RoPE/KV/attention kernels and the
+	// feed-forward gate/up to SiLU to down segment on the device for a single sequence, after a
+	// CPU prefill whose KV cache is uploaded once. It requires GPUFast (and therefore
+	// GPUDevice), is explicitly non-bit-exact, and refuses models with QK normalization,
+	// attention softcap, sliding windows or mixture-of-experts layers. The exact and CPU paths
+	// do not see it.
+	GPUFull bool
 }
 
 // New loads a model from a GGUF file and prepares its scratch buffers.
@@ -208,6 +211,9 @@ func New(path string) (*Model, error) {
 func NewWithOptions(path string, opts Options) (*Model, error) {
 	if opts.GPUFast && opts.GPUDevice == nil {
 		return nil, fmt.Errorf("llama: GPUFast requires GPUDevice")
+	}
+	if opts.GPUFull && !opts.GPUFast {
+		return nil, fmt.Errorf("llama: GPUFull requires GPUFast")
 	}
 	quantized := opts.QuantizedWeights || opts.GPUDevice != nil
 	w, err := loadWeights(path, quantized)
@@ -229,7 +235,7 @@ func NewWithOptions(path string, opts Options) (*Model, error) {
 		ropeLocal:         local,
 		run:               kernel.NewRunner(workers(opts.Workers)),
 		parallelAttention: !opts.serialAttention,
-		gpuFastSession:    opts.GPUFast && !opts.gpuFastSessionOff && !opts.deviceAttention,
+		gpuFastSession:    opts.GPUFast && !opts.gpuFastSessionOff && !opts.GPUFull,
 		x:                 make([]float32, cfg.Hidden),
 		xn:                make([]float32, cfg.Hidden),
 		q:                 make([]float32, cfg.Heads*cfg.HeadDim),
@@ -256,10 +262,7 @@ func NewWithOptions(path string, opts Options) (*Model, error) {
 			return nil, err
 		}
 	}
-	if opts.deviceAttention {
-		if !opts.GPUFast {
-			return nil, fmt.Errorf("llama: deviceAttention requires GPUFast")
-		}
+	if opts.GPUFull {
 		if err := m.enableDeviceAttention(); err != nil {
 			return nil, err
 		}

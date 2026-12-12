@@ -113,6 +113,13 @@ single-stream attention and concatenated qkv/gateup groups, it reaches about 87.
 workers and 92.3 at 32 against a 55 tok/s CPU session, meeting the 2x-old-CPU target;
 [Performance](performance.md#parallel-single-stream-attention) has the breakdown.
 
+`--gpu-full` is the opt-in that removes the CPU attention segment: it requires `--gpu-fast` and
+`--gpu-device`, keeps device KV/attention and the FFN gate/up→SiLU→down segment on the GPU for one
+sequence, and is explicitly **not bit-exact**. It refuses QK normalization, attention softcap,
+sliding windows and mixture-of-experts models; CPU prefill and sampling remain. On the measured
+Qwen2.5-0.5B Q4_0 it reaches about 168 tok/s at `--workers 32`;
+[Performance](performance.md#device-ffn-segment) has the table.
+
 A one-off `bench` prints `first token:` -- the same latency the suite's FIRST column reports --
 and, when `--gpu-device` is on, a closing `gpu:` line with the device's dispatch, kernel and row
 counts and the time it spent in jobs. Those are the counters a reader uses to confirm the

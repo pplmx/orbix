@@ -4115,3 +4115,19 @@ func TestFrequencyPenaltyScalesWithPromptOccurrences(t *testing.T) {
 		t.Errorf("presence 1 plus frequency 1 on 3 occurrences moved by %v, want -4", got)
 	}
 }
+
+// TestGPUFullRequiresGPUFast checks the new option is actually passed through, not silently
+// ignored: llama refuses the invalid combination before opening the checkpoint, so the error
+// names both options rather than a missing file.
+func TestGPUFullRequiresGPUFast(t *testing.T) {
+	_, err := New("/nonexistent/gpu-full-engine-check.gguf", Options{GPUFull: true})
+	if err == nil {
+		t.Fatal("engine accepted GPUFull without GPUFast")
+	}
+	if !strings.Contains(err.Error(), "GPUFull") || !strings.Contains(err.Error(), "GPUFast") {
+		t.Fatalf("error = %v, want it to name GPUFull and GPUFast", err)
+	}
+	if strings.Contains(err.Error(), "no such file") {
+		t.Fatalf("the checkpoint was opened before the options were validated: %v", err)
+	}
+}

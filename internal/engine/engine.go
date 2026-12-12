@@ -367,6 +367,12 @@ type Options struct {
 	// dequantized weights. It requires GPUDevice, is explicitly non-bit-exact, and leaves
 	// attention, normalization and sampling on the CPU. See llama.Options.GPUFast.
 	GPUFast bool
+
+	// GPUFull keeps device KV/attention and the FFN gate/up to SiLU to down segment on the
+	// device for one sequence. It requires GPUFast, is non-bit-exact, and refuses QK
+	// normalization, softcap, sliding windows and mixture-of-experts layers. See
+	// llama.Options.GPUFull.
+	GPUFull bool
 }
 
 // New loads a model and returns an engine for it.
@@ -376,6 +382,7 @@ func New(path string, opts Options) (*Engine, error) {
 		QuantizedWeights: opts.QuantizedWeights,
 		GPUDevice:        opts.GPUDevice,
 		GPUFast:          opts.GPUFast,
+		GPUFull:          opts.GPUFull,
 	})
 	if err != nil {
 		return nil, err

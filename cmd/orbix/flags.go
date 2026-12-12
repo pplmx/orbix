@@ -120,6 +120,18 @@ func gpuFastFlag(fs *flag.FlagSet) *bool {
 			"Attention, prefill and batches stay on the CPU; measure the checkpoint before choosing it")
 }
 
+// gpuFullFlag registers --gpu-full, the experimental single-sequence path that keeps device
+// KV/attention and the FFN gate/up to SiLU to down segment on the GPU. It is a separate opt-in
+// from --gpu-fast because it refuses models with QK norm, softcap, sliding windows or MoE, and
+// because it is not bit-exact. The command validators require both --gpu-fast and --gpu-device.
+func gpuFullFlag(fs *flag.FlagSet) *bool {
+	return fs.Bool("gpu-full", false,
+		"keep device KV, attention, qkv/o and the FFN gate/up to SiLU to down segment on the GPU "+
+			"for one sequence; requires --gpu-fast and --gpu-device. Non-bit-exact; refuses QK "+
+			"norm, attention softcap, sliding windows and mixture-of-experts models; CPU prefill "+
+			"and sampling remain")
+}
+
 // gpuDeviceOption maps --gpu-device's -1 sentinel onto the options pointer: nil is the CPU.
 func gpuDeviceOption(device int) *int {
 	if device < 0 {

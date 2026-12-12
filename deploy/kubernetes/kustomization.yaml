@@ -1,14 +1,12 @@
-# Apply the directory rather than the files individually:
+# Apply the base CPU deployment:
 #
 #   kubectl apply -k deploy/kubernetes
 #
-# The ordering is the API server's, not this list's: the Namespace is created first because the
-# other objects name it, and the PVC can be provisioned independently of the Deployment.
+# The GPU variant is an overlay that patches this same base; apply it instead when the node
+# pool has GPUs:
+#
+#   kubectl apply -k deploy/kubernetes/overlays/gpu
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
-  - namespace.yaml
-  - persistentvolumeclaim.yaml
-  - deployment.yaml
-  - service.yaml
-  - poddisruptionbudget.yaml
+  - base

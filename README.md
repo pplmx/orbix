@@ -100,7 +100,12 @@ shell, curl or package manager -- `orbix healthcheck` is the probe, and it is wh
 overrides it to keep the manifests and volume instructions at the number they already use); a
 checkpoint mounted `600` owned by root will not be readable, so either leave it world-readable or
 chown it to that uid. The image contains no libcuda: GPU access needs the host's NVIDIA runtime to
-inject the driver. [Usage](docs/usage.md#in-a-container) covers both.
+inject the driver. [Usage](docs/usage.md#in-a-container) covers both. The base Kubernetes
+manifests are CPU deployments; `deploy/kubernetes/overlays/gpu` is the opt-in GPU overlay
+(`runtimeClassName: nvidia`, one `nvidia.com/gpu` request=limit per pod, `--gpu-device 0`), and
+[Deployment](docs/deployment.md#gpu-containers) explains the device-plugin, selector and driver
+requirements. It needs an image built from this tree: the published `0.4.0` predates the GPU
+flag.
 
 **Shutdown has two timeouts and the smaller one wins.** `docker stop` sends SIGTERM, waits ten
 seconds by default, then SIGKILLs; `serve` holds in-flight responses for `--shutdown-grace`,
@@ -126,11 +131,11 @@ read to do something, what you look things up in, and what records how a decisio
 
 **Do**
 
-| Document                                   | What it covers                                               |
-| ------------------------------------------ | ------------------------------------------------------------ |
-| [Usage](docs/usage.md)                     | Serving, reverse proxies, CORS, cross-compiling              |
-| [Deployment](docs/deployment.md)           | Kubernetes, capacity model, rollout, failure modes           |
-| [Troubleshooting](docs/troubleshooting.md) | Downloads, stopping servers, verifying a test actually tests |
+| Document                                   | What it covers                                                  |
+| ------------------------------------------ | --------------------------------------------------------------- |
+| [Usage](docs/usage.md)                     | Serving, reverse proxies, CORS, cross-compiling                 |
+| [Deployment](docs/deployment.md)           | Kubernetes, GPU overlay, capacity model, rollout, failure modes |
+| [Troubleshooting](docs/troubleshooting.md) | Downloads, stopping servers, verifying a test actually tests    |
 
 **Look up**
 

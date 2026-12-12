@@ -3,7 +3,7 @@
 Orbix is one Go binary that serves one GGUF checkpoint over an OpenAI-compatible HTTP API.
 A deployment is therefore a set of independent processes: each holds its own copy of the widened
 weights and its own KV cache, keeps no state a replica could need, and runs no inference on a
-GPU unless `--gpu-device` is set, which this page does not recommend. This page
+GPU unless the opt-in single-stream `--gpu-device` path is enabled. This page
 covers running that process: the capacity arithmetic, the model volume, the Kubernetes manifests
 under [`deploy/kubernetes/`](../deploy/kubernetes), the scrape and alert files under
 [`deploy/prometheus/`](../deploy/prometheus), rollout and drain, and what each failure looks like.
@@ -348,22 +348,31 @@ scheduled is a rollout that never starts.
 
 ## The Kubernetes manifests
 
-[`deploy/kubernetes/`](../deploy/kubernetes) contains a kustomization and five objects:
+[`deploy/kubernetes/`](../deploy/kubernetes) has a root kustomization, a `base/` directory with
+the five CPU objects, and a GPU overlay:
 
-| File                         | What it is                                                   |
-| ---------------------------- | ------------------------------------------------------------ |
-| `namespace.yaml`             | the `orbix` namespace, with restricted pod-security labels   |
-| `persistentvolumeclaim.yaml` | the model volume, mounted read-only by the pod               |
-| `deployment.yaml`            | one container, one model, probes, resources, securityContext |
-| `service.yaml`               | ClusterIP on port 80 to the container's 8080                 |
-| `poddisruptionbudget.yaml`   | one voluntary disruption at a time                           |
+| File                               | What it is                                                   |
+| ---------------------------------- | ------------------------------------------------------------ |
+| `kustomization.yaml`               | the root CPU entry point; includes `base/`                   |
+| `base/namespace.yaml`              | the `orbix` namespace, with restricted pod-security labels   |
+| `base/persistentvolumeclaim.yaml`  | the model volume, mounted read-only by the pod               |
+| `base/deployment.yaml`             | one container, one model, probes, resources, securityContext |
+| `base/service.yaml`                | ClusterIP on port 80 to the container's 8080                 |
+| `base/poddisruptionbudget.yaml`    | one voluntary disruption at a time                           |
+| `overlays/gpu/`                    | the opt-in GPU patch described below                         |
 
 Apply them with `kubectl apply -k deploy/kubernetes`, after the storage class, image pull access
 and the checkpoint in the volume exist. The Deployment assumes the Dockerfile's entrypoint
 (`/orbix`) and overrides only the CMD, so `args` starts at `serve`.
 
+The GPU variant is [`deploy/kubernetes/overlays/gpu/`](../deploy/kubernetes/overlays/gpu), a
+kustomize overlay that inherits this namespace, volume, Service, PDB, securityContext and probes
+and patches only the Deployment. [GPU Kubernetes deployment](#gpu-kubernetes-deployment) has the
+apply command, the cluster prerequisites and the resource arithmetic.
+
 The directory is checked rather than read: `just deploy-check` parses every manifest and rule
-file and asserts the relationships this page relies on -- selector against pod template, probe
+file, including the GPU overlay's kustomization and patch, and asserts the relationships this
+page relies on -- selector against pod template, probe
 path and port against the container, `terminationGracePeriodSeconds` against `--shutdown-grace`
 plus the settle above, claim names against the claims, PDB selector against the pods -- then runs
 `promtool check rules`. It needs uv and promtool, so it is separate from `just check`.
@@ -657,8 +666,9 @@ signal.
 
 ## SLOs without a GPU
 
-Orbix's inference path is CPU by default; a deployment requests no GPU resource and needs no CUDA
-driver at run time. The linux/amd64 binary can enumerate CUDA devices for an operator
+Orbix's inference path is CPU by default; the base deployment requests no GPU resource and needs
+no CUDA driver at run time. The GPU overlay is an opt-in exception for the single-stream
+output-projection path, not a throughput deployment. The linux/amd64 binary can enumerate CUDA devices for an operator
 (`orbix gpu-info`), and `serve --gpu-device N` can move single-row projections onto device `N`,
 but the default `serve` never loads `libcuda` and runs the same on a host with no GPU. The
 device path measured about 15% faster for the one output projection it selects on Qwen2.5-0.5B
@@ -697,23 +707,80 @@ throughput rather than expecting a bigger node to behave like a GPU.
 The image is dynamically linked against glibc because the CUDA binding in `internal/cuda` uses
 purego's dynamic imports; a `scratch` image cannot start it, which is why the runtime stage is
 distroless. The image does **not** contain libcuda, the NVIDIA driver or the container toolkit.
-GPU access is injected by the host:
+GPU access is injected by the host. With an image built from this tree, the two checks are:
+
+```bash
+# CDI: works when the toolkit has generated a spec and the runtime supports its version.
+podman run --rm --device nvidia.com/gpu=all ghcr.io/pplmx/orbix:<tag-built-from-this-tree> gpu-info
+
+# Or the NVIDIA OCI runtime directly.
+podman run --rm --runtime /usr/bin/nvidia-container-runtime \
+  -e NVIDIA_VISIBLE_DEVICES=all ghcr.io/pplmx/orbix:<tag-built-from-this-tree> gpu-info
+```
+
+Without either, `gpu-info` exits 1 rather than crashing. The specific surfaces:
 
 - Docker: install the NVIDIA Container Toolkit and pass `--gpus all` (or
   `--device nvidia.com/gpu=0` on a CDI-configured host). Without it, `docker run <image>
   gpu-info` exits 1 with `CUDA driver unavailable: dlopen libcuda.so.1: ...`.
-- Kubernetes: install the NVIDIA device plugin, run the pod with its runtime class, and request
-  `nvidia.com/gpu: 1`. The manifests in this repository request no GPU and are CPU deployments;
-  adding the resource request is a deployment decision outside them.
+- Kubernetes uses the opt-in overlay described in [GPU Kubernetes deployment](#gpu-kubernetes-deployment);
+  the base manifests stay CPU-only.
 - The embedded PTX targets `compute_80`; the injected driver must be recent enough to JIT it
   (measured with 595.45.04 / CUDA 13.2). A driver that is too old fails module load with
   `CUDA_ERROR_UNSUPPORTED_PTX_VERSION`, which the load reports rather than falling back.
-- `serve --gpu-device N` uses one device for the single-sequence decode's over-threshold
-  projections; prefill and batched decode stay on the CPU, and the default (no flag) never opens
-  the driver. [Performance](performance.md) has the measured result.
+- `serve --gpu-device N` (or the overlay's appended `--gpu-device 0`) uses one device for the
+  single-sequence decode's over-threshold projections. Prefill and batched decode stay on the
+  CPU, the flag implies `--quantized-weights`, and the default (no flag) never opens the driver.
+  A requested GPU that cannot be opened is a load failure, not a silent CPU fallback: remove
+  `--gpu-device` to run the CPU path. [Performance](performance.md) has the measured result and
+  the output-only limitation.
+- The overlay keeps the base `runAsUser: 65534`, read-only root filesystem and dropped
+  capabilities. Device nodes and driver libraries are injected by the NVIDIA runtime/device
+  plugin, not granted by adding a privileged container or a hostPath; do not relax the base
+  securityContext to make GPU access work.
 
-The container user is numeric 65534, so the runtime, not the image, owns device-node permissions;
-the CPU default needs no group membership beyond what distroless already has.
+**Why the overlay is one GPU and not a GPU "pool".** The current device path moves one matrix's
+row-dot (the output projection) to the GPU and keeps attention and feed-forward on the CPU, so a
+second GPU in the same pod would buy nothing and duplicate the model. A GPU node is useful only
+when the checkpoint qualifies for the encoded Q4_0/Q8_0 path and the single-stream latency is
+worth the dispatch cost; a throughput deployment should stay on the CPU manifests or use a GPU
+engine.
+
+### GPU Kubernetes deployment
+
+The base manifests request no GPU because the CPU path is the default. The GPU variant is a
+kustomize overlay, [`deploy/kubernetes/overlays/gpu/`](../deploy/kubernetes/overlays/gpu), applied
+instead of the base:
+
+```bash
+kubectl apply -k deploy/kubernetes/overlays/gpu
+```
+
+Cluster prerequisites, none of which the repository creates:
+
+- An NVIDIA device plugin or GPU Operator that advertises `nvidia.com/gpu` on the nodes.
+- A `RuntimeClass` named `nvidia` whose handler is the cluster's NVIDIA runtime.
+- A node label matching the overlay's `orbix.example.com/gpu-node: "true"` placeholder (replace
+  the key with whatever the node pool actually carries; GPU Feature Discovery's
+  `nvidia.com/gpu.product` is one candidate). The overlay tolerates `nvidia.com/gpu` with
+  `operator: Exists`, `effect: NoSchedule`.
+- An image built from the commit that contains `--gpu-device`; the published `0.4.0` predates
+  the flag.
+
+The patch requests and limits exactly one `nvidia.com/gpu` per pod, so each replica consumes one
+whole GPU. The base `replicas: 2` therefore needs two GPUs, and the rolling update's
+`maxSurge: 1` needs a third while the new pod starts; on a two-GPU pool set `maxUnavailable: 1`
+and `maxSurge: 0` (see [Rolling upgrades and draining](#rolling-upgrades-and-draining)). The
+overlay appends `--gpu-device 0` to the base args; `--gpu-device` implies
+`--quantized-weights`, and a model that cannot be opened on the device fails the load rather than
+silently using the CPU. Remove the overlay and run the base Deployment for the CPU path.
+
+The overlay does not touch the base `runAsUser: 65534`, the read-only root filesystem, dropped
+capabilities, or the readiness probe: device nodes and driver libraries are injected by the
+NVIDIA runtime/device plugin, so no privileged container or hostPath is needed. Readiness stays
+`/healthz`; a pod whose GPU cannot be opened never reaches it. `just deploy-check` validates the
+overlay's runtime class, resource request/limit, selector/toleration and the inherited non-root
+and readiness fields.
 
 ## Baseline before a rollout
 
@@ -842,8 +909,9 @@ see the exit-status list above.
 ## Limits
 
 - **CPU inference by default.** `internal/cuda` binds the driver and carries Q4_0/Q8_0 row-dot
-  kernels, and `--gpu-device` dispatches a single-sequence decode's projections to one; a
-  deployment requests no GPU resource. The device path measured about 15% faster for the one
+  kernels, and `--gpu-device` dispatches a single-sequence decode's projections to one; the base
+  deployment requests no GPU resource, and the GPU overlay requests one per replica for that
+  opt-in path. The device path measured about 15% faster for the one
   output projection on the checkpoint measured and slower for broader uploads, so this page does
   not recommend it. A GPU deployment belongs to a different engine.
 - **One checkpoint per process.** Multi-model serving is several Deployments and Services, not a

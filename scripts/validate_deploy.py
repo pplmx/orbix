@@ -23,6 +23,7 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 KUBERNETES_DIR = REPO_ROOT / "deploy" / "kubernetes"
+KUBERNETES_BASE_DIR = KUBERNETES_DIR / "base"
 PROMETHEUS_DIR = REPO_ROOT / "deploy" / "prometheus"
 
 # shutdownSettle in cmd/orbix/serve.go: after --shutdown-grace expires, a cancelled handler gets
@@ -196,9 +197,9 @@ def check_metadata(path: Path, document: dict[str, Any], report: Report) -> str 
 
 
 def validate_kubernetes(report: Report) -> None:
-    files = sorted(KUBERNETES_DIR.glob("*.yaml"))
+    files = sorted(KUBERNETES_BASE_DIR.glob("*.yaml"))
     if not files:
-        report.fail(KUBERNETES_DIR, "<directory>", "contains no *.yaml manifests")
+        report.fail(KUBERNETES_BASE_DIR, "<directory>", "contains no *.yaml manifests")
         return
     objects: list[tuple[Path, dict[str, Any]]] = []
     for path in files:
@@ -206,6 +207,13 @@ def validate_kubernetes(report: Report) -> None:
             kind = check_metadata(path, document, report)
             if kind is not None:
                 objects.append((path, document))
+    # The root kustomization is the documented `kubectl apply -k deploy/kubernetes` entry
+    # point; keep it in the same object list so its resource reference is checked too.
+    root_kustomization = KUBERNETES_DIR / "kustomization.yaml"
+    for document in read_documents(root_kustomization, report):
+        kind = check_metadata(root_kustomization, document, report)
+        if kind is not None:
+            objects.append((root_kustomization, document))
 
     deployments = [
         (path, item) for path, item in objects if item.get("kind") == "Deployment"
@@ -731,11 +739,247 @@ def validate_kustomization(
             report.assertions += 1
             continue
         target = (path.parent / resource).resolve()
+        exists = target.is_file() or (
+            target.is_dir() and (target / "kustomization.yaml").is_file()
+        )
         report.check(
             path,
             where,
-            target.is_file(),
-            f"{resource!r} does not exist at {display(target)}",
+            exists,
+            f"{resource!r} does not exist as a file or kustomization directory at {display(target)}",
+        )
+
+
+GPU_OVERLAY_DIR = KUBERNETES_DIR / "overlays" / "gpu"
+
+
+def read_patch_operations(path: Path, report: Report) -> list[dict[str, Any]]:
+    """Read a kustomize JSON6902 patch file, which is a list rather than a Kubernetes object."""
+    report.note(path)
+    try:
+        documents = list(yaml.safe_load_all(path.read_text(encoding="utf-8")))
+    except OSError as exc:
+        report.fail(path, "<file>", f"cannot be read: {exc}")
+        return []
+    except yaml.YAMLError as exc:
+        report.fail(path, "<document>", f"is not valid YAML: {exc}")
+        return []
+    operations: list[dict[str, Any]] = []
+    for index, document in enumerate(documents):
+        if document is None:
+            continue
+        if isinstance(document, list):
+            candidates = document
+        elif isinstance(document, dict):
+            candidates = [document]
+        else:
+            report.fail(path, f"document {index}", "must be a list of patch operations")
+            continue
+        for operation in candidates:
+            if not isinstance(operation, dict):
+                report.fail(path, f"document {index}", "contains a non-mapping operation")
+                continue
+            operations.append(operation)
+    if not operations:
+        report.fail(path, "<document>", "contains no patch operations")
+    return operations
+
+
+def patch_operation(
+    operations: list[dict[str, Any]], path: str
+) -> dict[str, Any] | None:
+    for operation in operations:
+        if operation.get("path") == path:
+            return operation
+    return None
+
+
+def validate_gpu_overlay(report: Report) -> None:
+    """Assert the GPU overlay carries the fields a GPU pod needs and inherits the base ones."""
+    kustomization_path = GPU_OVERLAY_DIR / "kustomization.yaml"
+    patch_path = GPU_OVERLAY_DIR / "gpu-patch.yaml"
+    if not kustomization_path.is_file():
+        report.fail(kustomization_path, "<file>", "the GPU overlay kustomization is missing")
+        return
+    if not patch_path.is_file():
+        report.fail(patch_path, "<file>", "the GPU overlay patch is missing")
+        return
+
+    kustomization: dict[str, Any] | None = None
+    for document in read_documents(kustomization_path, report):
+        if document.get("kind") == "Kustomization":
+            kustomization = document
+            break
+    if kustomization is None:
+        report.fail(kustomization_path, "kind", "must define one Kustomization")
+        return
+    validate_kustomization(kustomization_path, kustomization, report)
+    resources = kustomization.get("resources")
+    report.check(
+        kustomization_path,
+        "resources",
+        isinstance(resources, list) and "../../base" in resources,
+        "must include ../../base so the GPU variant inherits the base Service, "
+        "PDB, volume and securityContext instead of duplicating them",
+    )
+
+    patches = kustomization.get("patches")
+    if not isinstance(patches, list) or not patches:
+        report.fail(kustomization_path, "patches", "must define the GPU patch")
+        return
+    patch_entry = next(
+        (item for item in patches if isinstance(item, dict) and item.get("path") == "gpu-patch.yaml"),
+        None,
+    )
+    report.check(
+        kustomization_path,
+        "patches[0].path",
+        patch_entry is not None,
+        "must reference gpu-patch.yaml",
+    )
+    if patch_entry is None:
+        return
+    target = patch_entry.get("target")
+    report.check(
+        kustomization_path,
+        "patches[0].target",
+        isinstance(target, dict)
+        and target.get("kind") == "Deployment"
+        and target.get("name") == "orbix",
+        "must target the base orbix Deployment",
+    )
+
+    operations = read_patch_operations(patch_path, report)
+
+    runtime_class = patch_operation(operations, "/spec/template/spec/runtimeClassName")
+    report.check(
+        patch_path,
+        "runtimeClassName",
+        runtime_class is not None and runtime_class.get("value") == "nvidia",
+        "must set runtimeClassName to nvidia so the device plugin can inject the driver",
+    )
+
+    selector = patch_operation(operations, "/spec/template/spec/nodeSelector")
+    selector_value = selector.get("value") if selector is not None else None
+    report.check(
+        patch_path,
+        "nodeSelector",
+        isinstance(selector_value, dict) and bool(selector_value),
+        "must carry a non-empty GPU-node selector placeholder (replace the key for the cluster)",
+    )
+
+    tolerations = patch_operation(operations, "/spec/template/spec/tolerations")
+    toleration_value = tolerations.get("value") if tolerations is not None else None
+    has_gpu_toleration = isinstance(toleration_value, list) and any(
+        isinstance(item, dict)
+        and item.get("key") == "nvidia.com/gpu"
+        and item.get("operator") == "Exists"
+        for item in toleration_value
+    )
+    report.check(
+        patch_path,
+        "tolerations",
+        has_gpu_toleration,
+        "must tolerate nvidia.com/gpu so the pod can land on a tainted GPU node",
+    )
+
+    request = patch_operation(
+        operations,
+        "/spec/template/spec/containers/0/resources/requests/nvidia.com~1gpu",
+    )
+    limit = patch_operation(
+        operations,
+        "/spec/template/spec/containers/0/resources/limits/nvidia.com~1gpu",
+    )
+    request_value = request.get("value") if request is not None else None
+    limit_value = limit.get("value") if limit is not None else None
+    report.check(
+        patch_path,
+        "resources.requests.nvidia.com/gpu",
+        request_value == "1" and limit_value == "1",
+        "must request and limit exactly one nvidia.com/gpu; an extended resource with "
+        "request != limit is rejected by the API server",
+    )
+
+    arg_values = [
+        operation.get("value")
+        for operation in operations
+        if operation.get("path") == "/spec/template/spec/containers/0/args/-"
+    ]
+    report.check(
+        patch_path,
+        "args",
+        arg_values[-2:] == ["--gpu-device", "0"],
+        "must append --gpu-device 0 to the inherited args",
+    )
+
+    # The GPU overlay deliberately does not restate the base's securityContext or probes. Prove
+    # that the base it inherits actually has the non-root/read-only and readiness fields the
+    # deployment promises, rather than treating "not overridden" as "present".
+    base_path = KUBERNETES_BASE_DIR / "deployment.yaml"
+    base_deployment: dict[str, Any] | None = None
+    for document in read_documents(base_path, report):
+        if document.get("kind") == "Deployment":
+            base_deployment = document
+            break
+    if base_deployment is None:
+        report.fail(base_path, "kind", "must define the base Deployment")
+    else:
+        base_pod = mapping_at(base_deployment, "spec", "template", "spec") or {}
+        pod_security = base_pod.get("securityContext")
+        pod_security = pod_security if isinstance(pod_security, dict) else {}
+        base_containers = base_pod.get("containers")
+        base_container = (
+            base_containers[0]
+            if isinstance(base_containers, list)
+            and base_containers
+            and isinstance(base_containers[0], dict)
+            else {}
+        )
+        container_security = base_container.get("securityContext")
+        container_security = (
+            container_security if isinstance(container_security, dict) else {}
+        )
+        report.check(
+            base_path,
+            "spec.template.spec.securityContext.runAsNonRoot",
+            pod_security.get("runAsNonRoot") is True
+            and pod_security.get("runAsUser") == 65534,
+            "the GPU overlay inherits a non-root base; this base is not non-root (65534)",
+        )
+        report.check(
+            base_path,
+            "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem",
+            container_security.get("readOnlyRootFilesystem") is True,
+            "the GPU overlay inherits a read-only root filesystem; the base does not set one",
+        )
+        readiness = base_container.get("readinessProbe")
+        readiness_path = (
+            readiness.get("httpGet", {}).get("path")
+            if isinstance(readiness, dict) and isinstance(readiness.get("httpGet"), dict)
+            else None
+        )
+        report.check(
+            base_path,
+            "spec.template.spec.containers[0].readinessProbe.httpGet.path",
+            readiness_path in PROBE_PATHS,
+            f"the GPU overlay inherits readiness; the base path is {shown(readiness_path)}, "
+            f"want one of {sorted(PROBE_PATHS)}",
+        )
+
+    inherited = ("securityContext", "startupProbe", "livenessProbe", "readinessProbe")
+    for field in inherited:
+        overridden = any(
+            isinstance(operation.get("path"), str)
+            and field in operation["path"]
+            for operation in operations
+        )
+        report.check(
+            patch_path,
+            field,
+            not overridden,
+            f"must not override the base {field}; the GPU variant inherits the non-root/read-only "
+            "securityContext and the probes the base manifest already validates",
         )
 
 
@@ -815,6 +1059,7 @@ def validate_rule(path: Path, where: str, rule: Any, report: Report) -> None:
 def main() -> int:
     report = Report()
     validate_kubernetes(report)
+    validate_gpu_overlay(report)
     validate_prometheus(report)
 
     if report.failures:

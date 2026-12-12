@@ -16,6 +16,7 @@
 - 各配方何时跑、哪些不进 `check`：`CONTRIBUTING.md`「The gates, and where they differ」。
 - CI 的十四个 job 各自验证一件事；分工与四处例外见 `.github/workflows/ci.yml` 与本仓的历史记录。
 - 配置各有单一事实源（`go.mod`、`.golangci.yml`、`.rumdl.toml`、`.pre-commit-config.yaml`、`justfile`、`.cz.toml`、两个 CI workflow），不另建副本。
+- `deploy/kubernetes/` 的 CPU base 与 GPU overlay 都由 `just deploy-check` 校验；GPU overlay 依赖集群侧的 NVIDIA device plugin 和 `RuntimeClass`，清单本身不创建它们。
 - 本地起服务、清进程、验证测试判别力的坑：`docs/troubleshooting.md`。
 
 ## 分层

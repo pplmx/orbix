@@ -1,0 +1,11 @@
+# The shared CPU base. The root kustomization includes this directory; the GPU overlay patches
+# it. Keeping the base in its own directory is what lets overlays/gpu refer to it without
+# kustomize's cycle check rejecting a parent directory that contains the overlay.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - persistentvolumeclaim.yaml
+  - deployment.yaml
+  - service.yaml
+  - poddisruptionbudget.yaml

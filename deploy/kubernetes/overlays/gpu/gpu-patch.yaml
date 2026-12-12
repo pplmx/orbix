@@ -1,0 +1,35 @@
+# JSON6902 patch against the base Deployment. The GPU resource must be both a request and a
+# limit: Kubernetes treats extended resources as integers and rejects a pod that requests one
+# without setting the same limit, so both are set to the same value.
+#
+# The node selector key is a placeholder. Label the GPU nodes with your own key (NVIDIA GPU
+# Feature Discovery publishes labels such as nvidia.com/gpu.product, but which labels a cluster
+# has is a cluster-level fact), or delete the selector and use the toleration alone if the node
+# pool already has no other tenants.
+- op: add
+  path: /spec/template/spec/runtimeClassName
+  value: nvidia
+- op: add
+  path: /spec/template/spec/nodeSelector
+  value:
+    orbix.example.com/gpu-node: "true"
+- op: add
+  path: /spec/template/spec/tolerations
+  value:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+- op: add
+  path: /spec/template/spec/containers/0/resources/requests/nvidia.com~1gpu
+  value: "1"
+- op: add
+  path: /spec/template/spec/containers/0/resources/limits/nvidia.com~1gpu
+  value: "1"
+# --gpu-device implies --quantized-weights. Keep it after the base args; kustomize appends these
+# two entries to the inherited list.
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --gpu-device
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: "0"

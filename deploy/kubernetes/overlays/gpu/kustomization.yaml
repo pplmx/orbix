@@ -1,0 +1,26 @@
+# GPU variant of the base deployment.
+#
+# This overlay keeps the namespace, model volume, Service and PodDisruptionBudget from the base
+# and patches only the Deployment: one NVIDIA GPU per pod, the NVIDIA runtime class, a GPU-node
+# selector, the usual device-plugin toleration, and the --gpu-device argument. Apply it instead
+# of the base directory when the target node pool has GPUs:
+#
+#   kubectl apply -k deploy/kubernetes/overlays/gpu
+#
+# The base Deployment's securityContext, probes, resources and PVC references are inherited; the
+# patch deliberately does not restate them.
+#
+# The base image tag must contain the --gpu-device flag. The published 0.4.0 predates it; build
+# and publish an image from the commit being deployed (or replace the image tag) before applying
+# this overlay, otherwise the container exits with "flag provided but not defined: -gpu-device".
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+patches:
+  - path: gpu-patch.yaml
+    target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: orbix

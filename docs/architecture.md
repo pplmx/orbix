@@ -36,8 +36,9 @@ deliberately *not* drawn:
 **Mixture of experts** is a property of the feed-forward layer rather than a separate
 architecture: `expert_count` replaces the single gated FFN with one per expert plus a router,
 and `expert_used_count` run per token. **Compute kernels** are the pure-Go work, written to be
-read, with no SIMD fast paths. The CUDA row-dot kernels are a side branch rather than part of
-that box; see the package list below for why they are not on the request path.
+read, with no SIMD fast paths. The CUDA row-dot kernels sit beside that box as an optional
+backend: the same dispatch reaches them only when a caller opened a device, and the CPU path is
+the default in every build. See the package list below for where the seam is.
 
 Dependencies point downward only. Kernels never import the scheduler; the scheduler never
 imports the server. The serving layer likewise does not import the model package: the sampler,
@@ -155,10 +156,11 @@ prove the check reports a leak instead of staying quiet. It is here rather than 
 treating a missing profile as a pass -- is the same in every copy, and a copy that gets it wrong
 reports a leaking package as clean.
 
-[`internal/cuda`](../internal/cuda/doc.go) is off the path as a side branch, not as a layer: it
-binds the CUDA driver API through purego's `dlopen` and carries the PTX for Q4_0/Q8_0 row dot
-products that is bit-identical to `quant.BlockCodec.DotRow`. The only caller in the binary is
-`orbix gpu-info`, which enumerates devices; no forward pass dispatches to these kernels. That is
-deliberate for now: the binding makes the comparison possible, and
-[Performance](performance.md) records the measured row-dot numbers that decide whether a GPU
-matvec belongs in `internal/qmat`.
+[`internal/cuda`](../internal/cuda/doc.go) is not another layer: it binds the CUDA driver API
+through purego's `dlopen` and carries the PTX for Q4_0/Q8_0 row dot products that is
+bit-identical to `quant.BlockCodec.DotRow`. `internal/qmat` owns the device worker goroutine and
+the uploaded matrices, and `internal/llama` chooses it only for a single activation row when
+`Options.GPUDevice` is set; prefill, batches of two or more and every other format stay on the
+CPU. The seam is deliberately inside the existing matvec helpers rather than a `Backend`
+interface, for the reason the diagram gives: one path exists, and the opt-in is a measurement,
+not a second engine. [Performance](performance.md) records why the option defaults off.

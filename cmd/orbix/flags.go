@@ -87,6 +87,36 @@ func workersFlag(fs *flag.FlagSet) *int {
 			"does not run faster for it either")
 }
 
+// gpuDeviceFlag registers --gpu-device and returns the flag's -1 sentinel.
+//
+// The sentinel is the CLI's, not the API's: llama.Options takes a *int because 0 is a valid
+// device index and the Go zero value has to mean "CPU". gpuDeviceOption performs the mapping in
+// one place so a command cannot miss the -1 case and open device 0 by accident.
+func gpuDeviceFlag(fs *flag.FlagSet) *int {
+	return fs.Int("gpu-device", -1,
+		"CUDA device for single-row Q4_0/Q8_0 projections; -1 keeps the CPU path. Implies "+
+			"--quantized-weights, because the device path consumes encoded matrices. Load fails "+
+			"if the driver, device or PTX is unusable; there is no silent CPU fallback. "+
+			"linux/amd64 only, and only single-stream decode uses it. Measured on Qwen2.5-0.5B "+
+			"Q4_0: about 15% faster when the output projection alone qualifies")
+}
+
+// matrixCount names a matrix count for a banner line, where "1 matrices" reads as a defect.
+func matrixCount(n int) string {
+	if n == 1 {
+		return "1 matrix"
+	}
+	return fmt.Sprintf("%d matrices", n)
+}
+
+// gpuDeviceOption maps --gpu-device's -1 sentinel onto the options pointer: nil is the CPU.
+func gpuDeviceOption(device int) *int {
+	if device < 0 {
+		return nil
+	}
+	return &device
+}
+
 // samplingFlags holds the three knobs that decide how a token is drawn.
 type samplingFlags struct {
 	temp float64

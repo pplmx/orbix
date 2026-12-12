@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pplmx/orbix/internal/cuda"
 	"github.com/pplmx/orbix/internal/gguf"
 )
 
@@ -126,6 +127,188 @@ func TestQuantizedLoadIsSmallerOnRealModel(t *testing.T) {
 	}
 }
 
+// gpuTestDevice returns the device the GPU tests use: ORBIX_CUDA_DEVICE, defaulting to 0, the
+// same variable internal/cuda's tests read. It skips rather than fails when no driver or device
+// is present, so the suite stays runnable on a CPU-only host.
+func gpuTestDevice(tb testing.TB) int {
+	tb.Helper()
+	if !cuda.Available() {
+		tb.Skip("no CUDA driver or device available")
+	}
+	raw := os.Getenv("ORBIX_CUDA_DEVICE")
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		tb.Fatalf("ORBIX_CUDA_DEVICE=%q: want a non-negative integer", raw)
+	}
+	return n
+}
+
+// TestGPUQuantizedMatchesCPUOnRealModel is the differential check for the opt-in device path on
+// trained weights: the same checkpoint, the same prompt, one model with Options.GPUDevice set
+// and one without, and every logit compared by bit.
+//
+// It covers both dispatch shapes. Forward exercises MatVec and MatVecMany (q/k/v and gate/up
+// fused pairs); DecodeStep at one sequence exercises MatMulTransposed with rows == 1, which is
+// the path the engine's pump actually takes. Prefill stays on the CPU in both models, so the
+// comparison is exactly the device's arithmetic against the fused CPU arithmetic -- a wrong
+// block order, a missing scale or a lost row offset moves bits here even though both arms
+// decode the same bytes.
+//
+// Run with:
+//
+//	MODEL=/tmp/qwen2.5-0.5b-instruct-q4_0.gguf ORBIX_CUDA_DEVICE=1 \
+//	  go test -run TestGPUQuantizedMatchesCPUOnRealModel -v ./internal/llama/
+func TestGPUQuantizedMatchesCPUOnRealModel(t *testing.T) {
+	path := realModelPath(t)
+	device := gpuTestDevice(t)
+
+	cpu, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("CPU load: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := cpu.Close(); err != nil {
+			t.Errorf("CPU model Close: %v", err)
+		}
+	})
+	gpu, err := NewWithOptions(path, Options{Workers: 4, GPUDevice: &device})
+	if err != nil {
+		t.Fatalf("GPU load: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := gpu.Close(); err != nil {
+			t.Errorf("GPU model Close: %v", err)
+		}
+	})
+	if !cpu.W.Quantized() || !gpu.W.Quantized() {
+		t.Fatal("the checkpoint kept nothing encoded; the comparison would be vacuous")
+	}
+	stats, ok := gpu.GPUStats()
+	if !ok {
+		t.Fatal("GPUStats reports no backend after a GPU load")
+	}
+	if stats.Matrices == 0 || stats.WeightBytes == 0 {
+		t.Fatalf("GPU backend holds %d matrices (%d bytes); the upload did not happen",
+			stats.Matrices, stats.WeightBytes)
+	}
+	if stats.Device != device {
+		t.Fatalf("GPUStats.Device = %d, want %d", stats.Device, device)
+	}
+	allMats := len(gpu.W.quantizedMatrices())
+	deviceMats := len(gpu.W.gpuMatrices())
+	if stats.Matrices != deviceMats {
+		t.Fatalf("GPU holds %d matrices, want the %d selected for the device", stats.Matrices, deviceMats)
+	}
+	selective := deviceMats < allMats
+	if deviceMats == 0 {
+		t.Fatal("device selection uploaded no matrices")
+	}
+	if selective && gpu.gpuCoversAll {
+		t.Fatal("a selective upload reports every matrix on the device, so DecodeStep would drop the CPU session")
+	}
+	t.Logf("device upload: %d of %d encoded matrices (selective=%v)", deviceMats, allMats, selective)
+
+	cfg := cpu.Config()
+	prompt := make([]int32, 72)
+	for i := range prompt {
+		prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+
+	// Forward: one token at a time, which is where MatVec/MatVecMany run.
+	cpuCache, err := NewKVCache(cfg, len(prompt)+16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gpuCache, err := NewKVCache(cfg, len(prompt)+16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpuPrefill, err := cpu.Prefill(cpuCache, prompt, 0)
+	if err != nil {
+		t.Fatalf("CPU Prefill: %v", err)
+	}
+	gpuPrefill, err := gpu.Prefill(gpuCache, prompt, 0)
+	if err != nil {
+		t.Fatalf("GPU Prefill: %v", err)
+	}
+	equalBits(t, "prefill logits", cpuPrefill, gpuPrefill)
+	for step := range 8 {
+		pos := len(prompt) + step
+		want, err := cpu.Forward(cpuCache, int(prompt[step%len(prompt)]), pos)
+		if err != nil {
+			t.Fatalf("CPU Forward at %d: %v", pos, err)
+		}
+		got, err := gpu.Forward(gpuCache, int(prompt[step%len(prompt)]), pos)
+		if err != nil {
+			t.Fatalf("GPU Forward at %d: %v", pos, err)
+		}
+		equalBits(t, fmt.Sprintf("Forward logits at %d", pos), want, got)
+	}
+
+	// DecodeStep: the engine's shape. One sequence makes it the rows == 1 MatMulTransposed path
+	// for the attention-output, down and output projections.
+	cpuCache, err = NewKVCache(cfg, len(prompt)+16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gpuCache, err = NewKVCache(cfg, len(prompt)+16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cpu.Prefill(cpuCache, prompt, 0); err != nil {
+		t.Fatalf("CPU decode prefill: %v", err)
+	}
+	if _, err := gpu.Prefill(gpuCache, prompt, 0); err != nil {
+		t.Fatalf("GPU decode prefill: %v", err)
+	}
+	decodeStart, _ := gpu.GPUStats()
+	for step := range 8 {
+		tok := []int32{prompt[step%len(prompt)]}
+		want, err := cpu.DecodeStep([]Cache{cpuCache}, tok)
+		if err != nil {
+			t.Fatalf("CPU DecodeStep at %d: %v", step, err)
+		}
+		got, err := gpu.DecodeStep([]Cache{gpuCache}, tok)
+		if err != nil {
+			t.Fatalf("GPU DecodeStep at %d: %v", step, err)
+		}
+		equalBits(t, fmt.Sprintf("DecodeStep logits at step %d", step), want, got)
+	}
+	// A decode step with the selective upload dispatches the gate/up pair (one fused call), the
+	// down projection and the logits projection: three calls per layer pair plus the output, not
+	// the q/k/v/o four. The bound is what proves the attention projections stayed on the CPU
+	// instead of being quietly uploaded.
+	decodeEnd, _ := gpu.GPUStats()
+	if cfg.Experts == 0 && selective {
+		perToken := decodeEnd.Calls - decodeStart.Calls
+		limit := uint64((2*cfg.Layers + 1) * 8)
+		if perToken == 0 || perToken > limit {
+			t.Fatalf("eight decode steps dispatched %d times; selective offload expects at most %d",
+				perToken, limit)
+		}
+	}
+	after, _ := gpu.GPUStats()
+	if after.Calls == 0 || after.Rows == 0 {
+		t.Fatalf("GPU counters after both phases = %+v, want calls and rows on the device", after)
+	}
+	t.Logf("device %d: %d matrices, %d bytes, %d calls, %d launches, %d rows",
+		after.Device, after.Matrices, after.WeightBytes, after.Calls, after.Launches, after.Rows)
+	// Close from the test body rather than only from the cleanup, so the idempotent arm is
+	// exercised here and the cleanup's second Close proves it is safe.
+	if err := gpu.Close(); err != nil {
+		t.Fatalf("GPU model Close: %v", err)
+	}
+	if err := gpu.Close(); err != nil {
+		t.Fatalf("second GPU model Close: %v", err)
+	}
+	if _, ok := gpu.GPUStats(); ok {
+		t.Fatal("GPUStats reports a backend after Close")
+	}
+}
+
 // BenchmarkDecodeQuantized measures the shape a single streaming request runs: a 72-token prompt
 // and 128 decode steps, reported as tokens per second of the decode loop. The prefill is outside
 // the measurement because the two paths share it in shape and the question is the per-token cost.
@@ -217,6 +400,11 @@ func BenchmarkDecodeStepQuantized(b *testing.B) {
 				if err != nil {
 					b.Fatalf("load: %v", err)
 				}
+				b.Cleanup(func() {
+					if err := m.Close(); err != nil {
+						b.Errorf("model Close: %v", err)
+					}
+				})
 				cfg := m.Config()
 				const decodeTokens = 128
 				batch := decodeBatchSize(b)
@@ -270,7 +458,83 @@ func BenchmarkDecodeStepQuantized(b *testing.B) {
 				b.ReportMetric(float64(decodeNanos)/tokens/1e6, "ms/token")
 			})
 		}
+		// The device arms. Only rows == 1 dispatches; the shipped arm uploads the selective
+		// set, the second one every encoded matrix so the performance page's comparison stays
+		// reproducible. A batch above one has no device path and is not reported here.
+		if decodeBatchSize(b) == 1 {
+			if device, ok := benchmarkGPUDevice(b); ok {
+				for _, arm := range []struct {
+					name string
+					all  bool
+				}{
+					{"quantized-gpu", false},
+					{"quantized-gpu-all", true},
+				} {
+					b.Run(fmt.Sprintf("%s/workers=%d/batch=1", arm.name, workers), func(b *testing.B) {
+						benchmarkDecodeStepGPUArm(b, path, workers, device, arm.all)
+					})
+				}
+			}
+		}
 	}
+}
+
+// benchmarkDecodeStepGPUArm is one device configuration of BenchmarkDecodeStepQuantized: all
+// false is the shipped selective upload, all true is the every-matrix upload the performance
+// page compares against it. The metrics are the per-token rates plus the counters that prove
+// which matrices ran on the device.
+func benchmarkDecodeStepGPUArm(b *testing.B, path string, workers, device int, all bool) {
+	b.Helper()
+	m, err := NewWithOptions(path, Options{Workers: workers, GPUDevice: &device, gpuAll: all})
+	if err != nil {
+		b.Fatalf("load: %v", err)
+	}
+	b.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			b.Errorf("GPU model Close: %v", err)
+		}
+	})
+	cfg := m.Config()
+	const decodeTokens = 128
+	promptLen := 72
+	prompt := make([]int32, promptLen)
+	for i := range prompt {
+		prompt[i] = int32((i*7 + 1) % cfg.VocabSize)
+	}
+	cache, err := NewKVCache(cfg, promptLen+decodeTokens)
+	if err != nil {
+		b.Fatal(err)
+	}
+	stepTokens := make([]int32, 1)
+	b.ReportAllocs()
+	b.ResetTimer()
+	var decodeNanos int64
+	for range b.N {
+		if err := cache.Reset(); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := m.Prefill(cache, prompt, 0); err != nil {
+			b.Fatal(err)
+		}
+		start := time.Now()
+		for step := range decodeTokens {
+			stepTokens[0] = prompt[step%promptLen]
+			if _, err := m.DecodeStep([]Cache{cache}, stepTokens); err != nil {
+				b.Fatal(err)
+			}
+		}
+		decodeNanos += time.Since(start).Nanoseconds()
+	}
+	b.StopTimer()
+	seconds := float64(decodeNanos) / 1e9
+	b.ReportMetric(float64(decodeTokens*b.N)/seconds, "tok/s")
+	b.ReportMetric(float64(decodeNanos)/float64(decodeTokens*b.N)/1e6, "ms/token")
+	stats, _ := m.GPUStats()
+	b.ReportMetric(float64(stats.Matrices), "gpu-matrices")
+	b.ReportMetric(float64(stats.WeightBytes)/(1<<20), "gpu-MiB")
+	b.ReportMetric(float64(stats.Calls), "gpu-calls")
+	b.ReportMetric(float64(stats.Rows), "gpu-rows")
+	b.ReportMetric(float64(stats.DeviceNanos)/float64(decodeTokens*b.N)/1e6, "gpu-ms/token")
 }
 
 // benchmarkWorkers returns the fan-out list the decode benchmarks sweep, defaulting to a small
@@ -291,6 +555,24 @@ func benchmarkWorkers(b *testing.B) []int {
 		out = append(out, n)
 	}
 	return out
+}
+
+// benchmarkGPUDevice returns the device the GPU benchmark arm should use, and false when the
+// host has no driver or device. ORBIX_CUDA_DEVICE selects the card, defaulting to 0.
+func benchmarkGPUDevice(b *testing.B) (int, bool) {
+	b.Helper()
+	if !cuda.Available() {
+		return 0, false
+	}
+	raw := os.Getenv("ORBIX_CUDA_DEVICE")
+	if raw == "" {
+		return 0, true
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		b.Fatalf("ORBIX_CUDA_DEVICE=%q: want a non-negative integer", raw)
+	}
+	return n, true
 }
 
 // decodeBatchSize returns how many sequences one decode step advances. The default is one

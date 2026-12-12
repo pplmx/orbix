@@ -100,6 +100,9 @@ func chatSession(in io.Reader, out io.Writer, opts chatOptions) error {
 	if err != nil {
 		return err
 	}
+	// The session owns the engine's device backend for its lifetime; every turn runs before
+	// this defer fires.
+	defer func() { _ = eng.Close() }()
 
 	var history []chatTurn
 	// notedFallback records that the session has already explained a render-time fallback.

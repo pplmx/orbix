@@ -6,6 +6,7 @@ import (
 	"runtime"
 
 	"github.com/pplmx/orbix/internal/kernel"
+	"github.com/pplmx/orbix/internal/qmat"
 )
 
 // Model is a loaded Llama model ready to run a forward pass.
@@ -14,6 +15,10 @@ import (
 // buffers held on the Model so that decoding a token does not allocate. A
 // scheduler would give each in-flight sequence its own Model state, which is
 // what the KV cache split already anticipates.
+//
+// Close releases the optional GPU backend. A model without one is closed by doing nothing,
+// and Close is idempotent, but it is not safe concurrently with a forward pass: like every
+// other Model method it assumes one driver.
 type Model struct {
 	W    *Weights
 	rope *rope
@@ -80,6 +85,21 @@ type Model struct {
 	// pass. It is allocated on first batched decode and grows to the largest
 	// batch seen, so a single-sequence run never pays for it.
 	dbuf *decodeBatch
+
+	// gpu, when non-nil, runs single-row Q4_0/Q8_0 projections on a CUDA device. It is set
+	// once by NewWithOptions and cleared by Close, so a nil check needs no lock for the same
+	// reason the other fields do: the model has one user.
+	gpu *qmat.GPU
+
+	// gpuCoversAll reports that every encoded matrix lives on the device, so a one-sequence
+	// DecodeStep has no CPU row dots left for the spin session to accelerate. With the
+	// selective upload it is false and the session stays on for the q/k/v/o projections.
+	gpuCoversAll bool
+
+	// gpuMats is the set the model uploaded. The forward dispatch consults it before sending a
+	// job, so a matrix that stays on the CPU costs a map lookup instead of a channel round trip
+	// to the device worker. It is written once at load and read-only afterwards.
+	gpuMats map[*qmat.Matrix]struct{}
 }
 
 // Options controls how a Model runs. The zero value is the default: one worker
@@ -113,6 +133,29 @@ type Options struct {
 	// fused path wins; a deployment should measure its own checkpoint. False selects the float32
 	// reference path, which is what every existing test runs.
 	QuantizedWeights bool
+
+	// GPUDevice, when non-nil, runs single-row Q4_0/Q8_0 projections on that CUDA device.
+	//
+	// The pointer is what makes the zero value mean "off". Device 0 is a valid index, so an
+	// int field would make every existing Options{} select it; a pointer keeps the CPU default
+	// and still lets a caller choose device 0. A non-nil device implies QuantizedWeights,
+	// because this path consumes qmat matrices and a widened model has none.
+	//
+	// Load fails when the driver, device, PTX image or an upload is unusable. It does not fall
+	// back to the CPU, because a run that silently used the CPU after being asked for the GPU
+	// would report numbers for the wrong thing. Only MatVec, MatVecMany and the one-row
+	// MatMulTransposed dispatch to the device, and only for matrices above the size floor;
+	// prefill, batches of two or more and every non-Q4_0/Q8_0 tensor stay on the CPU. DecodeStep
+	// skips the kernel spin session only when every encoded matrix is resident on the device;
+	// the selective upload keeps it for the projections that remain on the CPU.
+	GPUDevice *int
+
+	// gpuAll uploads every encoded matrix instead of the selective set. It is a measurement hook
+	// for the benchmark and the performance page's comparison, not a user option: the all-matrix
+	// upload was the slowest configuration measured (170 matrices, 97 dispatches per token,
+	// 30-32 tok/s against 42-44 for the CPU session), while the shipped floor selects one
+	// matrix on Qwen2.5-0.5B. Not settable from the CLI.
+	gpuAll bool
 }
 
 // New loads a model from a GGUF file and prepares its scratch buffers.
@@ -122,7 +165,8 @@ func New(path string) (*Model, error) {
 
 // NewWithOptions is New with explicit run options.
 func NewWithOptions(path string, opts Options) (*Model, error) {
-	w, err := loadWeights(path, opts.QuantizedWeights)
+	quantized := opts.QuantizedWeights || opts.GPUDevice != nil
+	w, err := loadWeights(path, quantized)
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +179,7 @@ func NewWithOptions(path string, opts Options) (*Model, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Model{
+	m := &Model{
 		W:         w,
 		rope:      r,
 		ropeLocal: local,
@@ -155,7 +199,13 @@ func NewWithOptions(path string, opts Options) (*Model, error) {
 		expertOut:    make([]float32, cfg.Hidden),
 		scores:       make([]float32, cfg.ContextLen),
 		logits:       make([]float32, cfg.VocabSize),
-	}, nil
+	}
+	if opts.GPUDevice != nil {
+		if err := m.enableGPU(*opts.GPUDevice, opts.gpuAll); err != nil {
+			return nil, err
+		}
+	}
+	return m, nil
 }
 
 // workers resolves the configured fan-out, defaulting to every available CPU.

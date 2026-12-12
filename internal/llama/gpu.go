@@ -1,0 +1,186 @@
+package llama
+
+import (
+	"errors"
+	"fmt"
+
+	"github.com/pplmx/orbix/internal/qmat"
+)
+
+// enableGPU opens the optional device backend and uploads every matrix the loader kept encoded.
+//
+// It runs once, from NewWithOptions, before any pass. A failure closes whatever was opened and
+// is returned: the load fails instead of continuing on the CPU, because a caller that asked for
+// a device and silently got the CPU would be measuring something it did not ask for. The zero
+// matrices case is an error for the same reason -- it can only happen when the checkpoint kept
+// nothing this build can put on the device.
+func (m *Model) enableGPU(device int, all bool) error {
+	if !m.W.Quantized() {
+		return fmt.Errorf("llama: GPU device %d requested, but the checkpoint kept no Q4_0/Q8_0 matrices encoded", device)
+	}
+	mats := m.W.gpuMatrices()
+	if all {
+		mats = m.W.quantizedMatrices()
+	}
+	if len(mats) == 0 {
+		return fmt.Errorf("llama: GPU device %d requested, but no encoded matrix is selected for the device path", device)
+	}
+	// Session state on m.run is only wrong when every encoded matrix lives on the device; with
+	// the selective upload the q/k/v and attention-output projections still run in the CPU
+	// session, which is the shape the measurements in docs/performance.md chose.
+	m.gpuCoversAll = len(mats) == len(m.W.quantizedMatrices())
+	gpu, err := qmat.OpenGPU(device)
+	if err != nil {
+		return fmt.Errorf("llama: %w", err)
+	}
+	if err := gpu.Upload(mats); err != nil {
+		if cerr := gpu.Close(); cerr != nil {
+			return errors.Join(fmt.Errorf("llama: %w", err), fmt.Errorf("llama: close GPU after failed upload: %w", cerr))
+		}
+		return fmt.Errorf("llama: %w", err)
+	}
+	if !gpu.Active() {
+		if cerr := gpu.Close(); cerr != nil {
+			return fmt.Errorf("llama: GPU device %d uploaded no matrices (close: %w)", device, cerr)
+		}
+		return fmt.Errorf("llama: GPU device %d requested, but no matrix was uploaded", device)
+	}
+	m.gpu = gpu
+	m.gpuMats = make(map[*qmat.Matrix]struct{}, len(mats))
+	for _, q := range mats {
+		m.gpuMats[q] = struct{}{}
+	}
+	return nil
+}
+
+// Close releases the GPU backend, if the model has one.
+//
+// It is idempotent, and a CPU-path model closes by doing nothing, so a caller can defer it
+// unconditionally. Like every other Model method it is not safe to call concurrently with a
+// forward pass; a caller stops its inference loop before closing, which is what the engine's
+// Close documents.
+func (m *Model) Close() error {
+	if m.gpu == nil {
+		return nil
+	}
+	gpu := m.gpu
+	m.gpu = nil
+	m.gpuMats = nil
+	m.gpuCoversAll = false
+	return gpu.Close()
+}
+
+// gpuHas reports whether q was uploaded to the device. It is the dispatch test: a matrix that
+// stayed on the CPU returns false and the caller runs its existing CPU arm, without a job.
+func (m *Model) gpuHas(q *qmat.Matrix) bool {
+	if m.gpu == nil {
+		return false
+	}
+	_, ok := m.gpuMats[q]
+	return ok
+}
+
+// GPUStats returns the device backend's counters and reports whether the model has one.
+//
+// It is the reading a banner or a benchmark uses to prove the device path ran: a call count
+// alone would not distinguish a loaded backend from one that fell back on every projection.
+func (m *Model) GPUStats() (qmat.GPUStats, bool) {
+	if m.gpu == nil {
+		return qmat.GPUStats{}, false
+	}
+	return m.gpu.Stats(), true
+}
+
+// gpuMinElems is the smallest matrix the device path dispatches, in weights. The selection is
+// "the output projection and the feed-forward matrices, if they are big enough".
+//
+// The size floor is the measurement's answer, not a guess. Every encoded matrix on the device
+// (170 of them on Qwen2.5-0.5B Q4_0) measured 30-32 tok/s for a single stream against 42-44 for
+// the CPU session: 97 dispatches per token each paid an upload, a launch, a synchronization and
+// a copy back, and most of those matrices launch only a handful of thread blocks. Restricting
+// the upload to the feed-forward and output matrices (73 matrices, 49 dispatches per token)
+// measured 36 tok/s -- better, still behind the session. Only a matrix of tens of millions of
+// weights has enough rows to make one dispatch pay for its fixed cost, which is what the 64M
+// floor selects: on the 0.5B checkpoint only the 151936 x 896 vocabulary projection qualifies,
+// at one dispatch per token, and that measured 48-50 tok/s against 42-44 for the session. The
+// dispatch test is a map lookup (Model.gpuMats), not a worker round trip: asking the GPU worker
+// to reject every CPU matrix measured as parity instead, because those rejections are channel
+// round trips too. docs/performance.md records the configurations and the command; the floor is
+// a measured trade, and changing it needs a rerun.
+const gpuMinElems int64 = 64 << 20
+
+// gpuMatrices lists the matrices the device backend uploads: a role filter for the output
+// projection and the feed-forward matrices (including encoded expert stacks), then the size
+// floor. The attention projections never qualify by role, and the embedding matrix is excluded
+// because an untied model reads it one row at a time rather than projecting through it.
+//
+// A caller can prove the split from GPUStats().Matrices and a decode step's dispatch count; the
+// real-model test does both.
+func (w *Weights) gpuMatrices() []*qmat.Matrix {
+	var out []*qmat.Matrix
+	add := func(q *qmat.Matrix) {
+		if q != nil && q.Elems() >= gpuMinElems {
+			out = append(out, q)
+		}
+	}
+	// A tied model reuses the embedding matrix as the logits projection, so that matrix is the
+	// output role and uploading it is not wasted.
+	if w.Config.TiedEmbeddings {
+		add(w.quantTokenEmbedding)
+	} else {
+		add(w.quantOutput)
+	}
+	for i := range w.Layers {
+		l := &w.Layers[i]
+		add(l.qGate)
+		add(l.qUp)
+		add(l.qDown)
+		for _, q := range l.qExpertGate {
+			add(q)
+		}
+		for _, q := range l.qExpertUp {
+			add(q)
+		}
+		for _, q := range l.qExpertDown {
+			add(q)
+		}
+	}
+	return out
+}
+
+// quantizedMatrices lists every matrix the loader kept encoded, once, for the device upload.
+//
+// The list is built from the same fields countQuantized and ResidentBytes walk, so a matrix
+// added to one and not the other is a visible inconsistency rather than a silently-CPU tensor.
+// Duplicates are harmless: the backend keys its device buffers by matrix pointer.
+func (w *Weights) quantizedMatrices() []*qmat.Matrix {
+	var out []*qmat.Matrix
+	add := func(q *qmat.Matrix) {
+		if q != nil {
+			out = append(out, q)
+		}
+	}
+	add(w.quantTokenEmbedding)
+	add(w.quantOutput)
+	for i := range w.Layers {
+		l := &w.Layers[i]
+		add(l.qwq)
+		add(l.qwk)
+		add(l.qwv)
+		add(l.qwo)
+		add(l.qGate)
+		add(l.qUp)
+		add(l.qDown)
+		add(l.qRouter)
+		for _, q := range l.qExpertGate {
+			add(q)
+		}
+		for _, q := range l.qExpertUp {
+			add(q)
+		}
+		for _, q := range l.qExpertDown {
+			add(q)
+		}
+	}
+	return out
+}

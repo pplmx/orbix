@@ -35,6 +35,7 @@ func cmdBench(args []string) error {
 	quantizedWeights := fs.Bool("quantized-weights", false,
 		"keep Q4_0/Q8_0 matrices encoded instead of widening them at load; compare both "+
 			"paths before choosing, because only some tensor formats are kept and load is slower")
+	gpuDevice := gpuDeviceFlag(fs)
 	policy := fs.String("policy", "fifo", "admission policy when more requests are ready than --concurrency: fifo, shortest, or fair")
 	requests := fs.Int("requests", 0, "total requests; 0 means one per concurrency slot")
 	prompt := fs.String("prompt", "Once upon a time", "prompt for each request")
@@ -55,6 +56,7 @@ func cmdBench(args []string) error {
 		repeat:      *repeat,
 		prefixCache: *prefixCache,
 		cache:       cache,
+		gpuDevice:   *gpuDevice,
 		visit:       fs.Visit,
 	}); err != nil {
 		return err
@@ -110,10 +112,14 @@ func cmdBench(args []string) error {
 		Blocks:           plan.blocks,
 		PrefixCache:      *prefixCache,
 		QuantizedWeights: *quantizedWeights,
+		GPUDevice:        gpuDeviceOption(*gpuDevice),
 	})
 	if err != nil {
 		return err
 	}
+	// The benchmark's own engines are the only owners of model-scoped device memory here, and
+	// a run that reselected a device per scenario would otherwise leave contexts resident.
+	defer func() { _ = eng.Close() }()
 	cfg := eng.Model().Config()
 	// BOS comes from the model's own ids: a model that defines none must be
 	// encoded without one, which is why this happens after loading the config.
@@ -127,6 +133,11 @@ func cmdBench(args []string) error {
 	fmt.Printf("prompt:      %d tokens\n", len(promptTokens))
 	fmt.Printf("generating:  %d tokens x %d requests, concurrency %d, %s policy, workers %d\n",
 		*maxTokens, total, *concurrency, schedPolicy, eng.Model().Runner().Workers())
+	if st, ok := eng.Model().GPUStats(); ok {
+		fmt.Printf("gpu:         device %d, %s, %s encoded on the device "+
+			"(single-row Q4_0/Q8_0 projections only)\n",
+			st.Device, matrixCount(st.Matrices), humanBytes(st.WeightBytes))
+	}
 	if pool := eng.Pool(); pool != nil {
 		fmt.Printf("kv cache:    paged, %d blocks x %d positions = %.2f MiB shared\n",
 			pool.Blocks(), pool.BlockSize(), float64(pool.Bytes())/(1<<20))
@@ -139,6 +150,7 @@ func cmdBench(args []string) error {
 
 	start := time.Now()
 	var generated int
+	var firstToken time.Duration
 	reason := map[string]int{}
 
 	for done := 0; done < total; {
@@ -174,6 +186,11 @@ func cmdBench(args []string) error {
 		engine.Drive(eng, chans, func(ch <-chan engine.Event) {
 			var mine int
 			for ev := range ch {
+				tokMu.Lock()
+				if firstToken == 0 {
+					firstToken = time.Since(start)
+				}
+				tokMu.Unlock()
 				if ev.Err != nil {
 					tokMu.Lock()
 					if seqErr == nil {
@@ -224,6 +241,14 @@ func cmdBench(args []string) error {
 	fmt.Printf("generated:   %d tokens\n", generated)
 	fmt.Printf("elapsed:     %v\n", elapsed.Round(time.Millisecond))
 	fmt.Printf("throughput:  %.1f tok/s\n", perSec)
+	if firstToken > 0 {
+		// The same figure the suite reports as FIRST: how long until the first token came
+		// back, which is the prefill plus whatever the first sample costs. It is a reading
+		// with its own noise (docs/cli.md records 127-173 ms across suite runs of one
+		// checkpoint), but a one-off bench that moves projections to a device is exactly the
+		// case where the reader needs it next to the throughput.
+		fmt.Printf("first token: %v\n", firstToken.Round(time.Millisecond))
+	}
 	// The divisor is how many streams were actually in flight, not the --concurrency cap.
 	// Those differ whenever fewer requests were asked for than the cap allows: measured with
 	// `--requests 1 --concurrency 4`, one stream ran and the old line reported 53.2 tok/s by
@@ -270,6 +295,10 @@ func cmdBench(args []string) error {
 				"             whole block to share, whatever the concurrency)\n", eng.Pool().BlockSize())
 		}
 	}
+	if st, ok := eng.Model().GPUStats(); ok {
+		fmt.Printf("gpu:         %d calls, %d kernels, %d rows, %v on device\n",
+			st.Calls, st.Launches, st.Rows, time.Duration(st.DeviceNanos).Round(time.Millisecond))
+	}
 	return nil
 }
 
@@ -282,6 +311,7 @@ type benchFlags struct {
 	repeat      int
 	prefixCache bool
 	cache       cacheFlags
+	gpuDevice   int
 	// visit reports the flags that were set explicitly, which the suite check needs: a
 	// default is indistinguishable from an explicit equal value, and the point there is to
 	// tell the operator their flag did nothing.
@@ -297,6 +327,9 @@ type benchFlags struct {
 // read, and `--suite --concurrency 32` printed a table of eight scenarios measured at other
 // concurrencies with nothing to say so.
 func validateBenchFlags(v benchFlags) error {
+	if v.gpuDevice < -1 {
+		return fmt.Errorf("bench: --gpu-device must be -1 (CPU) or a non-negative device index, got %d", v.gpuDevice)
+	}
 	if v.concurrency < 1 {
 		return fmt.Errorf("bench: --concurrency must be at least 1")
 	}

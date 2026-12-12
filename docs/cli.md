@@ -65,8 +65,9 @@ works today, and the marker says when it arrived rather than whether it is usabl
 | `orbix bench`                | Run a built-in throughput/latency benchmark                                                                  | v0.2       |
 | `orbix gpu-info`             | Print the CUDA driver version and the devices it reports; `--json` for a machine-readable object             | unreleased |
 
-`orbix gpu-info` is an inventory command, not a capability: no inference path in orbix runs on
-the GPU. It prints one line per device -- index, product name, total memory and compute
+`orbix gpu-info` is an inventory command, not a capability: it reports what the driver exposes
+and runs no inference itself. The optional device path is `--gpu-device` on `serve` and `bench`.
+It prints one line per device -- index, product name, total memory and compute
 capability -- and `--json` prints the same fields as an object. The memory figure is
 `cuDeviceTotalMem`, which is the memory the driver makes available rather than the capacity on
 the box, so it reads below a card's nameplate. The binding exists only on linux/amd64; on any
@@ -95,6 +96,19 @@ orbix bench --model ./model.gguf --suite     # every scenario in one table
 orbix model inspect ./model.gguf
 orbix model inspect --json ./model.gguf   # machine-readable; see the note on arrays below
 ```
+
+`bench --gpu-device N` prices the same run with the single-row Q4_0/Q8_0 projections on CUDA
+device `N`; `serve --gpu-device N` serves them the same way. `-1`, the default, is the CPU path.
+The flag implies `--quantized-weights` and changes only a one-sequence decode: prefill and
+batches of two or more stay on the CPU. It is linux/amd64-only and fails at load rather than
+falling back when the device cannot be used. On the measured Qwen2.5-0.5B Q4_0 the one output
+projection it moves measured about 15% faster for a single stream, while moving the feed-forward
+projections as well is slower; [Performance](performance.md) has the numbers and why.
+
+A one-off `bench` prints `first token:` -- the same latency the suite's FIRST column reports --
+and, when `--gpu-device` is on, a closing `gpu:` line with the device's dispatch, kernel and row
+counts and the time it spent in jobs. Those are the counters a reader uses to confirm the
+projections ran where the flags said, rather than inferring it from throughput.
 
 An empty prompt is accepted by `run` and refused by `serve`, and the difference is deliberate.
 `run ""` encodes to the model's BOS token alone -- `--stats` reports `prompt: 1 tokens` -- and

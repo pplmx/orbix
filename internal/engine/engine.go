@@ -353,6 +353,15 @@ type Options struct {
 	// and load is slower; measure the checkpoint. False is the float32 reference
 	// path.
 	QuantizedWeights bool
+
+	// GPUDevice, when non-nil, runs single-row Q4_0/Q8_0 projections on that CUDA device.
+	//
+	// The pointer is what keeps the zero value on the CPU path: 0 is a valid device index, so
+	// an int field would select device 0 for every existing Options{}. Non-nil implies
+	// QuantizedWeights, because the device path consumes encoded matrices. Load fails when the
+	// device, driver or upload is unusable; it does not fall back to the CPU. See
+	// llama.Options.GPUDevice for the dispatch rules.
+	GPUDevice *int
 }
 
 // New loads a model and returns an engine for it.
@@ -360,6 +369,7 @@ func New(path string, opts Options) (*Engine, error) {
 	m, err := llama.NewWithOptions(path, llama.Options{
 		Workers:          opts.Workers,
 		QuantizedWeights: opts.QuantizedWeights,
+		GPUDevice:        opts.GPUDevice,
 	})
 	if err != nil {
 		return nil, err
@@ -396,6 +406,14 @@ func New(path string, opts Options) (*Engine, error) {
 	}
 	return e, nil
 }
+
+// Close releases the model's optional GPU backend. It is idempotent, and on the CPU path it
+// does nothing.
+//
+// The caller stops the pump and finishes in-flight requests before calling this: a forward
+// pass owns Model's scratch and device buffers, and closing in the middle of one frees memory
+// that pass is about to use. The CLI commands defer it after their server or loop has stopped.
+func (e *Engine) Close() error { return e.model.Close() }
 
 // Pool returns the shared block pool, or nil when the engine uses the contiguous
 // layout. It exists so a caller can report the memory budget and how much of it a

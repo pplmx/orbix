@@ -380,6 +380,10 @@ func runRequests(o suiteOptions, n, concurrency int, opts engine.Options) (resul
 	if err != nil {
 		return result{}, err
 	}
+	// Each scenario owns its engine, and with a device that means a context and the whole
+	// encoded weight set. Without this the suite would open one per row and run out of device
+	// memory partway through the table.
+	defer func() { _ = eng.Close() }()
 	prompt := o.prompt
 
 	chans := make([]<-chan engine.Event, n)
@@ -462,6 +466,7 @@ func runPolicy(o suiteOptions, policy engine.Priority) (result, error) {
 	if err != nil {
 		return result{}, err
 	}
+	defer func() { _ = eng.Close() }()
 	// The long request needs enough tokens for the policy to have something to reorder:
 	// a queue of two requests that both finish in three tokens measures the scheduler's
 	// startup, not its ordering. The floor is therefore raised rather than the row being
@@ -590,6 +595,7 @@ func runSequential(o suiteOptions, n int, opts engine.Options) (result, error) {
 	if err != nil {
 		return result{}, err
 	}
+	defer func() { _ = eng.Close() }()
 	// The prompt has to span at least one whole block for anything to be published to the
 	// prefix index: a block is remembered only when its last position is written, so a
 	// prompt shorter than the block never produces a reusable prefix and reuse measures as

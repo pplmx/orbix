@@ -110,4 +110,15 @@
 // runner's 128 (23.0, 22.6, 22.4 and 21.5 tok/s against 23.3, medians of three). A projection's
 // cost here is a fixed dispatch latency plus work spread over the parts, so removing parts takes
 // parallelism away faster than it takes overhead away.
+//
+// # Optional device backend
+//
+// GPU runs one encoded matrix's row dot on a CUDA device. It is additive: only a matrix the
+// caller uploaded is handled, every other matrix and every call with more than one activation
+// row reports handled == false, and the caller runs the CPU arm it already had. The context is
+// owned by one worker goroutine -- cuda.Context is bound to an OS thread -- so calls are jobs
+// over a channel, and the upload happens once at load. No inference path in this package
+// requires it; a Matrix that never sees a device behaves exactly as before. The dispatch cost is
+// why internal/llama uploads only matrices above a measured size floor, and docs/performance.md
+// has the comparison that chose it.
 package qmat

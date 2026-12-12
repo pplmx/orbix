@@ -599,6 +599,12 @@ func (m *Model) outputQuant() *qmat.Matrix {
 // block to the values quant.Decode would produce and accumulates in the kernel's order.
 func (m *Model) matVec(dst, w []float32, q *qmat.Matrix, v []float32, n, k int) error {
 	if q != nil {
+		if m.gpuHas(q) {
+			handled, err := m.gpu.MatVec(q, dst, v, n, k)
+			if handled || err != nil {
+				return err
+			}
+		}
 		return q.MatVec(m.run, dst, v, n, k)
 	}
 	return m.run.MatVec(dst, w, v, n, k)
@@ -620,6 +626,12 @@ func (m *Model) matVecQKV(dstQ, dstK, dstV, x []float32, layer *layer) error {
 			{Dst: dstK[:kvdim], Matrix: layer.qwk},
 			{Dst: dstV[:kvdim], Matrix: layer.qwv},
 		}
+		if m.gpu != nil && m.gpuHas(layer.qwq) && m.gpuHas(layer.qwk) && m.gpuHas(layer.qwv) {
+			handled, err := m.gpu.MatVecMany(x, targets[:])
+			if handled || err != nil {
+				return err
+			}
+		}
 		return qmat.MatVecMany(m.run, x, targets[:])
 	}
 	if err := m.matVec(dstQ, layer.wq, layer.qwq, x, qdim, cfg.Hidden); err != nil {
@@ -640,6 +652,12 @@ func (m *Model) matVecGateUp(dstGate, dstUp, x []float32, layer *layer) error {
 			{Dst: dstGate[:cfg.FFN], Matrix: layer.qGate},
 			{Dst: dstUp[:cfg.FFN], Matrix: layer.qUp},
 		}
+		if m.gpu != nil && m.gpuHas(layer.qGate) && m.gpuHas(layer.qUp) {
+			handled, err := m.gpu.MatVecMany(x, targets[:])
+			if handled || err != nil {
+				return err
+			}
+		}
 		return qmat.MatVecMany(m.run, x, targets[:])
 	}
 	if err := m.matVec(dstGate, layer.wGate, layer.qGate, x, cfg.FFN, cfg.Hidden); err != nil {
@@ -652,6 +670,12 @@ func (m *Model) matVecGateUp(dstGate, dstUp, x []float32, layer *layer) error {
 // q is set. It is matVec's counterpart for the batched paths and exists for the same reason.
 func (m *Model) matMulTransposed(dst, w []float32, q *qmat.Matrix, a []float32, rows, n, k int) error {
 	if q != nil {
+		if m.gpuHas(q) && rows == 1 {
+			handled, err := m.gpu.MatMulTransposed(q, dst, a, rows, n, k)
+			if handled || err != nil {
+				return err
+			}
+		}
 		return q.MatMulTransposed(m.run, dst, a, rows, n, k)
 	}
 	return m.run.MatMulTransposed(dst, a, w, rows, n, k)

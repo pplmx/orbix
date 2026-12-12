@@ -46,23 +46,24 @@ Paged cache, on `serve`, `chat` and `bench`:
 
 `serve`, plus `--policy`, which `bench` takes as well:
 
-| Flag                  | What it controls                                                                                                                                                                                                                     |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `--max-active`        | Sequences advanced per round, and therefore the batch size; 8 by default, so `--max-queued` starts at 64                                                                                                                             |
-| `--max-queued`        | Backlog accepted before new requests get 503; 0 means 8x max-active                                                                                                                                                                  |
-| `--policy`            | Which sequences fill a round: `fifo`, `shortest`, or `fair`; `bench` accepts it too                                                                                                                                                  |
-| `--addr`              | Listen address; `:8080` by default, which is every interface, not loopback -- pass `127.0.0.1:8080` to keep it local                                                                                                                 |
-| `--log-format`        | Access log to stderr: `text`, `json`, or `off`                                                                                                                                                                                       |
-| `--otlp-endpoint`     | OTLP/HTTP collector for traces; unset means no tracing                                                                                                                                                                               |
-| `--shutdown-grace`    | SIGTERM/SIGINT drain time for in-flight replies; 5s, 0 means none                                                                                                                                                                    |
-| `--api-key`           | Require `Authorization: Bearer <key>`; repeatable or comma-separated. Unset means no authentication; `ORBIX_API_KEY` is the fallback only when neither key flag is set. `/healthz` and `/readyz` stay exempt, `/metrics` requires it |
-| `--api-key-file`      | File of API keys, one per line or comma-separated; mutually exclusive with `--api-key`; reloaded on SIGHUP and every 30s. A failed reload keeps the previous keys                                                                    |
-| `--tls-cert`          | PEM certificate chain for HTTPS; must be paired with `--tls-key`. Unset means plain HTTP. Reloaded on SIGHUP and every 30s; a failed reload keeps the previous certificate                                                           |
-| `--tls-key`           | PEM private key matching `--tls-cert`                                                                                                                                                                                                |
-| `--rate-limit`        | Per-caller requests per second; 0 (the default) disables limiting. The bucket is keyed by API key, else client IP                                                                                                                    |
-| `--rate-burst`        | Token-bucket burst in requests; 0 means one second of `--rate-limit`, at least 1. Needs `--rate-limit`                                                                                                                               |
-| `--request-timeout`   | Per-request deadline (`30s`, `500ms`); 0 disables it. Expiry answers 504 and cancels the engine request                                                                                                                              |
-| `--quantized-weights` | `serve` and `bench`: keep 2-D Q4_0/Q8_0 matrices encoded instead of widening them. Less memory and, on the measured Qwen, faster decode; default off because only some tensor formats are kept. See [Performance](performance.md)    |
+| Flag                  | What it controls                                                                                                                                                                                                                            |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--max-active`        | Sequences advanced per round, and therefore the batch size; 8 by default, so `--max-queued` starts at 64                                                                                                                                    |
+| `--max-queued`        | Backlog accepted before new requests get 503; 0 means 8x max-active                                                                                                                                                                         |
+| `--policy`            | Which sequences fill a round: `fifo`, `shortest`, or `fair`; `bench` accepts it too                                                                                                                                                         |
+| `--addr`              | Listen address; `:8080` by default, which is every interface, not loopback -- pass `127.0.0.1:8080` to keep it local                                                                                                                        |
+| `--log-format`        | Access log to stderr: `text`, `json`, or `off`                                                                                                                                                                                              |
+| `--otlp-endpoint`     | OTLP/HTTP collector for traces; unset means no tracing                                                                                                                                                                                      |
+| `--shutdown-grace`    | SIGTERM/SIGINT drain time for in-flight replies; 5s, 0 means none                                                                                                                                                                           |
+| `--api-key`           | Require `Authorization: Bearer <key>`; repeatable or comma-separated. Unset means no authentication; `ORBIX_API_KEY` is the fallback only when neither key flag is set. `/healthz` and `/readyz` stay exempt, `/metrics` requires it        |
+| `--api-key-file`      | File of API keys, one per line or comma-separated; mutually exclusive with `--api-key`; reloaded on SIGHUP and every 30s. A failed reload keeps the previous keys                                                                           |
+| `--tls-cert`          | PEM certificate chain for HTTPS; must be paired with `--tls-key`. Unset means plain HTTP. Reloaded on SIGHUP and every 30s; a failed reload keeps the previous certificate                                                                  |
+| `--tls-key`           | PEM private key matching `--tls-cert`                                                                                                                                                                                                       |
+| `--rate-limit`        | Per-caller requests per second; 0 (the default) disables limiting. The bucket is keyed by API key, else client IP                                                                                                                           |
+| `--rate-burst`        | Token-bucket burst in requests; 0 means one second of `--rate-limit`, at least 1. Needs `--rate-limit`                                                                                                                                      |
+| `--request-timeout`   | Per-request deadline (`30s`, `500ms`); 0 disables it. Expiry answers 504 and cancels the engine request                                                                                                                                     |
+| `--quantized-weights` | `serve` and `bench`: keep 2-D Q4_0/Q8_0 matrices encoded instead of widening them. Less memory and, on the measured Qwen, faster decode; default off because only some tensor formats are kept. See [Performance](performance.md)           |
+| `--gpu-device`        | `serve` and `bench`: run single-row Q4_0/Q8_0 projections on this CUDA device; `-1` (the default) stays on the CPU. Implies `--quantized-weights`; load fails rather than falling back. Linux/amd64 only. See [Performance](performance.md) |
 
 The three key sources are exclusive: `--api-key` (repeatable or comma-separated),
 `--api-key-file`, or `ORBIX_API_KEY` when neither flag is set. The file form is what a running
@@ -466,6 +467,19 @@ table and the command. A one-sequence quantized `DecodeStep` also uses a spinnin
 session-scoped worker group: it roughly halves wall time at about twice the CPU time per token.
 Batches of two or more and the float32 path do not use it; `--workers` caps the session
 participants.
+
+`serve --gpu-device N` and `bench --gpu-device N` move the same single-row projections onto
+CUDA device `N`. `-1` is the default and means every path stays on the CPU; `0` is a real device
+and not a second spelling of off. The flag implies `--quantized-weights`, because the device
+consumes the encoded matrices the fused path keeps, and it is linux/amd64-only. There is no
+silent fallback: a missing driver, an unusable device, a PTX load failure or a checkpoint with
+no encoded matrices stops the load with an error naming the device. Prefill and batches of two
+or more stay on the CPU. A device process skips the quantized decode's spinning session only when
+every encoded matrix is on the device; a selective upload keeps the session for the projections
+that remain on the CPU. The device path is opt-in because it was
+measured, not because it is presumed faster: on Qwen2.5-0.5B Q4_0 the one output projection the
+size floor selects measured about 15% faster for a single stream, while broader uploads are
+slower. [Performance](performance.md) has the numbers.
 
 **The `--max-tokens 1` in the caption is part of the measurement, not a throwaway.** The KV cache
 grows with what is generated, so a longer budget peaks higher: re-measured 2026-11-29 on the

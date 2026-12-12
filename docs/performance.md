@@ -2,9 +2,10 @@
 
 Orbix is a learning project, and these are the shapes to expect:
 
-- **CPU inference.** No inference path runs on a GPU. `internal/cuda` is a driver binding and
-  row-dot kernel bring-up behind `orbix gpu-info`, and the section near the end of this page has
-  what that kernel measures; for production GPU throughput, use vLLM, SGLang, or TensorRT-LLM.
+- **CPU inference by default.** `serve --gpu-device N` and `bench --gpu-device N` opt a
+  single-stream decode into a CUDA row-dot path. The section near the end of this page measures
+  it: about 15% faster for the one matrix it selects on Qwen2.5-0.5B Q4_0, and slower for
+  broader uploads. For production GPU throughput, use vLLM, SGLang, or TensorRT-LLM.
 
 **Figures marked "measured" in this document are snapshots, not thresholds.** They came from one
 machine at one time and move with the checkpoint, the host's load and the allocator. What does not
@@ -790,9 +791,13 @@ measurements. The figures are snapshots with the commands above; they are not th
 ## GPU row-dot bring-up
 
 `internal/cuda` binds the CUDA driver API and carries Q4_0/Q8_0 row-dot kernels that are
-bit-identical to `quant.BlockCodec.DotRow`; `orbix gpu-info` reports the devices. No inference
-path dispatches to them, so the numbers below are a microbenchmark of the one operation that
-would be wired in first, not a serving result.
+bit-identical to `quant.BlockCodec.DotRow`; `internal/qmat` owns the device worker goroutine and
+`internal/llama` dispatches to it behind the opt-in `GPUDevice` option, surfaced as
+`serve --gpu-device` and `bench --gpu-device`. The CPU path is the default and unchanged, and the
+integrated measurements below are why the option stays off by default: the output projection it
+selects measured about 15% faster for a single stream, and offloading more than that is slower.
+
+### The kernel alone
 
 Measured 2026-12-12 on one NVIDIA A100-SXM4-80GB (device 1, idle; device 0 was busy) in a host
 with two AMD EPYC 7742 sockets, driver 595.45.04 (CUDA 13.2), Go 1.27.5, PTX compiled by nvcc
@@ -823,19 +828,85 @@ gap follows the grid rather than the byte count: one thread per row means the 89
 launches four blocks on a 108-SM device and reaches 8 GB/s, while 151936 rows fill it and reach
 209 GB/s. Uploading the matrix every call costs the vocabulary shape a factor of 16 (5.85 ms
 against 0.367 ms) and still leaves it 30x ahead; 77 MB at about 13 GB/s is the PCIe cost, and the
-smaller shapes pay relatively less because their matrices are smaller.
+smaller shapes pay relatively less because their matrices are smaller. This table is not a
+serving claim: the engine's CPU matvec runs through a `kernel.Runner` worker pool, not one
+goroutine, and the integrated comparison below is the one that decides the option.
 
-**Why this is not a serving claim.** Three things separate the table from a deployment number.
-The engine's CPU matvec runs through a `kernel.Runner` worker pool, not one goroutine, so the CPU
-side of an end-to-end comparison would be several times faster than the column above; the matrix
-upload would in practice happen once at load, after which the encoded weights stay resident; and
-a decode step includes attention, norms, sampling and a second matvec this benchmark does not.
-The kernel is also deliberately simple -- one thread per row, one dependency chain of adds per
-row, at 1.1 TFLOP/s on the vocabulary shape -- so it is not a device roofline, and a different
-kernel could move these numbers in either direction. What the table supports is narrower: the
-binding works, the arithmetic matches the CPU bit for bit, and this kernel is not the reason a
-GPU path would be slower. Whether to wire one into `internal/qmat` is a separate decision that
-starts from an end-to-end measurement.
+### The integrated decode step
+
+A device model uploads encoded matrices at load and dispatches only matrices at or above
+`gpuMinElems` (64M weights) in the output/feed-forward roles. On Qwen2.5-0.5B Q4_0 that selects
+only the 151936 x 896 output projection; every other projection stays on the CPU, and a
+one-sequence quantized decode keeps its spin session because those CPU projections still use it.
+Prefill and batches of two or more stay on the CPU. The activation is uploaded, one kernel is
+launched and one output copy is downloaded per decode step.
+
+Measured 2026-12-12 on the same host and device, host load average 9.3, driver and Go as above,
+2 s x 3:
+
+```sh
+MODEL=/tmp/qwen2.5-0.5b-instruct-q4_0.gguf ORBIX_CUDA_DEVICE=1 \
+  ORBIX_BENCH_WORKERS=128 go test -run '^$' \
+  -bench 'BenchmarkDecodeStepQuantized/(quantized|quantized-gpu)' -benchtime=2s -count=3 ./internal/llama/
+```
+
+`quantized` is the CPU session; `quantized-gpu` is the shipped selective upload;
+`quantized-gpu-all` (the same benchmark's second arm) uploads every encoded matrix so the
+per-dispatch cost is measurable. The GPU columns are the benchmark's own counters, so the claim
+that the large matrix ran on the device is a number, not an assumption.
+
+| configuration                           | matrices | dispatches/token | device ms/token  | tok/s, three runs   |
+| --------------------------------------- | -------- | ---------------- | ---------------- | ------------------- |
+| CPU session                             | 0        | 0                | -                | 43.74, 42.93, 42.71 |
+| output projection only (shipped)        | 1        | 1                | 0.96, 0.96, 2.02 | 50.49, 49.75, 49.94 |
+| output + FFN, session kept (experiment) | 73       | 49               | 14.8, 15.1, 14.8 | 36.13, 36.22, 36.61 |
+| every encoded matrix                    | 170      | 97               | 22.6, 22.3, 22.3 | 31.03, 30.53, 31.11 |
+
+The second row is the whole design: one matrix, one dispatch per token, about 1 ms of device
+time against a 23 ms decode step, and 49.94 against 42.93 tok/s median -- roughly 16% faster.
+That gain is only there because the dispatch test is a map lookup. Sending every candidate call
+to the worker to be told "this matrix is not uploaded" costs about 96 extra channel round trips
+per token, and with that cost the same configuration measured 42-43 tok/s: equal to the CPU, not
+faster. The model therefore remembers the set it uploaded, and a matrix that stayed on the CPU
+is rejected without a job. The 73-matrix row is the experiment that decided the floor: keeping
+the CPU session and offloading the feed-forward matrices as well measured 36.1-36.6 tok/s, so
+those matrices do not pay their dispatch cost on this device and checkpoint. The last row, every
+matrix, is the slowest: 97 upload/launch/sync/copy sequences per token, 22.3 ms of device time
+-- about the CPU session's entire decode step -- for a kernel whose rows launch a handful of
+blocks each.
+
+The session is doing real work in those numbers, and that was measured too, because a device
+model could otherwise be conflating "the GPU is slower" with "the session disappeared": forcing
+the session off for the one-matrix configuration measured 24.18 and 23.28 tok/s, against 49-50
+with it. `gpuCoversAll` decides it: only a model whose every encoded matrix is on the device
+skips the session, which no selective upload does. (The 2.02 ms device sample in the table is
+the first of the three; the other two are 0.96.) The FFN experiment was run by lowering
+`gpuMinElems` to `1 << 20` and re-running the command above; the shipped value is `64 << 20`, so
+on a larger checkpoint (7B's gate/up/down projections are 67.9M weights each) those matrices
+would qualify and this page's measurements say to expect them to be slower, not faster.
+
+The end-to-end CLI shape agrees. `orbix bench --concurrency 1 --max-tokens 128 --requests 4
+--workers 128`, three runs each, measured 47.8, 46.9 and 48.0 tok/s on the CPU session and 55.4,
+55.2 and 54.9 with the output projection on device -- about 15% faster -- with the device's own
+counter reporting 0.49-0.58 s of device time for the 512 generated tokens (about 1 ms/token).
+First-token times were 123, 118 and 165 ms on the CPU and 152, 138 and 114 ms on the device:
+that column is noise at this workload, which is the shape docs/cli.md warns about, so the
+throughput figure is the one to read.
+
+**Decision.** The device path is explicit opt-in, default off, and keeps the CPU session. Its
+selection is the 64M-weight floor in the output/feed-forward roles, which on Qwen2.5-0.5B Q4_0
+means only the vocabulary projection; that configuration measured roughly 15% faster for a
+single stream, while offloading the feed-forward matrices as well measured 15-17% slower and
+offloading everything measured 27-28% slower. It stays off by default because the gain is one
+matrix on one checkpoint, needs `--quantized-weights` semantics, a CUDA device and
+linux/amd64, and does not apply to prefill or batching; a larger checkpoint's FFN matrices
+cross the floor and are expected to lose, so measure before enabling. Making the broader path
+faster needs a different kernel (several threads per row, or a batched multiply over several
+activation rows) and a way to keep activations resident between dependent projections; adding
+more matrices to the upload is the wrong direction, as the 49- and 97-dispatch rows show. The
+bit-for-bit requirement is unchanged and is checked by
+`TestGPUQuantizedMatchesCPUOnRealModel` on a real checkpoint, which also asserts that the
+attention projections stayed on the CPU.
 
 ## Roadmap
 

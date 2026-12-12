@@ -84,6 +84,9 @@ func runTo(dst io.Writer, args []string) error {
 	if err != nil {
 		return err
 	}
+	// A one-shot run owns the model until it returns; the optional device backend is released
+	// with it. The CPU path closes by doing nothing.
+	defer func() { _ = m.Close() }()
 	loadTime := time.Since(t0)
 	cfg := m.Config()
 

@@ -117,6 +117,7 @@ func cmdServe(args []string) error {
 			"batch-8 decode; a one-sequence decode spins about half the workers, so it "+
 			"uses more CPU per token. Only 2-D Q4_0/Q8_0 tensors are kept and load is "+
 			"slower; measure your checkpoint")
+	gpuDevice := gpuDeviceFlag(fs)
 	otlpEndpoint := fs.String("otlp-endpoint", "", "OTLP/HTTP collector for traces, e.g. http://localhost:4318; empty disables tracing")
 	logFormat := fs.String("log-format", defaultLogFormat, "access log format: "+logFormatChoices)
 	shutdownGraceFlag := fs.Duration("shutdown-grace", shutdownGrace,
@@ -163,6 +164,7 @@ func cmdServe(args []string) error {
 		rateLimit:      *guard.rateLimit,
 		rateBurst:      *guard.rateBurst,
 		requestTimeout: *guard.requestTimeout,
+		gpuDevice:      *gpuDevice,
 	}); err != nil {
 		return err
 	}
@@ -224,10 +226,15 @@ func cmdServe(args []string) error {
 		Blocks:           plan.blocks,
 		PrefixCache:      *prefixCache,
 		QuantizedWeights: *quantizedWeights,
+		GPUDevice:        gpuDeviceOption(*gpuDevice),
 	})
 	if err != nil {
 		return err
 	}
+	// Nothing below may serve a request after this runs, so it is deferred before the listener
+	// exists: the GPU backend's buffers belong to the model, and a forward pass racing its
+	// close would read freed device memory.
+	defer func() { _ = eng.Close() }()
 	cfg := eng.Model().Config()
 
 	// Tracing is opt-in and off by default: a collector is one more thing that can be
@@ -335,6 +342,11 @@ func cmdServe(args []string) error {
 	}
 	fmt.Printf("weights:    %s resident (%s)\n",
 		humanBytes(weightsResidentBytes(eng.Model().W)), weightForm)
+	if st, ok := eng.Model().GPUStats(); ok {
+		fmt.Printf("gpu:        device %d, %s, %s encoded on the device "+
+			"(single-row Q4_0/Q8_0 projections; prefill and batches stay on the CPU)\n",
+			st.Device, matrixCount(st.Matrices), humanBytes(st.WeightBytes))
+	}
 	// Beside the weights because the two answer one question together: what this process costs,
 	// and how long it took to cost it. Printed after the listener is up, since the engine is
 	// built before net.Listen -- so the figure is already complete when it is printed, and a
@@ -726,6 +738,7 @@ type serveFlags struct {
 	rateLimit      float64
 	rateBurst      int
 	requestTimeout time.Duration
+	gpuDevice      int
 }
 
 // validateServeFlags checks every flag that can be wrong before anything is loaded.
@@ -742,6 +755,12 @@ func validateServeFlags(v serveFlags) error {
 	// rule added there cannot be used by one command and forgotten by serve.
 	if err := validateGuardFlags(v.tlsCert, v.tlsKey, v.rateLimit, v.rateBurst, v.requestTimeout); err != nil {
 		return err
+	}
+	// -1 is the CPU path, and every non-negative value is a device index the loader will open
+	// or report. Anything below -1 is a typo that would otherwise become "off" silently, and an
+	// operator who typed -2 believes they selected something.
+	if v.gpuDevice < -1 {
+		return fmt.Errorf("serve: --gpu-device must be -1 (CPU) or a non-negative device index, got %d", v.gpuDevice)
 	}
 	if v.maxActive < 1 {
 		return fmt.Errorf("serve: --max-active must be at least 1")

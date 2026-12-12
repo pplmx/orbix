@@ -61,10 +61,11 @@
 // called by whoever owns the load -- cmd/orbix does after the engine and pump exist -- because
 // only that caller knows when the model is resident.
 //
-// Authentication, rate limiting and a per-request deadline are opt-in through Config and are
-// installed as middleware only when configured, so a server with none of them serves exactly the
-// chain it served before they existed. The health routes are exempt from both authentication and
-// the limiter: an orchestrator's probe cannot carry an application secret, and a throttled probe
+// Authentication, rate limiting and a per-request deadline are opt-in through Config. Auth is
+// always installed as a middleware because SetAPIKeys can enable it during a runtime reload; a
+// nil key snapshot is a pass-through and costs one atomic load. The limiter and the deadline are
+// installed only when configured. The health routes are exempt from both authentication and the
+// limiter: an orchestrator's probe cannot carry an application secret, and a throttled probe
 // would report a healthy process as unready. /metrics is not exempt -- it is a scraper's request
 // and carries the bearer token when authentication is on.
 //

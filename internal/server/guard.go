@@ -35,6 +35,38 @@ import (
 // allocates nothing here.
 type apiKeyContextKey struct{}
 
+// apiKeySnapshot is one immutable set of accepted key hashes. A reload builds a whole new
+// snapshot and publishes it with a single atomic store; requests read the pointer once, so a
+// rotation can never expose a half-built set and the request path takes no lock.
+type apiKeySnapshot struct {
+	hashes [][sha256.Size]byte
+}
+
+// SetAPIKeys replaces the accepted keys with keys.
+//
+// It is safe to call while requests are in flight. The keys are validated and hashed before the
+// atomic store, so an empty key leaves the previous set in place and returns an error. An empty
+// slice disables authentication (and makes Handler's auth wrapper a pass-through), which is the
+// same state as a server built without keys.
+//
+// The values are secrets: this method does not log them, and the server keeps only their
+// SHA-256 digests.
+func (s *Server) SetAPIKeys(keys []string) error {
+	if len(keys) == 0 {
+		s.apiKeys.Store(nil)
+		return nil
+	}
+	hashes := make([][sha256.Size]byte, 0, len(keys))
+	for _, key := range keys {
+		if key == "" {
+			return fmt.Errorf("server: APIKeys must not contain an empty key")
+		}
+		hashes = append(hashes, sha256.Sum256([]byte(key)))
+	}
+	s.apiKeys.Store(&apiKeySnapshot{hashes: hashes})
+	return nil
+}
+
 // RequestTimeoutMessage is the text of a 504, naming the flag a caller or operator can change.
 //
 // A method rather than a formatted string at each of the three call sites: the blocking path,
@@ -62,6 +94,15 @@ func (s *Server) requestTimeoutMessage() string {
 func (s *Server) withAPIKey(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if probeExempt(r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		// The nil check is a fast pass-through when authentication is off; authenticate loads
+		// the current snapshot again for the comparison. Both are atomic loads, not a lock; a
+		// reload between them can change which snapshot is consulted, but no snapshot is
+		// mutated in place.
+		snapshot := s.apiKeys.Load()
+		if snapshot == nil || len(snapshot.hashes) == 0 {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -118,6 +159,17 @@ func bearerToken(header string) (string, bool) {
 	return token, true
 }
 
+// APIKeyCount returns the number of keys in the current snapshot, or zero when authentication
+// is off. It is a read of the same atomic pointer the request path uses, so a startup banner or
+// a test can read it without locking.
+func (s *Server) APIKeyCount() int {
+	snapshot := s.apiKeys.Load()
+	if snapshot == nil {
+		return 0
+	}
+	return len(snapshot.hashes)
+}
+
 // authenticate reports whether presented is one of the configured keys, in constant time.
 //
 // Both sides are hashed before the comparison. crypto/subtle's ConstantTimeCompare returns
@@ -127,9 +179,21 @@ func bearerToken(header string) (string, bool) {
 // instead of stopping at the first match: returning early would make the position of the
 // accepted key measurable.
 func (s *Server) authenticate(presented string) bool {
+	snapshot := s.apiKeys.Load()
+	if snapshot == nil {
+		return false
+	}
+	return authenticateKey(snapshot.hashes, presented)
+}
+
+// authenticateKey compares presented against one snapshot's hashes in constant time.
+//
+// The loop deliberately visits every hash instead of stopping at the first match: returning
+// early would make the position of the accepted key measurable.
+func authenticateKey(hashes [][sha256.Size]byte, presented string) bool {
 	sum := sha256.Sum256([]byte(presented))
 	matched := 0
-	for _, want := range s.apiKeyHashes {
+	for _, want := range hashes {
 		matched |= subtle.ConstantTimeCompare(sum[:], want[:])
 	}
 	return matched == 1

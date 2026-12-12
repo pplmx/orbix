@@ -1005,8 +1005,9 @@ Content-Type would break the `curl -d` form above. What closes it is binding to 
 
 All three are opt-in; a server started without them behaves exactly as the sections above
 describe, including the default-deny gap. `--api-key` requires `Authorization: Bearer <key>`
-(repeatable or comma-separated; `ORBIX_API_KEY` is the fallback) and uses a constant-time
-comparison over fixed-width digests. A missing or wrong key answers 401 in the API's error
+(repeatable or comma-separated), `--api-key-file` reads the same keys from a reloadable file, and
+`ORBIX_API_KEY` is the fallback when neither flag is given; the comparison is constant-time over
+fixed-width digests. A missing or wrong key answers 401 in the API's error
 envelope with `code=invalid_api_key` and a `WWW-Authenticate: Bearer` challenge. `/healthz` and
 `/readyz` are exempt because an orchestrator probes them before it can project a Secret;
 `/metrics` is **not** exempt, so a Prometheus scrape has to carry the bearer token. Auth runs
@@ -1014,8 +1015,9 @@ before the limiter: an unauthenticated flood is refused but not throttled, which
 keying the bucket on the authenticated key rather than on an attacker-controlled header.
 
 `--tls-cert` and `--tls-key` serve HTTPS from Go's `crypto/tls` with TLS 1.2 as the floor. The
-pair is loaded and validated at startup and never reloaded, so rotating a certificate is a
-restart. `--rate-limit` (requests per second) and `--rate-burst` install a token bucket per
+pair is loaded and validated at startup and reloaded on SIGHUP and every 30 seconds; a
+successful reload affects new connections, while a pair that fails to parse leaves the old
+certificate serving. `--rate-limit` (requests per second) and `--rate-burst` install a token bucket per
 authenticated key, or per client address when auth is off; an over-limit request answers 429
 with `Retry-After`. `--request-timeout` applies a context deadline to one request: a blocking
 reply or an embeddings call that expires answers 504 with `code=request_timeout` and cancels the
@@ -1049,13 +1051,16 @@ tokenized before the server could say it was too long.
 
 ### Rotating keys, certificates and models
 
-The server reads API keys and the TLS pair once at startup; there is no reload call and no file
-watcher. `--api-key` accepts several keys, so a rotation can overlap: add the new key, restart or
-roll every process, move clients and the `/metrics` scrape to the new key, then remove the old key
-and restart again. Until every process has the new set, a request carrying only the new key gets
-401 from a process that has not rolled. TLS rotates the same way: mount the new pair, restart, and
-keep both certificates trusted during the overlap. [Deployment](deployment.md#rotating-keys-and-certificates)
-has the Kubernetes Secret and rollout steps.
+The server reloads `--api-key-file` and the TLS pair on SIGHUP, and polls the same files every
+30 seconds. A running process can therefore move to a new key without a restart: write the new
+file, send SIGHUP (or wait for the poll), then move clients and the `/metrics` scrape; old keys
+stay valid until the file replaces them. A read or parse failure logs the reason and keeps the
+previous keys or certificate, and established TLS connections keep the certificate they
+negotiated; only new handshakes see a new one. `--api-key` values and `ORBIX_API_KEY` are
+startup snapshots -- SIGHUP does not re-read flags or the environment -- so use the file form
+when zero-downtime rotation is required. A Kubernetes Secret consumed through `env` is also
+copied at container start; [Deployment](deployment.md#rotating-keys-and-certificates) has the
+Secret and rollout steps.
 
 A process also serves exactly one checkpoint. `--model` is not hot-swapped, the model name is
 fixed at load, and a request naming another model is `404 model_not_found`. To add or replace a

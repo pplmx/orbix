@@ -2,7 +2,8 @@
 
 Every setting is a flag today; there is no config file. `ORBIX_MODEL` is the one
 environment variable shared by every command, so a shell can point every command at the same
-checkpoint. `serve` also reads `ORBIX_API_KEY` when `--api-key` is not given.
+checkpoint. `serve` also reads `ORBIX_API_KEY` when neither `--api-key` nor
+`--api-key-file` is given.
 
 **Figures marked "measured" in this document are snapshots, not thresholds.** They came from one
 machine at one time and move with the checkpoint, the host's load and the allocator. What does
@@ -45,22 +46,36 @@ Paged cache, on `serve`, `chat` and `bench`:
 
 `serve`, plus `--policy`, which `bench` takes as well:
 
-| Flag                  | What it controls                                                                                                                                                                                                                  |
-| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--max-active`        | Sequences advanced per round, and therefore the batch size; 8 by default, so `--max-queued` starts at 64                                                                                                                          |
-| `--max-queued`        | Backlog accepted before new requests get 503; 0 means 8x max-active                                                                                                                                                               |
-| `--policy`            | Which sequences fill a round: `fifo`, `shortest`, or `fair`; `bench` accepts it too                                                                                                                                               |
-| `--addr`              | Listen address; `:8080` by default, which is every interface, not loopback -- pass `127.0.0.1:8080` to keep it local                                                                                                              |
-| `--log-format`        | Access log to stderr: `text`, `json`, or `off`                                                                                                                                                                                    |
-| `--otlp-endpoint`     | OTLP/HTTP collector for traces; unset means no tracing                                                                                                                                                                            |
-| `--shutdown-grace`    | SIGTERM/SIGINT drain time for in-flight replies; 5s, 0 means none                                                                                                                                                                 |
-| `--api-key`           | Require `Authorization: Bearer <key>`; repeatable or comma-separated. Unset means no authentication; `ORBIX_API_KEY` is the fallback. `/healthz` and `/readyz` stay exempt, `/metrics` requires it                                |
-| `--tls-cert`          | PEM certificate chain for HTTPS; must be paired with `--tls-key`. Unset means plain HTTP, loaded once at startup                                                                                                                  |
-| `--tls-key`           | PEM private key matching `--tls-cert`                                                                                                                                                                                             |
-| `--rate-limit`        | Per-caller requests per second; 0 (the default) disables limiting. The bucket is keyed by API key, else client IP                                                                                                                 |
-| `--rate-burst`        | Token-bucket burst in requests; 0 means one second of `--rate-limit`, at least 1. Needs `--rate-limit`                                                                                                                            |
-| `--request-timeout`   | Per-request deadline (`30s`, `500ms`); 0 disables it. Expiry answers 504 and cancels the engine request                                                                                                                           |
-| `--quantized-weights` | `serve` and `bench`: keep 2-D Q4_0/Q8_0 matrices encoded instead of widening them. Less memory and, on the measured Qwen, faster decode; default off because only some tensor formats are kept. See [Performance](performance.md) |
+| Flag                  | What it controls                                                                                                                                                                                                                     |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--max-active`        | Sequences advanced per round, and therefore the batch size; 8 by default, so `--max-queued` starts at 64                                                                                                                             |
+| `--max-queued`        | Backlog accepted before new requests get 503; 0 means 8x max-active                                                                                                                                                                  |
+| `--policy`            | Which sequences fill a round: `fifo`, `shortest`, or `fair`; `bench` accepts it too                                                                                                                                                  |
+| `--addr`              | Listen address; `:8080` by default, which is every interface, not loopback -- pass `127.0.0.1:8080` to keep it local                                                                                                                 |
+| `--log-format`        | Access log to stderr: `text`, `json`, or `off`                                                                                                                                                                                       |
+| `--otlp-endpoint`     | OTLP/HTTP collector for traces; unset means no tracing                                                                                                                                                                               |
+| `--shutdown-grace`    | SIGTERM/SIGINT drain time for in-flight replies; 5s, 0 means none                                                                                                                                                                    |
+| `--api-key`           | Require `Authorization: Bearer <key>`; repeatable or comma-separated. Unset means no authentication; `ORBIX_API_KEY` is the fallback only when neither key flag is set. `/healthz` and `/readyz` stay exempt, `/metrics` requires it |
+| `--api-key-file`      | File of API keys, one per line or comma-separated; mutually exclusive with `--api-key`; reloaded on SIGHUP and every 30s. A failed reload keeps the previous keys                                                                    |
+| `--tls-cert`          | PEM certificate chain for HTTPS; must be paired with `--tls-key`. Unset means plain HTTP. Reloaded on SIGHUP and every 30s; a failed reload keeps the previous certificate                                                           |
+| `--tls-key`           | PEM private key matching `--tls-cert`                                                                                                                                                                                                |
+| `--rate-limit`        | Per-caller requests per second; 0 (the default) disables limiting. The bucket is keyed by API key, else client IP                                                                                                                    |
+| `--rate-burst`        | Token-bucket burst in requests; 0 means one second of `--rate-limit`, at least 1. Needs `--rate-limit`                                                                                                                               |
+| `--request-timeout`   | Per-request deadline (`30s`, `500ms`); 0 disables it. Expiry answers 504 and cancels the engine request                                                                                                                              |
+| `--quantized-weights` | `serve` and `bench`: keep 2-D Q4_0/Q8_0 matrices encoded instead of widening them. Less memory and, on the measured Qwen, faster decode; default off because only some tensor formats are kept. See [Performance](performance.md)    |
+
+The three key sources are exclusive: `--api-key` (repeatable or comma-separated),
+`--api-key-file`, or `ORBIX_API_KEY` when neither flag is set. The file form is what a running
+server reloads: SIGHUP forces an immediate re-read, and the process also checks every 30 seconds
+(the interval is fixed; there is no separate flag) by mtime, size and resolved symlink target, so
+a Kubernetes Secret's `..data` swap is noticed. The ticker is not started when neither a key file
+nor a TLS pair is configured. Windows has no SIGHUP, so rotation there is the 30-second poll
+alone.
+The parsers trim whitespace and accept newline or comma separators; an empty file, a file with no
+non-blank key, or a failed read at startup refuses to start, naming the path. A failed reload
+logs the reason and keeps the previous keys. The TLS pair reloads the same way: a successfully
+parsed pair replaces the certificate for new connections, and a bad pair keeps the old one.
+`/healthz` and `/readyz` remain exempt from authentication and rate limiting.
 
 `healthcheck`:
 

@@ -22,7 +22,6 @@ package server
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -198,9 +197,11 @@ type Server struct {
 	refusedQueueFull atomic.Uint64
 	refusedPool      atomic.Uint64
 
-	// apiKeyHashes is the SHA-256 of each configured key. Hashed once here so the per-request
-	// comparison never touches the secret's own length and every comparison is the same width.
-	apiKeyHashes [][sha256.Size]byte
+	// apiKeys is an immutable snapshot of the accepted key hashes. A reload stores a new
+	// snapshot with one atomic pointer write; a request loads it once and never takes a lock.
+	// A nil snapshot means authentication is off, which is the behaviour a server with no keys
+	// had before this existed.
+	apiKeys atomic.Pointer[apiKeySnapshot]
 
 	// limiter is nil when rate limiting is off, and requestTimeout is zero when there is no
 	// deadline; both are read by Handler when it builds the middleware chain, so the checks
@@ -263,14 +264,10 @@ func New(eng *engine.Engine, tok *tokenize.Tokenizer, cfg Config) (*Server, erro
 		stop:    make(chan struct{}),
 		metrics: newHTTPMetrics(),
 	}
-	// An empty key is refused rather than kept: bearerToken never returns an empty token, so a
-	// configuration made only of empty strings would turn authentication on and then reject
-	// every request -- a server that starts and answers 401 to its own operator.
-	for _, key := range cfg.APIKeys {
-		if key == "" {
-			return nil, fmt.Errorf("server: APIKeys must not contain an empty key")
-		}
-		s.apiKeyHashes = append(s.apiKeyHashes, sha256.Sum256([]byte(key)))
+	// The key set is validated and hashed once here. SetAPIKeys is also the runtime seam for a
+	// reload; it stores a complete snapshot, so a failed replacement leaves the old one intact.
+	if err := s.SetAPIKeys(cfg.APIKeys); err != nil {
+		return nil, err
 	}
 	if cfg.RateLimit > 0 {
 		now := cfg.Clock
@@ -316,9 +313,9 @@ func New(eng *engine.Engine, tok *tokenize.Tokenizer, cfg Config) (*Server, erro
 // logger is configured and reaches /metrics's status and latency series either way. It is the
 // entry point for serving and for tests.
 //
-// Each hardening layer is installed only when it is configured. A server with no keys, no
-// limiter and no deadline therefore serves the exact chain it served before they existed,
-// rather than three wrappers that each decide to do nothing.
+// The limiter and deadline are installed only when configured. Auth is always installed
+// because SetAPIKeys can turn it on after construction during a reload; a nil snapshot is
+// the fast pass-through and costs one atomic load per request.
 func (s *Server) Handler() http.Handler {
 	var h http.Handler = s.mux
 	if s.requestTimeout > 0 {
@@ -327,9 +324,7 @@ func (s *Server) Handler() http.Handler {
 	if s.limiter != nil {
 		h = s.withRateLimit(h)
 	}
-	if len(s.apiKeyHashes) > 0 {
-		h = s.withAPIKey(h)
-	}
+	h = s.withAPIKey(h)
 	// The HTTP series are recorded inside the access log and outside the hardening layers: the
 	// duration is the request's own handling time rather than the log sink's, while the 401,
 	// 429 and 504 those layers write are still counted. See withHTTPMetrics.

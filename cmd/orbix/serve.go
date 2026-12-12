@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
-	"syscall"
 	"time"
 
 	"github.com/pplmx/orbix/internal/engine"
@@ -131,8 +130,8 @@ func cmdServe(args []string) error {
 	if err := resolveModel(fs, model); err != nil {
 		return err
 	}
-	// Resolved after Parse so the flag wins over the environment; see resolveAPIKeys.
-	apiKeys, err := resolveAPIKeys(guard.apiKeys.keys, os.Getenv)
+	// Resolved after Parse so the flag/file wins over the environment; see resolveAPIKeys.
+	apiKeys, err := resolveAPIKeys(guard.apiKeys.keys, *guard.apiKeyFile, os.Getenv)
 	if err != nil {
 		return err
 	}
@@ -170,12 +169,16 @@ func cmdServe(args []string) error {
 	// The certificate pair is read before the model is opened. This is the one validation that
 	// needs the files themselves, and it lives here rather than in validateServeFlags because
 	// that function is pure flag checking; the ordering is the contract, not the location.
-	var tlsConfig *tls.Config
+	var tlsPair *tlsKeypair
 	if *guard.tlsCert != "" {
-		tlsConfig, err = loadServeTLS(*guard.tlsCert, *guard.tlsKey)
+		tlsPair, err = loadServeTLS(*guard.tlsCert, *guard.tlsKey)
 		if err != nil {
 			return err
 		}
+	}
+	var tlsConfig *tls.Config
+	if tlsPair != nil {
+		tlsConfig = tlsPair.Config()
 	}
 	// DefaultRateBurst is resolved once so the banner and the bucket describe the same number.
 	burst := 0
@@ -294,11 +297,29 @@ func cmdServe(args []string) error {
 	// future async load has somewhere to report "not yet" without failing a liveness probe.
 	srv.MarkReady()
 
+	// The reloader owns the files, not the request path: a successful key reload swaps the
+	// server's hash snapshot atomically and a successful certificate reload swaps the
+	// listener's GetCertificate pointer. A bad file logs and leaves the old value serving.
+	reloader := newServeReloader(*guard.apiKeyFile, tlsPair, srv, nil)
+	if reloader.needsReload() {
+		// The files were read before the model load, which can take minutes. Re-read once now
+		// that the process owns a listener, so a Secret rotated during that load is applied
+		// before the first request rather than waiting for the next change/SIGHUP.
+		reloader.Reload("startup")
+		go reloader.Run(ctx)
+	}
+	// Subscribe before the banner so a SIGHUP sent as soon as the address is visible is
+	// handled rather than taking the default action. The poll covers Windows, which has no
+	// SIGHUP; on Unix either path works.
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, reloadSignals...)
+	defer signal.Stop(sig)
+
 	fmt.Printf("orbix serving %s on %s\n", cfg, url)
 	queued := defaultQueued(*maxQueued, *maxActive)
 	fmt.Printf("scheduling: %d active, %d queued max, %s policy\n", *maxActive, queued, schedPolicy)
-	for _, line := range serveHardeningBanner(len(apiKeys), *guard.tlsCert, *guard.rateLimit, burst,
-		*guard.requestTimeout) {
+	for _, line := range serveHardeningBanner(srv.APIKeyCount(), *guard.apiKeyFile, *guard.tlsCert,
+		*guard.rateLimit, burst, *guard.requestTimeout) {
 		fmt.Println(line)
 	}
 	fmt.Printf("%s", shutdownNote(grace))
@@ -408,25 +429,32 @@ func cmdServe(args []string) error {
 	// with every line executed and no test that noticed it being removed. Replacing its body
 	// with `_ = httpSrv` left the whole CLI suite green, so it now has
 	// TestSettleHandlersLetsACancelledHandlerAnswer of its own.
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	//
+	// SIGHUP is the one signal in this channel that is not a shutdown: it reloads the key/TLS
+	// files and loops. SIGINT and SIGTERM take the drain path below.
 	errCh := make(chan error, 1)
 	go func() { errCh <- httpSrv.Serve(ln) }()
 
-	select {
-	case err := <-errCh:
-		cancel()
-		srv.Shutdown()
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return err
-		}
-		return nil
-	case <-sig:
-		fmt.Println("\nshutting down")
-		return drainAndStop(httpSrv, cancelRequests, func() {
+	for {
+		select {
+		case err := <-errCh:
 			cancel()
 			srv.Shutdown()
-		}, grace)
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				return err
+			}
+			return nil
+		case received := <-sig:
+			if isReloadSignal(received) {
+				reloader.Reload("SIGHUP")
+				continue
+			}
+			fmt.Println("\nshutting down")
+			return drainAndStop(httpSrv, cancelRequests, func() {
+				cancel()
+				srv.Shutdown()
+			}, grace)
+		}
 	}
 }
 

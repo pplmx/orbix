@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -24,6 +26,7 @@ type serveGuardFlags struct {
 	// pointers for the same kind of reason -- they point at the flag package's storage rather
 	// than at this struct.
 	apiKeys        *apiKeyFlag
+	apiKeyFile     *string
 	tlsCert        *string
 	tlsKey         *string
 	rateLimit      *float64
@@ -40,19 +43,22 @@ func registerGuardFlags(fs *flag.FlagSet) serveGuardFlags {
 	g := serveGuardFlags{apiKeys: new(apiKeyFlag)}
 	fs.Var(g.apiKeys, "api-key",
 		"API key required in the Authorization header as \"Bearer <key>\"; repeatable or "+
-			"comma-separated. ORBIX_API_KEY is read when no --api-key is given. Default: no "+
-			"keys, which disables authentication; /healthz and /readyz stay exempt, /metrics "+
-			"requires the key")
+			"comma-separated. ORBIX_API_KEY is read when neither --api-key nor --api-key-file "+
+			"is given. Default: no keys, which disables authentication; /healthz and /readyz "+
+			"stay exempt, /metrics requires the key. Mutually exclusive with --api-key-file")
+	g.apiKeyFile = fs.String("api-key-file", "",
+		"file containing API keys, one per line or comma-separated; reloaded on SIGHUP and "+
+			"every 30s. A failed reload keeps the previous keys. Mutually exclusive with --api-key")
 	g.tlsCert = fs.String("tls-cert", "",
 		"PEM certificate chain for serving HTTPS (TLS 1.2 or later); must be given together "+
-			"with --tls-key. Default: empty, which serves plain HTTP. The pair is loaded once at "+
-			"startup, so rotating a certificate needs a restart")
+			"with --tls-key. Default: empty, which serves plain HTTP. The pair is reloaded on "+
+			"SIGHUP and every 30s; a failed reload keeps the previous certificate")
 	g.tlsKey = fs.String("tls-key", "",
 		"PEM private key matching --tls-cert; both flags or neither")
 	g.rateLimit = fs.Float64("rate-limit", 0,
 		"per-caller request rate in requests per second, enforced by a token bucket. 0 "+
-			"(the default) disables limiting. The caller is the accepted API key when --api-key "+
-			"is set, and the client IP otherwise")
+			"(the default) disables limiting. The caller is the accepted API key when authentication "+
+			"is on, and the client IP otherwise")
 	g.rateBurst = fs.Int("rate-burst", 0,
 		"token-bucket burst size in requests. 0 (the default) means one second of --rate-limit, "+
 			"at least 1. Needs --rate-limit")
@@ -99,13 +105,22 @@ func splitAPIKeys(raw string) ([]string, error) {
 	return keys, nil
 }
 
-// resolveAPIKeys chooses between the flag values and ORBIX_API_KEY.
+// resolveAPIKeys chooses one of the three documented key sources.
 //
-// The flags win outright rather than being merged: a command line is the more specific source,
-// and merging would make it impossible to remove a key the environment still carries. The
-// environment is read here rather than through a configuration library because it is one
-// variable; see AGENTS.md's dependency table for why there is no library.
-func resolveAPIKeys(flagged []string, getenv func(string) string) ([]string, error) {
+// --api-key and --api-key-file are mutually exclusive: one is a command-line value and the
+// other is a file a reloader owns, and merging them would make "remove the old key" ambiguous
+// until both sources were edited. A flag value is the argument; the file is the reloadable
+// source; ORBIX_API_KEY is read only when neither is set. The environment is read here rather
+// than through a configuration library because it is one variable; see AGENTS.md's dependency
+// table for why there is no library.
+func resolveAPIKeys(flagged []string, keyFile string, getenv func(string) string) ([]string, error) {
+	if keyFile != "" && len(flagged) > 0 {
+		return nil, fmt.Errorf("serve: --api-key and --api-key-file are mutually exclusive; " +
+			"use one source for the key set")
+	}
+	if keyFile != "" {
+		return readAPIKeyFile(keyFile)
+	}
 	if len(flagged) > 0 {
 		return flagged, nil
 	}
@@ -116,6 +131,43 @@ func resolveAPIKeys(flagged []string, getenv func(string) string) ([]string, err
 	keys, err := splitAPIKeys(raw)
 	if err != nil {
 		return nil, fmt.Errorf("ORBIX_API_KEY: %w", err)
+	}
+	return keys, nil
+}
+
+// readAPIKeyFile reads and parses one key file. The whole file is replaced on rotation, so the
+// parser never merges two versions: newline and comma are both separators, blank fields are
+// skipped, and an empty result is an error rather than a server with authentication silently
+// disabled.
+func readAPIKeyFile(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("serve: --api-key-file %q: %w", path, err)
+	}
+	keys, err := splitAPIKeyFile(data)
+	if err != nil {
+		return nil, fmt.Errorf("serve: --api-key-file %q: %w", path, err)
+	}
+	return keys, nil
+}
+
+// splitAPIKeyFile parses the file form of the key list.
+//
+// Blank lines and a trailing separator are ordinary in a file an operator edits by hand, so
+// they are skipped. A zero-length file or one containing only separators is still refused: it
+// would otherwise turn authentication off while the command line still named a key file.
+func splitAPIKeyFile(data []byte) ([]string, error) {
+	var keys []string
+	for _, field := range strings.FieldsFunc(string(data), func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r'
+	}) {
+		key := strings.TrimSpace(field)
+		if key != "" {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		return nil, fmt.Errorf("contains no API key")
 	}
 	return keys, nil
 }
@@ -157,23 +209,66 @@ func validateGuardFlags(cert, key string, rateLimit float64, rateBurst int, time
 	return nil
 }
 
+// tlsKeypair is the current certificate pair behind one atomic pointer.
+//
+// The listener's tls.Config asks it for a certificate on every new handshake. A reload parses
+// the new pair before storing it, so a bad PEM leaves the old certificate in place and only
+// connections that start after a successful store see the new one; an established connection
+// keeps the certificate it negotiated.
+type tlsKeypair struct {
+	certFile string
+	keyFile  string
+	cert     atomic.Pointer[tls.Certificate]
+}
+
 // loadServeTLS reads and validates the certificate pair.
 //
 // LoadX509KeyPair is called before the model is opened so a bad path, a mismatched pair or a
 // PEM file of the wrong kind is reported in milliseconds rather than after a multi-gigabyte
-// load. The returned config holds the loaded certificate; nothing re-reads the files, so a
-// rotation is a restart. NextProtos is left unset on purpose: TLS is the requirement here, and
-// announcing HTTP/2 without configuring it would only change which protocol a client tries.
-func loadServeTLS(certFile, keyFile string) (*tls.Config, error) {
+// load. The pair is also the initial value the reloader replaces. NextProtos is left unset on
+// purpose: TLS is the requirement here, and announcing HTTP/2 without configuring it would
+// only change which protocol a client tries.
+func loadServeTLS(certFile, keyFile string) (*tlsKeypair, error) {
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
 		return nil, fmt.Errorf("serve: --tls-cert %q and --tls-key %q are not a usable keypair: %w",
 			certFile, keyFile, err)
 	}
+	holder := &tlsKeypair{certFile: certFile, keyFile: keyFile}
+	holder.cert.Store(&cert)
+	return holder, nil
+}
+
+// Config returns the listener's configuration. Certificates is deliberately left empty:
+// crypto/tls calls GetCertificate only when it is empty or the ClientHello carries SNI, and a
+// client connecting to an IP address sends no SNI. Putting the initial pair in Certificates
+// would therefore pin that pair for such clients and make a reload invisible to them.
+func (p *tlsKeypair) Config() *tls.Config {
 	return &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
-	}, nil
+		GetCertificate: p.GetCertificate,
+		MinVersion:     tls.VersionTLS12,
+	}
+}
+
+// GetCertificate is the tls.Config callback; every new handshake reads the current pointer.
+func (p *tlsKeypair) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	cert := p.cert.Load()
+	if cert == nil {
+		return nil, fmt.Errorf("serve: no TLS certificate is loaded")
+	}
+	return cert, nil
+}
+
+// Reload parses the pair again and publishes it atomically. A failure leaves the previous
+// certificate serving.
+func (p *tlsKeypair) Reload() error {
+	cert, err := tls.LoadX509KeyPair(p.certFile, p.keyFile)
+	if err != nil {
+		return fmt.Errorf("serve: --tls-cert %q and --tls-key %q are not a usable keypair: %w",
+			p.certFile, p.keyFile, err)
+	}
+	p.cert.Store(&cert)
+	return nil
 }
 
 // listenForServe opens the listening socket and wraps it in TLS when configured.
@@ -208,16 +303,28 @@ func serveScheme(tlsConfig *tls.Config) string {
 // keys, whether TLS is on, the effective bucket (including the derived burst), and the deadline.
 // Key values are never printed -- only their count -- and the line names the two probe paths
 // that stay open, because that is what a deployment's probes rely on.
-func serveHardeningBanner(apiKeys int, tlsCert string, rateLimit float64, rateBurst int, timeout time.Duration) []string {
+func serveHardeningBanner(apiKeys int, keyFile, tlsCert string, rateLimit float64, rateBurst int, timeout time.Duration) []string {
 	var lines []string
 	if tlsCert != "" {
 		lines = append(lines, fmt.Sprintf(
-			"tls:        on (%s), TLS 1.2 or later; a certificate rotation needs a restart", tlsCert))
+			"tls:        on (%s), TLS 1.2 or later; the pair reloads on SIGHUP and every 30s",
+			tlsCert))
 	}
 	if apiKeys > 0 {
 		lines = append(lines, fmt.Sprintf(
 			"auth:       %d API key(s) required in Authorization: Bearer; /healthz and /readyz "+
 				"exempt, /metrics is not", apiKeys))
+	}
+	var reloadSources []string
+	if keyFile != "" {
+		reloadSources = append(reloadSources, "API keys")
+	}
+	if tlsCert != "" {
+		reloadSources = append(reloadSources, "TLS certificate")
+	}
+	if len(reloadSources) > 0 {
+		lines = append(lines, fmt.Sprintf("reload:     SIGHUP + every 30s for %s; a failed "+
+			"reload keeps the previous value", strings.Join(reloadSources, " and ")))
 	}
 	if rateLimit > 0 {
 		bucket := "per client IP"

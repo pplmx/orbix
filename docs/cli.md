@@ -218,30 +218,30 @@ orbix_kv_pool_used_fraction 0
 
 The full set, in the order the handler writes them:
 
-| Family                                    | Type      | Present when      | What it says                                                  |
-| ----------------------------------------- | --------- | ----------------- | ------------------------------------------------------------- |
-| `orbix_requests_submitted_total`          | counter   | always            | Requests accepted into the engine                             |
-| `orbix_requests_finished_total`           | counter   | always            | Requests that reached their end, whatever the reason          |
-| `orbix_requests_finished_by_reason_total` | counter   | always            | The same, split by `reason` label                             |
-| `orbix_tokens_generated_total`            | counter   | always            | Tokens the engine produced, including a cancelled stream's    |
-| `orbix_rounds_total`                      | counter   | always            | Scheduling rounds that advanced at least one sequence         |
-| `orbix_prefix_positions_reused_total`     | counter   | always            | Prompt positions served from a shared KV prefix               |
-| `orbix_requests_active`                   | gauge     | always            | Accepted and unfinished: advancing plus queued                |
-| `orbix_requests_queued`                   | gauge     | always            | Accepted requests waiting for a slot                          |
-| `orbix_round_max_active`                  | gauge     | always            | Sequences a round can advance                                 |
-| `orbix_requests_refused_queue_full_total` | counter   | always            | 503s because the backlog was full                             |
-| `orbix_requests_refused_pool_total`       | counter   | always            | Refusals because the KV pool had no room, in either delivery  |
-| `orbix_kv_pool_blocks`                    | gauge     | paged             | Blocks in the shared pool                                     |
-| `orbix_kv_pool_free`                      | gauge     | paged             | Unused blocks                                                 |
-| `orbix_kv_pool_block_size`                | gauge     | paged             | Positions one block holds                                     |
-| `orbix_kv_pool_used_fraction`             | gauge     | paged             | Share of blocks in use                                        |
-| `orbix_trace_spans_dropped_total`         | counter   | `--otlp-endpoint` | Spans discarded, for any of the four causes the text names    |
-| `orbix_model_info`                        | gauge     | always            | Constant 1, labelled `model` with the checkpoint being served |
-| `orbix_auth_failures_total`               | counter   | `--api-key`       | Requests refused for a missing or wrong API key               |
-| `orbix_rate_limited_total`                | counter   | `--rate-limit`    | Requests refused with 429 by the token bucket                 |
-| `orbix_http_responses_total`              | counter   | always            | Responses by `status` code, including 401/429/504             |
-| `orbix_http_request_duration_seconds`     | histogram | always            | Whole-handler duration, 1 ms to 120 s buckets                 |
-| `orbix_time_to_first_token_seconds`       | histogram | always            | Streamed first content; blocking replies have no sample       |
+| Family                                    | Type      | Present when                    | What it says                                                  |
+| ----------------------------------------- | --------- | ------------------------------- | ------------------------------------------------------------- |
+| `orbix_requests_submitted_total`          | counter   | always                          | Requests accepted into the engine                             |
+| `orbix_requests_finished_total`           | counter   | always                          | Requests that reached their end, whatever the reason          |
+| `orbix_requests_finished_by_reason_total` | counter   | always                          | The same, split by `reason` label                             |
+| `orbix_tokens_generated_total`            | counter   | always                          | Tokens the engine produced, including a cancelled stream's    |
+| `orbix_rounds_total`                      | counter   | always                          | Scheduling rounds that advanced at least one sequence         |
+| `orbix_prefix_positions_reused_total`     | counter   | always                          | Prompt positions served from a shared KV prefix               |
+| `orbix_requests_active`                   | gauge     | always                          | Accepted and unfinished: advancing plus queued                |
+| `orbix_requests_queued`                   | gauge     | always                          | Accepted requests waiting for a slot                          |
+| `orbix_round_max_active`                  | gauge     | always                          | Sequences a round can advance                                 |
+| `orbix_requests_refused_queue_full_total` | counter   | always                          | 503s because the backlog was full                             |
+| `orbix_requests_refused_pool_total`       | counter   | always                          | Refusals because the KV pool had no room, in either delivery  |
+| `orbix_kv_pool_blocks`                    | gauge     | paged                           | Blocks in the shared pool                                     |
+| `orbix_kv_pool_free`                      | gauge     | paged                           | Unused blocks                                                 |
+| `orbix_kv_pool_block_size`                | gauge     | paged                           | Positions one block holds                                     |
+| `orbix_kv_pool_used_fraction`             | gauge     | paged                           | Share of blocks in use                                        |
+| `orbix_trace_spans_dropped_total`         | counter   | `--otlp-endpoint`               | Spans discarded, for any of the four causes the text names    |
+| `orbix_model_info`                        | gauge     | always                          | Constant 1, labelled `model` with the checkpoint being served |
+| `orbix_auth_failures_total`               | counter   | `--api-key` or `--api-key-file` | Requests refused for a missing or wrong API key               |
+| `orbix_rate_limited_total`                | counter   | `--rate-limit`                  | Requests refused with 429 by the token bucket                 |
+| `orbix_http_responses_total`              | counter   | always                          | Responses by `status` code, including 401/429/504             |
+| `orbix_http_request_duration_seconds`     | histogram | always                          | Whole-handler duration, 1 ms to 120 s buckets                 |
+| `orbix_time_to_first_token_seconds`       | histogram | always                          | Streamed first content; blocking replies have no sample       |
 
 The exposition is written by hand rather than through a client library, for the same reason
 the GGUF parser is: a family is three lines, and the encoder is read by code review rather than
@@ -257,7 +257,7 @@ curl -s http://127.0.0.1:8080/metrics | wc -l
 
 The count depends on the configuration: a contiguous server exports twelve families (the four
 `kv_pool_*` gauges are omitted without a pool, since a zero would read as "the pool is empty"),
-`--otlp-endpoint` adds one more, `--api-key` adds the auth counter, and `--rate-limit` adds the
+`--otlp-endpoint` adds one more, `--api-key` or `--api-key-file` adds the auth counter, and `--rate-limit` adds the
 rate-limit counter. Families are omitted, never exported as zero: a counter that exists but
 stays zero because the feature is off is a number an alert would trust.
 

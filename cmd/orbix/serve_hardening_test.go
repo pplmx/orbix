@@ -47,7 +47,7 @@ func TestGuardFlagParsing(t *testing.T) {
 		"--api-key", "second,third",
 		"--tls-cert", "/tmp/cert.pem", "--tls-key", "/tmp/key.pem",
 		"--rate-limit", "2.5", "--rate-burst", "7", "--request-timeout", "1500ms")
-	keys, err := resolveAPIKeys(g.apiKeys.keys, func(string) string { return "" })
+	keys, err := resolveAPIKeys(g.apiKeys.keys, *g.apiKeyFile, func(string) string { return "" })
 	if err != nil {
 		t.Fatalf("resolveAPIKeys: %v", err)
 	}
@@ -76,7 +76,7 @@ func TestGuardFlagParsing(t *testing.T) {
 	// Defaults: everything off. A server with no hardening flags must be the server that
 	// existed before them, so every zero here is a contract rather than an unset field.
 	d := parseGuardFlags(t)
-	if len(d.apiKeys.keys) != 0 || *d.tlsCert != "" || *d.tlsKey != "" ||
+	if len(d.apiKeys.keys) != 0 || *d.apiKeyFile != "" || *d.tlsCert != "" || *d.tlsKey != "" ||
 		*d.rateLimit != 0 || *d.rateBurst != 0 || *d.requestTimeout != 0 {
 		t.Errorf("defaults are %+v, want every hardening feature off", d)
 	}
@@ -95,19 +95,20 @@ func TestResolveAPIKeys(t *testing.T) {
 	cases := []struct {
 		name    string
 		flagged []string
+		file    string
 		env     string
 		want    []string
 		wantErr bool
 	}{
-		{"flags win over the environment", []string{"flag-key"}, "env-key", []string{"flag-key"}, false},
-		{"environment when no flag was given", nil, "env-one,env-two", []string{"env-one", "env-two"}, false},
-		{"spaces around environment keys", nil, " a , b ", []string{"a", "b"}, false},
-		{"empty environment means no auth", nil, "  ", nil, false},
-		{"an empty member is refused", nil, "a,,b", nil, true},
+		{"flags win over the environment", []string{"flag-key"}, "", "env-key", []string{"flag-key"}, false},
+		{"environment when no flag was given", nil, "", "env-one,env-two", []string{"env-one", "env-two"}, false},
+		{"spaces around environment keys", nil, "", " a , b ", []string{"a", "b"}, false},
+		{"empty environment means no auth", nil, "", "  ", nil, false},
+		{"an empty member is refused", nil, "", "a,,b", nil, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := resolveAPIKeys(c.flagged, env(c.env))
+			got, err := resolveAPIKeys(c.flagged, c.file, env(c.env))
 			if c.wantErr {
 				if err == nil {
 					t.Fatalf("resolveAPIKeys(%v, %q) = %v, want an error", c.flagged, c.env, got)
@@ -240,15 +241,19 @@ func writeSelfSignedCert(t *testing.T) (certFile, keyFile string, pool *x509.Cer
 // TestLoadServeTLS covers the pair loader's rejection and its loaded settings.
 func TestLoadServeTLS(t *testing.T) {
 	certFile, keyFile, _ := writeSelfSignedCert(t)
-	cfg, err := loadServeTLS(certFile, keyFile)
+	holder, err := loadServeTLS(certFile, keyFile)
 	if err != nil {
 		t.Fatalf("loadServeTLS: %v", err)
 	}
+	cfg := holder.Config()
 	if cfg.MinVersion != tls.VersionTLS12 {
 		t.Errorf("MinVersion = %x, want TLS 1.2", cfg.MinVersion)
 	}
-	if len(cfg.Certificates) != 1 {
-		t.Errorf("loaded %d certificates, want 1", len(cfg.Certificates))
+	if cfg.GetCertificate == nil {
+		t.Fatal("Config has no GetCertificate callback")
+	}
+	if _, err := holder.GetCertificate(nil); err != nil {
+		t.Errorf("GetCertificate: %v", err)
 	}
 
 	// Both failure modes a path can produce: a missing file and a mismatched pair. The message
@@ -276,10 +281,11 @@ func TestLoadServeTLS(t *testing.T) {
 // did not silently stay unencrypted.
 func TestTLSListenerServesHTTPSAndRejectsPlaintext(t *testing.T) {
 	certFile, keyFile, pool := writeSelfSignedCert(t)
-	tlsConfig, err := loadServeTLS(certFile, keyFile)
+	holder, err := loadServeTLS(certFile, keyFile)
 	if err != nil {
 		t.Fatalf("loadServeTLS: %v", err)
 	}
+	tlsConfig := holder.Config()
 	ln, err := listenForServe("127.0.0.1:0", tlsConfig)
 	if err != nil {
 		t.Fatalf("listenForServe: %v", err)
@@ -526,12 +532,32 @@ func TestServeTLSAndReadyzEndToEnd(t *testing.T) {
 	if !strings.HasPrefix(url, "https://") {
 		t.Fatalf("the banner advertises %q, want https", url)
 	}
-	banner, err := os.ReadFile(outFile.Name())
-	if err != nil {
-		t.Fatalf("read banner: %v", err)
+	// The address line is printed before the hardening lines, so the start helper can return
+	// with the banner still incomplete. Wait for the line this test inspects rather than
+	// reading once and racing the command's writes.
+	var (
+		banner []byte
+		err    error
+	)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		banner, err = os.ReadFile(outFile.Name())
+		if err != nil {
+			t.Fatalf("read banner: %v", err)
+		}
+		if strings.Contains(string(banner), "tls:        on") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the banner has no TLS line after 5s:\n%s", banner)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if !strings.Contains(string(banner), "tls:        on") {
-		t.Errorf("the banner does not report TLS:\n%s", banner)
+	if !strings.Contains(string(banner), "reload:") {
+		t.Errorf("the banner does not report the reload path:\n%s", banner)
+	}
+	if strings.Contains(string(banner), "rotation needs a restart") {
+		t.Errorf("the banner still says a rotation needs a restart:\n%s", banner)
 	}
 
 	client := &http.Client{

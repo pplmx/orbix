@@ -107,7 +107,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	// when the feature is on. A zero auth-failure count on a server without authentication
 	// would read as "nobody has tried the wrong key" when the truth is that no key exists --
 	// and a deployment alerting on it would page for a metric that is structurally always zero.
-	if len(s.apiKeyHashes) > 0 {
+	if s.apiKeys.Load() != nil {
 		b.help("auth_failures_total",
 			"Requests refused with 401 because the Authorization header carried no key "+
 				"matching the configured --api-key, in cumulative total. /healthz and /readyz "+

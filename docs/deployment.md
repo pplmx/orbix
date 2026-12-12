@@ -417,13 +417,14 @@ per-request deadline. With none of them set, it behaves exactly as it did before
 `orbix help serve` is the authority for the spelling and the current defaults; this table is the
 deployment reading.
 
-| Flag                      | Default | What it does                                                                                                      |
-| ------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------- |
-| `--api-key`               | empty   | require `Authorization: Bearer <key>`; repeatable or comma-separated; `ORBIX_API_KEY` is the environment fallback |
-| `--tls-cert`, `--tls-key` | empty   | serve HTTPS (TLS 1.2+); both or neither; loaded once, so rotation is a restart                                    |
-| `--rate-limit`            | 0       | token bucket in requests per second, per API key or per client IP                                                 |
-| `--rate-burst`            | 0       | bucket size; 0 means one second of the rate, at least one                                                         |
-| `--request-timeout`       | 0       | per-request deadline; non-streaming answers 504, a stream ends in band                                            |
+| Flag                      | Default | What it does                                                                                                                            |
+| ------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `--api-key`               | empty   | require `Authorization: Bearer <key>`; repeatable or comma-separated; `ORBIX_API_KEY` is the fallback only when neither key flag is set |
+| `--api-key-file`          | empty   | file of keys, newline or comma separated; mutually exclusive with `--api-key`; reloaded on SIGHUP and every 30s                         |
+| `--tls-cert`, `--tls-key` | empty   | serve HTTPS (TLS 1.2+); both or neither; reloaded on SIGHUP and every 30s                                                               |
+| `--rate-limit`            | 0       | token bucket in requests per second, per API key or per client IP                                                                       |
+| `--rate-burst`            | 0       | bucket size; 0 means one second of the rate, at least one                                                                               |
+| `--request-timeout`       | 0       | per-request deadline; non-streaming answers 504, a stream ends in band                                                                  |
 
 When authentication is enabled the surface is default-deny: `/healthz` and `/readyz` are exempt,
 **`/metrics` is not**. A Prometheus scrape with `--api-key` set must carry a bearer token or it
@@ -443,11 +444,10 @@ env:
 ```
 
 The manifests in this repository leave authentication off and terminate TLS at an ingress: the
-server has no built-in authorization model (one key grants every endpoint), no per-key quota
-beyond the global bucket, and no certificate hot reload. If the ingress is not an option, use
-`--tls-cert`/`--tls-key` and change the Service protocol and the probes' scheme together, then
-test the pair on a staging cluster; a probe that speaks HTTP to a TLS port fails closed and a
-restart loop follows.
+server has no built-in authorization model (one key grants every endpoint) and no per-key quota
+beyond the global bucket. If the ingress is not an option, use `--tls-cert`/`--tls-key` and change
+the Service protocol and the probes' scheme together, then test the pair on a staging cluster; a
+probe that speaks HTTP to a TLS port fails closed and a restart loop follows.
 
 When a stream has already sent its 200 and headers, `--request-timeout` cannot answer 504. The
 engine request is cancelled and the stream ends with an in-band chunk carrying
@@ -456,34 +456,66 @@ A client must read the in-band error rather than infer success from the 200.
 
 ### Rotating keys and certificates
 
-Both are read and validated at startup; there is no reload endpoint and no file watcher. The
-key set accepts overlap, so a rotation is add, roll, switch the callers, remove, roll again:
+A running process reloads both controls on SIGHUP and by polling the configured files every 30
+seconds; there is no restart in the normal rotation. The poll compares mtime, size and the
+resolved symlink target, so a Kubernetes Secret volume update -- the `..data` symlink swap -- is
+noticed even when the new file has the same size. A file that fails to read or parse at reload
+time logs the reason and keeps the previous keys or certificate; only a failure at startup
+refuses to start.
 
-1. Add the new key beside the old one in the Secret or environment (`ORBIX_API_KEY=old,new`; the
-   flag accepts a comma-separated list too), then roll the Deployment. Every new pod accepts
-   both keys; clients still use the old one.
+For keys, use `--api-key-file` (a Secret mounted as a file) rather than `--api-key` or
+`ORBIX_API_KEY` when the rotation must not restart a pod. The latter two are startup snapshots:
+SIGHUP does not re-read flags or the environment, because those values live in the pod spec.
+
+1. Write the Secret with the old and new keys (one per line or comma separated), and wait for the
+   server's 30-second poll -- or send SIGHUP where you have a way to signal the process. Every
+   pod now accepts both; clients still use the old key.
 2. Move clients and the Prometheus scrape to the new key and confirm `auth_failures_total` and
    401s stop. The scrape's bearer token is a client credential too, so it moves in this step.
-3. Remove the old key and roll again.
+3. Write the Secret with only the new key; the next poll or SIGHUP removes the old one.
 
-During step 1 the old pods still accept only the old key, so a client using the new key gets a
-401 until every pod has rolled. That is why the new key is added first and clients move second;
-`maxUnavailable: 0` keeps each old pod until its replacement is Ready, so the overlap is a
-rolling window rather than a gap. A Kubernetes Secret consumed through `env` is copied into the
-container at start --
-updating the Secret does not change a running pod, and a restart/rollout is what applies it.
-Prefer `ORBIX_API_KEY` from a Secret over `--api-key` in the pod spec, where the value is
-visible in the object; when both are given the flag wins, so do not leave a stale flag behind.
+The Secret has to be mounted as files, not consumed through `env`:
 
-TLS follows the same shape with a harder overlap: `--tls-cert` and `--tls-key` are loaded once,
-and a certificate rotation is a restart. Mount the pair from a Secret, replace the Secret, and
-roll the Deployment; keep the old Secret and certificate trusted by clients or the ingress until
-every pod has the new one. A bad pair is validated before the model is opened and exits fast,
-which the readiness probe and the rollout report as a failed new ReplicaSet rather than a pod
-that serves plaintext. If TLS terminates at the ingress, rotate the ingress certificate
-independently and leave the backend and its probes on plain HTTP. If the server itself serves
-TLS, change the Service protocol and the probe scheme in the same change and test it on staging;
-a probe speaking HTTP to a TLS port fails closed.
+```yaml
+# Deployment fragment
+args: ["serve", "--api-key-file", "/etc/orbix/keys/api-key"]
+volumeMounts:
+  - name: api-keys
+    mountPath: /etc/orbix/keys
+    readOnly: true
+volumes:
+  - name: api-keys
+    secret:
+      secretName: orbix-api-key
+```
+
+A request already accepted keeps running; key changes affect the next request that authenticates.
+Pods poll independently, so during the 30-second window they can briefly disagree about the set:
+keep both keys in the Secret until every pod has picked up the new file, then remove the old one.
+If a reload is attempted with an empty or malformed file, the old key set stays active -- visible
+as a `keeping previous API keys` line on stderr -- so an operator can fix the Secret without
+losing the working configuration. The startup rule is stricter: an empty or unreadable file fails
+the process and names the path.
+
+If you use `--api-key` or `ORBIX_API_KEY` instead, a change needs a pod restart or rollout. Add the
+new key beside the old one, roll the Deployment, move clients, then remove the old key and roll
+again. A Kubernetes Secret consumed through `env` is copied into the container at start, so
+updating it alone does not reach a running pod. During that rollout the old pods still accept only
+the old key, so a client using the new key gets a 401 until every pod has rolled; `maxUnavailable:
+0` keeps each old pod until its replacement is Ready, making the overlap a rolling window rather
+than a gap. Prefer the file Secret over a flag in the pod spec, where the value is visible in the
+object.
+
+TLS rotates through the same file/poll machinery: mount `--tls-cert` and `--tls-key` from a
+Secret, replace the pair, and wait for the poll or send SIGHUP. A successfully parsed pair
+replaces the certificate new handshakes use; connections already established keep the certificate
+they negotiated, so a long stream is not interrupted. A malformed pair logs `keeping previous TLS
+certificate` and leaves the old one serving; the startup path still validates the pair before the
+model is opened and exits fast if it is unusable. Keep the old certificate trusted by clients or
+the ingress until the poll has replaced it on every pod. If TLS terminates at the ingress, rotate
+the ingress certificate independently and leave the backend and its probes on plain HTTP. If the
+server itself serves TLS, change the Service protocol and the probe scheme in the same change and
+test it on staging; a probe speaking HTTP to a TLS port fails closed.
 
 ## Metrics and alerting
 

@@ -279,3 +279,107 @@ func TestSiLUMulKernel(t *testing.T) {
 		}
 	}
 }
+
+// TestRMSNormResidualKernels covers the two whole-layer kernels the CPU normalisations and
+// residual adds moved onto the device. The CPU reference is the same expression as
+// kernel.RMSNorm and the upstream residual adds.
+func TestRMSNormResidualKernels(t *testing.T) {
+	ctx := openTestContext(t)
+	module, err := ctx.LoadPTX(cuda.AttentionPTX())
+	if err != nil {
+		t.Fatalf("LoadPTX(AttentionPTX): %v", err)
+	}
+	t.Cleanup(func() { _ = module.Close() })
+	rms, err := module.Kernel("rmsnorm")
+	if err != nil {
+		t.Fatalf("Kernel(rmsnorm): %v", err)
+	}
+	res, err := module.Kernel("residual_add")
+	if err != nil {
+		t.Fatalf("Kernel(residual_add): %v", err)
+	}
+	const rows, hidden = 2, 37
+	const eps = 1e-6
+	x := make([]float32, rows*hidden)
+	w := make([]float32, hidden)
+	for i := range x {
+		x[i] = float32((i*7)%23-11) / 13
+	}
+	for i := range w {
+		w[i] = float32((i*5)%17+1) / 11
+	}
+	xBuf, err := ctx.Upload(float32sToBytes(x))
+	if err != nil {
+		t.Fatalf("upload x: %v", err)
+	}
+	t.Cleanup(func() { _ = ctx.Free(xBuf) })
+	wBuf, err := ctx.Upload(float32sToBytes(w))
+	if err != nil {
+		t.Fatalf("upload w: %v", err)
+	}
+	t.Cleanup(func() { _ = ctx.Free(wBuf) })
+	outBuf, err := ctx.Alloc(rows * hidden * 4)
+	if err != nil {
+		t.Fatalf("alloc out: %v", err)
+	}
+	t.Cleanup(func() { _ = ctx.Free(outBuf) })
+	xp, wp, op := xBuf.Ptr(), wBuf.Ptr(), outBuf.Ptr()
+	hiddenArg := int32(hidden)
+	epsArg := float32(eps)
+	if err := rms.Launch(cuda.Dim3{X: rows, Y: 1, Z: 1}, cuda.Dim3{X: 256, Y: 1, Z: 1},
+		[]unsafe.Pointer{unsafe.Pointer(&xp), unsafe.Pointer(&wp), unsafe.Pointer(&op),
+			unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
+		t.Fatalf("rmsnorm: %v", err)
+	}
+	if err := ctx.Sync(); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	raw := make([]byte, rows*hidden*4)
+	if err := ctx.CopyFrom(outBuf, raw); err != nil {
+		t.Fatalf("download: %v", err)
+	}
+	got := decodeFloat32s(raw)
+	for row := range rows {
+		var ss float32
+		for i := range hidden {
+			v := x[row*hidden+i]
+			ss += v * v
+		}
+		scale := float32(1 / math.Sqrt(float64(ss/hidden+eps)))
+		for i := range hidden {
+			want := x[row*hidden+i] * scale * w[i]
+			if diff := math.Abs(float64(got[row*hidden+i] - want)); diff > 5e-4 {
+				t.Fatalf("rmsnorm row %d col %d = %v, want %v (diff %g)", row, i, got[row*hidden+i], want, diff)
+			}
+		}
+	}
+	// residual_add on the first row.
+	y := make([]float32, hidden)
+	for i := range y {
+		y[i] = float32(i) / 9
+	}
+	yBuf, err := ctx.Upload(float32sToBytes(y))
+	if err != nil {
+		t.Fatalf("upload y: %v", err)
+	}
+	t.Cleanup(func() { _ = ctx.Free(yBuf) })
+	yp := yBuf.Ptr()
+	nArg := int32(hidden)
+	if err := res.Launch(cuda.Dim3{X: 1, Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+		[]unsafe.Pointer{unsafe.Pointer(&xp), unsafe.Pointer(&yp), unsafe.Pointer(&nArg)}); err != nil {
+		t.Fatalf("residual_add: %v", err)
+	}
+	if err := ctx.Sync(); err != nil {
+		t.Fatalf("sync residual: %v", err)
+	}
+	if err := ctx.CopyFrom(xBuf, raw[:hidden*4]); err != nil {
+		t.Fatalf("download residual: %v", err)
+	}
+	gotRes := decodeFloat32s(raw[:hidden*4])
+	for i := range hidden {
+		want := x[i] + y[i]
+		if diff := math.Abs(float64(gotRes[i] - want)); diff > 1e-5 {
+			t.Fatalf("residual[%d] = %v, want %v", i, gotRes[i], want)
+		}
+	}
+}

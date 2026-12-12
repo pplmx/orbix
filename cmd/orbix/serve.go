@@ -373,8 +373,8 @@ func cmdServe(args []string) error {
 			}
 		}
 		if *gpuFull {
-			fmt.Printf("gpu-full:   device KV/attention + FFN gate/up to SiLU to down " +
-				"(up to 8 live sequences; non-bit-exact; CPU prefill and sampling)\n")
+			fmt.Printf("gpu-full:   whole-layer device forward (RMSNorm/residual + KV/attention + FFN + " +
+				"final norm/lm_head; up to 8 live sequences; non-bit-exact; CPU prefill and sampling)\n")
 		}
 	}
 	// Beside the weights because the two answer one question together: what this process costs,
@@ -795,7 +795,7 @@ func validateServeFlags(v serveFlags) error {
 		return fmt.Errorf("serve: --gpu-device must be -1 (CPU) or a non-negative device index, got %d", v.gpuDevice)
 	}
 	if v.gpuFull && !v.gpuFast {
-		return fmt.Errorf("serve: --gpu-full requires --gpu-fast (device KV/attention and FFN need the fast backend)")
+		return fmt.Errorf("serve: --gpu-full requires --gpu-fast (the whole-layer device path needs the fast backend)")
 	}
 	if v.gpuFull && v.gpuDevice < 0 {
 		return fmt.Errorf("serve: --gpu-full requires --gpu-device (device KV/attention runs on a CUDA device)")

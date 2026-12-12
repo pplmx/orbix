@@ -1467,6 +1467,52 @@ rounds of eight concurrent completions, returned 16/16 HTTP 200 and shut down cl
 engine released each sequence's slot between rounds, so the second round did not hit the
 eight-slot limit.
 
+## Whole-layer device forward
+
+The device batch path still spent time uploading a normalized hidden row and downloading the
+attention and FFN outputs for every layer. Task-39 keeps the hidden row resident on the device for
+the whole token: `rmsnorm` and `residual_add` kernels join the attention/FFN kernels, and
+`qmat.DeviceForward` runs attnNorm → qkv/o → attention → residual → ffnNorm → gate/up → SiLU →
+down → residual for every layer, then the final norm and lm_head, returning logits. The CPU
+supplies only the embedding row, uploads the per-layer RoPE rows once per token, and samples the
+downloaded logits.
+
+The kernels are the same PTX image: `rmsnorm` reduces one row in a 256-thread block,
+`residual_add` is elementwise, and the existing `qkv_bias`/`rope_qk`/`kv_append`/
+`attention_decode`/`silu_mul` are reused. `DeviceAttentionConfig` now carries the output norm,
+lm_head and epsilon; each layer carries its two norm weights. The whole-layer path is what
+`--gpu-full` runs; the older per-layer device methods remain as internal building blocks.
+
+A GPUFull model no longer mirrors decode K/V into the CPU cache: every decode goes through the
+device forward, so there is no CPU fallback for a GPUFull sequence. The prefill still runs on the
+CPU and uploads its KV once per slot.
+
+### Correctness
+
+`TestGPUDeviceAttentionMatchesFast` now exercises the whole-layer path: max absolute logit
+difference 9.1e-6, relative 9.1e-6, identical greedy tokens. `TestGPUFullBatchMatchesFast` still
+passes batches 2, 4 and 8, and `TestRMSNormResidualKernels` checks the two new kernels against
+their CPU expressions. The exact row-dot and CPU paths are unchanged.
+
+### Performance
+
+Qwen2.5-0.5B Q4_0, `ORBIX_BENCH_WORKERS=32`, 2 s x 3:
+
+| path                      | tok/s, three runs   | median    | ms/token  | device ms/token |
+| ------------------------- | ------------------- | --------- | --------- | --------------- |
+| single-stream whole-layer | 279.2, 290.1, 285.9 | **285.9** | 3.45-3.50 | 3.38-3.51       |
+| batch 8 whole-layer       | 309.8, 307.1, 314.7 | **309.8** | 3.18-3.26 | 3.05-3.14       |
+
+The single-stream target was 180-200 tok/s and the batch-8 target was at least 150; both are
+exceeded. The whole-layer arm reports one call per token and 314 kernel launches per token (13 kernels per
+layer -- two RMSNorms, two residuals, qkv/gate-up/down GEMVs and the attention kernels -- plus the
+final norm and lm_head); the CPU residual is just the logits download and sampling. Server smoke with
+`--gpu-fast --gpu-full --max-active 8` returned 16/16 HTTP 200 across two concurrent rounds.
+
+This is still a per-sequence device forward for a batch: eight sequences are looped on the device
+stream, which is why the batch-8 aggregate is close to the single-stream rate rather than eight
+times it. The next step is one batched GEMM + batched attention launch per layer.
+
 ## Roadmap
 
 The roadmap is a learning path as much as a feature list. Each version adds one conceptual layer.

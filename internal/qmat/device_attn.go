@@ -11,14 +11,19 @@ import (
 // DeviceAttentionConfig describes the single-sequence device attention shape. It is independent
 // of the projection fast state because the KV cache and attention kernels need the head layout.
 type DeviceAttentionConfig struct {
-	Layers  int
-	Hidden  int
-	Heads   int
-	KVHeads int
-	HeadDim int
-	RopeDim int
-	FFN     int
-	MaxPos  int
+	Layers    int
+	Hidden    int
+	VocabSize int
+	Heads     int
+	KVHeads   int
+	HeadDim   int
+	RopeDim   int
+	FFN       int
+	MaxPos    int
+	Epsilon   float32
+	// OutputNorm is the final RMSNorm weight; LMHead must already be uploaded with UploadFast.
+	OutputNorm []float32
+	LMHead     *Matrix
 	// MaxSeqs is how many single-sequence KV slots the device cache owns.
 	MaxSeqs int
 	// Scale multiplies every q·k score, normally 1/sqrt(HeadDim).
@@ -30,49 +35,62 @@ type DeviceAttentionConfig struct {
 // have been uploaded with UploadFastGroup and O with UploadFast; the biases are host copies and
 // are uploaded by InitDeviceAttention.
 type DeviceAttentionLayer struct {
-	QKV    *FastGroup
-	O      *Matrix
-	GateUp *FastGroup
-	Down   *Matrix
-	QBias  []float32
-	KBias  []float32
-	VBias  []float32
+	QKV      *FastGroup
+	O        *Matrix
+	GateUp   *FastGroup
+	Down     *Matrix
+	AttnNorm []float32
+	FFNNorm  []float32
+	QBias    []float32
+	KBias    []float32
+	VBias    []float32
 }
 
 type deviceAttentionState struct {
-	cfg      DeviceAttentionConfig
-	module   *cuda.Module
-	qkvBiasK *cuda.Kernel
-	ropeK    *cuda.Kernel
-	appendK  *cuda.Kernel
-	attnK    *cuda.Kernel
-	siluK    *cuda.Kernel
+	cfg       DeviceAttentionConfig
+	module    *cuda.Module
+	qkvBiasK  *cuda.Kernel
+	ropeK     *cuda.Kernel
+	appendK   *cuda.Kernel
+	attnK     *cuda.Kernel
+	siluK     *cuda.Kernel
+	rmsK      *cuda.Kernel
+	residualK *cuda.Kernel
 
 	layers []deviceAttentionLayerState
 
-	qkvBuf    cuda.Buffer
-	attnBuf   cuda.Buffer
-	oBuf      cuda.Buffer
-	ffnBuf    cuda.Buffer
-	ffnOutBuf cuda.Buffer
-	scoresBuf cuda.Buffer
-	cosBuf    cuda.Buffer
-	sinBuf    cuda.Buffer
-	cosPin    cuda.HostBuffer
-	sinPin    cuda.HostBuffer
-	kvPin     cuda.HostBuffer
+	qkvBuf     cuda.Buffer
+	attnBuf    cuda.Buffer
+	oBuf       cuda.Buffer
+	ffnBuf     cuda.Buffer
+	ffnOutBuf  cuda.Buffer
+	xDev       cuda.Buffer
+	xnDev      cuda.Buffer
+	logitsDev  cuda.Buffer
+	ropeDev    cuda.Buffer
+	logitsPin  cuda.HostBuffer
+	ropePin    cuda.HostBuffer
+	outputNorm cuda.Buffer
+	scoresBuf  cuda.Buffer
+	cosBuf     cuda.Buffer
+	sinBuf     cuda.Buffer
+	cosPin     cuda.HostBuffer
+	sinPin     cuda.HostBuffer
+	kvPin      cuda.HostBuffer
 }
 
 type deviceAttentionLayerState struct {
-	qkv    *FastGroup
-	o      *Matrix
-	gateUp *FastGroup
-	down   *Matrix
-	qb     cuda.Buffer
-	kb     cuda.Buffer
-	vb     cuda.Buffer
-	kKV    cuda.Buffer
-	vKV    cuda.Buffer
+	qkv      *FastGroup
+	o        *Matrix
+	gateUp   *FastGroup
+	down     *Matrix
+	attnNorm cuda.Buffer
+	ffnNorm  cuda.Buffer
+	qb       cuda.Buffer
+	kb       cuda.Buffer
+	vb       cuda.Buffer
+	kKV      cuda.Buffer
+	vKV      cuda.Buffer
 }
 
 // InitDeviceAttention loads the attention PTX and allocates the device KV cache for a single
@@ -81,7 +99,8 @@ type deviceAttentionLayerState struct {
 func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAttentionLayer) error {
 	if cfg.Layers <= 0 || cfg.Hidden <= 0 || cfg.Heads <= 0 || cfg.KVHeads <= 0 ||
 		cfg.HeadDim <= 0 || cfg.RopeDim <= 0 || cfg.FFN <= 0 || cfg.MaxPos <= 0 ||
-		cfg.MaxSeqs <= 0 || cfg.Scale <= 0 {
+		cfg.MaxSeqs <= 0 || cfg.Scale <= 0 || cfg.Epsilon <= 0 || cfg.VocabSize <= 0 ||
+		cfg.LMHead == nil || len(cfg.OutputNorm) < cfg.Hidden {
 		return fmt.Errorf("qmat: device attention config has a non-positive dimension: %+v", cfg)
 	}
 	if cfg.HeadDim > 128 {
@@ -109,6 +128,8 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 			{"kv_append", &state.appendK},
 			{"attention_decode", &state.attnK},
 			{"silu_mul", &state.siluK},
+			{"rmsnorm", &state.rmsK},
+			{"residual_add", &state.residualK},
 		}
 		for _, n := range names {
 			k, err := module.Kernel(n.name)
@@ -146,6 +167,32 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 		if state.ffnOutBuf, err = alloc(cfg.Hidden*4, "FFN down"); err != nil {
 			_ = module.Close()
 			return err
+		}
+		if state.xDev, err = alloc(cfg.Hidden*4, "whole-layer hidden"); err != nil {
+			_ = module.Close()
+			return err
+		}
+		if state.xnDev, err = alloc(cfg.Hidden*4, "whole-layer normed hidden"); err != nil {
+			_ = module.Close()
+			return err
+		}
+		if state.logitsDev, err = alloc(cfg.VocabSize*4, "whole-layer logits"); err != nil {
+			_ = module.Close()
+			return err
+		}
+		half := cfg.RopeDim / 2
+		ropeBytes := 2 * cfg.Layers * half * 4
+		if state.ropeDev, err = alloc(ropeBytes, "whole-layer rope tables"); err != nil {
+			_ = module.Close()
+			return err
+		}
+		if state.logitsPin, err = st.ctx.AllocHost(cfg.VocabSize * 4); err != nil {
+			_ = module.Close()
+			return fmt.Errorf("qmat: alloc pinned logits: %w", err)
+		}
+		if state.ropePin, err = st.ctx.AllocHost(ropeBytes); err != nil {
+			_ = module.Close()
+			return fmt.Errorf("qmat: alloc pinned rope: %w", err)
 		}
 		if state.scoresBuf, err = alloc(cfg.Heads*cfg.MaxPos*4, "attention scores"); err != nil {
 			_ = module.Close()
@@ -221,6 +268,15 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 			if ls.vb, err = uploadBias(layer.VBias, kvdim, "v bias"); err != nil {
 				return err
 			}
+			if len(layer.AttnNorm) < cfg.Hidden || len(layer.FFNNorm) < cfg.Hidden {
+				return fmt.Errorf("qmat: device layer %d norm weights are short", i)
+			}
+			if ls.attnNorm, err = st.ctx.Upload(float32Bytes(layer.AttnNorm[:cfg.Hidden])); err != nil {
+				return fmt.Errorf("qmat: upload layer %d attention norm: %w", i, err)
+			}
+			if ls.ffnNorm, err = st.ctx.Upload(float32Bytes(layer.FFNNorm[:cfg.Hidden])); err != nil {
+				return fmt.Errorf("qmat: upload layer %d FFN norm: %w", i, err)
+			}
 			kvBytes := cfg.MaxSeqs * cfg.KVHeads * cfg.MaxPos * cfg.HeadDim * 4
 			if ls.kKV, err = alloc(kvBytes, "attention K cache"); err != nil {
 				return err
@@ -229,6 +285,14 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 				return err
 			}
 			state.layers[i] = ls
+		}
+		if state.outputNorm, err = st.ctx.Upload(float32Bytes(cfg.OutputNorm[:cfg.Hidden])); err != nil {
+			_ = module.Close()
+			return fmt.Errorf("qmat: upload output norm: %w", err)
+		}
+		if _, ok := st.fast.mats[cfg.LMHead]; !ok {
+			_ = module.Close()
+			return fmt.Errorf("qmat: whole-layer lm_head matrix was not uploaded")
 		}
 		st.attn = state
 		return nil
@@ -434,6 +498,220 @@ func (g *GPU) DeviceAttention(seq, layer, pos int, x, cos, sin []float32) (out, 
 	return out, kRot, vRot, nil
 }
 
+// DeviceForward runs a complete token through every layer on the device and returns logits.
+// The hidden row stays resident between attention and FFN, the two RMSNorms and both residual
+// adds are device kernels, and the CPU only supplies the embedding row and receives logits.
+//
+// cos and sin are indexed by layer: cos[l] is that layer's rotation table for the token's
+// position. The device KV slot for seq must already contain the prefill positions.
+func (g *GPU) DeviceForward(seq, pos int, x []float32, cos, sin [][]float32) ([]float32, error) {
+	out := make([]float32, 0)
+	err := g.dispatch(func(st *gpuState) error {
+		if st.attn == nil {
+			return fmt.Errorf("qmat: whole-layer device forward is not initialized")
+		}
+		cfg := st.attn.cfg
+		if seq < 0 || seq >= cfg.MaxSeqs {
+			return fmt.Errorf("qmat: device forward sequence %d outside [0,%d)", seq, cfg.MaxSeqs)
+		}
+		if pos < 0 || pos >= cfg.MaxPos {
+			return fmt.Errorf("qmat: device forward position %d outside [0,%d)", pos, cfg.MaxPos)
+		}
+		if len(x) < cfg.Hidden {
+			return fmt.Errorf("qmat: device forward input has %d values, need %d", len(x), cfg.Hidden)
+		}
+		half := cfg.RopeDim / 2
+		if len(cos) != cfg.Layers || len(sin) != cfg.Layers {
+			return fmt.Errorf("qmat: device forward has %d/%d rope rows, need %d", len(cos), len(sin), cfg.Layers)
+		}
+		lmBuf, ok := st.fast.mats[cfg.LMHead]
+		if !ok {
+			return fmt.Errorf("qmat: whole-layer lm_head disappeared")
+		}
+		fast := st.fast
+		if err := fast.ensureX(st.ctx, cfg.Hidden); err != nil {
+			return err
+		}
+		if err := fast.ensureOut(st.ctx, cfg.Hidden); err != nil {
+			return err
+		}
+		// Stage all per-layer rotation tables once, then the token's hidden row. Separate pinned
+		// buffers keep the asynchronous copies from racing their Go-side sources.
+		if st.attn.ropePin.Size() < 2*cfg.Layers*half*4 {
+			return fmt.Errorf("qmat: rope pin is %d bytes, need %d", st.attn.ropePin.Size(), 2*cfg.Layers*half*4)
+		}
+		rope := st.attn.ropePin.Float32s()
+		for l := range cfg.Layers {
+			if len(cos[l]) < half || len(sin[l]) < half {
+				return fmt.Errorf("qmat: layer %d rope table has %d/%d values, need %d", l, len(cos[l]), len(sin[l]), half)
+			}
+			copy(rope[l*half:(l+1)*half], cos[l][:half])
+			copy(rope[(cfg.Layers+l)*half:(cfg.Layers+l+1)*half], sin[l][:half])
+		}
+		if err := st.ctx.CopyToAsync(fast.stream, st.attn.ropeDev, st.attn.ropePin, 2*cfg.Layers*half*4); err != nil {
+			return fmt.Errorf("qmat: upload rope tables: %w", err)
+		}
+		copy(fast.xPin.Float32s()[:cfg.Hidden], x[:cfg.Hidden])
+		if err := st.ctx.CopyToAsync(fast.stream, st.attn.xDev, fast.xPin, cfg.Hidden*4); err != nil {
+			return fmt.Errorf("qmat: upload hidden row: %w", err)
+		}
+		qdim := cfg.Heads * cfg.HeadDim
+		kvdim := cfg.KVHeads * cfg.HeadDim
+		hiddenArg := int32(cfg.Hidden)
+		epsArg := cfg.Epsilon
+		if epsArg == 0 {
+			epsArg = 1e-6
+		}
+		for l := range cfg.Layers {
+			ls := &st.attn.layers[l]
+			groupBuf, ok := fast.groups[ls.qkv]
+			if !ok {
+				return fmt.Errorf("qmat: layer %d qkv group disappeared", l)
+			}
+			oBuf, ok := fast.mats[ls.o]
+			if !ok {
+				return fmt.Errorf("qmat: layer %d output matrix disappeared", l)
+			}
+			normArgs := func(in, weight, out cuda.Buffer) []unsafe.Pointer {
+				return []unsafe.Pointer{unsafe.Pointer(&in), unsafe.Pointer(&weight), unsafe.Pointer(&out),
+					unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}
+			}
+			in, wt, on := st.attn.xDev, ls.attnNorm, st.attn.xnDev
+			if err := st.attn.rmsK.LaunchOn(fast.stream, cuda.Dim3{X: 1, Y: 1, Z: 1}, cuda.Dim3{X: 256, Y: 1, Z: 1},
+				normArgs(in, wt, on)); err != nil {
+				return err
+			}
+			if err := fast.handle.SgemvRowMajor(uintptr(groupBuf.Ptr()), uintptr(st.attn.xnDev.Ptr()),
+				uintptr(st.attn.qkvBuf.Ptr()), qdim+2*kvdim, cfg.Hidden); err != nil {
+				return err
+			}
+			qkvPtr, qbPtr, kbPtr, vbPtr := st.attn.qkvBuf.Ptr(), ls.qb.Ptr(), ls.kb.Ptr(), ls.vb.Ptr()
+			qdimArg, kvdimArg := int32(qdim), int32(kvdim)
+			if err := st.attn.qkvBiasK.LaunchOn(fast.stream,
+				cuda.Dim3{X: uint32((qdim + 2*kvdim + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&qkvPtr), unsafe.Pointer(&qbPtr), unsafe.Pointer(&kbPtr), unsafe.Pointer(&vbPtr),
+					unsafe.Pointer(&qdimArg), unsafe.Pointer(&kvdimArg)}); err != nil {
+				return err
+			}
+			qPtr := qkvPtr
+			kPtr := devOff(qPtr, qdim*4)
+			cosPtr := devOff(st.attn.ropeDev.Ptr(), l*half*4)
+			sinPtr := devOff(st.attn.ropeDev.Ptr(), (cfg.Layers+l)*half*4)
+			headsArg, kvHeadsArg := int32(cfg.Heads), int32(cfg.KVHeads)
+			headDimArg, ropeDimArg := int32(cfg.HeadDim), int32(cfg.RopeDim)
+			neoxArg := int32(0)
+			if cfg.NeoX {
+				neoxArg = 1
+			}
+			if err := st.attn.ropeK.LaunchOn(fast.stream,
+				cuda.Dim3{X: uint32(((cfg.Heads+cfg.KVHeads)*half + 127) / 128), Y: 1, Z: 1},
+				cuda.Dim3{X: 128, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&qPtr), unsafe.Pointer(&kPtr), unsafe.Pointer(&cosPtr), unsafe.Pointer(&sinPtr),
+					unsafe.Pointer(&headsArg), unsafe.Pointer(&kvHeadsArg), unsafe.Pointer(&headDimArg), unsafe.Pointer(&ropeDimArg), unsafe.Pointer(&neoxArg)}); err != nil {
+				return err
+			}
+			seqKVOff := seq * cfg.KVHeads * cfg.MaxPos * cfg.HeadDim * 4
+			kCachePtr, vCachePtr := devOff(ls.kKV.Ptr(), seqKVOff), devOff(ls.vKV.Ptr(), seqKVOff)
+			appendKPtr := kPtr
+			appendVPtr := devOff(qPtr, (qdim+kvdim)*4)
+			kvHeadsArg2, headDimArg2 := int32(cfg.KVHeads), int32(cfg.HeadDim)
+			maxPosArg, posArg := int32(cfg.MaxPos), int32(pos)
+			if err := st.attn.appendK.LaunchOn(fast.stream,
+				cuda.Dim3{X: uint32((kvdim + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&appendKPtr), unsafe.Pointer(&appendVPtr), unsafe.Pointer(&kCachePtr), unsafe.Pointer(&vCachePtr),
+					unsafe.Pointer(&kvHeadsArg2), unsafe.Pointer(&headDimArg2), unsafe.Pointer(&maxPosArg), unsafe.Pointer(&posArg)}); err != nil {
+				return err
+			}
+			attnQPtr := qPtr
+			attnKPtr, attnVPtr := kCachePtr, vCachePtr
+			scoresPtr, attnOutPtr := st.attn.scoresBuf.Ptr(), st.attn.attnBuf.Ptr()
+			headsArg3, kvHeadsArg3, headDimArg3 := int32(cfg.Heads), int32(cfg.KVHeads), int32(cfg.HeadDim)
+			maxPosArg3, nposArg, groupArg := int32(cfg.MaxPos), int32(pos+1), int32(cfg.Heads/cfg.KVHeads)
+			scaleArg := cfg.Scale
+			if err := st.attn.attnK.LaunchOn(fast.stream,
+				cuda.Dim3{X: uint32(cfg.Heads), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&attnQPtr), unsafe.Pointer(&attnKPtr), unsafe.Pointer(&attnVPtr),
+					unsafe.Pointer(&scoresPtr), unsafe.Pointer(&attnOutPtr),
+					unsafe.Pointer(&headsArg3), unsafe.Pointer(&kvHeadsArg3), unsafe.Pointer(&headDimArg3),
+					unsafe.Pointer(&maxPosArg3), unsafe.Pointer(&nposArg), unsafe.Pointer(&groupArg), unsafe.Pointer(&scaleArg)}); err != nil {
+				return err
+			}
+			if err := fast.handle.SgemvRowMajor(uintptr(oBuf.Ptr()), uintptr(st.attn.attnBuf.Ptr()),
+				uintptr(st.attn.oBuf.Ptr()), cfg.Hidden, qdim); err != nil {
+				return err
+			}
+			xPtr, oPtr := st.attn.xDev.Ptr(), st.attn.oBuf.Ptr()
+			hiddenArg2 := int32(cfg.Hidden)
+			if err := st.attn.residualK.LaunchOn(fast.stream,
+				cuda.Dim3{X: uint32((cfg.Hidden + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&xPtr), unsafe.Pointer(&oPtr), unsafe.Pointer(&hiddenArg2)}); err != nil {
+				return err
+			}
+			// FFN norm, gate/up, SiLU, down, residual.
+			in2, wt2, on2 := st.attn.xDev, ls.ffnNorm, st.attn.xnDev
+			if err := st.attn.rmsK.LaunchOn(fast.stream, cuda.Dim3{X: 1, Y: 1, Z: 1}, cuda.Dim3{X: 256, Y: 1, Z: 1},
+				normArgs(in2, wt2, on2)); err != nil {
+				return err
+			}
+			gateBuf, ok := fast.groups[ls.gateUp]
+			if !ok {
+				return fmt.Errorf("qmat: layer %d gate/up group disappeared", l)
+			}
+			downBuf, ok := fast.mats[ls.down]
+			if !ok {
+				return fmt.Errorf("qmat: layer %d down matrix disappeared", l)
+			}
+			if err := fast.handle.SgemvRowMajor(uintptr(gateBuf.Ptr()), uintptr(st.attn.xnDev.Ptr()),
+				uintptr(st.attn.ffnBuf.Ptr()), 2*cfg.FFN, cfg.Hidden); err != nil {
+				return err
+			}
+			siluPtr, ffnArg := st.attn.ffnBuf.Ptr(), int32(cfg.FFN)
+			if err := st.attn.siluK.LaunchOn(fast.stream,
+				cuda.Dim3{X: uint32((cfg.FFN + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&siluPtr), unsafe.Pointer(&ffnArg)}); err != nil {
+				return err
+			}
+			if err := fast.handle.SgemvRowMajor(uintptr(downBuf.Ptr()), uintptr(st.attn.ffnBuf.Ptr()),
+				uintptr(st.attn.ffnOutBuf.Ptr()), cfg.Hidden, cfg.FFN); err != nil {
+				return err
+			}
+			xPtr2, downPtr := st.attn.xDev.Ptr(), st.attn.ffnOutBuf.Ptr()
+			if err := st.attn.residualK.LaunchOn(fast.stream,
+				cuda.Dim3{X: uint32((cfg.Hidden + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&xPtr2), unsafe.Pointer(&downPtr), unsafe.Pointer(&hiddenArg2)}); err != nil {
+				return err
+			}
+		}
+		// Final norm and lm_head, then one download of the logits.
+		in3, wt3, on3 := st.attn.xDev, st.attn.outputNorm, st.attn.xnDev
+		if err := st.attn.rmsK.LaunchOn(st.fast.stream, cuda.Dim3{X: 1, Y: 1, Z: 1}, cuda.Dim3{X: 256, Y: 1, Z: 1},
+			[]unsafe.Pointer{unsafe.Pointer(&in3), unsafe.Pointer(&wt3), unsafe.Pointer(&on3),
+				unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
+			return err
+		}
+		if err := st.fast.handle.SgemvRowMajor(uintptr(lmBuf.Ptr()), uintptr(st.attn.xnDev.Ptr()),
+			uintptr(st.attn.logitsDev.Ptr()), cfg.VocabSize, cfg.Hidden); err != nil {
+			return err
+		}
+		if err := st.ctx.CopyFromAsync(st.fast.stream, st.attn.logitsPin, st.attn.logitsDev, cfg.VocabSize*4); err != nil {
+			return fmt.Errorf("qmat: download logits: %w", err)
+		}
+		if err := st.fast.stream.Sync(); err != nil {
+			return fmt.Errorf("qmat: sync whole-layer stream: %w", err)
+		}
+		out = make([]float32, cfg.VocabSize)
+		copy(out, st.attn.logitsPin.Float32s()[:cfg.VocabSize])
+		g.calls.Add(1)
+		g.launches.Add(uint64(13*cfg.Layers + 2))
+		g.rows.Add(uint64(cfg.Hidden))
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // DeviceFFN runs one layer's feed-forward segment on the device: the caller supplies the
 // normalized hidden row, gate/up stay in device memory, the SiLU/mul kernel transforms them in
 // place, and down reads that result. Only the down output is downloaded; the caller does the
@@ -528,7 +806,18 @@ func (st *deviceAttentionState) close(ctx *cuda.Context) error {
 			errs = append(errs, err)
 		}
 	}
-	for _, buf := range []cuda.Buffer{st.qkvBuf, st.attnBuf, st.oBuf, st.ffnBuf, st.ffnOutBuf, st.scoresBuf, st.cosBuf, st.sinBuf} {
+	if st.logitsPin.Size() > 0 {
+		if err := ctx.FreeHost(st.logitsPin); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if st.ropePin.Size() > 0 {
+		if err := ctx.FreeHost(st.ropePin); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for _, buf := range []cuda.Buffer{st.qkvBuf, st.attnBuf, st.oBuf, st.ffnBuf, st.ffnOutBuf,
+		st.xDev, st.xnDev, st.logitsDev, st.ropeDev, st.outputNorm, st.scoresBuf, st.cosBuf, st.sinBuf} {
 		if buf.Size() > 0 {
 			if err := ctx.Free(buf); err != nil {
 				errs = append(errs, err)
@@ -536,7 +825,7 @@ func (st *deviceAttentionState) close(ctx *cuda.Context) error {
 		}
 	}
 	for _, ls := range st.layers {
-		for _, buf := range []cuda.Buffer{ls.qb, ls.kb, ls.vb, ls.kKV, ls.vKV} {
+		for _, buf := range []cuda.Buffer{ls.qb, ls.kb, ls.vb, ls.attnNorm, ls.ffnNorm, ls.kKV, ls.vKV} {
 			if buf.Size() > 0 {
 				if err := ctx.Free(buf); err != nil {
 					errs = append(errs, err)

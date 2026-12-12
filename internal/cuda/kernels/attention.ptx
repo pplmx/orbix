@@ -12,6 +12,7 @@
 
 	// .globl	qkv_bias
 // _ZZ16attention_decodeE3red has been demoted
+// _ZZ7rmsnormE3red has been demoted
 
 .visible .entry qkv_bias(
 	.param .u64 qkv_bias_param_0,
@@ -728,6 +729,150 @@ $L__BB3_44:
 	st.global.f32 	[%rd4], %f7;
 
 $L__BB4_2:
+	ret;
+
+}
+	// .globl	rmsnorm
+.visible .entry rmsnorm(
+	.param .u64 rmsnorm_param_0,
+	.param .u64 rmsnorm_param_1,
+	.param .u64 rmsnorm_param_2,
+	.param .u32 rmsnorm_param_3,
+	.param .f32 rmsnorm_param_4
+)
+{
+	.reg .pred 	%p<8>;
+	.reg .f32 	%f<23>;
+	.reg .b32 	%r<21>;
+	.reg .b64 	%rd<19>;
+	// demoted variable
+	.shared .align 4 .b8 _ZZ7rmsnormE3red[1024];
+
+	ld.param.u64 	%rd7, [rmsnorm_param_0];
+	ld.param.u64 	%rd5, [rmsnorm_param_1];
+	ld.param.u64 	%rd6, [rmsnorm_param_2];
+	ld.param.u32 	%r12, [rmsnorm_param_3];
+	ld.param.f32 	%f5, [rmsnorm_param_4];
+	cvta.to.global.u64 	%rd1, %rd7;
+	mov.u32 	%r13, %ctaid.x;
+	mul.wide.s32 	%rd2, %r12, %r13;
+	mov.u32 	%r20, %tid.x;
+	mov.f32 	%f22, 0f00000000;
+	setp.lt.s32 	%p1, %r20, %r12;
+	@%p1 bra 	$L__BB5_1;
+	bra.uni 	$L__BB5_3;
+
+$L__BB5_1:
+	mov.u32 	%r2, %ntid.x;
+	mov.u32 	%r18, %r20;
+
+$L__BB5_2:
+	cvt.s64.s32 	%rd8, %r18;
+	add.s64 	%rd9, %rd2, %rd8;
+	shl.b64 	%rd10, %rd9, 2;
+	add.s64 	%rd11, %rd1, %rd10;
+	ld.global.f32 	%f8, [%rd11];
+	mul.rn.f32 	%f9, %f8, %f8;
+	add.rn.f32 	%f22, %f22, %f9;
+	add.s32 	%r18, %r18, %r2;
+	setp.lt.s32 	%p2, %r18, %r12;
+	@%p2 bra 	$L__BB5_2;
+
+$L__BB5_3:
+	shl.b32 	%r14, %r20, 2;
+	mov.u32 	%r15, _ZZ7rmsnormE3red;
+	add.s32 	%r5, %r15, %r14;
+	st.shared.f32 	[%r5], %f22;
+	bar.sync 	0;
+	mov.u32 	%r6, %ntid.x;
+	shr.u32 	%r19, %r6, 1;
+	setp.eq.s32 	%p3, %r19, 0;
+	@%p3 bra 	$L__BB5_7;
+
+$L__BB5_4:
+	setp.ge.s32 	%p4, %r20, %r19;
+	@%p4 bra 	$L__BB5_6;
+
+	shl.b32 	%r16, %r19, 2;
+	add.s32 	%r17, %r5, %r16;
+	ld.shared.f32 	%f10, [%r5];
+	ld.shared.f32 	%f11, [%r17];
+	add.rn.f32 	%f12, %f11, %f10;
+	st.shared.f32 	[%r5], %f12;
+
+$L__BB5_6:
+	bar.sync 	0;
+	shr.u32 	%r19, %r19, 1;
+	setp.ne.s32 	%p5, %r19, 0;
+	@%p5 bra 	$L__BB5_4;
+
+$L__BB5_7:
+	setp.ge.s32 	%p6, %r20, %r12;
+	@%p6 bra 	$L__BB5_10;
+
+	ld.shared.f32 	%f13, [_ZZ7rmsnormE3red];
+	cvta.to.global.u64 	%rd3, %rd5;
+	cvta.to.global.u64 	%rd4, %rd6;
+	cvt.rn.f32.s32 	%f14, %r12;
+	div.rn.f32 	%f15, %f13, %f14;
+	add.rn.f32 	%f16, %f15, %f5;
+	rsqrt.approx.f32 	%f4, %f16;
+
+$L__BB5_9:
+	cvt.s64.s32 	%rd12, %r20;
+	add.s64 	%rd13, %rd2, %rd12;
+	shl.b64 	%rd14, %rd13, 2;
+	add.s64 	%rd15, %rd1, %rd14;
+	ld.global.f32 	%f17, [%rd15];
+	mul.rn.f32 	%f18, %f4, %f17;
+	mul.wide.s32 	%rd16, %r20, 4;
+	add.s64 	%rd17, %rd3, %rd16;
+	ld.global.f32 	%f19, [%rd17];
+	mul.rn.f32 	%f20, %f18, %f19;
+	add.s64 	%rd18, %rd4, %rd14;
+	st.global.f32 	[%rd18], %f20;
+	add.s32 	%r20, %r20, %r6;
+	setp.lt.s32 	%p7, %r20, %r12;
+	@%p7 bra 	$L__BB5_9;
+
+$L__BB5_10:
+	ret;
+
+}
+	// .globl	residual_add
+.visible .entry residual_add(
+	.param .u64 residual_add_param_0,
+	.param .u64 residual_add_param_1,
+	.param .u32 residual_add_param_2
+)
+{
+	.reg .pred 	%p<2>;
+	.reg .f32 	%f<4>;
+	.reg .b32 	%r<6>;
+	.reg .b64 	%rd<8>;
+
+
+	ld.param.u64 	%rd1, [residual_add_param_0];
+	ld.param.u64 	%rd2, [residual_add_param_1];
+	ld.param.u32 	%r2, [residual_add_param_2];
+	mov.u32 	%r3, %ctaid.x;
+	mov.u32 	%r4, %ntid.x;
+	mov.u32 	%r5, %tid.x;
+	mad.lo.s32 	%r1, %r3, %r4, %r5;
+	setp.ge.s32 	%p1, %r1, %r2;
+	@%p1 bra 	$L__BB6_2;
+
+	cvta.to.global.u64 	%rd3, %rd2;
+	mul.wide.s32 	%rd4, %r1, 4;
+	add.s64 	%rd5, %rd3, %rd4;
+	cvta.to.global.u64 	%rd6, %rd1;
+	add.s64 	%rd7, %rd6, %rd4;
+	ld.global.f32 	%f1, [%rd7];
+	ld.global.f32 	%f2, [%rd5];
+	add.rn.f32 	%f3, %f2, %f1;
+	st.global.f32 	[%rd7], %f3;
+
+$L__BB6_2:
 	ret;
 
 }

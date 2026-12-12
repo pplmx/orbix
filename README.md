@@ -19,7 +19,7 @@ static), which is why the container image carries a Debian base. libcuda is opti
 machine with no GPU. Optimizing a CPU default, `serve --gpu-device N` and `bench --gpu-device N`
 opt a single-stream decode into a CUDA row-dot path. `--gpu-fast` is the larger opt-in: it uses
 cuBLAS on FP32 device weights and is explicitly not bit-exact; `--gpu-full` additionally keeps
-device KV/attention and the FFN segment on the GPU for up to eight live sequences (also non-bit-exact). Both
+the whole layer (RMSNorm/residual, device KV/attention, FFN and final projection) on the GPU for up to eight live sequences (also non-bit-exact). Both
 are off by default and the exact path is unchanged.
 
 ```bash

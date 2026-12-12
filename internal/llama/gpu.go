@@ -263,6 +263,9 @@ func (m *Model) enableDeviceAttention() error {
 	if cfg.Experts > 0 {
 		return fmt.Errorf("llama: deviceAttention does not implement the mixed-expert feed-forward")
 	}
+	if cfg.PostNorms {
+		return fmt.Errorf("llama: deviceAttention whole-layer path does not implement post-layer normalization")
+	}
 	for l := range cfg.Layers {
 		if w := windowFor(cfg, l); w > 0 {
 			return fmt.Errorf("llama: deviceAttention layer %d has a sliding window (%d), unsupported", l, w)
@@ -284,28 +287,38 @@ func (m *Model) enableDeviceAttention() error {
 			return fmt.Errorf("llama: deviceAttention layer %d has no encoded down projection", l)
 		}
 		layers[l] = qmat.DeviceAttentionLayer{
-			QKV:    layer.fastQKV,
-			O:      layer.qwo,
-			GateUp: layer.fastGateUp,
-			Down:   layer.qDown,
-			QBias:  layer.qBias,
-			KBias:  layer.kBias,
-			VBias:  layer.vBias,
+			QKV:      layer.fastQKV,
+			O:        layer.qwo,
+			GateUp:   layer.fastGateUp,
+			Down:     layer.qDown,
+			AttnNorm: layer.attnNorm,
+			FFNNorm:  layer.ffnNorm,
+			QBias:    layer.qBias,
+			KBias:    layer.kBias,
+			VBias:    layer.vBias,
 		}
+	}
+	lmHead := m.outputQuant()
+	if lmHead == nil {
+		return fmt.Errorf("llama: deviceAttention whole-layer path needs an encoded output projection")
 	}
 	neoX := m.rope.layout == RopeNeox
 	if err := m.gpu.InitDeviceAttention(qmat.DeviceAttentionConfig{
-		Layers:  cfg.Layers,
-		Hidden:  cfg.Hidden,
-		Heads:   cfg.Heads,
-		KVHeads: cfg.KVHeads,
-		HeadDim: cfg.HeadDim,
-		RopeDim: cfg.RopeDim,
-		FFN:     cfg.FFN,
-		MaxPos:  cfg.ContextLen,
-		MaxSeqs: deviceMaxSeqs,
-		Scale:   float32(1 / math.Sqrt(float64(cfg.HeadDim))),
-		NeoX:    neoX,
+		Layers:     cfg.Layers,
+		Hidden:     cfg.Hidden,
+		VocabSize:  cfg.VocabSize,
+		Epsilon:    cfg.RMSNormEps,
+		OutputNorm: m.W.OutputNorm,
+		LMHead:     lmHead,
+		Heads:      cfg.Heads,
+		KVHeads:    cfg.KVHeads,
+		HeadDim:    cfg.HeadDim,
+		RopeDim:    cfg.RopeDim,
+		FFN:        cfg.FFN,
+		MaxPos:     cfg.ContextLen,
+		MaxSeqs:    deviceMaxSeqs,
+		Scale:      float32(1 / math.Sqrt(float64(cfg.HeadDim))),
+		NeoX:       neoX,
 	}, layers); err != nil {
 		return fmt.Errorf("llama: %w", err)
 	}

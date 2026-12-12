@@ -469,6 +469,39 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 	if n == 1 {
 		b.ensureHeadScores()
 	}
+	if m.deviceAttention {
+		for i, tok := range tokens {
+			if err := b.embed(m, i, int(tok)); err != nil {
+				return nil, err
+			}
+		}
+		for i := range tokens {
+			cache := caches[i]
+			seq, err := m.deviceSlotFor(cache)
+			if err != nil {
+				return nil, err
+			}
+			pos := cache.Len()
+			cos := make([][]float32, cfg.Layers)
+			sin := make([][]float32, cfg.Layers)
+			for l := range cfg.Layers {
+				rot := m.ropeFor(l)
+				if pos >= len(rot.cos) {
+					return nil, fmt.Errorf("llama: device forward position %d outside the rope table (%d)", pos, len(rot.cos))
+				}
+				cos[l], sin[l] = rot.cos[pos], rot.sin[pos]
+			}
+			out, err := m.gpu.DeviceForward(seq, pos, b.x[i*cfg.Hidden:(i+1)*cfg.Hidden], cos, sin)
+			if err != nil {
+				return nil, err
+			}
+			copy(b.logits[i*cfg.VocabSize:(i+1)*cfg.VocabSize], out)
+		}
+		for _, c := range caches {
+			c.setLen(c.Len() + 1)
+		}
+		return b.logits, nil
+	}
 
 	// The pass itself, so the single-stream quantized shape can run it inside a kernel session
 	// (see the call site below). Every error path is unchanged: the work stops where it did

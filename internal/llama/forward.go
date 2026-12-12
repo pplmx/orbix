@@ -200,9 +200,9 @@ type Options struct {
 	// still use the CPU path. The exact row-dot path is unaffected and remains the default.
 	GPUFast bool
 
-	// GPUFull keeps qkv/attention/output projection, the RoPE/KV/attention kernels and the
-	// feed-forward gate/up to SiLU to down segment on the device for up to eight live sequences, after a
-	// CPU prefill whose KV cache is uploaded once. It requires GPUFast (and therefore
+	// GPUFull keeps the whole layer on the device for up to eight live sequences: RMSNorm,
+	// qkv/o, RoPE/KV/attention, the FFN gate/up to SiLU to down segment, the residual adds and
+	// the final norm/lm_head, after a CPU prefill whose KV cache is uploaded once. It requires GPUFast (and therefore
 	// GPUDevice), is explicitly non-bit-exact, and refuses models with QK normalization,
 	// attention softcap, sliding windows or mixture-of-experts layers. The exact and CPU paths
 	// do not see it.

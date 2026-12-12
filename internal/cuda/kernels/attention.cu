@@ -145,3 +145,39 @@ extern "C" __global__ void silu_mul(float* gate_up, int ffn) {
     float silu = g / (1.0f + __expf(-g));
     gate_up[i] = silu * gate_up[ffn + i];
 }
+
+// rmsnorm computes one row's RMS normalisation with the same maths as kernel.RMSNorm:
+// mean of squares over the hidden width, rsqrt(mean + eps), then scale by the weight. One block
+// per row; the reduction order is not the CPU's, so the whole-layer path stays tolerance-based.
+extern "C" __global__ void rmsnorm(const float* x, const float* weight, float* out,
+                                   int hidden, float eps) {
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+    const float* xr = x + (long long)row * hidden;
+    float* orow = out + (long long)row * hidden;
+    float ss = 0.0f;
+    for (int i = tid; i < hidden; i += blockDim.x) {
+        float v = xr[i];
+        ss += v * v;
+    }
+    __shared__ float red[256];
+    red[tid] = ss;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            red[tid] += red[tid + stride];
+        }
+        __syncthreads();
+    }
+    float scale = rsqrtf(red[0] / hidden + eps);
+    for (int i = tid; i < hidden; i += blockDim.x) {
+        orow[i] = xr[i] * scale * weight[i];
+    }
+}
+
+extern "C" __global__ void residual_add(float* x, const float* y, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        x[i] += y[i];
+    }
+}

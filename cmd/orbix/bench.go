@@ -148,8 +148,8 @@ func cmdBench(args []string) error {
 				matrixCount(st.FastMatrices), humanBytes(st.FastWeightBytes))
 		}
 		if *gpuFull {
-			fmt.Printf("gpu-full:    device KV/attention + FFN gate/up to SiLU to down " +
-				"(up to 8 live sequences; non-bit-exact)\n")
+			fmt.Printf("gpu-full:    whole-layer device forward (RMSNorm/residual + KV/attention + FFN + " +
+				"final norm/lm_head; up to 8 live sequences; non-bit-exact)\n")
 		}
 	}
 	if pool := eng.Pool(); pool != nil {
@@ -347,7 +347,7 @@ func validateBenchFlags(v benchFlags) error {
 		return fmt.Errorf("bench: --gpu-device must be -1 (CPU) or a non-negative device index, got %d", v.gpuDevice)
 	}
 	if v.gpuFull && !v.gpuFast {
-		return fmt.Errorf("bench: --gpu-full requires --gpu-fast (device KV/attention and FFN need the fast backend)")
+		return fmt.Errorf("bench: --gpu-full requires --gpu-fast (the whole-layer device path needs the fast backend)")
 	}
 	if v.gpuFull && v.gpuDevice < 0 {
 		return fmt.Errorf("bench: --gpu-full requires --gpu-device (device KV/attention runs on a CUDA device)")

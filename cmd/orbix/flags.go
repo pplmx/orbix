@@ -127,7 +127,7 @@ func gpuFastFlag(fs *flag.FlagSet) *bool {
 func gpuFullFlag(fs *flag.FlagSet) *bool {
 	return fs.Bool("gpu-full", false,
 		"keep device KV, attention, qkv/o and the FFN gate/up to SiLU to down segment on the GPU "+
-			"for one sequence; requires --gpu-fast and --gpu-device. Non-bit-exact; refuses QK "+
+			"for up to eight live sequences; requires --gpu-fast and --gpu-device. Non-bit-exact; refuses QK "+
 			"norm, attention softcap, sliding windows and mixture-of-experts models; CPU prefill "+
 			"and sampling remain")
 }

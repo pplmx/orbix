@@ -303,13 +303,52 @@ func (m *Model) enableDeviceAttention() error {
 		RopeDim: cfg.RopeDim,
 		FFN:     cfg.FFN,
 		MaxPos:  cfg.ContextLen,
+		MaxSeqs: deviceMaxSeqs,
 		Scale:   float32(1 / math.Sqrt(float64(cfg.HeadDim))),
 		NeoX:    neoX,
 	}, layers); err != nil {
 		return fmt.Errorf("llama: %w", err)
 	}
 	m.deviceAttention = true
+	m.deviceSlots = make(map[Cache]int, deviceMaxSeqs)
+	m.deviceSlotFree = make([]bool, deviceMaxSeqs)
 	return nil
+}
+
+// deviceMaxSeqs is the fixed number of device KV slots, matching the engine's default maximum
+// active sequences. GPUFull refuses a batch larger than this rather than reusing a live slot.
+const deviceMaxSeqs = 8
+
+// deviceSlotFor returns the device KV slot for cache, allocating one on first use. The caller
+// holds no lock beyond this call; the model's forward pass remains single-goroutine.
+func (m *Model) deviceSlotFor(cache Cache) (int, error) {
+	m.deviceSlotsMu.Lock()
+	defer m.deviceSlotsMu.Unlock()
+	if seq, ok := m.deviceSlots[cache]; ok {
+		return seq, nil
+	}
+	for seq, used := range m.deviceSlotFree {
+		if !used {
+			m.deviceSlotFree[seq] = true
+			m.deviceSlots[cache] = seq
+			return seq, nil
+		}
+	}
+	return 0, fmt.Errorf("llama: GPUFull supports at most %d live sequences", deviceMaxSeqs)
+}
+
+// ReleaseDeviceKV returns a finished sequence's device KV slot. The engine calls it from its
+// finish path; a cache that never ran GPUFull is a no-op.
+func (m *Model) ReleaseDeviceKV(cache Cache) {
+	if m == nil || !m.deviceAttention {
+		return
+	}
+	m.deviceSlotsMu.Lock()
+	defer m.deviceSlotsMu.Unlock()
+	if seq, ok := m.deviceSlots[cache]; ok {
+		delete(m.deviceSlots, cache)
+		m.deviceSlotFree[seq] = false
+	}
 }
 
 // uploadDeviceKV copies the CPU prefill cache into the device cache, once per layer and kv head.
@@ -319,6 +358,10 @@ func (m *Model) uploadDeviceKV(cache Cache) error {
 	n := cache.Len()
 	if n == 0 {
 		return nil
+	}
+	seq, err := m.deviceSlotFor(cache)
+	if err != nil {
+		return err
 	}
 	headDim := cfg.HeadDim
 	for l := range cfg.Layers {
@@ -343,7 +386,7 @@ func (m *Model) uploadDeviceKV(cache Cache) error {
 					off += headDim
 				}
 			}
-			if err := m.gpu.UploadDeviceKV(l, kv, kHost, vHost, n); err != nil {
+			if err := m.gpu.UploadDeviceKV(seq, l, kv, kHost, vHost, n); err != nil {
 				return err
 			}
 		}

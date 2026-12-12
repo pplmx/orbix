@@ -149,7 +149,7 @@ func cmdBench(args []string) error {
 		}
 		if *gpuFull {
 			fmt.Printf("gpu-full:    device KV/attention + FFN gate/up to SiLU to down " +
-				"(single sequence; non-bit-exact)\n")
+				"(up to 8 live sequences; non-bit-exact)\n")
 		}
 	}
 	if pool := eng.Pool(); pool != nil {

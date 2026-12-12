@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"sync"
 
 	"github.com/pplmx/orbix/internal/kernel"
 	"github.com/pplmx/orbix/internal/qmat"
@@ -46,6 +47,12 @@ type Model struct {
 	// switch: the CPU prefill still runs, its KV is uploaded once, and decode then uses the
 	// device cache. Exact and CPU paths are unaffected.
 	deviceAttention bool
+	// deviceSlots and deviceSlotFree map a cache to one of the fixed device KV slots. A Model is
+	// not safe for concurrent use, but ReleaseDeviceKV is called from the engine's finish path,
+	// so the map has its own lock.
+	deviceSlots    map[Cache]int
+	deviceSlotFree []bool
+	deviceSlotsMu  sync.Mutex
 
 	// gpuFastSession is set for GPUFast: on the fast path the session is what dispatches the
 	// parallel attention heads without a spawn per layer, and the count-five measurement
@@ -194,7 +201,7 @@ type Options struct {
 	GPUFast bool
 
 	// GPUFull keeps qkv/attention/output projection, the RoPE/KV/attention kernels and the
-	// feed-forward gate/up to SiLU to down segment on the device for a single sequence, after a
+	// feed-forward gate/up to SiLU to down segment on the device for up to eight live sequences, after a
 	// CPU prefill whose KV cache is uploaded once. It requires GPUFast (and therefore
 	// GPUDevice), is explicitly non-bit-exact, and refuses models with QK normalization,
 	// attention softcap, sliding windows or mixture-of-experts layers. The exact and CPU paths

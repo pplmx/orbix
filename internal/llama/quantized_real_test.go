@@ -512,6 +512,82 @@ func TestGPUDeviceAttentionMatchesFast(t *testing.T) {
 	t.Logf("device attention counters: calls=%d rows=%d device=%v", stats.Calls, stats.Rows, time.Duration(stats.DeviceNanos))
 }
 
+// TestGPUFullBatchMatchesFast checks the device batch path for 2, 4 and 8 sequences. Each
+// cache gets its own device KV slot; CPU prefill seeds it, and the same batched DecodeStep runs
+// once with GPUFull and once with the fast CPU-attention reference.
+func TestGPUFullBatchMatchesFast(t *testing.T) {
+	path := realModelPath(t)
+	device := gpuTestDevice(t)
+	fast, err := NewWithOptions(path, Options{Workers: 8, GPUDevice: &device, GPUFast: true})
+	if err != nil {
+		t.Fatalf("fast load: %v", err)
+	}
+	t.Cleanup(func() { _ = fast.Close() })
+	dev, err := NewWithOptions(path, Options{Workers: 8, GPUDevice: &device, GPUFast: true, GPUFull: true})
+	if err != nil {
+		t.Fatalf("full load: %v", err)
+	}
+	t.Cleanup(func() { _ = dev.Close() })
+	cfg := fast.Config()
+	const promptLen, decodeSteps = 16, 8
+	for _, batch := range []int{2, 4, 8} {
+		t.Run(fmt.Sprintf("batch=%d", batch), func(t *testing.T) {
+			fc := make([]Cache, batch)
+			dc := make([]Cache, batch)
+			prompts := make([][]int32, batch)
+			for j := range batch {
+				prompts[j] = make([]int32, promptLen)
+				for i := range prompts[j] {
+					prompts[j][i] = int32((i*13 + j*17 + 5) % cfg.VocabSize)
+				}
+				var err error
+				fc[j], err = NewKVCache(cfg, promptLen+decodeSteps)
+				if err != nil {
+					t.Fatal(err)
+				}
+				dc[j], err = NewKVCache(cfg, promptLen+decodeSteps)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := fast.Prefill(fc[j], prompts[j], 0); err != nil {
+					t.Fatalf("fast prefill %d: %v", j, err)
+				}
+				if _, err := dev.Prefill(dc[j], prompts[j], 0); err != nil {
+					t.Fatalf("device prefill %d: %v", j, err)
+				}
+			}
+			defer func() {
+				for _, c := range dc {
+					dev.ReleaseDeviceKV(c)
+				}
+			}()
+			tokens := make([]int32, batch)
+			for j := range batch {
+				tokens[j] = int32((j*7 + 3) % cfg.VocabSize)
+			}
+			for step := range decodeSteps {
+				want, err := fast.DecodeStep(fc, tokens)
+				if err != nil {
+					t.Fatalf("fast step %d: %v", step, err)
+				}
+				got, err := dev.DecodeStep(dc, tokens)
+				if err != nil {
+					t.Fatalf("device step %d: %v", step, err)
+				}
+				for j := range batch {
+					wj := want[j*cfg.VocabSize : (j+1)*cfg.VocabSize]
+					gj := got[j*cfg.VocabSize : (j+1)*cfg.VocabSize]
+					compareLogits(t, fmt.Sprintf("batch %d step %d seq %d", batch, step, j), wj, gj)
+					if argmax(wj) != argmax(gj) {
+						t.Fatalf("batch %d step %d seq %d greedy differs", batch, step, j)
+					}
+					tokens[j] = argmax(wj)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkDecodeQuantized measures the shape a single streaming request runs: a 72-token prompt
 // and 128 decode steps, reported as tokens per second of the decode loop. The prefill is outside
 // the measurement because the two paths share it in shape and the question is the per-token cost.
@@ -661,10 +737,9 @@ func BenchmarkDecodeStepQuantized(b *testing.B) {
 				b.ReportMetric(float64(decodeNanos)/tokens/1e6, "ms/token")
 			})
 		}
-		// The device arms. Only rows == 1 dispatches; the shipped arm uploads the selective
-		// set, the second one every encoded matrix so the performance page's comparison stays
-		// reproducible. A batch above one has no device path and is not reported here.
-		if decodeBatchSize(b) == 1 {
+		// The device arms. The selective and all-matrix arms exercise the fast projection path;
+		// the GPUFull arm adds device attention/FFN when the batch fits the eight slots.
+		{
 			if device, ok := benchmarkGPUDevice(b); ok {
 				for _, arm := range []struct {
 					name           string
@@ -682,7 +757,7 @@ func BenchmarkDecodeStepQuantized(b *testing.B) {
 					{"quantized-gpu-fast-serial", false, true, true, false, false},
 					{"quantized-gpu-fast-serial-session-off", false, true, true, true, false},
 				} {
-					b.Run(fmt.Sprintf("%s/workers=%d/batch=1", arm.name, workers), func(b *testing.B) {
+					b.Run(fmt.Sprintf("%s/workers=%d/batch=%d", arm.name, workers, decodeBatchSize(b)), func(b *testing.B) {
 						benchmarkDecodeStepGPUArm(b, path, workers, device, arm.all, arm.fast, arm.serial, arm.fastSessionOff, arm.deviceAttn)
 					})
 				}
@@ -709,40 +784,56 @@ func benchmarkDecodeStepGPUArm(b *testing.B, path string, workers, device int, a
 	})
 	cfg := m.Config()
 	const decodeTokens = 128
+	batch := decodeBatchSize(b)
 	promptLen := 72
-	prompt := make([]int32, promptLen)
-	for i := range prompt {
-		prompt[i] = int32((i*7 + 1) % cfg.VocabSize)
+	if batch > 1 {
+		promptLen = 8
 	}
-	cache, err := NewKVCache(cfg, promptLen+decodeTokens)
-	if err != nil {
-		b.Fatal(err)
+	prompts := make([][]int32, batch)
+	for j := range prompts {
+		prompts[j] = make([]int32, promptLen)
+		for i := range prompts[j] {
+			prompts[j][i] = int32((i*7 + j + 1) % cfg.VocabSize)
+		}
 	}
-	stepTokens := make([]int32, 1)
+	caches := make([]Cache, batch)
+	for j := range caches {
+		c, err := NewKVCache(cfg, promptLen+decodeTokens)
+		if err != nil {
+			b.Fatal(err)
+		}
+		caches[j] = c
+	}
+	stepTokens := make([]int32, batch)
 	base, _ := m.GPUStats()
 	b.ReportAllocs()
 	b.ResetTimer()
 	var decodeNanos int64
 	for range b.N {
-		if err := cache.Reset(); err != nil {
-			b.Fatal(err)
-		}
-		if _, err := m.Prefill(cache, prompt, 0); err != nil {
-			b.Fatal(err)
+		for j := range caches {
+			if err := caches[j].Reset(); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := m.Prefill(caches[j], prompts[j], 0); err != nil {
+				b.Fatal(err)
+			}
 		}
 		start := time.Now()
 		for step := range decodeTokens {
-			stepTokens[0] = prompt[step%promptLen]
-			if _, err := m.DecodeStep([]Cache{cache}, stepTokens); err != nil {
+			for j := range batch {
+				stepTokens[j] = prompts[j][step%promptLen]
+			}
+			if _, err := m.DecodeStep(caches, stepTokens); err != nil {
 				b.Fatal(err)
 			}
 		}
 		decodeNanos += time.Since(start).Nanoseconds()
 	}
 	b.StopTimer()
+	tokens := float64(decodeTokens * batch * b.N)
 	seconds := float64(decodeNanos) / 1e9
-	b.ReportMetric(float64(decodeTokens*b.N)/seconds, "tok/s")
-	b.ReportMetric(float64(decodeNanos)/float64(decodeTokens*b.N)/1e6, "ms/token")
+	b.ReportMetric(tokens/seconds, "tok/s")
+	b.ReportMetric(float64(decodeNanos)/tokens/1e6, "ms/token")
 	stats, _ := m.GPUStats()
 	b.ReportMetric(float64(stats.Matrices), "gpu-matrices")
 	b.ReportMetric(float64(stats.FastMatrices), "fast-matrices")
@@ -750,7 +841,7 @@ func benchmarkDecodeStepGPUArm(b *testing.B, path string, workers, device int, a
 	b.ReportMetric(float64(stats.Calls-base.Calls), "gpu-calls")
 	b.ReportMetric(float64(stats.Launches-base.Launches), "gpu-kernels")
 	b.ReportMetric(float64(stats.Rows-base.Rows), "gpu-rows")
-	b.ReportMetric(float64(stats.DeviceNanos-base.DeviceNanos)/float64(decodeTokens*b.N)/1e6, "gpu-ms/token")
+	b.ReportMetric(float64(stats.DeviceNanos-base.DeviceNanos)/tokens/1e6, "gpu-ms/token")
 }
 
 // benchmarkWorkers returns the fan-out list the decode benchmarks sweep, defaulting to a small

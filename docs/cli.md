@@ -114,8 +114,7 @@ workers and 92.3 at 32 against a 55 tok/s CPU session, meeting the 2x-old-CPU ta
 [Performance](performance.md#parallel-single-stream-attention) has the breakdown.
 
 `--gpu-full` is the opt-in that removes the CPU attention segment: it requires `--gpu-fast` and
-`--gpu-device`, keeps device KV/attention and the FFN gate/up→SiLU→down segment on the GPU for one
-sequence, and is explicitly **not bit-exact**. It refuses QK normalization, attention softcap,
+`--gpu-device`, keeps device KV/attention and the FFN gate/up→SiLU→down segment on the GPU for up to eight live sequences, and is explicitly **not bit-exact**. It refuses QK normalization, attention softcap,
 sliding windows and mixture-of-experts models; CPU prefill and sampling remain. On the measured
 Qwen2.5-0.5B Q4_0 it reaches about 168 tok/s at `--workers 32`;
 [Performance](performance.md#device-ffn-segment) has the table.

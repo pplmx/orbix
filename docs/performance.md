@@ -1337,8 +1337,8 @@ Layouts and kernels:
 The device path is exposed as `--gpu-full` on `serve` and `bench`, with the exported
 `llama.Options.GPUFull` / `engine.Options.GPUFull` underneath. It requires `--gpu-fast` and
 `--gpu-device`. It refuses QK normalization, attention softcap and sliding
-windows, and it supports one sequence: the CPU prefill cache is uploaded once, and the device
-cache appends during decode. qmat exposes `InitDeviceAttention`, `UploadDeviceKV` and
+windows, and it supports up to eight live sequences: each cache gets a device KV slot, the CPU
+prefill cache is uploaded once per slot, and the device cache appends during decode. qmat exposes `InitDeviceAttention`, `UploadDeviceKV` and
 `DeviceAttention` on its worker; the backend reuses the projection fast stream and cuBLAS handle.
 Attention output is downloaded once per layer, then the existing CPU post-norm/residual runs.
 
@@ -1420,6 +1420,52 @@ The next step, if the target moves again, is the whole-layer device path: keep t
 the device across attention and FFN, add RMSNorm and residual kernels, and download only logits.
 That would remove the remaining ~1.4 ms CPU residual and the per-layer norm copies; it was not
 needed to reach 150 tok/s and is a larger change to the numeric and buffer ownership contract.
+
+## GPU batch decode
+
+`--gpu-full` now supports more than one live sequence. Each cache is assigned one of eight device
+KV slots (`Model.deviceSlotFor`), the CPU prefill uploads that cache's K/V into its slot once, and
+the engine returns the slot from `finish` so the next request can use it. The decode path loops
+the batch rows through the existing device attention and FFN segments; the CPU cache is kept
+complete by appending the rotated K/V that the device attention returns, so a later CPU-path
+fallback sees the same positions. Slot exhaustion past eight live sequences is an explicit error
+rather than a silent CPU fallback.
+
+This is a functional batch path, not yet a single batched GEMM: the qkv/o/FFN projections still
+issue one cuBLAS GEMV per row on the same stream, which is why the aggregate gain is about 2.4x
+rather than the batch-8 arithmetic limit. The attention/FFN kernels are also launched per row.
+The next optimization is a row-major GEMM (a transpose kernel around `cublasGemmEx`) and batched
+attention blocks.
+
+### Correctness
+
+`TestGPUFullBatchMatchesFast` loads the same Qwen2.5-0.5B checkpoint twice and compares every
+sequence's logits for batches of 2, 4 and 8 over eight decoded steps against the fast CPU
+attention reference. All sequences stay inside the 1e-3 relative fast-path tolerance and keep the
+same greedy tokens. Single-stream `TestGPUDeviceAttentionMatchesFast` still passes at max
+absolute 8.2e-6, and the slot-release path is exercised by the server smoke below.
+
+### Performance
+
+Qwen2.5-0.5B Q4_0, `ORBIX_BENCH_WORKERS=32`, 2 s x 3 for batch 8 and 1 s snapshots for 2/4:
+
+| batch | CPU session, tok/s  | GPUFull, tok/s          | GPUFull / CPU | GPUFull ms/token | device ms/token  |
+| ----- | ------------------- | ----------------------- | ------------- | ---------------- | ---------------- |
+| 2     | 27.68               | 97.90                   | 3.54x         | 10.21            | 4.18             |
+| 4     | 35.45               | 105.6                   | 2.98x         | 9.47             | 4.11             |
+| 8     | 50.43, 50.85, 51.48 | **119.2, 123.4, 127.8** | **2.43x**     | 8.39, 8.11, 7.82 | 4.22, 4.19, 4.12 |
+
+The batch-8 target was 2x the CPU session; the measured median is 123.4 vs 50.85 tok/s, or
+2.43x, so it is met. The batch-8 arm reports 49 calls and 217 kernel launches per token (24
+device-attention segments, 24 device-FFN segments and the vocabulary projection), the same shape
+as the single-stream device path. Single-stream GPUFull measured 158.3, 166.9 and 173.5 tok/s
+(median 166.9) after the slot change, inside the previous 153.5-173.3 range, so there is no
+single-stream regression.
+
+Server smoke: `serve --gpu-device 2 --gpu-fast --gpu-full --max-active 8 --workers 32`, two
+rounds of eight concurrent completions, returned 16/16 HTTP 200 and shut down cleanly; the
+engine released each sequence's slot between rounds, so the second round did not hit the
+eight-slot limit.
 
 ## Roadmap
 

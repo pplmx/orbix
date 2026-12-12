@@ -1114,6 +1114,11 @@ func (e *Engine) finish(s *sequence, last Event) {
 		e.finishedByReason[idx]++
 	}
 	e.mu.Unlock()
+	// GPUFull owns a device KV slot per live sequence; a finished sequence must return it or
+	// the next request eventually finds all slots full. The model serializes the map itself.
+	if e.model != nil {
+		e.model.ReleaseDeviceKV(s.cache)
+	}
 
 	// Finish the request's span before the terminal event, so a caller that observes
 	// Done and immediately scrapes the collector finds the span rather than racing it.

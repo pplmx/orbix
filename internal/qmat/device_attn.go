@@ -19,6 +19,8 @@ type DeviceAttentionConfig struct {
 	RopeDim int
 	FFN     int
 	MaxPos  int
+	// MaxSeqs is how many single-sequence KV slots the device cache owns.
+	MaxSeqs int
 	// Scale multiplies every q·k score, normally 1/sqrt(HeadDim).
 	Scale float32
 	NeoX  bool
@@ -58,6 +60,7 @@ type deviceAttentionState struct {
 	sinBuf    cuda.Buffer
 	cosPin    cuda.HostBuffer
 	sinPin    cuda.HostBuffer
+	kvPin     cuda.HostBuffer
 }
 
 type deviceAttentionLayerState struct {
@@ -77,7 +80,8 @@ type deviceAttentionLayerState struct {
 // up in that state, so it does not copy weights again.
 func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAttentionLayer) error {
 	if cfg.Layers <= 0 || cfg.Hidden <= 0 || cfg.Heads <= 0 || cfg.KVHeads <= 0 ||
-		cfg.HeadDim <= 0 || cfg.RopeDim <= 0 || cfg.FFN <= 0 || cfg.MaxPos <= 0 || cfg.Scale <= 0 {
+		cfg.HeadDim <= 0 || cfg.RopeDim <= 0 || cfg.FFN <= 0 || cfg.MaxPos <= 0 ||
+		cfg.MaxSeqs <= 0 || cfg.Scale <= 0 {
 		return fmt.Errorf("qmat: device attention config has a non-positive dimension: %+v", cfg)
 	}
 	if cfg.HeadDim > 128 {
@@ -163,6 +167,10 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 			_ = module.Close()
 			return fmt.Errorf("qmat: alloc pinned sin: %w", err)
 		}
+		if state.kvPin, err = st.ctx.AllocHost(2 * cfg.KVHeads * cfg.HeadDim * 4); err != nil {
+			_ = module.Close()
+			return fmt.Errorf("qmat: alloc pinned KV: %w", err)
+		}
 		zeros := func(n int) []float32 { return make([]float32, n) }
 		state.layers = make([]deviceAttentionLayerState, len(layers))
 		for i, layer := range layers {
@@ -213,7 +221,7 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 			if ls.vb, err = uploadBias(layer.VBias, kvdim, "v bias"); err != nil {
 				return err
 			}
-			kvBytes := cfg.KVHeads * cfg.MaxPos * cfg.HeadDim * 4
+			kvBytes := cfg.MaxSeqs * cfg.KVHeads * cfg.MaxPos * cfg.HeadDim * 4
 			if ls.kKV, err = alloc(kvBytes, "attention K cache"); err != nil {
 				return err
 			}
@@ -229,12 +237,15 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 
 // UploadDeviceKV copies one layer's prefill K/V for one KV head into the device cache. k and v
 // are [n][headDim] row-major. The device cache keeps [maxPos][headDim] per KV head.
-func (g *GPU) UploadDeviceKV(layer, kvHead int, k, v []float32, n int) error {
+func (g *GPU) UploadDeviceKV(seq, layer, kvHead int, k, v []float32, n int) error {
 	return g.dispatch(func(st *gpuState) error {
 		if st.attn == nil {
 			return fmt.Errorf("qmat: device attention is not initialized")
 		}
 		cfg := st.attn.cfg
+		if seq < 0 || seq >= cfg.MaxSeqs {
+			return fmt.Errorf("qmat: device attention sequence %d outside [0,%d)", seq, cfg.MaxSeqs)
+		}
 		if layer < 0 || layer >= len(st.attn.layers) {
 			return fmt.Errorf("qmat: device attention layer %d outside [0,%d)", layer, len(st.attn.layers))
 		}
@@ -249,7 +260,7 @@ func (g *GPU) UploadDeviceKV(layer, kvHead int, k, v []float32, n int) error {
 			return fmt.Errorf("qmat: device attention upload has %d/%d values, need %d", len(k), len(v), want)
 		}
 		ls := &st.attn.layers[layer]
-		off := kvHead * cfg.MaxPos * cfg.HeadDim * 4
+		off := ((seq * cfg.KVHeads) + kvHead) * cfg.MaxPos * cfg.HeadDim * 4
 		size := want * 4
 		if err := st.ctx.CopyTo(ls.kKV.Slice(off, size), float32Bytes(k[:want])); err != nil {
 			return fmt.Errorf("qmat: upload K cache layer %d head %d: %w", layer, kvHead, err)
@@ -264,13 +275,16 @@ func (g *GPU) UploadDeviceKV(layer, kvHead int, k, v []float32, n int) error {
 // DeviceAttention runs one layer's qkv projection, RoPE, KV append, decode attention and output
 // projection on the device, returning the output projection's hidden vector on the host. The
 // caller has already normalized its input row.
-func (g *GPU) DeviceAttention(layer, pos int, x, cos, sin []float32) ([]float32, error) {
-	out := make([]float32, 0)
-	err := g.dispatch(func(st *gpuState) error {
+func (g *GPU) DeviceAttention(seq, layer, pos int, x, cos, sin []float32) (out, kRot, vRot []float32, err error) {
+	out = make([]float32, 0)
+	err = g.dispatch(func(st *gpuState) error {
 		if st.attn == nil {
 			return fmt.Errorf("qmat: device attention is not initialized")
 		}
 		cfg := st.attn.cfg
+		if seq < 0 || seq >= cfg.MaxSeqs {
+			return fmt.Errorf("qmat: device attention sequence %d outside [0,%d)", seq, cfg.MaxSeqs)
+		}
 		if layer < 0 || layer >= len(st.attn.layers) {
 			return fmt.Errorf("qmat: device attention layer %d outside [0,%d)", layer, len(st.attn.layers))
 		}
@@ -354,7 +368,8 @@ func (g *GPU) DeviceAttention(layer, pos int, x, cos, sin []float32) ([]float32,
 		}
 		appendKPtr := devOff(qPtr, qdim*4)
 		appendVPtr := devOff(qPtr, (qdim+kvdim)*4)
-		kCachePtr, vCachePtr := ls.kKV.Ptr(), ls.vKV.Ptr()
+		seqKVOff := seq * cfg.KVHeads * cfg.MaxPos * cfg.HeadDim * 4
+		kCachePtr, vCachePtr := devOff(ls.kKV.Ptr(), seqKVOff), devOff(ls.vKV.Ptr(), seqKVOff)
 		kvHeadsArg2, headDimArg2 := int32(cfg.KVHeads), int32(cfg.HeadDim)
 		maxPosArg, posArg := int32(cfg.MaxPos), int32(pos)
 		if err := st.attn.appendK.LaunchOn(fast.stream,
@@ -370,7 +385,7 @@ func (g *GPU) DeviceAttention(layer, pos int, x, cos, sin []float32) ([]float32,
 		}
 		group := cfg.Heads / cfg.KVHeads
 		attnQPtr := qPtr
-		attnKPtr, attnVPtr := ls.kKV.Ptr(), ls.vKV.Ptr()
+		attnKPtr, attnVPtr := kCachePtr, vCachePtr
 		scoresPtr, outPtr := st.attn.scoresBuf.Ptr(), st.attn.attnBuf.Ptr()
 		headsArg3, kvHeadsArg3, headDimArg3 := int32(cfg.Heads), int32(cfg.KVHeads), int32(cfg.HeadDim)
 		maxPosArg3, nposArg, groupArg := int32(cfg.MaxPos), int32(pos+1), int32(group)
@@ -394,20 +409,29 @@ func (g *GPU) DeviceAttention(layer, pos int, x, cos, sin []float32) ([]float32,
 		if err := st.ctx.CopyFromAsync(fast.stream, fast.outPin, st.attn.oBuf, cfg.Hidden*4); err != nil {
 			return fmt.Errorf("qmat: download attention output: %w", err)
 		}
+		kvOff := qdim * 4
+		kvBytes := 2 * kvdim * 4
+		if err := st.ctx.CopyFromAsync(fast.stream, st.attn.kvPin,
+			st.attn.qkvBuf.Slice(kvOff, kvBytes), kvBytes); err != nil {
+			return fmt.Errorf("qmat: download rotated KV: %w", err)
+		}
 		if err := fast.stream.Sync(); err != nil {
 			return fmt.Errorf("qmat: sync attention stream: %w", err)
 		}
 		out = make([]float32, cfg.Hidden)
 		copy(out, fast.outPin.Float32s()[:cfg.Hidden])
+		kv := st.attn.kvPin.Float32s()[:2*kvdim]
+		kRot = append([]float32(nil), kv[:kvdim]...)
+		vRot = append([]float32(nil), kv[kvdim:]...)
 		g.calls.Add(1)
 		g.launches.Add(6)
 		g.rows.Add(uint64(cfg.Hidden))
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
-	return out, nil
+	return out, kRot, vRot, nil
 }
 
 // DeviceFFN runs one layer's feed-forward segment on the device: the caller supplies the
@@ -496,6 +520,11 @@ func (st *deviceAttentionState) close(ctx *cuda.Context) error {
 	}
 	if st.sinPin.Size() > 0 {
 		if err := ctx.FreeHost(st.sinPin); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if st.kvPin.Size() > 0 {
+		if err := ctx.FreeHost(st.kvPin); err != nil {
 			errs = append(errs, err)
 		}
 	}

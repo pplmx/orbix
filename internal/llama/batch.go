@@ -438,9 +438,6 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 	if len(caches) != n {
 		return nil, fmt.Errorf("llama: %d tokens but %d caches", n, len(caches))
 	}
-	if m.deviceAttention && n != 1 {
-		return nil, fmt.Errorf("llama: device attention supports one sequence, got %d", n)
-	}
 	for i, tok := range tokens {
 		// The upper half repeats weights.go's embedRow check, so flipping it to `>` still refuses
 		// a token at exactly VocabSize -- one layer down, with a different message. That makes it
@@ -656,22 +653,34 @@ func (b *decodeBatch) attention(m *Model, caches []Cache, l int) error {
 	if err := m.normRowWise(rowsFromDecode(b, cfg), layer.attnNorm); err != nil {
 		return err
 	}
-	if m.deviceAttention && n == 1 {
-		cache := caches[0]
-		pos := cache.Len()
+	if m.deviceAttention {
 		rot := m.ropeFor(l)
-		if pos >= len(rot.cos) {
-			return fmt.Errorf("llama: device attention position %d outside the rope table (%d)", pos, len(rot.cos))
+		for r := range n {
+			cache := caches[r]
+			pos := cache.Len()
+			if pos >= len(rot.cos) {
+				return fmt.Errorf("llama: device attention position %d outside the rope table (%d)", pos, len(rot.cos))
+			}
+			seq, err := m.deviceSlotFor(cache)
+			if err != nil {
+				return err
+			}
+			row := b.xn[r*cfg.Hidden : (r+1)*cfg.Hidden]
+			out, kRot, vRot, err := m.gpu.DeviceAttention(seq, l, pos, row, rot.cos[pos], rot.sin[pos])
+			if err != nil {
+				return err
+			}
+			// Keep the CPU cache complete even while the device owns the attention math: a
+			// later batch that falls back to the CPU path must see these positions.
+			if _, _, err := cache.appendKV(l, kRot, vRot, pos); err != nil {
+				return err
+			}
+			copy(b.attnOut[r*cfg.Hidden:(r+1)*cfg.Hidden], out)
 		}
-		out, err := m.gpu.DeviceAttention(l, pos, b.xn[:cfg.Hidden], rot.cos[pos], rot.sin[pos])
-		if err != nil {
+		if err := m.postNormRows(b.attnOut, layer.attnPostNorm, n); err != nil {
 			return err
 		}
-		copy(b.attnOut[:cfg.Hidden], out)
-		if err := m.postNormRows(b.attnOut, layer.attnPostNorm, 1); err != nil {
-			return err
-		}
-		return kernel.AddInPlace(b.x[:cfg.Hidden], b.attnOut[:cfg.Hidden])
+		return kernel.AddInPlace(b.x[:n*cfg.Hidden], b.attnOut[:n*cfg.Hidden])
 	}
 	// The projections are the batched part: [n, hidden] x [hidden, out]. A single-row batch is
 	// the one-sequence decode shape and takes the fused q/k/v dispatch; more rows keep the
@@ -802,19 +811,21 @@ func (b *decodeBatch) attention(m *Model, caches []Cache, l int) error {
 func (b *decodeBatch) feedForward(m *Model, l int) error {
 	cfg := m.W.Config
 	layer := &m.W.Layers[l]
-	if m.deviceAttention && b.n == 1 {
+	if m.deviceAttention {
 		if err := m.normRowWise(rowsFromDecode(b, cfg), layer.ffnNorm); err != nil {
 			return err
 		}
-		out, err := m.gpu.DeviceFFN(l, b.xn[:cfg.Hidden])
-		if err != nil {
+		for r := range b.n {
+			out, err := m.gpu.DeviceFFN(l, b.xn[r*cfg.Hidden:(r+1)*cfg.Hidden])
+			if err != nil {
+				return err
+			}
+			copy(b.attnOut[r*cfg.Hidden:(r+1)*cfg.Hidden], out)
+		}
+		if err := m.postNormRows(b.attnOut, layer.ffnPostNorm, b.n); err != nil {
 			return err
 		}
-		copy(b.attnOut[:cfg.Hidden], out)
-		if err := m.postNormRows(b.attnOut, layer.ffnPostNorm, 1); err != nil {
-			return err
-		}
-		return kernel.AddInPlace(b.x[:cfg.Hidden], b.attnOut[:cfg.Hidden])
+		return kernel.AddInPlace(b.x[:b.n*cfg.Hidden], b.attnOut[:b.n*cfg.Hidden])
 	}
 	return m.feedForwardRows(rowsFromDecode(b, cfg), layer, cfg)
 }

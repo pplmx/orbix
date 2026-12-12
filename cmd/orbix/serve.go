@@ -374,7 +374,7 @@ func cmdServe(args []string) error {
 		}
 		if *gpuFull {
 			fmt.Printf("gpu-full:   device KV/attention + FFN gate/up to SiLU to down " +
-				"(single sequence; non-bit-exact; CPU prefill and sampling)\n")
+				"(up to 8 live sequences; non-bit-exact; CPU prefill and sampling)\n")
 		}
 	}
 	// Beside the weights because the two answer one question together: what this process costs,

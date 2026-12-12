@@ -235,6 +235,16 @@ func cmdServe(args []string) error {
 	// exists: the GPU backend's buffers belong to the model, and a forward pass racing its
 	// close would read freed device memory.
 	defer func() { _ = eng.Close() }()
+	// The counters exist only in the process, and a server's useful window is its lifetime, so
+	// the shutdown path is where an operator or a soak run reads them. Registered after the
+	// Close defer, so LIFO runs it first and the backend is still open.
+	defer func() {
+		if st, ok := eng.Model().GPUStats(); ok {
+			fmt.Printf("gpu:        %d calls, %d kernels, %d rows, %v on device\n",
+				st.Calls, st.Launches, st.Rows,
+				time.Duration(st.DeviceNanos).Round(time.Millisecond))
+		}
+	}()
 	cfg := eng.Model().Config()
 
 	// Tracing is opt-in and off by default: a collector is one more thing that can be

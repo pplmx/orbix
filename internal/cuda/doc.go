@@ -34,8 +34,10 @@
 //
 // # Scope
 //
-// This is a bring-up layer: device inventory for an operator, and the driver plumbing a GPU
-// matvec would need. No inference path uses it -- run, chat, serve and bench still compute on
-// the CPU, and the measured row-dot numbers in docs/performance.md are why wiring it in is a
-// separate decision rather than a drop-in switch.
+// The row-dot kernels are the optional device path behind llama.Options.GPUDevice (and
+// serve/bench --gpu-device): internal/qmat uploads the selected encoded matrices and owns the
+// worker goroutine, while the CPU remains the default for every command. The stream and graph
+// types are an evaluation prototype for docs/performance.md -- capturing a token's kernel
+// sequence only pays when the whole sequence is device-resident -- and no inference path
+// captures graphs today.
 package cuda

@@ -43,6 +43,15 @@ var (
 	cuModuleUnload       func(uintptr) CUresult
 	cuModuleGetFunction  func(*uintptr, uintptr, *byte) CUresult
 	cuLaunchKernel       func(uintptr, uint32, uint32, uint32, uint32, uint32, uint32, uint32, uintptr, unsafe.Pointer, unsafe.Pointer) CUresult
+	cuStreamCreate       func(*uintptr, uint32) CUresult
+	cuStreamDestroy      func(uintptr) CUresult
+	cuStreamSynchronize  func(uintptr) CUresult
+	cuStreamBeginCapture func(uintptr, int32) CUresult
+	cuStreamEndCapture   func(uintptr, *uintptr) CUresult
+	cuGraphInstantiate   func(*uintptr, uintptr, uint64) CUresult
+	cuGraphLaunch        func(uintptr, uintptr) CUresult
+	cuGraphExecDestroy   func(uintptr) CUresult
+	cuGraphDestroy       func(uintptr) CUresult
 )
 
 // CU_DEVICE_ATTRIBUTE values from cuda.h.
@@ -82,6 +91,15 @@ func load() error {
 			{"cuModuleUnload", &cuModuleUnload},
 			{"cuModuleGetFunction", &cuModuleGetFunction},
 			{"cuLaunchKernel", &cuLaunchKernel},
+			{"cuStreamCreate", &cuStreamCreate},
+			{"cuStreamDestroy_v2", &cuStreamDestroy},
+			{"cuStreamSynchronize", &cuStreamSynchronize},
+			{"cuStreamBeginCapture", &cuStreamBeginCapture},
+			{"cuStreamEndCapture", &cuStreamEndCapture},
+			{"cuGraphInstantiateWithFlags", &cuGraphInstantiate},
+			{"cuGraphLaunch", &cuGraphLaunch},
+			{"cuGraphExecDestroy", &cuGraphExecDestroy},
+			{"cuGraphDestroy", &cuGraphDestroy},
 		}
 		for _, sym := range symbols {
 			addr, err := purego.Dlsym(handle, sym.name)
@@ -457,6 +475,25 @@ type Kernel struct {
 // grid or block is rejected here, before the driver can return an error that does not say
 // which dimension was zero.
 func (k *Kernel) Launch(grid, block Dim3, args []unsafe.Pointer) error {
+	return k.launchOn(0, grid, block, args)
+}
+
+// LaunchOn is Launch on a non-default stream. Capturing a CUDA graph requires launches on a
+// stream, so this is the entry point a graph prototype records; ordinary callers use Launch.
+func (k *Kernel) LaunchOn(s *Stream, grid, block Dim3, args []unsafe.Pointer) error {
+	if s == nil {
+		return k.Launch(grid, block, args)
+	}
+	if s.ctx != k.ctx {
+		return fmt.Errorf("cuda: launch %q: stream belongs to another context", k.name)
+	}
+	if err := s.check("cuLaunchKernel"); err != nil {
+		return err
+	}
+	return k.launchOn(s.handle, grid, block, args)
+}
+
+func (k *Kernel) launchOn(stream uintptr, grid, block Dim3, args []unsafe.Pointer) error {
 	if grid.X == 0 || grid.Y == 0 || grid.Z == 0 || block.X == 0 || block.Y == 0 || block.Z == 0 {
 		return fmt.Errorf("cuda: launch %q: grid %+v and block %+v must have non-zero dimensions", k.name, grid, block)
 	}
@@ -470,7 +507,7 @@ func (k *Kernel) Launch(grid, block Dim3, args []unsafe.Pointer) error {
 	if r := cuLaunchKernel(k.handle,
 		grid.X, grid.Y, grid.Z,
 		block.X, block.Y, block.Z,
-		0, 0, params, nil); r != 0 {
+		0, stream, params, nil); r != 0 {
 		return fmt.Errorf("cuda: launch %q: %w", k.name, &DriverError{Op: "cuLaunchKernel", Code: r})
 	}
 	runtime.KeepAlive(args)

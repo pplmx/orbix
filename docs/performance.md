@@ -908,6 +908,168 @@ bit-for-bit requirement is unchanged and is checked by
 `TestGPUQuantizedMatchesCPUOnRealModel` on a real checkpoint, which also asserts that the
 attention projections stayed on the CPU.
 
+## GPU server soak and the next-step decision
+
+The sections above price one kernel and the shipped output-projection path. This one records a
+real server soak on both paths, the CUDA graph prototype that asks whether synchronization can be
+collapsed, and the work a GPU attention or full-layer path would need. The recommendation is at
+the end.
+
+### Server soak, CPU against output-only GPU
+
+Both arms ran the same checkpoint, server flags and client workload; the only difference is the
+device. CPU uses `--gpu-device -1 --quantized-weights` so both sides load the same encoded
+representation, and the GPU arm uses `--gpu-device 1`.
+
+```sh
+go build -o /tmp/orbix ./cmd/orbix
+/tmp/orbix serve --model /tmp/qwen2.5-0.5b-instruct-q4_0.gguf --addr 127.0.0.1:18080 \
+  --max-active 1 --max-tokens 32 --workers 128 --gpu-device -1 --quantized-weights
+/tmp/orbix serve --model /tmp/qwen2.5-0.5b-instruct-q4_0.gguf --addr 127.0.0.1:18080 \
+  --max-active 1 --max-tokens 32 --workers 128 --gpu-device 1
+python3 scripts/soak.py --addr http://127.0.0.1:18080 --model qwen2.5-0.5b-instruct \
+  --duration 180s --concurrency 1 --max-tokens 32 --pid <server pid>
+```
+
+Each arm offered five mixed workloads (chat, SSE, early disconnect, JSON, embeddings) for 180 s
+at concurrency 1, then stopped with SIGTERM. The host is shared, so the pair was run twice; the
+one-minute load average at the start of each run is recorded because it moved between arms.
+
+| arm    | requests | tokens | tok/s | p50   | p95   | max RSS  | max threads | load at start |
+| ------ | -------- | ------ | ----- | ----- | ----- | -------- | ----------- | ------------- |
+| CPU #1 | 269      | 3942   | 21.9  | 0.66s | 1.09s | 2.37 GiB | 113         | 17.0          |
+| GPU #1 | 287      | 4225   | 23.5  | 0.65s | 0.98s | 2.50 GiB | 118         | 43.3          |
+| CPU #2 | 272      | 4006   | 22.3  | 0.65s | 1.06s | 2.38 GiB | 115         | 26.3          |
+| GPU #2 | 291      | 4266   | 23.7  | 0.63s | 0.98s | 2.49 GiB | 118         | 44.0          |
+
+All four runs were clean: 0 5xx, 0 transport errors, 0 protocol errors, every request 2xx
+(including the intentional disconnects), `active=queued=0` after the drain, and a zero exit
+status. The GPU
+arms ran under the higher load in both pairs and still produced about 7% more tokens per second
+with p95 about 8-10% lower. The mixed workload includes embeddings and the JSON grammar path, which the
+device does not touch, so the decode-only comparison earlier in this section remains the clean
+measure of the projection.
+
+The shutdown line is the GPU counter proof: 4512 calls / 4512 kernels / 685,535,232 rows /
+3.976 s on device in the first run, and 4557 / 692,372,352 / 4.163 s in the second. Calls equal
+the generated tokens plus one per request (one output projection per prefill and per decoded
+token), and rows equal calls times the 151936-row vocabulary: one matrix of 137.9 MiB sits on
+the device and nothing else does. Per-call device time is 0.88-0.91 ms. `serve` now prints this
+line at shutdown; the benchmark path prints the same counters.
+
+RSS was stable across the two runs of each arm: CPU 2.37/2.38 GiB, GPU 2.50/2.49 GiB. The
+GPU delta is about the 137.9 MiB upload plus the context, and the three to five extra threads
+are consistent with the device worker and driver. No lifecycle bug surfaced in either 180 s run: the counters kept
+advancing, the pump drained, and `Close` released the context on SIGTERM. No minimal fix was
+needed.
+
+### Can a CUDA graph collapse the synchronizations?
+
+The prototype in `internal/cuda` is a small stream and graph API: `NewStream`, `BeginCapture`,
+`EndCapture`, `Instantiate`, `Launch`, `Sync`. `TestGraphReplaysRowDotChain` captures a chain of
+row-dot kernels, replays the instantiated graph twice, and requires every output to match the CPU
+row dot bit for bit. The overhead benchmark uses the same real kernel on a deliberately small
+64 x 256 Q4_0 matrix, so the device work is a few microseconds and driver, launch and
+synchronization costs dominate -- the shape that decides whether 97 dispatches per token are
+worth collapsing.
+
+```sh
+ORBIX_CUDA_DEVICE=1 go test -run '^$' -bench BenchmarkLaunchSyncOverhead \
+  -benchtime=1s -count=3 ./internal/cuda/
+```
+
+The host load average was 14.5 when this ran, and the device was idle. Values are three runs.
+
+| path                                        | measured, three runs       | per dispatch             |
+| ------------------------------------------- | -------------------------- | ------------------------ |
+| one launch + one sync                       | 20.3, 20.5, 20.4 us        | same                     |
+| 97 launches + 97 syncs                      | 2.04, 1.92, 2.00 ms        | 21.1, 19.8, 20.6 us      |
+| 97 launches + 1 sync (stream batching)      | 1.104, 1.100, 1.097 ms     | 11.4, 11.3, 11.3 us      |
+| 97 kernels + 1 graph launch + 1 sync        | 1.004, 1.007, 0.992 ms     | 10.4, 10.4, 10.2 us      |
+| one-kernel graph + 1 sync                   | 19.2, 19.6, 19.4 us        | -                        |
+| activation upload, 3.5 KiB                  | 10.0, 10.2, 9.9 us         | -                        |
+| logits download, 594 KiB                    | 77.7, 75.5, 106.1 us       | -                        |
+| capture + instantiate, 97 kernels, one-time | 331, 329, 330 us           | -                        |
+
+The reading is narrower than "graphs make it fast":
+
+- On the shipped output-only path there is one dispatch per token. A graph changes 20.4 us to
+  19.4 us, which is noise; the graph has nothing to collapse.
+- The saving in the 97-dispatch design is almost entirely from **removing 96 synchronizations**,
+  and stream batching already gets it: 2.0 ms to 1.10 ms. A graph takes that to 1.00 ms -- about
+  0.10 ms, or 9% of the batched path. The architectural requirement is one sync per token, not a
+  graph; a graph only removes the CPU-side launch calls after that.
+- Against the full-upload measurement earlier in this page (22.2-23.0 ms of device time and about
+  32 ms per token), even removing the whole 2 ms dispatch chain is about 6%, and the graph's
+  share of that is about 0.1 ms (~0.3%). The device time is the kernels and the copies, not the
+  driver calls.
+- A graph also requires stable device pointers and a whole token's kernel sequence that can be
+  enqueued without a host round-trip. The current design synchronizes because CPU attention reads
+  each projection's output; capturing that sequence is only possible after the layer itself moves
+  to the device.
+- Internal copies in the 97-dispatch design cost about 1 ms per token for activation uploads
+  alone (10 us x 97), plus output downloads; a device-resident layer would remove those, but the
+  boundary copies (activation up, logits down) remain.
+
+### What a GPU attention or full layer would take
+
+The current device path runs the vocabulary projection only. A full layer needs these pieces,
+with the CPU implementations they would replace:
+
+| piece                    | today                         | device work                                                        | effort | bit-exact risk                  |
+| ------------------------ | ----------------------------- | ------------------------------------------------------------------ | ------ | ------------------------------- |
+| RMSNorm                  | `kernel.RMSNorm`              | row norm kernel, same reduction order                              | 1-2 d  | low                             |
+| Q/K/V/O, gate/up/down    | qmat row dots                 | existing row-dot kernel, 7 launches per layer, or fused            | 2-3 d  | none (already bit-equal)        |
+| bias and residual adds   | `kernel.AddBias`/`AddInPlace` | elementwise kernels                                                | 1 d    | low                             |
+| RoPE                     | precomputed cos/sin           | upload the same table, same float32 multiply order                 | 1-2 d  | medium                          |
+| KV append and attention  | host KV cache, `attend`       | device KV cache and block indirection, 24 KiB per position         | 3-5 d  | high (layout, state)            |
+| softmax and weighted sum | `kernel.Softmax` + dot        | per-head reduction; serial order to stay bit-equal, poor occupancy | 3-6 d  | high (`expf` vs `math.ArchExp`) |
+| SiLU * up                | `kernel.SiLU`                 | elementwise kernel                                                 | 1 d    | low                             |
+| final norm + lm_head     | row dot                       | already on the device                                              | -      | none                            |
+| orchestration, tests     | `Model.DecodeStep`            | device buffers, one sync per token, session removal, graph         | 5-10 d | high                            |
+
+That is roughly 15-25 engineer-days before performance tuning, for one checkpoint family. The
+memory budget is larger too: all 170 encoded matrices are about 403 MiB (422 MB) on the device
+instead of 137.9 MiB, and a 32k-position KV cache at 24 KiB per position is about 768 MiB per
+sequence on top of that.
+
+The benefit is bounded by the earlier decomposition. The full-upload path measured about
+32 ms per token, of which 22.2-23.0 ms was device time and the rest CPU work around it; the CPU
+session measured about 23 ms. Offloading attention could remove most of the ~9.7 ms CPU residual
+but adds device attention time, and graph or stream batching removes about 1-2 ms. To beat the
+CPU session, the projection kernels themselves would have to fall from ~22 ms to below ~13 ms
+(and the attention work would have to fit in the remainder). No measurement yet shows that:
+the output projection is the one shape where the current kernel wins, and the 896-row matrices
+launch only a few blocks on a 108-SM device.
+
+### Recommendation
+
+**No-go for full GPU, attention, and graphs now.** Keep the GPU path at output-only, opt-in and
+default off, as shipped. The 180 s server soak shows the shipped path is stable and modestly
+ahead on a real mixed workload, and the graph prototype shows the synchronization chain is worth
+at most about 1-2 ms per token -- not the 20+ ms of device time that keeps a full-upload decode
+behind the CPU session.
+
+Revisit if, in this order:
+
+1. A row-dot kernel redesign (several threads per row, or a batched multiply over activation
+   rows) brings the full-weight device time on the 0.5B checkpoint below roughly 13 ms per
+   token, and the benchmark is repeated on a quiet host. Without that, no amount of attention
+   or graph work can make a full layer faster than the CPU.
+2. A full-GPU layer is measured with **one sync per token** via stream batching. A CUDA graph is
+   then a possible further 0.1 ms; it should be adopted only if a profile shows launch overhead
+   is still material after batching.
+3. Bit-exactness for attention can be met without silently weakening the existing tests --
+   including reduction order and the exponential implementation -- or the project explicitly
+   accepts a tolerance for attention while keeping row dots bit-exact. That is a product
+   decision, not a kernel detail.
+4. The workload is batched decode, not one stream. A batch reuses each weight read across
+   sequences and changes the economics; the single-stream numbers here do not predict it.
+
+Until then the honest claim is what the measurements support: the output projection on the
+device is about 15% faster for a single stream and freely skippable, and moving more of the
+decode to the GPU is currently slower, not a tuning away from faster.
+
 ## Roadmap
 
 The roadmap is a learning path as much as a feature list. Each version adds one conceptual layer.

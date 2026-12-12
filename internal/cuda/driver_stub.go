@@ -71,5 +71,44 @@ type Kernel struct{}
 // Launch reports ErrUnsupported.
 func (k *Kernel) Launch(Dim3, Dim3, []unsafe.Pointer) error { return ErrUnsupported }
 
+// LaunchOn reports ErrUnsupported.
+func (k *Kernel) LaunchOn(*Stream, Dim3, Dim3, []unsafe.Pointer) error { return ErrUnsupported }
+
+// Stream has no driver representation on this platform.
+type Stream struct{}
+
+// NewStream reports ErrUnsupported.
+func (c *Context) NewStream() (*Stream, error) { return nil, ErrUnsupported }
+
+// Sync reports ErrUnsupported.
+func (s *Stream) Sync() error { return ErrUnsupported }
+
+// BeginCapture reports ErrUnsupported.
+func (s *Stream) BeginCapture() error { return ErrUnsupported }
+
+// EndCapture reports ErrUnsupported.
+func (s *Stream) EndCapture() (*Graph, error) { return nil, ErrUnsupported }
+
+// Close reports ErrUnsupported.
+func (s *Stream) Close() error { return ErrUnsupported }
+
+// Graph has no driver representation on this platform.
+type Graph struct{}
+
+// Instantiate reports ErrUnsupported.
+func (g *Graph) Instantiate() (*GraphExec, error) { return nil, ErrUnsupported }
+
+// Close reports ErrUnsupported.
+func (g *Graph) Close() error { return ErrUnsupported }
+
+// GraphExec has no driver representation on this platform.
+type GraphExec struct{}
+
+// Launch reports ErrUnsupported.
+func (e *GraphExec) Launch(*Stream) error { return ErrUnsupported }
+
+// Close reports ErrUnsupported.
+func (e *GraphExec) Close() error { return ErrUnsupported }
+
 // RowDotPTX is empty on this platform: there is no driver to load it into.
 func RowDotPTX() []byte { return nil }

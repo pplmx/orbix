@@ -378,9 +378,11 @@ cuda-ptx:
         exit 1; \
     }
     nvcc -ptx -arch=compute_80 -fmad=false -o internal/cuda/kernels/rowdot.ptx internal/cuda/kernels/rowdot.cu
+    nvcc -ptx -arch=compute_80 -fmad=false -o internal/cuda/kernels/attention.ptx internal/cuda/kernels/attention.cu
     @# nvcc ends the file with a blank line; the checker requires exactly one newline, so
     @# normalize it here or a regenerated image would fail the same hook every time.
     perl -0pi -e 's/\n+\z/\n/' internal/cuda/kernels/rowdot.ptx
+    perl -0pi -e 's/\n+\z/\n/' internal/cuda/kernels/attention.ptx
 
 # The targets live beside the code they check and `just test` runs their seed corpus on every
 # run, which is what keeps a known crash from coming back. This recipe is for finding new ones:

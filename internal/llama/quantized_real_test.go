@@ -451,6 +451,67 @@ func argmax(v []float32) int32 {
 	return best
 }
 
+// TestGPUDeviceAttentionMatchesFast exercises the device-KV path end to end: CPU prefill, one
+// upload of the CPU cache, then decode with qkv/RoPE/KV append/attention/o projection on the
+// device. The reference is the same model's fast path with CPU attention, so the comparison
+// isolates the attention kernels and not the projection implementation.
+func TestGPUDeviceAttentionMatchesFast(t *testing.T) {
+	path := realModelPath(t)
+	device := gpuTestDevice(t)
+	fast, err := NewWithOptions(path, Options{Workers: 8, GPUDevice: &device, GPUFast: true})
+	if err != nil {
+		t.Fatalf("fast load: %v", err)
+	}
+	t.Cleanup(func() { _ = fast.Close() })
+	dev, err := NewWithOptions(path, Options{Workers: 8, GPUDevice: &device, GPUFast: true, deviceAttention: true})
+	if err != nil {
+		t.Fatalf("device-attention load: %v", err)
+	}
+	t.Cleanup(func() { _ = dev.Close() })
+	cfg := fast.Config()
+	prompt := make([]int32, 32)
+	for i := range prompt {
+		prompt[i] = int32((i*11 + 7) % cfg.VocabSize)
+	}
+	fc, err := NewKVCache(cfg, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dc, err := NewKVCache(cfg, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp, err := fast.Prefill(fc, prompt, 0)
+	if err != nil {
+		t.Fatalf("fast prefill: %v", err)
+	}
+	dp, err := dev.Prefill(dc, prompt, 0)
+	if err != nil {
+		t.Fatalf("device prefill: %v", err)
+	}
+	maxAbs, maxRel := compareLogits(t, "prefill", fp, dp)
+	t.Logf("prefill max abs %.6g rel %.6g", maxAbs, maxRel)
+	token := argmax(fp)
+	for step := range 8 {
+		want, err := fast.DecodeStep([]Cache{fc}, []int32{token})
+		if err != nil {
+			t.Fatalf("fast step %d: %v", step, err)
+		}
+		got, err := dev.DecodeStep([]Cache{dc}, []int32{token})
+		if err != nil {
+			t.Fatalf("device step %d: %v", step, err)
+		}
+		maxAbs, maxRel = compareLogits(t, fmt.Sprintf("device step %d", step), want, got)
+		if argmax(want) != argmax(got) {
+			t.Fatalf("device step %d greedy token %d, fast %d", step, argmax(got), argmax(want))
+		}
+		token = argmax(want)
+	}
+	t.Logf("device attention max abs logit difference %.6g, relative %.6g", maxAbs, maxRel)
+	stats, _ := dev.GPUStats()
+	t.Logf("device attention counters: calls=%d rows=%d device=%v", stats.Calls, stats.Rows, time.Duration(stats.DeviceNanos))
+}
+
 // BenchmarkDecodeQuantized measures the shape a single streaming request runs: a 72-token prompt
 // and 128 decode steps, reported as tokens per second of the decode loop. The prefill is outside
 // the measurement because the two paths share it in shape and the question is the per-token cost.
@@ -611,16 +672,18 @@ func BenchmarkDecodeStepQuantized(b *testing.B) {
 					fast           bool
 					serial         bool
 					fastSessionOff bool
+					deviceAttn     bool
 				}{
-					{"quantized-gpu", false, false, false, false},
-					{"quantized-gpu-all", true, false, false, false},
-					{"quantized-gpu-fast", false, true, false, false},
-					{"quantized-gpu-fast-session-off", false, true, false, true},
-					{"quantized-gpu-fast-serial", false, true, true, false},
-					{"quantized-gpu-fast-serial-session-off", false, true, true, true},
+					{"quantized-gpu", false, false, false, false, false},
+					{"quantized-gpu-all", true, false, false, false, false},
+					{"quantized-gpu-fast", false, true, false, false, false},
+					{"quantized-gpu-fast-attn", false, true, false, false, true},
+					{"quantized-gpu-fast-session-off", false, true, false, true, false},
+					{"quantized-gpu-fast-serial", false, true, true, false, false},
+					{"quantized-gpu-fast-serial-session-off", false, true, true, true, false},
 				} {
 					b.Run(fmt.Sprintf("%s/workers=%d/batch=1", arm.name, workers), func(b *testing.B) {
-						benchmarkDecodeStepGPUArm(b, path, workers, device, arm.all, arm.fast, arm.serial, arm.fastSessionOff)
+						benchmarkDecodeStepGPUArm(b, path, workers, device, arm.all, arm.fast, arm.serial, arm.fastSessionOff, arm.deviceAttn)
 					})
 				}
 			}
@@ -632,10 +695,10 @@ func BenchmarkDecodeStepQuantized(b *testing.B) {
 // false is the shipped selective upload, all true is the every-matrix upload the performance
 // page compares against it. The metrics are the per-token rates plus the counters that prove
 // which matrices ran on the device.
-func benchmarkDecodeStepGPUArm(b *testing.B, path string, workers, device int, all, fast, serial, fastSessionOff bool) {
+func benchmarkDecodeStepGPUArm(b *testing.B, path string, workers, device int, all, fast, serial, fastSessionOff, deviceAttn bool) {
 	b.Helper()
 	m, err := NewWithOptions(path, Options{Workers: workers, GPUDevice: &device, gpuAll: all, GPUFast: fast,
-		serialAttention: serial, gpuFastSessionOff: fastSessionOff})
+		serialAttention: serial, gpuFastSessionOff: fastSessionOff, deviceAttention: deviceAttn})
 	if err != nil {
 		b.Fatalf("load: %v", err)
 	}

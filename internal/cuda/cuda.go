@@ -246,3 +246,21 @@ var resultNames = map[CUresult]string{
 	916: "CUDA_ERROR_KEY_ROTATION",
 	999: "CUDA_ERROR_UNKNOWN",
 }
+
+// Slice returns a view of the buffer starting at offset with size bytes. The view aliases the
+// same allocation; callers must keep the original Buffer alive and check the bounds they need.
+func (b Buffer) Slice(offset, size int) Buffer {
+	if offset < 0 || size < 0 || offset+size > b.size {
+		return Buffer{}
+	}
+	return Buffer{ptr: DevicePtr(uint64(b.ptr) + uint64(offset)), size: size}
+}
+
+// Slice returns a view of the pinned allocation starting at offset. The view aliases the same
+// memory and is only valid until FreeHost.
+func (h HostBuffer) Slice(offset int) HostBuffer {
+	if offset < 0 || offset > h.size {
+		return HostBuffer{}
+	}
+	return HostBuffer{ptr: unsafe.Add(h.ptr, offset), size: h.size - offset}
+}

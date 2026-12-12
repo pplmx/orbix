@@ -127,3 +127,6 @@ func (e *GraphExec) Close() error { return ErrUnsupported }
 
 // RowDotPTX is empty on this platform: there is no driver to load it into.
 func RowDotPTX() []byte { return nil }
+
+// AttentionPTX is empty on this platform: there is no driver to load it into.
+func AttentionPTX() []byte { return nil }

@@ -98,6 +98,8 @@ type gpuState struct {
 	// fast, when non-nil, is the cuBLAS dequantized path's state: the handle and the FP32
 	// device copy of every uploaded matrix. It is created by UploadFast on the worker.
 	fast *fastState
+	// attn is the optional device-KV attention state; nil unless InitDeviceAttention ran.
+	attn *deviceAttentionState
 
 	vBuf   cuda.Buffer
 	vCap   int
@@ -515,6 +517,12 @@ func (st *gpuState) ensureOut(rows int) error {
 // close frees the device state in the order the driver requires: module, buffers, context.
 func (st *gpuState) close() (err error) {
 	var errs []error
+	if st.attn != nil {
+		if e := st.attn.close(st.ctx); e != nil {
+			errs = append(errs, e)
+		}
+		st.attn = nil
+	}
 	if st.fast != nil {
 		if e := st.fast.close(st.ctx); e != nil {
 			errs = append(errs, e)

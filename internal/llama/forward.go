@@ -41,6 +41,12 @@ type Model struct {
 	// default; serialAttention is the benchmark/test switch that restores the serial loop
 	// without changing the arithmetic.
 	parallelAttention bool
+	// deviceAttention keeps the single-sequence qkv projection, RoPE, KV append, attention and
+	// output projection on the device. It requires GPUFast and is an unexported experiment
+	// switch: the CPU prefill still runs, its KV is uploaded once, and decode then uses the
+	// device cache. Exact and CPU paths are unaffected.
+	deviceAttention bool
+
 	// gpuFastSession is set for GPUFast: on the fast path the session is what dispatches the
 	// parallel attention heads without a spawn per layer, and the count-five measurement
 	// favored it (86.02 vs 81.24 tok/s median). The off switch is gpuFastSessionOff.
@@ -186,6 +192,11 @@ type Options struct {
 	// GPUDevice and leaves attention, normalization and sampling on the CPU; batch and prefill
 	// still use the CPU path. The exact row-dot path is unaffected and remains the default.
 	GPUFast bool
+
+	// deviceAttention keeps qkv/attention/output projection on the device for a single
+	// sequence, after a CPU prefill whose KV cache is uploaded once. It requires GPUFast and is
+	// an unexported experiment switch; the exact and CPU paths do not see it.
+	deviceAttention bool
 }
 
 // New loads a model from a GGUF file and prepares its scratch buffers.
@@ -218,7 +229,7 @@ func NewWithOptions(path string, opts Options) (*Model, error) {
 		ropeLocal:         local,
 		run:               kernel.NewRunner(workers(opts.Workers)),
 		parallelAttention: !opts.serialAttention,
-		gpuFastSession:    opts.GPUFast && !opts.gpuFastSessionOff,
+		gpuFastSession:    opts.GPUFast && !opts.gpuFastSessionOff && !opts.deviceAttention,
 		x:                 make([]float32, cfg.Hidden),
 		xn:                make([]float32, cfg.Hidden),
 		q:                 make([]float32, cfg.Heads*cfg.HeadDim),
@@ -242,6 +253,14 @@ func NewWithOptions(path string, opts Options) (*Model, error) {
 	}
 	if opts.GPUFast {
 		if err := m.enableGPUFast(); err != nil {
+			return nil, err
+		}
+	}
+	if opts.deviceAttention {
+		if !opts.GPUFast {
+			return nil, fmt.Errorf("llama: deviceAttention requires GPUFast")
+		}
+		if err := m.enableDeviceAttention(); err != nil {
 			return nil, err
 		}
 	}

@@ -1267,6 +1267,153 @@ Correctness: the existing CPU and exact GPU tests still compare bit for bit, inc
 greedy tokens. A `-race` run over the decode/forward tests passes, and race detection is what
 covers the new concurrent `attend` calls.
 
+## Merged projection groups and pinned staging
+
+Task-33 raised the fast path to 79 tok/s but left two costs visible in the counters: the qkv and
+gate/up groups each issued one cuBLAS GEMV per component (three and two), and every group's
+activation upload and output download went through pageable memory with a context
+synchronization. Task-34 removed both.
+
+At upload time, `UploadFastGroup` dequantizes each group's matrices into one contiguous FP32
+device matrix, concatenating their rows; `FastGroupMatVec` issues **one** GEMV for the whole group
+and splits the downloaded output back into q/k/v or gate/up. o, down and lm_head stay single
+matrices. A token now makes 97 groups and 97 kernels instead of 97 groups and 169 kernels. The
+fast path also runs its copies on a dedicated CUDA stream with page-locked host buffers:
+`CopyToAsync` for the activation, `Sgemv` on the stream, `CopyFromAsync` for the output, then one
+stream synchronization per group. The cuBLAS handle is bound to that stream.
+
+Unlike task-33's fast path, the fast session now stays enabled by default: with the projection
+work gone from the CPU, the session's job is to dispatch the 14 parallel attention heads, and it
+measures faster than spawning a group per layer. `gpuFastSessionOff` is the unexported comparison
+switch.
+
+### Measurements
+
+Qwen2.5-0.5B Q4_0 single-stream DecodeStep, 2 s x 3 and 2 s x 5, host load average 5-13,
+`ORBIX_BENCH_WORKERS=32`:
+
+| run        | tok/s, three/five values                 | median |
+| ---------- | ---------------------------------------- | ------ |
+| 2 s x 3    | 92.72, 93.19, 91.12                      | 92.72  |
+| 2 s x 5    | 91.67, 92.25, 92.77, 93.68, 90.61        | 92.25  |
+
+The target of 86 tok/s is met in both runs. The same path measured 87.16, 84.47 and 83.23 tok/s
+(median 84.47) at `ORBIX_BENCH_WORKERS=128`; the worker count matters because the session may
+occupy up to half the Ps, and the fast path's CPU work is 14 attention heads, not 128 rows of
+matmul. `--workers 32` is the measured setting for `--gpu-fast`; the existing CPU session still
+wants the larger fan-out for its projections. The device time is 4.9-5.7 ms/token and the reported
+kernel count is 12417 per 128 tokens, exactly 97 per token.
+
+At workers=32 the CPU session alone measures 38.9-40.1 tok/s, so the fast path is about 2.3x that
+session; against the 55.4 tok/s CPU session at workers=128 it is about 1.7x. The 86 target was
+defined against the earlier 43 tok/s CPU session; it is met as a fixed number, and the worker
+tuning is why both baselines moved.
+
+Correctness is unchanged: `TestGPUFastMatchesCPUOnRealModel` still has max absolute logit
+difference 4.4e-5 with identical greedy tokens (the FP32 accumulation order is the only
+difference); the exact row-dot path remains bit-identical. The merged group layout is validated
+by the same real-model test, which exercises q/k/v and gate/up through the concatenated buffers.
+
+The remaining CPU cost is the attention itself, normalization, SiLU, residual and sampling. The
+next step, if the target moves again, is to keep q/k/v and attention on the device (device KV
+cache plus decode-attention kernel), which is a separate change and does not affect this
+bit-exactness contract.
+
+## Device KV cache and decode attention
+
+The merged-GEMV fast path still sent qkv to the host, ran RoPE and attention on the CPU, and sent
+the attention output back for o. Task-35 keeps that segment on the device: a single sequence's KV cache lives in device memory, qkv and o stay device-resident, and four PTX kernels do
+the bias, RoPE, KV append and decode attention. The CPU prefill is unchanged; its cache is
+uploaded once after `Prefill`.
+
+Layouts and kernels:
+
+- `qkv_bias`: q/k/v bias on the concatenated `[qdim | kvdim | kvdim]` qkv output.
+- `rope_qk`: the same NEOX/adjacent pairing as `rope.apply`, one thread per dimension pair.
+- `kv_append`: copies the new k/v into `[kvHead][maxPos][headDim]` device caches.
+- `attention_decode`: one block per head; scores, max/sum softmax and weighted value sum in
+  float32, with the 1/sqrt(headDim) scale the CPU `attnParams` applies.
+
+The device path is an unexported `Options.deviceAttention` experiment, enabled only with
+`GPUFast`; it is not a CLI flag. It refuses QK normalization, attention softcap and sliding
+windows, and it supports one sequence: the CPU prefill cache is uploaded once, and the device
+cache appends during decode. qmat exposes `InitDeviceAttention`, `UploadDeviceKV` and
+`DeviceAttention` on its worker; the backend reuses the projection fast stream and cuBLAS handle.
+Attention output is downloaded once per layer, then the existing CPU post-norm/residual runs.
+
+Correctness: `TestGPUDeviceAttentionMatchesFast` loads the same Qwen2.5-0.5B checkpoint twice --
+fast with CPU attention and fast with device attention -- and compares eight decoded logits. The
+maximum absolute logit difference measured 9.8e-6 (relative 8.9e-6), with identical greedy
+tokens; `TestAttentionKernels` checks the four kernels against a CPU reference before llama uses
+them. The exact and CPU paths are untouched.
+
+### Measurements
+
+Qwen2.5-0.5B Q4_0 single-stream DecodeStep, 2 s x 3, `ORBIX_BENCH_WORKERS=32`, host load 5-13:
+
+| path                        | tok/s, three runs   | median | ms/token    | device ms/token |
+| --------------------------- | ------------------- | ------ | ----------- | --------------- |
+| gpu-fast (CPU attention)    | 91.44, 88.70, 91.64 | 91.44  | 10.94-11.27 | 5.29-5.92       |
+| gpu-fast + device attention | 109.7, 108.1, 105.9 | 108.1  | 9.12-9.45   | 5.39-5.61       |
+
+The device path is about 18% faster and removes the CPU attention segment, but the **120 tok/s
+target is not met**: 120 tok/s is 8.33 ms, and the median path spends 5.56 ms on the device plus
+about 3.5 ms on the CPU. The device arm's counters read 73 calls and 193 kernel launches per
+token (24 device-attention layers plus the FFN/lm_head groups), against 97/97 for the fast path.
+The device KV cache at a 32k context is about 805 MiB per sequence (24 layers x 2 KV heads x
+32768 positions x 64 values x 4 bytes x K and V). The remaining CPU work is the per-layer
+RMSNorm, SiLU, residual adds and sampling; the FFN gate/up and down projections still round-trip
+to the host. The device attention
+kernels themselves are not the bottleneck (the qkv/o host round-trip was removed; the device time
+is slightly above the CPU-attention fast path because the four kernels and the KV append are added
+while the qkv download is removed).
+
+The next stage the task names is the FFN: keep gate/up, SiLU/mul, down and the residual in one
+device segment. That removes two host synchronizations per layer and the CPU SiLU, which is the
+remaining ~3 ms; it is not part of this task.
+
+## Device FFN segment
+
+The device-attention path still sent the feed-forward inputs and outputs across the host: gate/up
+downloaded 2*ffn values, the CPU ran SiLU/mul, the result was uploaded for down, and the down
+output was downloaded again. Task-36 keeps that segment on the device. A new `silu_mul` kernel
+transforms the `[gate | up]` buffer in place, down reads the transformed device buffer, and only
+the down output is downloaded. The caller still performs the per-layer RMSNorm, residual and post
+norm on the CPU; that is deliberate -- this stage removes the two FFN host round-trips and the
+CPU activation, not the remaining normalizations.
+
+`qmat.DeviceFFN` reuses the same fast stream, pinned input, device output buffer and cuBLAS
+handle as `DeviceAttention`; `DeviceAttentionLayer` gained `GateUp` and `Down`, and
+`DeviceAttentionConfig` gained `FFN`. The llama branch runs after `ffnNorm` (CPU) and before the
+existing post-norm/residual, so a numerical difference can only come from the device SiLU/down
+segment.
+
+### Measurements
+
+Qwen2.5-0.5B Q4_0 single-stream DecodeStep, 2 s x 3, `ORBIX_BENCH_WORKERS=32`:
+
+| path                          | tok/s, three runs   | median    | ms/token  | device ms/token |
+| ----------------------------- | ------------------- | --------- | --------- | --------------- |
+| device attention, FFN on CPU  | 109.7, 108.1, 105.9 | 108.1     | 9.12-9.45 | 5.39-5.61       |
+| device attention + device FFN | 167.9, 173.3, 153.5 | **167.9** | 5.77-6.52 | 4.45-4.94       |
+
+Both targets are met: the median is above 150 tok/s, and the worst sample is 153.5. The device
+arm reports 49 calls and 217 kernel launches per token (24 device-attention segments, 24 device
+FFN segments and the vocabulary projection), against 73/193 for device attention alone and 97/97
+for the host-FFN fast path. The CPU residual is about 1.4 ms/token, mostly the two RMSNorms,
+residual adds and sampling; the device segment is 4.45-4.94 ms.
+
+Correctness: with the device FFN enabled, `TestGPUDeviceAttentionMatchesFast` still compares
+eight decoded logits against the CPU-attention fast path: max absolute difference 8.2e-6,
+relative 7.7e-6, identical greedy tokens. `TestSiLUMulKernel` checks the activation against the
+same expression on the CPU; `TestAttentionKernels` covers the attention path. The exact row-dot
+and CPU paths are unchanged.
+
+The next step, if the target moves again, is the whole-layer device path: keep the hidden row on
+the device across attention and FFN, add RMSNorm and residual kernels, and download only logits.
+That would remove the remaining ~1.4 ms CPU residual and the per-layer norm copies; it was not
+needed to reach 150 tok/s and is a larger change to the numeric and buffer ownership contract.
+
 ## Roadmap
 
 The roadmap is a learning path as much as a feature list. Each version adds one conceptual layer.

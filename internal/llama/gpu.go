@@ -3,6 +3,7 @@ package llama
 import (
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/pplmx/orbix/internal/qmat"
 )
@@ -246,4 +247,106 @@ func (w *Weights) quantizedMatrices() []*qmat.Matrix {
 		}
 	}
 	return out
+}
+
+// enableDeviceAttention configures the qkv/attention/o device path. It uses the already
+// uploaded fast weights: each layer's qkv group and output matrix must be present. The CPU
+// prefill path still writes the cache, which is uploaded once before the first decode step.
+func (m *Model) enableDeviceAttention() error {
+	cfg := m.W.Config
+	if cfg.QKNorm {
+		return fmt.Errorf("llama: deviceAttention does not implement QK normalization")
+	}
+	if cfg.AttnSoftcap != 0 {
+		return fmt.Errorf("llama: deviceAttention does not implement attention softcap %g", cfg.AttnSoftcap)
+	}
+	if cfg.Experts > 0 {
+		return fmt.Errorf("llama: deviceAttention does not implement the mixed-expert feed-forward")
+	}
+	for l := range cfg.Layers {
+		if w := windowFor(cfg, l); w > 0 {
+			return fmt.Errorf("llama: deviceAttention layer %d has a sliding window (%d), unsupported", l, w)
+		}
+	}
+	layers := make([]qmat.DeviceAttentionLayer, cfg.Layers)
+	for l := range cfg.Layers {
+		layer := &m.W.Layers[l]
+		if layer.fastQKV == nil {
+			return fmt.Errorf("llama: deviceAttention layer %d has no fast qkv group", l)
+		}
+		if layer.qwo == nil {
+			return fmt.Errorf("llama: deviceAttention layer %d has no encoded output projection", l)
+		}
+		if layer.fastGateUp == nil {
+			return fmt.Errorf("llama: deviceAttention layer %d has no fast gate/up group", l)
+		}
+		if layer.qDown == nil {
+			return fmt.Errorf("llama: deviceAttention layer %d has no encoded down projection", l)
+		}
+		layers[l] = qmat.DeviceAttentionLayer{
+			QKV:    layer.fastQKV,
+			O:      layer.qwo,
+			GateUp: layer.fastGateUp,
+			Down:   layer.qDown,
+			QBias:  layer.qBias,
+			KBias:  layer.kBias,
+			VBias:  layer.vBias,
+		}
+	}
+	neoX := m.rope.layout == RopeNeox
+	if err := m.gpu.InitDeviceAttention(qmat.DeviceAttentionConfig{
+		Layers:  cfg.Layers,
+		Hidden:  cfg.Hidden,
+		Heads:   cfg.Heads,
+		KVHeads: cfg.KVHeads,
+		HeadDim: cfg.HeadDim,
+		RopeDim: cfg.RopeDim,
+		FFN:     cfg.FFN,
+		MaxPos:  cfg.ContextLen,
+		Scale:   float32(1 / math.Sqrt(float64(cfg.HeadDim))),
+		NeoX:    neoX,
+	}, layers); err != nil {
+		return fmt.Errorf("llama: %w", err)
+	}
+	m.deviceAttention = true
+	return nil
+}
+
+// uploadDeviceKV copies the CPU prefill cache into the device cache, once per layer and kv head.
+// The spans are the same rows the CPU attention reads; the device layout is contiguous by head.
+func (m *Model) uploadDeviceKV(cache Cache) error {
+	cfg := m.W.Config
+	n := cache.Len()
+	if n == 0 {
+		return nil
+	}
+	headDim := cfg.HeadDim
+	for l := range cfg.Layers {
+		for kv := range cfg.KVHeads {
+			keys, values, err := cache.spans(l, kv, n)
+			if err != nil {
+				return fmt.Errorf("llama: device KV layer %d head %d: %w", l, kv, err)
+			}
+			kHost := make([]float32, n*headDim)
+			vHost := make([]float32, n*headDim)
+			off := 0
+			for _, sp := range keys {
+				for i := range sp.rows {
+					copy(kHost[off:off+headDim], sp.row(i))
+					off += headDim
+				}
+			}
+			off = 0
+			for _, sp := range values {
+				for i := range sp.rows {
+					copy(vHost[off:off+headDim], sp.row(i))
+					off += headDim
+				}
+			}
+			if err := m.gpu.UploadDeviceKV(l, kv, kHost, vHost, n); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

@@ -34,12 +34,21 @@
 // the final logits) and cannot be merged without changing the model's data flow.
 //
 // Measured on Qwen2.5-0.5B Q4_0 on a 128-core EPYC 7742, 72-token prompt and 128 decode steps
-// through DecodeStep, medians of five runs each: one sequence 23.53 tok/s fused against 19.69
-// widened; the same checkpoint's unfused build measured 20.26 on the same session. Eight
-// sequences keep the batched multiply untouched by this change and measured 50.69 against
-// 50.31 unfused, inside the run-to-run spread. Resident memory is unchanged by that: weight
-// bytes 2,520,383,488 -> 422,496,256 (5.97x), RSS after load 2.99 GB -> 533 MB (5.61x), load
-// 2.55 s -> 2.78 s.
+// through DecodeStep, medians: one sequence 23.03-23.53 tok/s fused against 18.9-19.7 widened;
+// the same checkpoint's unfused single-sequence build measured 20.26. Eight sequences improved to
+// 54.55 against the widened path's 45.80 when the batched arm stopped taking a pool lock inside
+// every worker. Batches of two and three, which used to trail the widened path by 21% and 10%,
+// now lead it: 31.20 against 29.94 and 34.99 against 31.08 tok/s (before the batched arm changed,
+// 22.02 and 27.58). A batch of three used to finish with one activation row on a single
+// accumulator; the three-row arm removed it, and a batch of two decodes two weight rows per
+// iteration for four accumulators. Resident memory is unchanged by that: weight bytes
+// 2,520,383,488 -> 422,496,256 (5.97x), RSS after load 2.99 GB -> 533 MB (5.61x), load 2.55 s ->
+// 2.78 s.
+//
+// Four output rows at a time was also compared with one at a time for the single-sequence path on
+// cold copies of the output projection, a rotating set larger than the last-level cache
+// (BenchmarkDotRowsColdVocab): grouping stayed about 4% faster for both Q4_0 and Q8_0, so the
+// package does not switch by matrix size.
 //
 // The decode command is
 //
@@ -48,12 +57,14 @@
 //
 // Add ORBIX_BENCH_BATCH=8 for the batched shape. The single-matrix comparison is
 // BenchmarkMatVecQ4_0 against BenchmarkMatVecFloat32 in this package; the fused dispatch is
-// BenchmarkMatVecMany, the row routines BenchmarkRowDot/Rows in internal/quant, and the batched
-// loop orders BenchmarkMulVariants.
+// BenchmarkMatVecMany, the row routines BenchmarkRowDot/Rows in internal/quant, the batched loop
+// orders BenchmarkMulVariants, and the cold output-projection comparison
+// BenchmarkDotRowsColdVocab.
 //
-// The batched multiply decodes a row into a buffer that cannot be shared between workers; the
-// buffers come from a package-level pool keyed by row width, so a call reuses them instead of
-// allocating one per worker. The single-sequence path needs no such buffer at all.
+// The batched multiply decodes a weight row into a buffer that cannot be shared between workers;
+// each call takes one region from a package-level pool keyed by slot size, gives every worker a
+// padded slice, and returns it when the dispatch joins. A two-row batch decodes two weight rows
+// per iteration, so its slot holds two rows. The single-sequence path needs no such buffer.
 //
 // # The numerical contract
 //

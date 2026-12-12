@@ -239,7 +239,7 @@ func testMatMulTransposedBits(t *testing.T, typ gguf.QuantType, rawFn func(rows,
 	}
 	wide := widened(t, typ, raw, rows*cols)
 
-	for _, activations := range []int{1, 2, 7, 8, 32, 64, 65, 200} {
+	for _, activations := range []int{1, 2, 3, 5, 6, 7, 8, 32, 64, 65, 200} {
 		a := make([]float32, activations*cols)
 		for i := range a {
 			a[i] = float32(math.Sin(float64(i)*0.9)) * 0.5
@@ -257,6 +257,42 @@ func testMatMulTransposedBits(t *testing.T, typ gguf.QuantType, rawFn func(rows,
 				t.Fatalf("%d activations, %d workers: dst[%d] = %v (bits %#x), want %v (bits %#x)",
 					activations, workers, i, g, math.Float32bits(g), w, math.Float32bits(w))
 			}
+		}
+	}
+}
+
+// TestMatMulTransposedPair2UsesBothScratchRows is the regression for the two-row arm's buffer
+// contract. The arm decodes two weight rows into one worker's scratch, so the parallel path must
+// hand it two rows' worth; when it handed one, every shape in this file happened to split one
+// way and skipped the parallel branch, so the out-of-range slice was invisible.
+//
+// The shape is deliberately large enough to fan out (256x512 with two activation rows uses 16
+// parts) and is checked against the float32 kernel at two worker counts, which is also the
+// bit-exactness check for the arm itself.
+func TestMatMulTransposedPair2UsesBothScratchRows(t *testing.T) {
+	const rows, cols = 256, 512
+	raw := q4_0Raw(rows, cols, 0x5A5A)
+	m, err := qmat.New(rows, cols, gguf.Q4_0, raw)
+	if err != nil {
+		t.Fatalf("qmat.New: %v", err)
+	}
+	wide := widened(t, gguf.Q4_0, raw, rows*cols)
+	a := make([]float32, 2*cols)
+	for i := range a {
+		a[i] = float32(math.Sin(float64(i)*1.1)) * 0.6
+	}
+	want := make([]float32, 2*rows)
+	if err := kernel.MatMulTransposed(want, a, wide, 2, rows, cols); err != nil {
+		t.Fatalf("kernel.MatMulTransposed: %v", err)
+	}
+	for _, workers := range []int{1, 4, 128} {
+		got := make([]float32, 2*rows)
+		if err := m.MatMulTransposed(kernel.NewRunner(workers), got, a, 2, rows, cols); err != nil {
+			t.Fatalf("%d workers: %v", workers, err)
+		}
+		if i, g, w, ok := bitEqual(got, want); !ok {
+			t.Fatalf("%d workers: dst[%d] = %v (bits %#x), want %v (bits %#x)",
+				workers, i, g, math.Float32bits(g), w, math.Float32bits(w))
 		}
 	}
 }

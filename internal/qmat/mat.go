@@ -248,18 +248,38 @@ func (m *Matrix) MatMulTransposed(run *kernel.Runner, dst, a []float32, rows, n,
 		return nil
 	}
 	chunk := (n + parts - 1) / parts
+	// One pooled region for the call, a slot per worker. Taking a buffer inside every worker
+	// put a mutex lock on the projection's critical path -- measured as ~9% of the batch-2
+	// profile -- and the slots are padded so two workers' decoded rows cannot share a cache
+	// line.
+	// One slot per worker; the two-row arm decodes two weight rows per iteration, so its slot
+	// holds two rows' worth. The slot length is what matMulColsRow is promised; stride is the
+	// distance between slots, padded so neighbours cannot share a cache line.
+	slotLen := m.cols
+	if rows == 2 {
+		slotLen *= 2
+	}
+	stride := alignedCols(slotLen)
+	scratch := getScratch(parts * stride)
+	defer putScratch(scratch)
 	run.Parallel(parts, func(c, slot int) {
 		lo := c * chunk
 		hi := min(lo+chunk, n)
 		if lo >= hi {
 			return
 		}
-		buf := getScratch(m.cols)
-		defer putScratch(buf)
-		m.matMulColsRow(dst, a, rows, n, lo, hi, buf)
+		m.matMulColsRow(dst, a, rows, n, lo, hi, scratch[slot*stride:slot*stride+slotLen])
 	})
 	return nil
 }
+
+// slotAlign is the number of float32s that keeps one worker's decoded row on its own cache
+// lines. Two workers writing adjacent slots that share a line would ping-pong that line between
+// cores; the batched decode hands one slot to each worker for the whole call.
+const slotAlign = 16
+
+// alignedCols rounds n up to whole slotAlign units.
+func alignedCols(n int) int { return (n + slotAlign - 1) / slotAlign * slotAlign }
 
 // scratchFree lists, per column count, decoded-row buffers that are not in use.
 //
@@ -308,7 +328,11 @@ func putScratch(buf []float32) {
 // added to the activation rows' accumulators; that order is the reason the batch cost stays
 // flat: the decode is paid once per weight row, not once per activation row.
 func (m *Matrix) matMulCols(dst, a []float32, rows, n, jlo, jhi int) {
-	buf := getScratch(m.cols)
+	size := m.cols
+	if rows == 2 {
+		size *= 2
+	}
+	buf := getScratch(size)
 	defer putScratch(buf)
 	m.matMulColsRow(dst, a, rows, n, jlo, jhi, buf)
 }
@@ -316,19 +340,36 @@ func (m *Matrix) matMulCols(dst, a []float32, rows, n, jlo, jhi int) {
 // matMulColsRow computes columns [jlo,jhi) by decoding each weight row into buf once and adding
 // it to every activation row.
 //
-// The activation rows are interleaved in groups of four (and then two) with the accumulators in
-// local variables, so four or two independent addition chains are in flight while the weight
-// row is walked. Each output element still sums p in ascending order: a group's `s0..s3` each
-// receive `a[r][p]*buf[p]` for p increasing, which is the same sequence the per-row dot product
-// adds. The grouping is therefore invisible in the result and only changes how many accumulators
-// the core can overlap.
+// The activation rows are interleaved in groups of four, three, two, then one with the
+// accumulators in local variables, so as many independent addition chains as the remainder allows
+// are in flight while the weight row is walked. Each output element still sums p in ascending
+// order: a group's `s0..s3` each receive `a[r][p]*buf[p]` for p increasing, which is the same
+// sequence the per-row dot product adds. The grouping is therefore invisible in the result and
+// only changes how many accumulators the core can overlap. Without the three-row arm a batch of
+// three ran a two-row group and then one serial row, whose single accumulator was the slowest
+// part of the step.
 //
 // The loop over activation rows cannot be innermost with a slice of accumulators: that form was
 // measured against this one and lost (BenchmarkMulVariants), because every weight then does a
 // load and store of each accumulator instead of keeping it in a register.
 //
-// buf must hold Cols floats; the decode writes the whole row into it before the dots read it.
+// buf must hold Cols floats -- two rows' worth when rows is two, which is the arm that decodes
+// two weight rows at once. The decode writes the whole row into it before the dots read it.
 func (m *Matrix) matMulColsRow(dst, a []float32, rows, n, jlo, jhi int, buf []float32) {
+	if rows == 2 {
+		// Two activation rows and two weight rows decoded together put four accumulators in
+		// flight; measured ~1.16x over the two-activation-row loop on the ffn shape.
+		//
+		// The length check is a contract guard, not caller validation: this arm is reached only
+		// from MatMulTransposed, which owns the scratch. A short buffer would still slice --
+		// capacity covers the next worker's slot -- and would silently share that worker's
+		// memory, so the failure has to be made loud rather than left to the race detector.
+		if len(buf) < 2*m.cols {
+			panic(fmt.Sprintf("qmat: two-row arm needs %d scratch floats, got %d", 2*m.cols, len(buf)))
+		}
+		m.matMulColsPair2(dst, a, n, jlo, jhi, buf)
+		return
+	}
 	block, blockBytes, rowBytes := m.codec.Block, m.codec.Bytes, m.rowBytes()
 	cols := m.cols
 	for j := jlo; j < jhi; j++ {
@@ -355,6 +396,21 @@ func (m *Matrix) matMulColsRow(dst, a []float32, rows, n, jlo, jhi int, buf []fl
 			dst[(i+2)*n+j] = s2
 			dst[(i+3)*n+j] = s3
 		}
+		for ; i+3 <= rows; i += 3 {
+			a0 := a[i*cols : (i+1)*cols]
+			a1 := a[(i+1)*cols : (i+2)*cols]
+			a2 := a[(i+2)*cols : (i+3)*cols]
+			var s0, s1, s2 float32
+			for p := range cols {
+				w := buf[p]
+				s0 += a0[p] * w
+				s1 += a1[p] * w
+				s2 += a2[p] * w
+			}
+			dst[i*n+j] = s0
+			dst[(i+1)*n+j] = s1
+			dst[(i+2)*n+j] = s2
+		}
 		for ; i+2 <= rows; i += 2 {
 			a0 := a[i*cols : (i+1)*cols]
 			a1 := a[(i+1)*cols : (i+2)*cols]
@@ -375,6 +431,55 @@ func (m *Matrix) matMulColsRow(dst, a []float32, rows, n, jlo, jhi int, buf []fl
 			}
 			dst[i*n+j] = sum
 		}
+	}
+}
+
+// matMulColsPair2 computes columns [jlo,jhi) for exactly two activation rows, decoding two
+// weight rows per iteration into buf and accumulating four independent sums: (row 0, activation
+// 0), (row 1, activation 0), (row 0, activation 1) and (row 1, activation 1).
+//
+// Every output still sums p in ascending order; what changes is that the two weight rows' decode
+// arithmetic and four dots interleave, so the core has more independent work than the two-sum
+// form. buf must hold two rows of Cols floats.
+func (m *Matrix) matMulColsPair2(dst, a []float32, n, jlo, jhi int, buf []float32) {
+	cols := m.cols
+	block, blockBytes, rowBytes := m.codec.Block, m.codec.Bytes, m.rowBytes()
+	b0 := buf[:cols]
+	b1 := buf[cols : 2*cols]
+	a0 := a[:cols]
+	a1 := a[cols : 2*cols]
+	j := jlo
+	for ; j+1 < jhi; j += 2 {
+		src0 := m.raw[j*rowBytes:]
+		src1 := m.raw[(j+1)*rowBytes:]
+		for b := range cols / block {
+			m.codec.Decode(b0[b*block:b*block+block], src0[b*blockBytes:])
+			m.codec.Decode(b1[b*block:b*block+block], src1[b*blockBytes:])
+		}
+		var s00, s10, s01, s11 float32
+		for p := range cols {
+			w0, w1 := b0[p], b1[p]
+			x0, x1 := a0[p], a1[p]
+			s00 += x0 * w0
+			s10 += x1 * w0
+			s01 += x0 * w1
+			s11 += x1 * w1
+		}
+		dst[j], dst[n+j] = s00, s10
+		dst[j+1], dst[n+j+1] = s01, s11
+	}
+	for ; j < jhi; j++ {
+		src := m.raw[j*rowBytes:]
+		for b := range cols / block {
+			m.codec.Decode(b0[b*block:b*block+block], src[b*blockBytes:])
+		}
+		var s0, s1 float32
+		for p := range cols {
+			w := b0[p]
+			s0 += a0[p] * w
+			s1 += a1[p] * w
+		}
+		dst[j], dst[n+j] = s0, s1
 	}
 }
 

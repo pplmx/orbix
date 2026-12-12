@@ -709,7 +709,7 @@ float32, which is why a 0.5B checkpoint is 2.3 GiB resident. `--quantized-weight
 bench) instead keeps 2-D Q4_0/Q8_0 matrices in their encoded blocks and decodes each block
 inside the multiply; `internal/qmat` does that with the same float32 values and accumulation
 order, and the two paths are compared bit for bit in `internal/llama/quantized_test.go`. On
-Qwen2.5-0.5B Q4_0, five runs each:
+Qwen2.5-0.5B Q4_0, medians of three to five runs each:
 
 | figure               |         float32 |      `--quantized-weights` |
 | -------------------- | --------------: | -------------------------: |
@@ -717,7 +717,9 @@ Qwen2.5-0.5B Q4_0, five runs each:
 | RSS after load       |         2.99 GB |       0.53 GB (5.61x less) |
 | load time            |         2.547 s |            2.782 s (+9.2%) |
 | single-stream decode |     18.91 tok/s |       23.53 tok/s (+24.4%) |
-| batch-8 decode       |     45.48 tok/s |       50.69 tok/s (+11.5%) |
+| batch-2 decode       |     29.94 tok/s |       31.20 tok/s (+4.2%)  |
+| batch-3 decode       |     31.08 tok/s |       34.99 tok/s (+12.6%) |
+| batch-8 decode       |     45.80 tok/s |       54.55 tok/s (+19.1%) |
 
 Two changes produced those figures, and both keep each output's p-ascending sum unchanged. The
 batched loop decodes a weight row once and keeps four activation rows' accumulators in flight,
@@ -728,11 +730,13 @@ rows in each row-dot routine are the other half of the gain. The remaining 72 ba
 dependent projections (attention output, the down projection, and the final logits), so this
 route stops at 23.53 tok/s; 25 was not reached. The first version of this section reported
 40.49 tok/s at batch eight and called the batched form a loss; the row-interleaved loop is what
-changed that.
+changed that. A later pass added a two-row arm (two weight rows decoded per iteration), a
+three-accumulator arm for a batch of three, and one pool reservation per call instead of one
+per worker. The last change is why batch eight moved from 50.69 to 54.55; batches two and three,
+which trailed the widened path before it, now lead it.
 The flag is still off by default, but the reason is coverage rather than a throughput loss: only
 2-D Q4_0/Q8_0 tensors whose row ends on a 32-weight block boundary are kept encoded, so other
-formats and 3-D expert stacks widen exactly as before, and load is 9.2% slower. Batches of two or
-three use a two-row/one-row remainder rather than the four-row group and gain less. Measure the
+formats and 3-D expert stacks widen exactly as before, and load is 9.2% slower. Measure the
 checkpoint before enabling it; the command below prints both arms.
 
 ```sh

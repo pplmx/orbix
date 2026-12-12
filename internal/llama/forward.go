@@ -100,7 +100,7 @@ type Options struct {
 	// gains only when the row dots keep several accumulators in flight; a batch amortises one
 	// widened read over several rows, and the fused path has to interleave those rows to keep up.
 	// On Qwen2.5-0.5B Q4_0 with 128 workers it measured 23.53 vs 18.91 tok/s for one sequence and
-	// 50.69 vs 45.48 for eight, so the batched form is not a blanket loss. internal/qmat's
+	// 54.55 vs 45.80 for eight, so the batched form is not a blanket loss. internal/qmat's
 	// package comment has the conditions and the command. The numbers never change: the fused
 	// path decodes each block to the same float32 values the widening path holds and accumulates
 	// in the same order, and its tests compare bit patterns.

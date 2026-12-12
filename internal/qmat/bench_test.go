@@ -101,7 +101,7 @@ func BenchmarkMatMulTransposed(b *testing.B) {
 		if err := quant.Decode(gguf.Q4_0, raw, wide); err != nil {
 			b.Fatal(err)
 		}
-		for _, activations := range []int{1, 8} {
+		for _, activations := range []int{1, 2, 3, 8} {
 			a := make([]float32, activations*s.cols)
 			for i := range a {
 				a[i] = float32((i%17)-8) / 64

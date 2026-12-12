@@ -99,8 +99,8 @@ type Options struct {
 	// the fused loop decodes every weight on every call, so one sequence reading a large matrix
 	// gains only when the row dots keep several accumulators in flight; a batch amortises one
 	// widened read over several rows, and the fused path has to interleave those rows to keep up.
-	// On Qwen2.5-0.5B Q4_0 with 128 workers it measured 20.71 vs 19.24 tok/s for one sequence and
-	// 51.61 vs 46.63 for eight, so the batched form is not a blanket loss. internal/qmat's
+	// On Qwen2.5-0.5B Q4_0 with 128 workers it measured 23.53 vs 18.91 tok/s for one sequence and
+	// 50.69 vs 45.48 for eight, so the batched form is not a blanket loss. internal/qmat's
 	// package comment has the conditions and the command. The numbers never change: the fused
 	// path decodes each block to the same float32 values the widening path holds and accumulates
 	// in the same order, and its tests compare bit patterns.
@@ -264,15 +264,9 @@ func (m *Model) attention(cache Cache, l int, pos int) error {
 	if err := kernel.RMSNorm(m.xn, m.x, layer.attnNorm, cfg.RMSNormEps); err != nil {
 		return err
 	}
-	// Three projections of the same normalized input. wq is [hidden, qDim] and
-	// MatVec produces one output per row, which is exactly the layout.
-	if err := m.matVec(m.q, layer.wq, layer.qwq, m.xn, cfg.Heads*cfg.HeadDim, cfg.Hidden); err != nil {
-		return err
-	}
-	if err := m.matVec(m.k, layer.wk, layer.qwk, m.xn, cfg.kvDim(), cfg.Hidden); err != nil {
-		return err
-	}
-	if err := m.matVec(m.v, layer.wv, layer.qwv, m.xn, cfg.kvDim(), cfg.Hidden); err != nil {
+	// Three projections of the same normalized input, in one dispatch when all three tensors
+	// are encoded. wq is [hidden, qDim] and MatVec produces one output per row.
+	if err := m.matVecQKV(m.q, m.k, m.v, m.xn, layer); err != nil {
 		return err
 	}
 	if err := m.addBias(layer, 1); err != nil {
@@ -387,11 +381,9 @@ func (m *Model) feedForward(l int) error {
 	if err := kernel.RMSNorm(m.xn, m.x, layer.ffnNorm, cfg.RMSNormEps); err != nil {
 		return err
 	}
-	// Llama's FFN is gated: up(x) * silu(gate(x)), then down().
-	if err := m.matVec(m.gate, layer.wGate, layer.qGate, m.xn, cfg.FFN, cfg.Hidden); err != nil {
-		return err
-	}
-	if err := m.matVec(m.up, layer.wUp, layer.qUp, m.xn, cfg.FFN, cfg.Hidden); err != nil {
+	// Llama's FFN is gated: up(x) * silu(gate(x)), then down(). Gate and up share x, so they
+	// take one fused dispatch when both are encoded.
+	if err := m.matVecGateUp(m.gate, m.up, m.xn, layer); err != nil {
 		return err
 	}
 	m.W.Config.activateGate(m.gate)

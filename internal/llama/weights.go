@@ -604,6 +604,50 @@ func (m *Model) matVec(dst, w []float32, q *qmat.Matrix, v []float32, n, k int) 
 	return m.run.MatVec(dst, w, v, n, k)
 }
 
+// matVecQKV projects x into the query, key and value buffers.
+//
+// When all three tensors are encoded, one qmat dispatch covers the three matrices: they share x,
+// and a decode step was paying a dispatch-and-join barrier for each. A mixed layer -- one tensor
+// widened because the file stored it as F32, or one format this build does not fuse -- falls back
+// to the per-tensor calls, which is the only route that handles a widened weight anyway. The
+// fused dispatch is bit-identical to those calls, so the choice is invisible in the output.
+func (m *Model) matVecQKV(dstQ, dstK, dstV, x []float32, layer *layer) error {
+	cfg := m.W.Config
+	qdim, kvdim := cfg.Heads*cfg.HeadDim, cfg.kvDim()
+	if layer.qwq != nil && layer.qwk != nil && layer.qwv != nil {
+		targets := [3]qmat.MatVecTarget{
+			{Dst: dstQ[:qdim], Matrix: layer.qwq},
+			{Dst: dstK[:kvdim], Matrix: layer.qwk},
+			{Dst: dstV[:kvdim], Matrix: layer.qwv},
+		}
+		return qmat.MatVecMany(m.run, x, targets[:])
+	}
+	if err := m.matVec(dstQ, layer.wq, layer.qwq, x, qdim, cfg.Hidden); err != nil {
+		return err
+	}
+	if err := m.matVec(dstK, layer.wk, layer.qwk, x, kvdim, cfg.Hidden); err != nil {
+		return err
+	}
+	return m.matVec(dstV, layer.wv, layer.qwv, x, kvdim, cfg.Hidden)
+}
+
+// matVecGateUp projects x into the feed-forward gate and up buffers, in one dispatch when both
+// tensors are encoded. It is matVecQKV's pair-shaped counterpart and falls back the same way.
+func (m *Model) matVecGateUp(dstGate, dstUp, x []float32, layer *layer) error {
+	cfg := m.W.Config
+	if layer.qGate != nil && layer.qUp != nil {
+		targets := [2]qmat.MatVecTarget{
+			{Dst: dstGate[:cfg.FFN], Matrix: layer.qGate},
+			{Dst: dstUp[:cfg.FFN], Matrix: layer.qUp},
+		}
+		return qmat.MatVecMany(m.run, x, targets[:])
+	}
+	if err := m.matVec(dstGate, layer.wGate, layer.qGate, x, cfg.FFN, cfg.Hidden); err != nil {
+		return err
+	}
+	return m.matVec(dstUp, layer.wUp, layer.qUp, x, cfg.FFN, cfg.Hidden)
+}
+
 // matMulTransposed computes dst = a @ wᵀ for rows activation rows, through the encoded form when
 // q is set. It is matVec's counterpart for the batched paths and exists for the same reason.
 func (m *Model) matMulTransposed(dst, w []float32, q *qmat.Matrix, a []float32, rows, n, k int) error {

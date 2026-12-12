@@ -25,24 +25,31 @@
 // accumulators -- also for a batch: four activation rows' additions are independent, so the
 // fused path keeps the weight read saving instead of serialising on one accumulator per row.
 //
+// Shared-input projections are one dispatch. Query, key and value read the same normalized
+// activation, as do the feed-forward gate and up projections; MatVecMany takes the several
+// matrices and one v, flattens their row groups, and schedules the combined set once. A decode
+// step's projection count falls from 169 to 97, and the merged dispatch also spreads the small
+// matrices' rows over all workers instead of running a 64-row projection on its own fan-out.
+// The remaining barriers separate dependent projections (attention output, the down projection,
+// the final logits) and cannot be merged without changing the model's data flow.
+//
 // Measured on Qwen2.5-0.5B Q4_0 on a 128-core EPYC 7742, 72-token prompt and 128 decode steps
-// through DecodeStep, medians of three runs each: one sequence 20.71 tok/s fused against 19.24
-// widened; eight sequences 51.61 against 46.63. The single-sequence result is a small gain, not
-// the 1.3x the row routines show in isolation, because a decode step is a chain of 169
-// projections and the small ones are bounded by the dispatch latency between them rather than by
-// their arithmetic: an empty 128-part dispatch costs about 150 us (internal/kernel's dispatch
-// benchmarks), which is the same order as several of the per-projection computations. Resident
-// memory is unchanged by that: weight bytes 2,520,383,488 -> 422,496,256 (5.97x), RSS after load
-// 2.99 GB -> 533 MB (5.61x), load 2.55 s -> 2.78 s.
+// through DecodeStep, medians of five runs each: one sequence 23.53 tok/s fused against 19.69
+// widened; the same checkpoint's unfused build measured 20.26 on the same session. Eight
+// sequences keep the batched multiply untouched by this change and measured 50.69 against
+// 50.31 unfused, inside the run-to-run spread. Resident memory is unchanged by that: weight
+// bytes 2,520,383,488 -> 422,496,256 (5.97x), RSS after load 2.99 GB -> 533 MB (5.61x), load
+// 2.55 s -> 2.78 s.
 //
 // The decode command is
 //
 //	MODEL=<file.gguf> ORBIX_BENCH_WORKERS=128 go test -run '^$' \
-//	  -bench BenchmarkDecodeStepQuantized -benchtime=2s -count=3 ./internal/llama/
+//	  -bench BenchmarkDecodeStepQuantized -benchtime=2s -count=5 ./internal/llama/
 //
 // Add ORBIX_BENCH_BATCH=8 for the batched shape. The single-matrix comparison is
-// BenchmarkMatVecQ4_0 against BenchmarkMatVecFloat32 in this package; the row routines are
-// BenchmarkRowDot/Rows in internal/quant, and the batched loop orders are BenchmarkMulVariants.
+// BenchmarkMatVecQ4_0 against BenchmarkMatVecFloat32 in this package; the fused dispatch is
+// BenchmarkMatVecMany, the row routines BenchmarkRowDot/Rows in internal/quant, and the batched
+// loop orders BenchmarkMulVariants.
 //
 // The batched multiply decodes a row into a buffer that cannot be shared between workers; the
 // buffers come from a package-level pool keyed by row width, so a call reuses them instead of
@@ -76,7 +83,8 @@
 // never splits it: float32 addition is not associative. Within one worker, the row-dot paths
 // interleave a group of four output rows and the batched path interleaves four activation rows,
 // which is instruction-level parallelism: four independent accumulators, each still summing its
-// own output in ascending weight order. The fan-out is asked of kernel.Runner.Parts, so this
-// package inherits the kernel's measured crossover instead of carrying a second copy of the
-// constants.
+// own output in ascending weight order. MatVecMany extends the same grouping across matrices
+// that share an activation vector, so its dispatch covers several matrices' row groups at once.
+// The fan-out is asked of kernel.Runner.Parts, so this package inherits the kernel's measured
+// crossover instead of carrying a second copy of the constants.
 package qmat

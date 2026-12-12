@@ -709,21 +709,26 @@ float32, which is why a 0.5B checkpoint is 2.3 GiB resident. `--quantized-weight
 bench) instead keeps 2-D Q4_0/Q8_0 matrices in their encoded blocks and decodes each block
 inside the multiply; `internal/qmat` does that with the same float32 values and accumulation
 order, and the two paths are compared bit for bit in `internal/llama/quantized_test.go`. On
-Qwen2.5-0.5B Q4_0, three runs each:
+Qwen2.5-0.5B Q4_0, five runs each:
 
 | figure               |         float32 |      `--quantized-weights` |
 | -------------------- | --------------: | -------------------------: |
 | resident weights     | 2,520,383,488 B | 422,496,256 B (5.97x less) |
 | RSS after load       |         2.99 GB |       0.53 GB (5.61x less) |
 | load time            |         2.547 s |            2.782 s (+9.2%) |
-| single-stream decode |     19.24 tok/s |        20.71 tok/s (+7.6%) |
-| batch-8 decode       |     46.63 tok/s |       51.61 tok/s (+10.7%) |
+| single-stream decode |     18.91 tok/s |       23.53 tok/s (+24.4%) |
+| batch-8 decode       |     45.48 tok/s |       50.69 tok/s (+11.5%) |
 
-The batched result is newer than the first version of this section, which reported 40.49 tok/s at
-batch eight and called the batched form a loss. That was true of a loop that finished one
-activation row's dot product before starting the next; the current loop decodes a weight row once
-and keeps four activation rows' accumulators in flight, and each output element still sums p in
-ascending order. The single-stream row dots interleave four output rows for the same reason.
+Two changes produced those figures, and both keep each output's p-ascending sum unchanged. The
+batched loop decodes a weight row once and keeps four activation rows' accumulators in flight,
+instead of finishing one row's dependent dot product before starting the next. The single-stream
+path fuses the query/key/value and gate/up projections -- they share their input vector -- into
+one dispatch, so a token pays 97 projection barriers instead of 169; the four interleaved output
+rows in each row-dot routine are the other half of the gain. The remaining 72 barriers separate
+dependent projections (attention output, the down projection, and the final logits), so this
+route stops at 23.53 tok/s; 25 was not reached. The first version of this section reported
+40.49 tok/s at batch eight and called the batched form a loss; the row-interleaved loop is what
+changed that.
 The flag is still off by default, but the reason is coverage rather than a throughput loss: only
 2-D Q4_0/Q8_0 tensors whose row ends on a 32-weight block boundary are kept encoded, so other
 formats and 3-D expert stacks widen exactly as before, and load is 9.2% slower. Batches of two or
@@ -732,7 +737,7 @@ checkpoint before enabling it; the command below prints both arms.
 
 ```sh
 MODEL=/path/to/qwen2.5-0.5b-instruct-q4_0.gguf ORBIX_BENCH_WORKERS=128 \
-  go test -run '^$' -bench BenchmarkDecodeStepQuantized -benchtime=2s -count=3 \
+  go test -run '^$' -bench BenchmarkDecodeStepQuantized -benchtime=2s -count=5 \
   -timeout 30m ./internal/llama/
 # add ORBIX_BENCH_BATCH=8 for the batched shape
 ```

@@ -595,15 +595,23 @@ func (b *decodeBatch) attention(m *Model, caches []Cache, l int) error {
 	if err := m.normRowWise(rowsFromDecode(b, cfg), layer.attnNorm); err != nil {
 		return err
 	}
-	// The projections are the batched part: [n, hidden] x [hidden, out].
-	if err := m.matMulTransposed(b.q, layer.wq, layer.qwq, b.xn, n, qdim, cfg.Hidden); err != nil {
-		return err
-	}
-	if err := m.matMulTransposed(b.k, layer.wk, layer.qwk, b.xn, n, kvdim, cfg.Hidden); err != nil {
-		return err
-	}
-	if err := m.matMulTransposed(b.v, layer.wv, layer.qwv, b.xn, n, kvdim, cfg.Hidden); err != nil {
-		return err
+	// The projections are the batched part: [n, hidden] x [hidden, out]. A single-row batch is
+	// the one-sequence decode shape and takes the fused q/k/v dispatch; more rows keep the
+	// batched multiply, whose per-row dot products are interleaved.
+	if n == 1 {
+		if err := m.matVecQKV(b.q, b.k, b.v, b.xn[:cfg.Hidden], layer); err != nil {
+			return err
+		}
+	} else {
+		if err := m.matMulTransposed(b.q, layer.wq, layer.qwq, b.xn, n, qdim, cfg.Hidden); err != nil {
+			return err
+		}
+		if err := m.matMulTransposed(b.k, layer.wk, layer.qwk, b.xn, n, kvdim, cfg.Hidden); err != nil {
+			return err
+		}
+		if err := m.matMulTransposed(b.v, layer.wv, layer.qwv, b.xn, n, kvdim, cfg.Hidden); err != nil {
+			return err
+		}
 	}
 	if err := m.addBiasTo(layer, b.q, b.k, b.v, n); err != nil {
 		return err
@@ -819,11 +827,17 @@ func (m *Model) feedForwardRows(r ffnRows, layer *layer, cfg Config) error {
 	if cfg.Experts > 0 {
 		return m.feedForwardMoERows(r, layer, cfg)
 	}
-	if err := m.matMulTransposed(r.gate, layer.wGate, layer.qGate, r.xn, n, ffn, hidden); err != nil {
-		return err
-	}
-	if err := m.matMulTransposed(r.up, layer.wUp, layer.qUp, r.xn, n, ffn, hidden); err != nil {
-		return err
+	if n == 1 {
+		if err := m.matVecGateUp(r.gate, r.up, r.xn[:hidden], layer); err != nil {
+			return err
+		}
+	} else {
+		if err := m.matMulTransposed(r.gate, layer.wGate, layer.qGate, r.xn, n, ffn, hidden); err != nil {
+			return err
+		}
+		if err := m.matMulTransposed(r.up, layer.wUp, layer.qUp, r.xn, n, ffn, hidden); err != nil {
+			return err
+		}
 	}
 	cfg.activateGate(r.gate[:n*ffn])
 	if err := kernel.MulInPlace(r.up[:n*ffn], r.gate[:n*ffn]); err != nil {

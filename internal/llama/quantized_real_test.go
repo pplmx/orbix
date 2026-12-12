@@ -47,7 +47,7 @@ func TestQuantizedMatchesWidenedOnRealModel(t *testing.T) {
 		prompt[i] = int32((i*7 + 1) % cfg.VocabSize)
 	}
 
-	for _, workers := range []int{1, 4} {
+	for _, workers := range []int{1, 4, 128} {
 		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
 			wide, err := NewWithOptions(path, Options{Workers: workers})
 			if err != nil {

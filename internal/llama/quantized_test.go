@@ -187,6 +187,15 @@ func TestQuantizedWeightsMatchTheWidenedPath(t *testing.T) {
 			if got, want := fused.W.Params(), wide.W.Params(); got != want {
 				t.Fatalf("Params() = %d on the quantized load, want %d", got, want)
 			}
+			// The fixture encodes these five, so the fused dispatch is the branch under test;
+			// a nil here would silently fall back to the per-tensor path and the comparison
+			// would prove nothing about it.
+			first := &fused.W.Layers[0]
+			if first.qwq == nil || first.qwk == nil || first.qwv == nil ||
+				first.qGate == nil || first.qUp == nil {
+				t.Fatal("the fused q/k/v or gate/up branch is unreachable: a participating " +
+					"projection is not encoded")
+			}
 
 			cfg := wide.Config()
 			tokens := []int32{1, 2, 3, 5}
@@ -251,6 +260,28 @@ func TestQuantizedWeightsMatchTheWidenedPath(t *testing.T) {
 				t.Fatalf("quantized DecodeStep: %v", err)
 			}
 			equalBits(t, "batched decode logits", want, got)
+
+			// A one-sequence DecodeStep is the single-row shape: q/k/v and gate/up take the
+			// fused dispatch there, which the two-sequence pass above does not reach.
+			singleCaches := func(m *Model) []Cache {
+				c, err := NewKVCache(cfg, c.ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := m.Prefill(c, promptA, 0); err != nil {
+					t.Fatalf("Prefill single: %v", err)
+				}
+				return []Cache{c}
+			}
+			want, err = wide.DecodeStep(singleCaches(wide), []int32{6})
+			if err != nil {
+				t.Fatalf("widened single-row DecodeStep: %v", err)
+			}
+			got, err = fused.DecodeStep(singleCaches(fused), []int32{6})
+			if err != nil {
+				t.Fatalf("quantized single-row DecodeStep: %v", err)
+			}
+			equalBits(t, "single-row decode logits", want, got)
 
 			// Embedding pooling reads the residual stream and the output norm, not the logits,
 			// so it exercises the embedding lookup through a path the others do not.
@@ -369,15 +400,30 @@ func TestQuantizedWeightsMatchTiedModel(t *testing.T) {
 	}
 	cfg := wide.Config()
 	tokens := []int32{1, 2, 3, 5}
-	want, err := wide.Prefill(mustCache(t, cfg, c.ctx), tokens, 0)
+	wideCache, fusedCache := mustCache(t, cfg, c.ctx), mustCache(t, cfg, c.ctx)
+	want, err := wide.Prefill(wideCache, tokens, 0)
 	if err != nil {
 		t.Fatalf("widened Prefill: %v", err)
 	}
-	got, err := fused.Prefill(mustCache(t, cfg, c.ctx), tokens, 0)
+	got, err := fused.Prefill(fusedCache, tokens, 0)
 	if err != nil {
 		t.Fatalf("quantized Prefill: %v", err)
 	}
 	equalBits(t, "tied prefill logits", want, got)
+
+	// Single-token Forward is the fused q/k/v and gate/up path with a tied output projection.
+	for step := range 3 {
+		pos := len(tokens) + step
+		want, err = wide.Forward(wideCache, int(tokens[0]), pos)
+		if err != nil {
+			t.Fatalf("widened Forward at %d: %v", pos, err)
+		}
+		got, err = fused.Forward(fusedCache, int(tokens[0]), pos)
+		if err != nil {
+			t.Fatalf("quantized Forward at %d: %v", pos, err)
+		}
+		equalBits(t, fmt.Sprintf("tied decode logits at %d", pos), want, got)
+	}
 }
 
 // TestQuantizedMoEMixesWidenedExperts is the mixed-representation case: the router and the dense
@@ -417,6 +463,25 @@ func TestQuantizedMoEMixesWidenedExperts(t *testing.T) {
 		t.Fatalf("quantized Prefill: %v", err)
 	}
 	equalBits(t, "MoE prefill logits", want, got)
+
+	// Single-row DecodeStep fuses q/k/v; the expert stack stays widened and must still produce
+	// the widened path's bits.
+	wideCache, fusedCache := mustCache(t, cfg, c.ctx), mustCache(t, cfg, c.ctx)
+	if _, err := wide.Prefill(wideCache, tokens, 0); err != nil {
+		t.Fatalf("widened Prefill: %v", err)
+	}
+	if _, err := fused.Prefill(fusedCache, tokens, 0); err != nil {
+		t.Fatalf("quantized Prefill: %v", err)
+	}
+	want, err = wide.DecodeStep([]Cache{wideCache}, []int32{6})
+	if err != nil {
+		t.Fatalf("widened single-row DecodeStep: %v", err)
+	}
+	got, err = fused.DecodeStep([]Cache{fusedCache}, []int32{6})
+	if err != nil {
+		t.Fatalf("quantized single-row DecodeStep: %v", err)
+	}
+	equalBits(t, "MoE single-row decode logits", want, got)
 }
 
 // TestQuantizedOptionWithNothingToKeep loads a fixture whose hidden width is not block-aligned, so

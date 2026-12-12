@@ -112,7 +112,7 @@ jobs:
       # tag is worse than no image, because pull-by-tag is the whole interface.
       #
       # QEMU is needed because arm64 is built on this amd64 runner. The Dockerfile cross-compiles
-      # (FROM --platform=$BUILDPLATFORM), so only the final `COPY` and `FROM scratch` layers are
+      # (FROM --platform=$BUILDPLATFORM), so only the final runtime `COPY` and base layers are
       # assembled per-platform -- the Go build itself runs natively.
       - name: set up QEMU
         uses: docker/setup-qemu-action@v4
@@ -179,7 +179,7 @@ jobs:
 
       # The published image is pulled back and started, not just inspected. Two things can only
       # be wrong in the artifact rather than in the build: the tag it reports, and whether a
-      # `scratch` image with no shell can actually reach the point of answering /healthz -- the
+      # shell-less distroless image can actually reach the point of answering /healthz -- the
       # whole reason `orbix healthcheck` exists.
       #
       # amd64 is enough for this: the arm64 manifest entry is checked above, and running it here

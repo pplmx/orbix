@@ -12,10 +12,10 @@ import (
 
 // cmdHealthcheck implements "orbix healthcheck": probe a running server's /healthz.
 //
-// It exists for the container case. The runtime image is `scratch` -- the binary is statically
-// linked, so nothing else is needed -- and that means there is no curl, no wget and no shell to
-// write a probe in. A `HEALTHCHECK` line and a Kubernetes httpGet probe both need an http client
-// that is already inside the image, and this command is that client.
+// It exists for the container case. The runtime image is a distroless Debian base (the CUDA
+// binding makes the binary dynamically linked to libc), so there is no curl, no wget and no
+// shell to write a probe in. A `HEALTHCHECK` line and a Kubernetes httpGet probe both need an
+// http client that is already inside the image, and this command is that client.
 //
 // The check is deliberately the same request a load balancer would make, rather than a "is the
 // process alive" test: /healthz is answered from the HTTP layer after the engine exists, so a

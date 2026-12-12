@@ -1069,9 +1069,14 @@ multi-model gateway. [Deployment](deployment.md#multiple-models) covers the boun
 
 ## In a container
 
-The repository ships a `Dockerfile` that builds the binary and puts it in a `scratch` image.
-That is possible because the build is statically linked: measured, `ldd` says "not a dynamic
-executable" and the ELF has no dynamic section, so the runtime needs no libc and no shell.
+The repository ships a `Dockerfile` that builds the binary and puts it in a distroless
+`base-debian12` image. The build is **not static**: `CGO_ENABLED=0` keeps the Go code free of
+cgo, but purego binds the CUDA driver through `//go:cgo_import_dynamic`, and the Go linker then
+records libdl, libpthread and libc as `DT_NEEDED`. Measured, `readelf -d` lists those three and
+the kernel loader resolves them at startup, so a `scratch` image -- which has no
+`/lib64/ld-linux` and no libc -- cannot start the binary at all. Distroless supplies the glibc
+loader, libc, libdl, libpthread and the CA bundle, and still has no shell, curl or package
+manager.
 
 ```bash
 docker build -t orbix --build-arg VERSION=v0.1.0 --build-arg COMMIT="$(git rev-parse --short HEAD)" .
@@ -1083,6 +1088,17 @@ The image does not contain a model. A checkpoint is hundreds of megabytes to sev
 and belongs in a volume or a derived image; the default `CMD` names `/models/model.gguf` as a
 placeholder so that a run without a `--model` fails with a path rather than starting a server
 with nothing to serve.
+
+**GPU access comes from the runtime, not the image.** The image contains no libcuda, no NVIDIA
+driver and no container toolkit. `orbix gpu-info` and `serve --gpu-device N` work only when the
+host's driver is injected -- `docker run --gpus all ...` with the NVIDIA Container Toolkit, or a
+Kubernetes runtime class plus the device plugin. Without injection, `gpu-info` exits non-zero
+with `cuda: CUDA driver unavailable: dlopen libcuda.so.1: ...` rather than crashing, and the
+default CPU path is unaffected. The image runs as uid 65534, so a runtime that needs extra group
+membership for device nodes is the runtime's configuration, not a Dockerfile change. The PTX is
+compiled for compute_80, so the host driver must be recent enough to JIT it; the driver measured
+here is 595.45.04 (CUDA 13.2). GPU resource requests, the device plugin and node pools are
+outside this repository's manifests.
 
 **`healthcheck` honours `http_proxy`, which a container can turn into a restart loop.** It builds a
 plain `http.Client`, so `HTTP_PROXY`/`http_proxy` applies to it like any other Go request. When
@@ -1123,15 +1139,17 @@ context `.dockerignore` produces rather than from the working tree:
   go command stops with `error obtaining VCS status: exit status 128`. Version metadata comes
   from `--build-arg` instead, because a build context has no reliable `.git` and stamping a wrong
   commit hash is worse than stamping none.
-- **The CA bundle is copied in.** Trace export is OTLP over HTTP, which means TLS to any real
-  collector, and `scratch` has no certificate store -- so without it every span fails with
-  `x509: certificate signed by unknown authority` and only `orbix_trace_spans_dropped_total`
-  shows it.
+- **The CA bundle comes from the base image.** Trace export is OTLP over HTTP, which means TLS
+  to any real collector. The distroless base ships the Debian bundle at
+  `/etc/ssl/certs/ca-certificates.crt` and sets `SSL_CERT_FILE`, so the exporter can verify a
+  collector without a `COPY`; an image without a certificate store would fail every span with
+  `x509: certificate signed by unknown authority`, visible only in
+  `orbix_trace_spans_dropped_total`.
 
 ### Probing it
 
-`scratch` has no curl, no wget and no shell, so both probe mechanisms need an http client that is
-already in the image. `orbix healthcheck` is that client, and it is what the image's
+Distroless has no curl, no wget and no shell, so both probe mechanisms need an http client that
+is already in the image. `orbix healthcheck` is that client, and it is what the image's
 `HEALTHCHECK` line runs:
 
 ```bash

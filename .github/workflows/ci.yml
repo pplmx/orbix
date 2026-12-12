@@ -249,10 +249,10 @@ jobs:
   # ARG-to-ldflags wiring, the .dockerignore exclusions, the HEALTHCHECK port falling inside the
   # CMD's -- and that reading is what was done while writing it. What reading cannot settle is
   # whether the image builds at all: `FROM golang:1.27` names a tag, and a tag either resolves on
-  # the runner or does not, and the scratch stage copies two paths that either exist in the
+  # the runner or does not, and the runtime stage copies the binary into a base that either
   # builder or do not.
   #
-  # The run step matters as much as the build. A scratch image has no shell, so the HEALTHCHECK
+  # The run step matters as much as the build. A distroless image has no shell, so the HEALTHCHECK
   # runs /orbix healthcheck -- the whole reason that command exists. Building the image without
   # starting it would leave the one thing the command was written for unverified.
   docker:
@@ -297,7 +297,8 @@ jobs:
       # success for it.
       # The image declares a non-root uid, and this checks the declaration rather than assuming
       # it: a `USER` line that named a missing account would still show up in the config while
-      # the process ran as a different uid, and `scratch` has no /etc/passwd to fall back on.
+      # the process ran as a different uid, and the distroless base has no matching passwd
+      # entry for 65534 to fall back on.
       - name: the image runs as a non-root user
         env:
           # Through a variable for the same reason as the health status below: docker inspect -f

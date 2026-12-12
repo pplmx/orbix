@@ -1,9 +1,17 @@
 # A container for `orbix serve`.
 #
-# The binary is statically linked with CGO_ENABLED=0 -- verified: `ldd` reports "not a dynamic
-# executable" and the ELF has no dynamic section -- so the runtime image needs no libc, no
-# libgcc, and no shell. `scratch` is therefore the honest base: it holds the binary, the CA
-# bundle for outbound OTLP, and nothing else.
+# CGO_ENABLED=0 no longer means statically linked. purego binds the CUDA driver through
+# `//go:cgo_import_dynamic`, and the Go linker records libdl, libpthread and libc as DT_NEEDED;
+# measured, `readelf -d` lists those three and the kernel loader resolves them at startup. A
+# `scratch` image has no /lib64/ld-linux and no libc, so the binary cannot start there. The
+# runtime stage is distroless base-debian12 instead: it supplies exactly the glibc loader, libc,
+# libdl, libpthread and CA certificates, and still has no shell, no package manager and no
+# curl.
+#
+# It also does not include libcuda or the NVIDIA driver. `orbix gpu-info` and
+# `serve --gpu-device` need the NVIDIA container runtime (or `--gpus` / a device plugin) to
+# inject the host driver's libcuda; without it `gpu-info` reports the driver as unavailable and
+# the default CPU path runs unchanged.
 #
 # What this image is NOT: it does not include a model. A GGUF checkpoint is hundreds of
 # megabytes to several gigabytes and belongs in a volume or a derived image, not here. Mount one
@@ -28,8 +36,10 @@ ARG TARGETARCH
 
 WORKDIR /src
 
-# The module has no dependencies outside the standard library, so there is no go.sum to copy and
-# no `go mod download` step to cache. Copy the sources and build.
+# The one module dependency is purego (the CUDA driver binding). Copy the module files first so
+# the download layer survives source edits, then the sources.
+COPY go.mod go.sum ./
+RUN go mod download
 COPY . .
 
 # The same flags `just build` uses, minus the version metadata: a container build has no
@@ -56,15 +66,21 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build \
         -o /out/orbix ./cmd/orbix
 
 # ---------------------------------------------------------------- runtime
-FROM scratch
+#
+# base-debian12, not scratch: the binary needs the glibc loader (see the header). The `nonroot`
+# tag sets uid 65532; the manifest and the volume-permission documentation use 65534, so the
+# USER below overrides it. A numeric uid needs no /etc/passwd entry, and keeping 65534 means
+# existing volumes and deployment manifests keep the ownership they already document.
+FROM gcr.io/distroless/base-debian12:nonroot
 
-# Trace export is OTLP over HTTP, which means TLS to any real collector. `scratch` has no
-# certificate store, so without this the exporter fails on every span with "x509: certificate
-# signed by unknown authority" and increments trace_spans_dropped_total -- a failure that is
-# visible only in /metrics, which is why the bundle is copied rather than left out.
-COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-
+# Trace export is OTLP over HTTP, which means TLS to any real collector. The distroless base
+# ships the Debian CA bundle at /etc/ssl/certs/ca-certificates.crt and sets SSL_CERT_FILE, so
+# the exporter can verify a collector without a COPY here.
 COPY --from=build /out/orbix /orbix
+
+# Keep the working directory out of the base's /home/nonroot: this image user is 65534, not the
+# base's 65532, and the server writes nothing.
+WORKDIR /
 
 # The default address is ":8080", which is every interface. Inside a container that is what a
 # port mapping needs, so it is left alone -- but authentication is opt-in ("--api-key", or
@@ -73,9 +89,7 @@ COPY --from=build /out/orbix /orbix
 # has the flags and their defaults.
 # A container process runs as root unless told otherwise, and root in a container is root on
 # the host's kernel. The binary needs no privileges: it reads a checkpoint, holds a port above
-# 1024, and writes nothing. A numeric uid is used because `scratch` has no /etc/passwd -- a name
-# would resolve to nothing and `docker run --user nobody` would silently fall back to root's
-# filesystem view while still reporting a name.
+# 1024, and writes nothing.
 #
 # 65534 is nobody:nogroup, conventional for "a process that needs no identity". Exported so a
 # volume can be given matching ownership without guessing the number.
@@ -85,9 +99,13 @@ USER $UID:$GID
 
 EXPOSE 8080
 
-# `orbix healthcheck` is the probe, not a shell one-liner: `scratch` has no curl, no wget and no
+# `orbix healthcheck` is the probe, not a shell one-liner: distroless has no curl, no wget and no
 # shell, so the http client has to be the binary. It asks for /healthz and decodes the body, so a
 # 200 from some unrelated process on the same port does not pass.
+#
+# HEALTHCHECK is Docker image-config metadata rather than an OCI config field. `docker build` and
+# `buildah bud --format docker` keep it; buildah's default OCI export drops it, so an image
+# config checked through that path reports no healthcheck. A Docker-format export keeps it.
 #
 # /healthz is answered from the HTTP layer after the engine exists (serve builds the engine, then
 # calls net.Listen), which is what makes a 200 mean "weights resident" rather than "process not

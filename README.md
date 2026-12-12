@@ -12,11 +12,12 @@ GGUF loading, quantized kernels, KV cache, continuous batching, and OpenAI-compa
 > **Status: learning project, pre-alpha.** The API will change. The code prioritizes readability and correctness over performance.
 
 Orbix reads GGUF models, runs quantized transformer inference on CPU, schedules requests with
-continuous batching, and serves an OpenAI-compatible API — from a single static binary with no
-CGo and no external runtime. Optimizing a CPU default: `serve --gpu-device N` and `bench
---gpu-device N` opt a single-stream decode into a CUDA row-dot path. The one shared library the
-binary can open is the CUDA driver, and only those flags or `gpu-info` ask for it; the default
-path does not load it and runs on a machine with no GPU.
+continuous batching, and serves an OpenAI-compatible API — from a single binary with no CGo.
+It links glibc (the CUDA binding uses purego's dynamic imports, so `CGO_ENABLED=0` is no longer
+static), which is why the container image carries a Debian base. libcuda is optional and only
+`gpu-info` or `serve --gpu-device` asks for it: the default path does not load it and runs on a
+machine with no GPU. Optimizing a CPU default, `serve --gpu-device N` and `bench --gpu-device N`
+opt a single-stream decode into a CUDA row-dot path.
 
 ```bash
 CGO_ENABLED=0 go install github.com/pplmx/orbix/cmd/orbix@latest
@@ -91,10 +92,15 @@ docker run --rm -p 8080:8080 \
 
 Tags are `0.4.0`, `0.4` and `latest`; `linux/amd64` and `linux/arm64` are both in the manifest.
 
-The image is `scratch` plus the static binary and a CA bundle, so there is no shell to exec into
-and no package manager to patch -- `orbix healthcheck` is the probe, and it is what the image's
-own `HEALTHCHECK` runs. The process is uid 65534; a checkpoint mounted `600` owned by root will
-not be readable, so either leave it world-readable or chown it to that uid.
+The image is `gcr.io/distroless/base-debian12:nonroot`: the binary needs glibc's loader because
+purego's CUDA binding makes it dynamically linked against libdl, libpthread and libc, so
+`scratch` cannot run it. Distroless supplies the loader, libc and CA bundle and still has no
+shell, curl or package manager -- `orbix healthcheck` is the probe, and it is what the image's own
+`HEALTHCHECK` runs. The process is uid 65534 (the base's `nonroot` is 65532; the Dockerfile
+overrides it to keep the manifests and volume instructions at the number they already use); a
+checkpoint mounted `600` owned by root will not be readable, so either leave it world-readable or
+chown it to that uid. The image contains no libcuda: GPU access needs the host's NVIDIA runtime to
+inject the driver. [Usage](docs/usage.md#in-a-container) covers both.
 
 **Shutdown has two timeouts and the smaller one wins.** `docker stop` sends SIGTERM, waits ten
 seconds by default, then SIGKILLs; `serve` holds in-flight responses for `--shutdown-grace`,

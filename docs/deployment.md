@@ -1,6 +1,6 @@
 # Deploying Orbix
 
-Orbix is one static Go binary that serves one GGUF checkpoint over an OpenAI-compatible HTTP API.
+Orbix is one Go binary that serves one GGUF checkpoint over an OpenAI-compatible HTTP API.
 A deployment is therefore a set of independent processes: each holds its own copy of the widened
 weights and its own KV cache, keeps no state a replica could need, and runs no inference on a
 GPU unless `--gpu-device` is set, which this page does not recommend. This page
@@ -207,10 +207,11 @@ fails on a path rather than starting a server with nothing to serve.
 
 The manifests mount a PersistentVolumeClaim read-only at `/models`. Three properties matter:
 
-- **Readable by uid 65534.** The image runs as `nobody` (the Dockerfile's `ARG UID=65534`). A
-  checkpoint owned by `root` with mode `600` is not readable, and the process exits before it
-  binds a port -- a CrashLoop whose log names the path it could not read. Either leave the file
-  world-readable or `chown` it to 65534.
+- **Readable by uid 65534.** The image runs as numeric uid 65534 (the Dockerfile overrides the
+  distroless base's 65532 so the manifests and existing volumes keep the number they document;
+  no name lookup is involved). A checkpoint owned by `root` with mode `600` is not readable, and
+  the process exits before it binds a port -- a CrashLoop whose log names the path it could not
+  read. Either leave the file world-readable or `chown` it to 65534.
 - **Populated before the first rollout.** Nothing in these manifests downloads a checkpoint.
   Copy it in, then verify the copy: a truncated GGUF fails at load, and a wrong one serves the
   wrong model. `sha256sum` on the host that produced the file is the check.
@@ -333,8 +334,8 @@ batch is cut and let clients retry. A cut stream carries `finish_reason: "length
 `[DONE]`; a cut non-streaming request answers 503. Treat "no `[DONE]`" as incomplete, not as a
 finished response.
 
-There is no pre-stop sleep in the manifests because the image is `scratch` and has no shell or
-`sleep`. Endpoint removal and `SIGTERM` race therefore: a request the network routes to the pod
+There is no pre-stop sleep in the manifests because the image is distroless and has no shell
+or `sleep`. Endpoint removal and `SIGTERM` race therefore: a request the network routes to the pod
 after the drain has started may be refused or dropped rather than drained. Clients should retry
 503s and connection errors, and a stream that ends without `[DONE]` should be re-established
 rather than resumed. If your platform needs a delay, add a sidecar or an `exec` pre-stop with a
@@ -369,7 +370,9 @@ plus the settle above, claim names against the claims, PDB selector against the 
 
 The container is deliberately locked down: `runAsNonRoot` with uid and gid 65534, a read-only
 root filesystem, all capabilities dropped, `allowPrivilegeEscalation: false`, and the
-`RuntimeDefault` seccomp profile. The process needs none of that: it reads the checkpoint, binds
+`RuntimeDefault` seccomp profile. The 65534 is the image's numeric `USER`; the Dockerfile
+overrides the distroless base's `nonroot` uid 65532 so the image, this manifest and the volume
+permissions above all use the same number. The process needs none of that: it reads the checkpoint, binds
 a port above 1024, and writes only to stdout and stderr. If a future feature needs a writable
 path, add a small `emptyDir` at that path rather than dropping `readOnlyRootFilesystem`.
 
@@ -689,6 +692,29 @@ section. The practical reading of the CPU-only constraint is to keep the model s
 `--max-active` below the point where per-request latency misses the target, and add replicas for
 throughput rather than expecting a bigger node to behave like a GPU.
 
+### GPU containers
+
+The image is dynamically linked against glibc because the CUDA binding in `internal/cuda` uses
+purego's dynamic imports; a `scratch` image cannot start it, which is why the runtime stage is
+distroless. The image does **not** contain libcuda, the NVIDIA driver or the container toolkit.
+GPU access is injected by the host:
+
+- Docker: install the NVIDIA Container Toolkit and pass `--gpus all` (or
+  `--device nvidia.com/gpu=0` on a CDI-configured host). Without it, `docker run <image>
+  gpu-info` exits 1 with `CUDA driver unavailable: dlopen libcuda.so.1: ...`.
+- Kubernetes: install the NVIDIA device plugin, run the pod with its runtime class, and request
+  `nvidia.com/gpu: 1`. The manifests in this repository request no GPU and are CPU deployments;
+  adding the resource request is a deployment decision outside them.
+- The embedded PTX targets `compute_80`; the injected driver must be recent enough to JIT it
+  (measured with 595.45.04 / CUDA 13.2). A driver that is too old fails module load with
+  `CUDA_ERROR_UNSUPPORTED_PTX_VERSION`, which the load reports rather than falling back.
+- `serve --gpu-device N` uses one device for the single-sequence decode's over-threshold
+  projections; prefill and batched decode stay on the CPU, and the default (no flag) never opens
+  the driver. [Performance](performance.md) has the measured result.
+
+The container user is numeric 65534, so the runtime, not the image, owns device-node permissions;
+the CPU default needs no group membership beyond what distroless already has.
+
 ## Baseline before a rollout
 
 Run the benchmark on the deployment's own node class and checkpoint before choosing resources or
@@ -712,7 +738,7 @@ The suite's absolute figures age; its paired rows -- paged against contiguous, r
 none, shortest against FIFO -- are the comparisons to carry into a sizing decision. A benchmark
 run outside the cluster answers a different question from one inside the pod: run the same command
 in a one-off pod or Job with the production image, model volume and CPU limit, so `GOMAXPROCS` and
-the memory ceiling are the deployment's. The image is `scratch`, so the command is `/orbix` itself
+the memory ceiling are the deployment's. The image has no shell, so the command is `/orbix` itself
 rather than a shell wrapper; do not run it against a pod that is serving traffic, where the
 benchmark and the server compete for the same quota.
 

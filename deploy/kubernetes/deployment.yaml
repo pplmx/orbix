@@ -64,6 +64,8 @@ spec:
       terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true
+        # Must match the Dockerfile's numeric USER. The distroless base's nonroot tag is 65532;
+        # the Dockerfile overrides it to 65534 so this number and existing volumes stay stable.
         runAsUser: 65534
         runAsGroup: 65534
         seccompProfile:
@@ -154,6 +156,7 @@ spec:
             readOnlyRootFilesystem: true
             privileged: false
             runAsNonRoot: true
+            # Same numeric uid as the image; keep in sync with the pod-level note.
             runAsUser: 65534
             runAsGroup: 65534
             capabilities:

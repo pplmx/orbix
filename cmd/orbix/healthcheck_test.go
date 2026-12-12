@@ -9,8 +9,8 @@ import (
 
 // TestHealthcheckReportsSuccessAndFailure covers the probe command.
 //
-// It exists because the container runtime is `scratch`: a statically linked binary and a CA
-// bundle, with no curl, no wget and no shell. Both a Docker HEALTHCHECK and a Kubernetes
+// It exists because the container runtime is a distroless Debian base with no curl, no wget
+// and no shell. Both a Docker HEALTHCHECK and a Kubernetes
 // exec probe need an http client inside the image, and this command is it. A probe that was
 // wrong in the permissive direction -- reporting success against a server that is not serving --
 // would let a container be marked ready before its weights were resident.

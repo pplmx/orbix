@@ -97,5 +97,9 @@
 // own output in ascending weight order. MatVecMany extends the same grouping across matrices
 // that share an activation vector, so its dispatch covers several matrices' row groups at once.
 // The fan-out is asked of kernel.Runner.Parts, so this package inherits the kernel's measured
-// crossover instead of carrying a second copy of the constants.
+// crossover instead of carrying a second copy of the constants. Capping it lower was measured on
+// the single-sequence decode step: 96, 64, 48 and 32 parts each came out slower than the
+// runner's 128 (23.0, 22.6, 22.4 and 21.5 tok/s against 23.3, medians of three). A projection's
+// cost here is a fixed dispatch latency plus work spread over the parts, so removing parts takes
+// parallelism away faster than it takes overhead away.
 package qmat

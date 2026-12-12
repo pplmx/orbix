@@ -44,10 +44,10 @@ func BenchmarkMatVecMany(b *testing.B) {
 		for i := range v {
 			v[i] = float32(i%17) * 0.125
 		}
-		for _, workers := range []int{16, 64, 128} {
-			if workers > 128 {
-				continue
-			}
+		// The decode-step sweep that settled the fan-out: every cap below the runner's maximum
+		// measured slower (see the package comment), and 128 was flat with 96 on hot data but
+		// ahead end to end.
+		for _, workers := range []int{16, 32, 48, 64, 96, 128} {
 			run := kernel.NewRunner(workers)
 			b.Run(fmt.Sprintf("%s/separate/w%d", s.name, workers), func(b *testing.B) {
 				for range b.N {

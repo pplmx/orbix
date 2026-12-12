@@ -99,11 +99,13 @@ type Options struct {
 	// the fused loop decodes every weight on every call, so one sequence reading a large matrix
 	// gains only when the row dots keep several accumulators in flight; a batch amortises one
 	// widened read over several rows, and the fused path has to interleave those rows to keep up.
-	// On Qwen2.5-0.5B Q4_0 with 128 workers it measured 23.53 vs 18.91 tok/s for one sequence and
-	// 54.55 vs 45.80 for eight, so the batched form is not a blanket loss. internal/qmat's
-	// package comment has the conditions and the command. The numbers never change: the fused
-	// path decodes each block to the same float32 values the widening path holds and accumulates
-	// in the same order, and its tests compare bit patterns.
+	// On Qwen2.5-0.5B Q4_0 with 128 workers, a one-sequence DecodeStep measured 42.11 vs 18.91
+	// tok/s after the kernel session removed the spawn-and-wake cost of its dependent
+	// projections (23.53 without the session); eight sequences measured 54.55 vs 45.80. The
+	// session keeps half the Ps spinning, so the single-sequence number costs about twice the
+	// CPU time per token. internal/qmat's package comment has the conditions and the command.
+	// The numbers never change: the fused path decodes each block to the same float32 values the
+	// widening path holds and accumulates in the same order, and its tests compare bit patterns.
 	//
 	// Only 2-D Q4_0/Q8_0 tensors whose row ends on a block boundary are kept; everything else
 	// (F32 norms and biases, other formats, the 3-D expert stacks) is widened exactly as before.

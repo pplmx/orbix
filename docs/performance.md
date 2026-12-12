@@ -716,24 +716,38 @@ Qwen2.5-0.5B Q4_0, medians of three to five runs each:
 | resident weights     | 2,520,383,488 B | 422,496,256 B (5.97x less) |
 | RSS after load       |         2.99 GB |       0.53 GB (5.61x less) |
 | load time            |         2.547 s |            2.782 s (+9.2%) |
-| single-stream decode |     18.91 tok/s |       23.53 tok/s (+24.4%) |
-| batch-2 decode       |     29.94 tok/s |       31.20 tok/s (+4.2%)  |
+| single-stream decode |     18.91 tok/s |      42.11 tok/s (+122.7%) |
+| batch-2 decode       |     29.94 tok/s |        31.20 tok/s (+4.2%) |
 | batch-3 decode       |     31.08 tok/s |       34.99 tok/s (+12.6%) |
 | batch-8 decode       |     45.80 tok/s |       54.55 tok/s (+19.1%) |
 
-Two changes produced those figures, and both keep each output's p-ascending sum unchanged. The
+Three changes produced those figures, and all keep each output's p-ascending sum unchanged. The
 batched loop decodes a weight row once and keeps four activation rows' accumulators in flight,
 instead of finishing one row's dependent dot product before starting the next. The single-stream
 path fuses the query/key/value and gate/up projections -- they share their input vector -- into
 one dispatch, so a token pays 97 projection barriers instead of 169; the four interleaved output
 rows in each row-dot routine are the other half of the gain. The remaining 72 barriers separate
-dependent projections (attention output, the down projection, and the final logits), so this
-route stops at 23.53 tok/s; 25 was not reached. The first version of this section reported
-40.49 tok/s at batch eight and called the batched form a loss; the row-interleaved loop is what
-changed that. A later pass added a two-row arm (two weight rows decoded per iteration), a
-three-accumulator arm for a batch of three, and one pool reservation per call instead of one
-per worker. The last change is why batch eight moved from 50.69 to 54.55; batches two and three,
-which trailed the widened path before it, now lead it.
+dependent projections (attention output, the down projection, and the final logits), and a
+spawn-based dispatch leaves those barriers in place: the fused single-stream path without the
+session measured 23.53 tok/s. The one-sequence quantized `DecodeStep` now wraps the whole step
+in `kernel.Runner.RunSession`: a fixed group of participants spins on a generation counter,
+each stage publishes its pieces to them, and the caller runs pieces too. The spawn-and-wake
+cost of the 97 dispatches disappears, and the same count measured **42.11 tok/s**.
+
+That last change is a latency-for-CPU trade, not a free win: the session keeps about half the
+Ps spinning for the duration of a single-sequence decode and measured about **twice the CPU
+time per token**, against a 1.8x reduction in wall time. Batches of two or more, and the
+float32 path, do not use a session and keep their previous CPU behaviour. `--workers` caps the
+participants (`min(workers, GOMAXPROCS/2)`), so a CPU-limited pod can bound them; retest on a
+different machine class, because the half-of-Ps rule is a measured plateau on this 128-Ps host,
+not a portable constant.
+
+The first version of this section reported 40.49 tok/s at batch eight and called the batched
+form a loss; the row-interleaved loop is what changed that. A later pass added a two-row arm
+(two weight rows decoded per iteration), a three-accumulator arm for a batch of three, and one
+pool reservation per call instead of one per worker. The last change is why batch eight moved
+from 50.69 to 54.55; batches two and three, which trailed the widened path before it, now lead
+it.
 The flag is still off by default, but the reason is coverage rather than a throughput loss: only
 2-D Q4_0/Q8_0 tensors whose row ends on a 32-weight block boundary are kept encoded, so other
 formats and 3-D expert stacks widen exactly as before, and load is 9.2% slower. Measure the

@@ -165,6 +165,13 @@ memory bus, and the three numbers that decide the useful point -- tokens per sec
 latency and per-request latency -- come from [`orbix bench`](#baseline-before-a-rollout), not from
 a table here.
 
+`--quantized-weights` adds one CPU-shape rule: a one-sequence quantized decode uses a spinning
+session over `min(--workers, GOMAXPROCS/2)` participants. It measured about 1.8x lower wall time
+at about 2x CPU time per token, because the participants busy-wait between the dependent
+projections. Batches of two or more and the float32 path do not use it. Size `limits.cpu` for
+the spinning group plus the HTTP handlers, and benchmark a CPU-limited pod before enabling the
+flag; `--workers` is the cap, not a recommendation to raise it.
+
 ### The example deployment
 
 The manifests in [`deploy/kubernetes/`](../deploy/kubernetes) are sized for the Qwen2.5-0.5B

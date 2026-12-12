@@ -462,26 +462,50 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 	b := m.dbuf
 	b.n = n
 
-	for i, tok := range tokens {
-		if err := b.embed(m, i, int(tok)); err != nil {
-			return nil, err
+	// The pass itself, so the single-stream quantized shape can run it inside a kernel session
+	// (see the call site below). Every error path is unchanged: the work stops where it did
+	// before and a failure still leaves each cache consistent with a shorter sequence.
+	step := func() error {
+		for i, tok := range tokens {
+			if err := b.embed(m, i, int(tok)); err != nil {
+				return err
+			}
 		}
-	}
-	for l := range cfg.Layers {
-		if err := b.attention(m, caches, l); err != nil {
-			return nil, err
+		for l := range cfg.Layers {
+			if err := b.attention(m, caches, l); err != nil {
+				return err
+			}
+			if err := b.feedForward(m, l); err != nil {
+				return err
+			}
 		}
-		if err := b.feedForward(m, l); err != nil {
-			return nil, err
+		// Advance every cache only after the whole pass succeeded, matching Forward's
+		// contract: a failure leaves each cache consistent with a shorter sequence.
+		for _, c := range caches {
+			c.setLen(c.Len() + 1)
 		}
-	}
-	// Advance every cache only after the whole pass succeeded, matching Forward's
-	// contract: a failure leaves each cache consistent with a shorter sequence.
-	for _, c := range caches {
-		c.setLen(c.Len() + 1)
+		return b.finish(m)
 	}
 
-	if err := b.finish(m); err != nil {
+	// One quantized sequence is the dependency-chain shape a session exists for: every layer's
+	// four projections share one activation row, so each dispatch is a pure barrier in front of
+	// the next projection, and a spawn per projection pays wake-and-join for work that is
+	// already waiting. RunSession keeps a fixed group of workers spinning for the whole pass and
+	// turns Parallel/split into stages they are already watching. Measured on a Qwen2.5-0.5B
+	// Q4_0: 23.2-23.5 tok/s for the spawn path against 39-42 here, at about twice the CPU time
+	// per token.
+	//
+	// Batches stay on the spawn path: this is the shape the session measured and this prototype
+	// wraps only it; a batched pass has its own barrier count and would need its own measurement
+	// before it can claim the same gain. Installing session state on m.run is safe only because a
+	// Model is not safe for concurrent use, which its doc comment already requires.
+	if n == 1 && m.W.Quantized() {
+		var err error
+		m.run.RunSession(func() { err = step() })
+		if err != nil {
+			return nil, err
+		}
+	} else if err := step(); err != nil {
 		return nil, err
 	}
 	// Sliced to the batch that ran, not to the buffer. m.dbuf is reused across calls and

@@ -27,6 +27,12 @@ import (
 // concurrency still gets a usable value.
 type Runner struct {
 	workers int
+
+	// sess, when non-nil, is the session RunSession installed around the caller's body.
+	// Parallel and split then publish stages to its workers instead of starting goroutines.
+	// It is only ever read and written by the caller of RunSession; a Runner used from two
+	// goroutines at once would need its own session per goroutine, which is out of scope.
+	sess *session
 }
 
 // NewRunner returns a Runner that may use up to workers goroutines.
@@ -232,6 +238,10 @@ func (r *Runner) Parallel(count int, fn func(i, slot int)) {
 		}
 		return
 	}
+	if s := r.sessionFor(); s != nil {
+		s.dispatch(parts, count, fn, nil)
+		return
+	}
 	// ceil division: with count not divisible by parts the first chunks take one extra
 	// index, so the ranges stay contiguous and cover [0,count) exactly once.
 	chunk := (count + parts - 1) / parts
@@ -285,6 +295,10 @@ func (r *Runner) split(parts, n int, fn func(lo, hi int)) error {
 	// so 0 does not reach here; and at 1 both branches run fn once over the whole range.
 	if parts <= 1 {
 		fn(0, n)
+		return nil
+	}
+	if s := r.sessionFor(); s != nil {
+		s.dispatch(parts, n, nil, fn)
 		return nil
 	}
 	// ceil division: with n not divisible by parts the first chunks take one

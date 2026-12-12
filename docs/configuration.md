@@ -447,7 +447,10 @@ read; the file-size column is there only to show how little it predicts.
 their encoded block form instead, decoding each block inside the multiply. It is off by default
 because only 2-D, block-aligned Q4_0/Q8_0 tensors are kept while other formats and expert stacks
 still widen, and load is slightly slower; [Performance](performance.md) has the measured
-three-run table and the command.
+table and the command. A one-sequence quantized `DecodeStep` also uses a spinning
+session-scoped worker group: it roughly halves wall time at about twice the CPU time per token.
+Batches of two or more and the float32 path do not use it; `--workers` caps the session
+participants.
 
 **The `--max-tokens 1` in the caption is part of the measurement, not a throwaway.** The KV cache
 grows with what is generated, so a longer budget peaks higher: re-measured 2026-11-29 on the

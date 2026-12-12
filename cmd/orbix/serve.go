@@ -115,8 +115,9 @@ func cmdServe(args []string) error {
 	quantizedWeights := fs.Bool("quantized-weights", false,
 		"keep Q4_0/Q8_0 matrices encoded instead of widening them at load. Measured on "+
 			"Qwen2.5-0.5B Q4_0: 5.6x less resident memory and faster single-stream and "+
-			"batch-8 decode; measure your checkpoint before enabling, because only 2-D "+
-			"Q4_0/Q8_0 tensors are kept and load is slower")
+			"batch-8 decode; a one-sequence decode spins about half the workers, so it "+
+			"uses more CPU per token. Only 2-D Q4_0/Q8_0 tensors are kept and load is "+
+			"slower; measure your checkpoint")
 	otlpEndpoint := fs.String("otlp-endpoint", "", "OTLP/HTTP collector for traces, e.g. http://localhost:4318; empty disables tracing")
 	logFormat := fs.String("log-format", defaultLogFormat, "access log format: "+logFormatChoices)
 	shutdownGraceFlag := fs.Duration("shutdown-grace", shutdownGrace,

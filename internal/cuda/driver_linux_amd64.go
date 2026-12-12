@@ -1,0 +1,478 @@
+//go:build linux && amd64
+
+package cuda
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"math"
+	"runtime"
+	"sync"
+	"syscall"
+	"unsafe"
+
+	"github.com/ebitengine/purego"
+)
+
+// The driver is bound once per process. Every symbol is resolved with Dlsym and registered
+// rather than through RegisterLibFunc, which panics on a missing symbol: an old driver that
+// lacks cuModuleUnload, or a stub libcuda on a machine with no GPU, should report an error a
+// caller can print, not crash the process during the first call.
+var (
+	loadOnce sync.Once
+	loadErr  error
+
+	cuInit               func(uint32) CUresult
+	cuDriverGetVersion   func(*int32) CUresult
+	cuDeviceGetCount     func(*int32) CUresult
+	cuDeviceGet          func(*int32, int32) CUresult
+	cuDeviceGetName      func(*byte, int32, int32) CUresult
+	cuDeviceTotalMem     func(*uint64, int32) CUresult
+	cuDeviceGetAttribute func(*int32, int32, int32) CUresult
+	cuCtxCreate          func(*uintptr, uint32, int32) CUresult
+	cuCtxGetCurrent      func(*uintptr) CUresult
+	cuCtxSetCurrent      func(uintptr) CUresult
+	cuCtxDestroy         func(uintptr) CUresult
+	cuCtxSynchronize     func() CUresult
+	cuMemAlloc           func(*uint64, uint64) CUresult
+	cuMemFree            func(uint64) CUresult
+	cuMemcpyHtoD         func(uint64, unsafe.Pointer, uint64) CUresult
+	cuMemcpyDtoH         func(unsafe.Pointer, uint64, uint64) CUresult
+	cuModuleLoadData     func(*uintptr, unsafe.Pointer) CUresult
+	cuModuleUnload       func(uintptr) CUresult
+	cuModuleGetFunction  func(*uintptr, uintptr, *byte) CUresult
+	cuLaunchKernel       func(uintptr, uint32, uint32, uint32, uint32, uint32, uint32, uint32, uintptr, unsafe.Pointer, unsafe.Pointer) CUresult
+)
+
+// CU_DEVICE_ATTRIBUTE values from cuda.h.
+const (
+	attrComputeCapabilityMajor = 75
+	attrComputeCapabilityMinor = 76
+)
+
+func load() error {
+	loadOnce.Do(func() {
+		handle, err := purego.Dlopen("libcuda.so.1", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+		if err != nil {
+			loadErr = fmt.Errorf("%w: dlopen libcuda.so.1: %v", ErrUnavailable, err)
+			return
+		}
+		symbols := []struct {
+			name string
+			fn   any
+		}{
+			{"cuInit", &cuInit},
+			{"cuDriverGetVersion", &cuDriverGetVersion},
+			{"cuDeviceGetCount", &cuDeviceGetCount},
+			{"cuDeviceGet", &cuDeviceGet},
+			{"cuDeviceGetName", &cuDeviceGetName},
+			{"cuDeviceTotalMem_v2", &cuDeviceTotalMem},
+			{"cuDeviceGetAttribute", &cuDeviceGetAttribute},
+			{"cuCtxCreate_v2", &cuCtxCreate},
+			{"cuCtxGetCurrent", &cuCtxGetCurrent},
+			{"cuCtxSetCurrent", &cuCtxSetCurrent},
+			{"cuCtxDestroy_v2", &cuCtxDestroy},
+			{"cuCtxSynchronize", &cuCtxSynchronize},
+			{"cuMemAlloc_v2", &cuMemAlloc},
+			{"cuMemFree_v2", &cuMemFree},
+			{"cuMemcpyHtoD_v2", &cuMemcpyHtoD},
+			{"cuMemcpyDtoH_v2", &cuMemcpyDtoH},
+			{"cuModuleLoadData", &cuModuleLoadData},
+			{"cuModuleUnload", &cuModuleUnload},
+			{"cuModuleGetFunction", &cuModuleGetFunction},
+			{"cuLaunchKernel", &cuLaunchKernel},
+		}
+		for _, sym := range symbols {
+			addr, err := purego.Dlsym(handle, sym.name)
+			if err != nil {
+				loadErr = fmt.Errorf("%w: resolve %s: %v", ErrUnavailable, sym.name, err)
+				return
+			}
+			purego.RegisterFunc(sym.fn, addr)
+		}
+		if r := cuInit(0); r != 0 {
+			loadErr = fmt.Errorf("%w: cuInit: %s", ErrUnavailable, r)
+		}
+	})
+	return loadErr
+}
+
+// Available reports whether libcuda loaded and initialized, and whether the driver reports at
+// least one device. It never panics; a test or a benchmark uses it to decide whether to skip.
+func Available() bool {
+	if load() != nil {
+		return false
+	}
+	var count int32
+	return cuDeviceGetCount(&count) == 0 && count > 0
+}
+
+// DriverVersion returns the driver's CUDA version, encoded as CUDA does: 13020 is 13.2.
+func DriverVersion() (int, error) {
+	if err := load(); err != nil {
+		return 0, err
+	}
+	var v int32
+	if r := cuDriverGetVersion(&v); r != 0 {
+		return 0, fmt.Errorf("cuda: cuDriverGetVersion: %s", r)
+	}
+	return int(v), nil
+}
+
+// Devices enumerates the devices the driver reports. A host with libcuda but no device is
+// reported as ErrUnavailable rather than an empty list, because every caller of this function
+// wants to know whether it can run anything.
+func Devices() ([]Device, error) {
+	if err := load(); err != nil {
+		return nil, err
+	}
+	var count int32
+	if r := cuDeviceGetCount(&count); r != 0 {
+		return nil, &DriverError{Op: "cuDeviceGetCount", Code: r}
+	}
+	if count <= 0 {
+		return nil, fmt.Errorf("%w: the driver reported %d devices", ErrUnavailable, count)
+	}
+	devices := make([]Device, 0, count)
+	for i := range int(count) {
+		d, err := device(int32(i))
+		if err != nil {
+			return nil, err
+		}
+		devices = append(devices, d)
+	}
+	return devices, nil
+}
+
+// device queries one device's name, memory and compute capability.
+func device(index int32) (Device, error) {
+	var dev int32
+	if r := cuDeviceGet(&dev, index); r != 0 {
+		return Device{}, fmt.Errorf("cuda: device %d: %w", index, &DriverError{Op: "cuDeviceGet", Code: r})
+	}
+	var name [256]byte
+	if r := cuDeviceGetName(&name[0], int32(len(name)), dev); r != 0 {
+		return Device{}, fmt.Errorf("cuda: device %d name: %w", index, &DriverError{Op: "cuDeviceGetName", Code: r})
+	}
+	var total uint64
+	if r := cuDeviceTotalMem(&total, dev); r != 0 {
+		return Device{}, fmt.Errorf("cuda: device %d memory: %w", index, &DriverError{Op: "cuDeviceTotalMem", Code: r})
+	}
+	var major, minor int32
+	if r := cuDeviceGetAttribute(&major, attrComputeCapabilityMajor, dev); r != 0 {
+		return Device{}, fmt.Errorf("cuda: device %d compute capability: %w", index, &DriverError{Op: "cuDeviceGetAttribute", Code: r})
+	}
+	if r := cuDeviceGetAttribute(&minor, attrComputeCapabilityMinor, dev); r != 0 {
+		return Device{}, fmt.Errorf("cuda: device %d compute capability: %w", index, &DriverError{Op: "cuDeviceGetAttribute", Code: r})
+	}
+	short := name[:]
+	if i := bytes.IndexByte(short, 0); i >= 0 {
+		short = short[:i]
+	}
+	return Device{
+		index:    int(index),
+		name:     string(short),
+		totalMem: total,
+		major:    int(major),
+		minor:    int(minor),
+	}, nil
+}
+
+// Context is a CUDA context on one device. It owns the modules and buffers created through
+// it.
+//
+// A Context is bound to the goroutine that opened it: Open locks that goroutine to its OS
+// thread because the driver's current context is thread-local, and Close releases the lock.
+// Call every method from that goroutine, one call at a time, and close the context's modules
+// and buffers before the context itself. Calls from another goroutine are refused by comparing
+// the caller's OS thread with the one Open recorded, because the driver would otherwise act on
+// whatever context that other thread happens to have current.
+type Context struct {
+	handle uintptr
+	device int
+	thread int
+}
+
+// DeviceIndex is the ordinal the context was opened on.
+func (c *Context) DeviceIndex() int { return c.device }
+
+// check reports whether op may run now. A Context belongs to the goroutine that opened it, and
+// Linux identifies that goroutine's OS thread by its tid; the two failure modes are distinct
+// sentences because a closed context and a call from another goroutine need different fixes.
+func (c *Context) check(op string) error {
+	if c.handle == 0 {
+		return fmt.Errorf("cuda: %s: context is closed", op)
+	}
+	if tid := syscall.Gettid(); tid != c.thread {
+		return fmt.Errorf("cuda: %s: context belongs to OS thread %d but ran on %d; call it from the goroutine that opened it",
+			op, c.thread, tid)
+	}
+	return nil
+}
+
+// Open creates a context on device index.
+//
+// The caller must call Close from the same goroutine, and must not use the context after
+// Close. Open refuses when another context is already current on the calling goroutine, since
+// a second context would silently take over every later call on the first. On failure the
+// goroutine is not left locked.
+func Open(index int) (*Context, error) {
+	if err := load(); err != nil {
+		return nil, err
+	}
+	if index < 0 || index > math.MaxInt32 {
+		return nil, fmt.Errorf("cuda: open device %d: device index out of range", index)
+	}
+	var dev int32
+	if r := cuDeviceGet(&dev, int32(index)); r != 0 {
+		return nil, fmt.Errorf("cuda: open device %d: %w", index, &DriverError{Op: "cuDeviceGet", Code: r})
+	}
+	runtime.LockOSThread()
+	// One context per goroutine. A second create would silently make itself current, and every
+	// later call on the first Context would then operate on the second one's state -- a wrong
+	// answer rather than an error. Refusing here turns that into a sentence at the point of
+	// the mistake.
+	var current uintptr
+	if r := cuCtxGetCurrent(&current); r != 0 {
+		runtime.UnlockOSThread()
+		return nil, fmt.Errorf("cuda: open device %d: %w", index, &DriverError{Op: "cuCtxGetCurrent", Code: r})
+	}
+	if current != 0 {
+		runtime.UnlockOSThread()
+		return nil, fmt.Errorf("cuda: open device %d: a CUDA context is already current on this goroutine; close it first", index)
+	}
+	var handle uintptr
+	if r := cuCtxCreate(&handle, 0, dev); r != 0 {
+		runtime.UnlockOSThread()
+		return nil, fmt.Errorf("cuda: open device %d: %w", index, &DriverError{Op: "cuCtxCreate", Code: r})
+	}
+	// cuCtxCreate makes the new context current on the creating thread. Setting it again is
+	// cheap and makes the requirement explicit, so a later change that moves the create call
+	// cannot leave the context current on some other thread without this failing first.
+	if r := cuCtxSetCurrent(handle); r != 0 {
+		cuCtxDestroy(handle)
+		runtime.UnlockOSThread()
+		return nil, fmt.Errorf("cuda: open device %d: %w", index, &DriverError{Op: "cuCtxSetCurrent", Code: r})
+	}
+	return &Context{handle: handle, device: index, thread: syscall.Gettid()}, nil
+}
+
+// Close destroys the context and releases the goroutine's OS thread lock. Closing an already
+// closed context returns nil.
+func (c *Context) Close() error {
+	if c.handle == 0 {
+		return nil
+	}
+	if tid := syscall.Gettid(); tid != c.thread {
+		return fmt.Errorf("cuda: close: context belongs to OS thread %d but ran on %d; close it from the goroutine that opened it",
+			c.thread, tid)
+	}
+	handle := c.handle
+	c.handle = 0
+	r := cuCtxDestroy(handle)
+	runtime.UnlockOSThread()
+	if r != 0 {
+		return &DriverError{Op: "cuCtxDestroy", Code: r}
+	}
+	return nil
+}
+
+// Sync blocks until every requested operation on the context has completed, including kernel
+// launches. A kernel's output is only valid afterwards; reading it without Sync returns
+// whatever the copy saw at that moment.
+func (c *Context) Sync() error {
+	if err := c.check("cuCtxSynchronize"); err != nil {
+		return err
+	}
+	if r := cuCtxSynchronize(); r != 0 {
+		return &DriverError{Op: "cuCtxSynchronize", Code: r}
+	}
+	return nil
+}
+
+// Alloc reserves nbytes of device memory. The allocation is not zeroed.
+func (c *Context) Alloc(nbytes int) (Buffer, error) {
+	if err := c.check("cuMemAlloc"); err != nil {
+		return Buffer{}, err
+	}
+	if nbytes <= 0 {
+		return Buffer{}, fmt.Errorf("cuda: alloc %d bytes: size must be positive", nbytes)
+	}
+	var ptr uint64
+	if r := cuMemAlloc(&ptr, uint64(nbytes)); r != 0 {
+		return Buffer{}, &DriverError{Op: "cuMemAlloc", Code: r}
+	}
+	return Buffer{ptr: DevicePtr(ptr), size: nbytes}, nil
+}
+
+// Upload copies data into a new allocation, so the caller can drop data immediately.
+func (c *Context) Upload(data []byte) (Buffer, error) {
+	buf, err := c.Alloc(len(data))
+	if err != nil {
+		return Buffer{}, err
+	}
+	if err := c.CopyTo(buf, data); err != nil {
+		if freeErr := c.Free(buf); freeErr != nil {
+			return Buffer{}, errors.Join(err, freeErr)
+		}
+		return Buffer{}, err
+	}
+	return buf, nil
+}
+
+// CopyTo copies host bytes into buf. len(data) must not exceed buf.Size, and the copy is
+// synchronous.
+func (c *Context) CopyTo(buf Buffer, data []byte) error {
+	if err := c.check("cuMemcpyHtoD"); err != nil {
+		return err
+	}
+	if len(data) > buf.size {
+		return fmt.Errorf("cuda: copy %d host bytes into a %d-byte buffer", len(data), buf.size)
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	if r := cuMemcpyHtoD(uint64(buf.ptr), unsafe.Pointer(&data[0]), uint64(len(data))); r != 0 {
+		return &DriverError{Op: "cuMemcpyHtoD", Code: r}
+	}
+	runtime.KeepAlive(data)
+	return nil
+}
+
+// CopyFrom copies device bytes from buf into dst. len(dst) must not exceed buf.Size, and the
+// copy is synchronous.
+func (c *Context) CopyFrom(buf Buffer, dst []byte) error {
+	if err := c.check("cuMemcpyDtoH"); err != nil {
+		return err
+	}
+	if len(dst) > buf.size {
+		return fmt.Errorf("cuda: copy %d bytes from a %d-byte buffer", len(dst), buf.size)
+	}
+	if len(dst) == 0 {
+		return nil
+	}
+	if r := cuMemcpyDtoH(unsafe.Pointer(&dst[0]), uint64(buf.ptr), uint64(len(dst))); r != 0 {
+		return &DriverError{Op: "cuMemcpyDtoH", Code: r}
+	}
+	runtime.KeepAlive(dst)
+	return nil
+}
+
+// Free releases buf. A Buffer is invalid after Free, and freeing it twice is a driver error
+// rather than a no-op, so the caller keeps the ownership rule.
+func (c *Context) Free(buf Buffer) error {
+	if err := c.check("cuMemFree"); err != nil {
+		return err
+	}
+	if buf.ptr == 0 {
+		return nil
+	}
+	if r := cuMemFree(uint64(buf.ptr)); r != 0 {
+		return &DriverError{Op: "cuMemFree", Code: r}
+	}
+	return nil
+}
+
+// LoadPTX loads PTX source into a module and JIT-compiles it for the context's device.
+//
+// The image is copied and NUL-terminated here, because cuModuleLoadData reads a C string and
+// the embedded PTX ends with a newline. Failures are DriverError, usually INVALID_IMAGE for
+// bytes that are not PTX and UNSUPPORTED_PTX_VERSION for PTX newer than the driver.
+func (c *Context) LoadPTX(ptx []byte) (*Module, error) {
+	if err := c.check("cuModuleLoadData"); err != nil {
+		return nil, err
+	}
+	if len(ptx) == 0 {
+		return nil, errors.New("cuda: load PTX: empty image")
+	}
+	image := make([]byte, len(ptx)+1)
+	copy(image, ptx)
+	var handle uintptr
+	if r := cuModuleLoadData(&handle, unsafe.Pointer(&image[0])); r != 0 {
+		return nil, &DriverError{Op: "cuModuleLoadData", Code: r}
+	}
+	runtime.KeepAlive(image)
+	return &Module{ctx: c, handle: handle}, nil
+}
+
+// Module is a loaded PTX module. Its kernels and the module itself are only valid while the
+// context that loaded it is open.
+type Module struct {
+	ctx    *Context
+	handle uintptr
+}
+
+// Kernel looks up one function in the module. The name is the function's name in the PTX, or
+// for a C++ source file its mangled name; the embedded kernels are declared extern "C" so they
+// keep the names in cuda.go.
+func (m *Module) Kernel(name string) (*Kernel, error) {
+	if err := m.ctx.check("cuModuleGetFunction"); err != nil {
+		return nil, err
+	}
+	if m.handle == 0 {
+		return nil, errors.New("cuda: kernel lookup: module is closed")
+	}
+	if name == "" {
+		return nil, errors.New("cuda: kernel lookup: empty name")
+	}
+	cname := append([]byte(name), 0)
+	var handle uintptr
+	if r := cuModuleGetFunction(&handle, m.handle, &cname[0]); r != 0 {
+		return nil, fmt.Errorf("cuda: kernel %q: %w", name, &DriverError{Op: "cuModuleGetFunction", Code: r})
+	}
+	runtime.KeepAlive(cname)
+	return &Kernel{ctx: m.ctx, name: name, handle: handle}, nil
+}
+
+// Close unloads the module. Closing an already closed module returns nil.
+func (m *Module) Close() error {
+	if m.handle == 0 {
+		return nil
+	}
+	if err := m.ctx.check("cuModuleUnload"); err != nil {
+		return err
+	}
+	handle := m.handle
+	m.handle = 0
+	if r := cuModuleUnload(handle); r != 0 {
+		return &DriverError{Op: "cuModuleUnload", Code: r}
+	}
+	return nil
+}
+
+// Kernel is one function in a loaded module. It has no Close of its own: the module owns the
+// handle.
+type Kernel struct {
+	ctx    *Context
+	handle uintptr
+	name   string
+}
+
+// Launch runs the kernel over a grid of blocks.
+//
+// args holds one pointer per kernel parameter, in order, each pointing at that argument's
+// value; the pointed-to values and args itself must stay alive for the duration of the call.
+// The launch is asynchronous: call Context.Sync before reading the output. A zero component in
+// grid or block is rejected here, before the driver can return an error that does not say
+// which dimension was zero.
+func (k *Kernel) Launch(grid, block Dim3, args []unsafe.Pointer) error {
+	if grid.X == 0 || grid.Y == 0 || grid.Z == 0 || block.X == 0 || block.Y == 0 || block.Z == 0 {
+		return fmt.Errorf("cuda: launch %q: grid %+v and block %+v must have non-zero dimensions", k.name, grid, block)
+	}
+	if err := k.ctx.check("cuLaunchKernel"); err != nil {
+		return err
+	}
+	var params unsafe.Pointer
+	if len(args) > 0 {
+		params = unsafe.Pointer(&args[0])
+	}
+	if r := cuLaunchKernel(k.handle,
+		grid.X, grid.Y, grid.Z,
+		block.X, block.Y, block.Z,
+		0, 0, params, nil); r != 0 {
+		return fmt.Errorf("cuda: launch %q: %w", k.name, &DriverError{Op: "cuLaunchKernel", Code: r})
+	}
+	runtime.KeepAlive(args)
+	return nil
+}

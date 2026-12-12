@@ -50,18 +50,29 @@ conversation and every turn after the first cut runs into it. `run --stats` prin
 figures as a `note:` line, and `bench` reports them in its `NOTE` column.
 
 The Status column names the release each command ships in. Four have been tagged (`v0.1.0`,
-`v0.2.0`, `v0.3.0`, `v0.4.0`), so every marker in the table below names a release that exists. Every command
-in it works today, and the marker says when it arrived rather than whether it is usable.
+`v0.2.0`, `v0.3.0`, `v0.4.0`), so every release marker in the table below names a release that
+exists; `gpu-info` arrived after the last tag and is marked `unreleased`. Every command in it
+works today, and the marker says when it arrived rather than whether it is usable.
 
-| Command                      | Description                                                                                                  | Status |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------ | ------ |
-| `orbix model inspect <path>` | Print GGUF metadata, tensor types, quantization, and whether this build reproduces the model's pre-tokenizer | v0.1   |
-| `orbix run "<prompt>"`       | One-shot inference                                                                                           | v0.1   |
-| `orbix version`              | Print version and build info; `--json` for a machine-readable object                                         | v0.1   |
-| `orbix chat`                 | Interactive REPL with conversation history                                                                   | v0.3   |
-| `orbix serve`                | Start the OpenAI-compatible inference server                                                                 | v0.3   |
-| `orbix healthcheck`          | Probe a running server's `/healthz`; the probe for a container that has no curl                              | v0.3   |
-| `orbix bench`                | Run a built-in throughput/latency benchmark                                                                  | v0.2   |
+| Command                      | Description                                                                                                  | Status     |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------ | ---------- |
+| `orbix model inspect <path>` | Print GGUF metadata, tensor types, quantization, and whether this build reproduces the model's pre-tokenizer | v0.1       |
+| `orbix run "<prompt>"`       | One-shot inference                                                                                           | v0.1       |
+| `orbix version`              | Print version and build info; `--json` for a machine-readable object                                         | v0.1       |
+| `orbix chat`                 | Interactive REPL with conversation history                                                                   | v0.3       |
+| `orbix serve`                | Start the OpenAI-compatible inference server                                                                 | v0.3       |
+| `orbix healthcheck`          | Probe a running server's `/healthz`; the probe for a container that has no curl                              | v0.3       |
+| `orbix bench`                | Run a built-in throughput/latency benchmark                                                                  | v0.2       |
+| `orbix gpu-info`             | Print the CUDA driver version and the devices it reports; `--json` for a machine-readable object             | unreleased |
+
+`orbix gpu-info` is an inventory command, not a capability: no inference path in orbix runs on
+the GPU. It prints one line per device -- index, product name, total memory and compute
+capability -- and `--json` prints the same fields as an object. The memory figure is
+`cuDeviceTotalMem`, which is the memory the driver makes available rather than the capacity on
+the box, so it reads below a card's nameplate. The binding exists only on linux/amd64; on any
+other platform, or on a host without libcuda, the command fails with that reason instead of
+printing an empty device list, because an empty list would read as a working driver with no
+cards.
 
 `version` reports what `-ldflags` baked in at build time, which only `just build` and the release
 workflow do. A binary from the README's `go install ...@latest` prints `orbix dev` with

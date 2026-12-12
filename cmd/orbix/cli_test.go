@@ -84,7 +84,7 @@ func TestCommandHelpIsNotAFailure(t *testing.T) {
 	// What this does not need to cover is whether the help text lists the flags the command
 	// accepts: the text is flag.PrintDefaults', generated from the same FlagSet that does the
 	// parsing, so the two cannot disagree unless someone stops using the package. Checked by
-	// hand when this test was extended -- run 10 flags, chat 10, serve 13, bench 11, each
+	// hand when this test was extended -- run 10 flags, chat 10, serve 13, bench 11, gpu-info 1, each
 	// matching its own registrations plus the shared ones in flags.go -- and the only way to
 	// break the property is to hand-write a usage line, which is why there is no test for it.
 	commands := [][]string{
@@ -92,6 +92,7 @@ func TestCommandHelpIsNotAFailure(t *testing.T) {
 		{"chat", "-h"},
 		{"bench", "-h"},
 		{"serve", "-h"},
+		{"gpu-info", "-h"},
 		{"model", "inspect", "-h"},
 	}
 	for _, args := range commands {
@@ -1534,7 +1535,7 @@ func TestUsageAndDispatchAgree(t *testing.T) {
 	// means touching both main.go and this list. That is the point: the second edit is what
 	// makes someone notice the usage text has not been updated, and both loops below fail
 	// when the two sides drift.
-	all := []string{"run", "bench", "chat", "serve", "model", "healthcheck", "version", "help"}
+	all := []string{"run", "bench", "chat", "serve", "model", "healthcheck", "gpu-info", "version", "help"}
 	for _, name := range all {
 		if !slices.Contains(listed, name) {
 			t.Errorf("the dispatcher knows %q but the usage text does not list it", name)
@@ -2757,8 +2758,8 @@ func TestUsageBannerAndDispatchNameTheSameCommands(t *testing.T) {
 			banner = append(banner, strings.Fields(line)[0])
 		}
 	}
-	if len(banner) != 8 {
-		t.Fatalf("the banner lists %d commands, want 8: %v", len(banner), banner)
+	if len(banner) != 9 {
+		t.Fatalf("the banner lists %d commands, want 9: %v", len(banner), banner)
 	}
 
 	// The dispatch, read from the same source the arch guard reads: the first switch in main.go.
@@ -2793,8 +2794,8 @@ func TestUsageBannerAndDispatchNameTheSameCommands(t *testing.T) {
 			}
 		}
 	}
-	if len(dispatch) != 8 {
-		t.Fatalf("the dispatch has %d commands, want 8: %v", len(dispatch), dispatch)
+	if len(dispatch) != 9 {
+		t.Fatalf("the dispatch has %d commands, want 9: %v", len(dispatch), dispatch)
 	}
 
 	slices.Sort(banner)

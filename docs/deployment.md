@@ -2,7 +2,8 @@
 
 Orbix is one static Go binary that serves one GGUF checkpoint over an OpenAI-compatible HTTP API.
 A deployment is therefore a set of independent processes: each holds its own copy of the widened
-weights and its own KV cache, keeps no state a replica could need, and uses no GPU. This page
+weights and its own KV cache, keeps no state a replica could need, and runs no inference on a
+GPU. This page
 covers running that process: the capacity arithmetic, the model volume, the Kubernetes manifests
 under [`deploy/kubernetes/`](../deploy/kubernetes), the scrape and alert files under
 [`deploy/prometheus/`](../deploy/prometheus), rollout and drain, and what each failure looks like.
@@ -653,8 +654,11 @@ signal.
 
 ## SLOs without a GPU
 
-Orbix is CPU-only; there is no CUDA, device plugin or GPU resource to request. That is a
-positioning statement as much as a deployment fact: for a 7B model at high concurrency, a CPU
+Orbix's inference path is CPU-only; a deployment requests no GPU resource and needs no CUDA
+driver at run time. The linux/amd64 binary can enumerate CUDA devices for an operator
+(`orbix gpu-info`) when `libcuda` is installed, but `serve` never calls that path and runs the
+same on a host with no GPU. That is a positioning statement as much as a deployment fact: for a
+7B model at high concurrency, a CPU
 deployment is not a cheaper version of a GPU one, it is a different scale. The capacity plan and
 the SLOs should say so. A reasonable starting shape:
 
@@ -805,8 +809,9 @@ see the exit-status list above.
 
 ## Limits
 
-- **CPU only.** No GPU support, and no plan for it here; a GPU deployment belongs to a different
-  engine.
+- **CPU inference only.** `internal/cuda` binds the driver and carries Q4_0/Q8_0 row-dot kernels
+  for bring-up, but no inference path dispatches to them and a deployment requests no GPU; a GPU
+  deployment belongs to a different engine.
 - **One checkpoint per process.** Multi-model serving is several Deployments and Services, not a
   router inside orbix.
 - **The weight footprint depends on the load path.** `serve` widens to float32 by default: four

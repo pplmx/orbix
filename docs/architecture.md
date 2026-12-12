@@ -36,7 +36,8 @@ deliberately *not* drawn:
 **Mixture of experts** is a property of the feed-forward layer rather than a separate
 architecture: `expert_count` replaces the single gated FFN with one per expert plus a router,
 and `expert_used_count` run per token. **Compute kernels** are the pure-Go work, written to be
-read, with no SIMD fast paths.
+read, with no SIMD fast paths. The CUDA row-dot kernels are a side branch rather than part of
+that box; see the package list below for why they are not on the request path.
 
 Dependencies point downward only. Kernels never import the scheduler; the scheduler never
 imports the server. The serving layer likewise does not import the model package: the sampler,
@@ -153,3 +154,11 @@ prove the check reports a leak instead of staying quiet. It is here rather than 
 `TestMain` because the way to get the check wrong -- reading `Count` instead of `WriteTo`, or
 treating a missing profile as a pass -- is the same in every copy, and a copy that gets it wrong
 reports a leaking package as clean.
+
+[`internal/cuda`](../internal/cuda/doc.go) is off the path as a side branch, not as a layer: it
+binds the CUDA driver API through purego's `dlopen` and carries the PTX for Q4_0/Q8_0 row dot
+products that is bit-identical to `quant.BlockCodec.DotRow`. The only caller in the binary is
+`orbix gpu-info`, which enumerates devices; no forward pass dispatches to these kernels. That is
+deliberate for now: the binding makes the comparison possible, and
+[Performance](performance.md) records the measured row-dot numbers that decide whether a GPU
+matvec belongs in `internal/qmat`.

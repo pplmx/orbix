@@ -366,6 +366,22 @@ lint:
 bench:
     go test -run '^$' -bench . -benchmem {{PKG}}
 
+# regenerate the embedded PTX for the CUDA row-dot kernels
+cuda-ptx:
+    @# nvcc is needed only to rebuild the kernel; the repository commits the .ptx so a machine
+    @# without the CUDA toolkit still builds and runs internal/cuda. -fmad=false together with
+    @# the __fmul_rn/__fadd_rn intrinsics in the source is what keeps the result bit-identical
+    @# to quant.BlockCodec.DotRow: either one alone lets nvcc contract a multiply-add and round
+    @# once instead of twice. TestRowDotPTXEmbedded checks the committed image for both.
+    @command -v nvcc >/dev/null 2>&1 || { \
+        echo "nvcc not found: install the CUDA toolkit to regenerate the PTX" >&2; \
+        exit 1; \
+    }
+    nvcc -ptx -arch=compute_80 -fmad=false -o internal/cuda/kernels/rowdot.ptx internal/cuda/kernels/rowdot.cu
+    @# nvcc ends the file with a blank line; the checker requires exactly one newline, so
+    @# normalize it here or a regenerated image would fail the same hook every time.
+    perl -0pi -e 's/\n+\z/\n/' internal/cuda/kernels/rowdot.ptx
+
 # The targets live beside the code they check and `just test` runs their seed corpus on every
 # run, which is what keeps a known crash from coming back. This recipe is for finding new ones:
 # it runs each target for FUZZTIME, so a full pass costs a couple of minutes and is worth doing

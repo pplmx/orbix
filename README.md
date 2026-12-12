@@ -13,7 +13,9 @@ GGUF loading, quantized kernels, KV cache, continuous batching, and OpenAI-compa
 
 Orbix reads GGUF models, runs quantized transformer inference on CPU, schedules requests with
 continuous batching, and serves an OpenAI-compatible API — from a single static binary with no
-CGo, no shared libraries, and no external runtime.
+CGo and no external runtime. The one shared library it can open is the CUDA driver, and only
+`gpu-info` or the `internal/cuda` tests do: serving does not load it and runs on a machine with
+no GPU.
 
 ```bash
 CGO_ENABLED=0 go install github.com/pplmx/orbix/cmd/orbix@latest
@@ -27,6 +29,11 @@ directory` until one is there. Any GGUF the architecture table in
 [Models](docs/models.md) lists will serve --
 [`stories15M-q4_0.gguf`](https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories15M-q4_0.gguf)
 is 19 MB and enough to see a reply come back.
+
+`orbix gpu-info` lists the CUDA devices the driver reports, with their memory and compute
+capability; `--json` makes it readable by a script. It is an inventory command: no inference
+path uses the GPU yet, and [Performance](docs/performance.md) has the measured row-dot numbers
+that decide whether one should.
 
 **Size it by parameter count, not by file size.** Weights are widened to float32 once at load,
 so a deployment needs about four bytes per parameter however small the file is: the 7B name
@@ -132,18 +139,19 @@ read to do something, what you look things up in, and what records how a decisio
 
 ## At a glance
 
-| Layer          | Package                                         | What it is                                                    |
-| -------------- | ----------------------------------------------- | ------------------------------------------------------------- |
-| GGUF container | [`internal/gguf`](internal/gguf/doc.go)         | Header, metadata, tensor directory, streamed tensor data      |
-| Half precision | [`internal/f16`](internal/f16/doc.go)           | binary16, every one of the 65,536 patterns                    |
-| Dequantization | [`internal/quant`](internal/quant/doc.go)       | F32/F16/BF16, Q4/Q5/Q8, IQ4_NL, Q2_K–Q6_K                     |
-| Kernels        | [`internal/kernel`](internal/kernel/doc.go)     | MatMul, MatVec, RMSNorm, Softmax, SiLU                        |
-| Tokenizer      | [`internal/tokenize`](internal/tokenize/doc.go) | SentencePiece and byte-level BPE                              |
-| Chat templates | [`internal/chat`](internal/chat/doc.go)         | The Jinja2 subset a checkpoint's template needs               |
-| Engine         | [`internal/engine`](internal/engine/doc.go)     | Continuous batching, admission policy, KV cache               |
-| Transformer    | [`internal/llama`](internal/llama/doc.go)       | Llama, Qwen2/3 and Gemma 1/2/3 forward passes, RoPE, GQA, MoE |
-| Tracing        | [`internal/otel`](internal/otel/doc.go)         | OTLP/HTTP+JSON spans, hand-written, no SDK                    |
-| Server         | [`internal/server`](internal/server/doc.go)     | OpenAI-compatible API, SSE, `/metrics`, access log            |
+| Layer          | Package                                         | What it is                                                                                 |
+| -------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| GGUF container | [`internal/gguf`](internal/gguf/doc.go)         | Header, metadata, tensor directory, streamed tensor data                                   |
+| Half precision | [`internal/f16`](internal/f16/doc.go)           | binary16, every one of the 65,536 patterns                                                 |
+| Dequantization | [`internal/quant`](internal/quant/doc.go)       | F32/F16/BF16, Q4/Q5/Q8, IQ4_NL, Q2_K–Q6_K                                                  |
+| Kernels        | [`internal/kernel`](internal/kernel/doc.go)     | MatMul, MatVec, RMSNorm, Softmax, SiLU                                                     |
+| CUDA driver    | [`internal/cuda`](internal/cuda/doc.go)         | Driver API over dlopen and Q4_0/Q8_0 row-dot kernels; bring-up only, not used by inference |
+| Tokenizer      | [`internal/tokenize`](internal/tokenize/doc.go) | SentencePiece and byte-level BPE                                                           |
+| Chat templates | [`internal/chat`](internal/chat/doc.go)         | The Jinja2 subset a checkpoint's template needs                                            |
+| Engine         | [`internal/engine`](internal/engine/doc.go)     | Continuous batching, admission policy, KV cache                                            |
+| Transformer    | [`internal/llama`](internal/llama/doc.go)       | Llama, Qwen2/3 and Gemma 1/2/3 forward passes, RoPE, GQA, MoE                              |
+| Tracing        | [`internal/otel`](internal/otel/doc.go)         | OTLP/HTTP+JSON spans, hand-written, no SDK                                                 |
+| Server         | [`internal/server`](internal/server/doc.go)     | OpenAI-compatible API, SSE, `/metrics`, access log                                         |
 
 ## Why this exists
 

@@ -2,7 +2,9 @@
 
 Orbix is a learning project, and these are the shapes to expect:
 
-- **CPU-only.** No GPU support. For GPU throughput, use vLLM, SGLang, or TensorRT-LLM.
+- **CPU inference.** No inference path runs on a GPU. `internal/cuda` is a driver binding and
+  row-dot kernel bring-up behind `orbix gpu-info`, and the section near the end of this page has
+  what that kernel measures; for production GPU throughput, use vLLM, SGLang, or TensorRT-LLM.
 
 **Figures marked "measured" in this document are snapshots, not thresholds.** They came from one
 machine at one time and move with the checkpoint, the host's load and the allocator. What does not
@@ -785,6 +787,56 @@ bandwidth probe is a sum over an array, not the kernel's own access pattern, and
 by 2x between sessions on a shared host. The DDR4 peak and the 128-core sum are arithmetic, not
 measurements. The figures are snapshots with the commands above; they are not thresholds.
 
+## GPU row-dot bring-up
+
+`internal/cuda` binds the CUDA driver API and carries Q4_0/Q8_0 row-dot kernels that are
+bit-identical to `quant.BlockCodec.DotRow`; `orbix gpu-info` reports the devices. No inference
+path dispatches to them, so the numbers below are a microbenchmark of the one operation that
+would be wired in first, not a serving result.
+
+Measured 2026-12-12 on one NVIDIA A100-SXM4-80GB (device 1, idle; device 0 was busy) in a host
+with two AMD EPYC 7742 sockets, driver 595.45.04 (CUDA 13.2), Go 1.27.5, PTX compiled by nvcc
+12.9 for compute_80. Three runs of 2 s each:
+
+```sh
+ORBIX_CUDA_DEVICE=1 go test -run '^$' -bench '^BenchmarkRowDotQ4_0$' \
+  -benchtime=2s -count=3 ./internal/cuda/
+```
+
+The CPU column is `quant.BlockCodec.DotRow` on one goroutine. "Resident" means the encoded matrix
+is already in device memory, so an iteration is launch, sync and the output copy back; "upload"
+copies the encoded matrix from host memory on every iteration and includes that time.
+
+| Q4_0 shape   | CPU (three runs)       | GPU, weights resident (three runs) | GPU, upload every call (three runs) |
+| ------------ | ---------------------- | ---------------------------------- | ----------------------------------- |
+| 151936 x 896 | 179.4, 175.0, 173.6 ms | 0.373, 0.367, 0.366 ms             | 5.85, 5.98, 5.84 ms                 |
+| 4864 x 896   | 5.524, 5.530, 5.549 ms | 0.081, 0.077, 0.077 ms             | 0.260, 0.260, 0.260 ms              |
+| 896 x 4864   | 5.483, 5.477, 5.478 ms | 0.313, 0.308, 0.305 ms             | 0.491, 0.491, 0.493 ms              |
+
+A repeat of the same command later in the session, with the host load average at 23.06 and
+545 MiB already allocated on device 1, moved every column by at most 4% except the vocabulary
+shape's upload row, whose three samples were 6.05, 6.00 and 8.95 ms -- the last one is the
+shared host, not the copy. The direction and the ranking did not change.
+
+Resident weights, the kernel is 17.8x to 477x faster than the single-goroutine CPU row dot. The
+gap follows the grid rather than the byte count: one thread per row means the 896-row shape
+launches four blocks on a 108-SM device and reaches 8 GB/s, while 151936 rows fill it and reach
+209 GB/s. Uploading the matrix every call costs the vocabulary shape a factor of 16 (5.85 ms
+against 0.367 ms) and still leaves it 30x ahead; 77 MB at about 13 GB/s is the PCIe cost, and the
+smaller shapes pay relatively less because their matrices are smaller.
+
+**Why this is not a serving claim.** Three things separate the table from a deployment number.
+The engine's CPU matvec runs through a `kernel.Runner` worker pool, not one goroutine, so the CPU
+side of an end-to-end comparison would be several times faster than the column above; the matrix
+upload would in practice happen once at load, after which the encoded weights stay resident; and
+a decode step includes attention, norms, sampling and a second matvec this benchmark does not.
+The kernel is also deliberately simple -- one thread per row, one dependency chain of adds per
+row, at 1.1 TFLOP/s on the vocabulary shape -- so it is not a device roofline, and a different
+kernel could move these numbers in either direction. What the table supports is narrower: the
+binding works, the arithmetic matches the CPU bit for bit, and this kernel is not the reason a
+GPU path would be slower. Whether to wire one into `internal/qmat` is a separate decision that
+starts from an end-to-end measurement.
+
 ## Roadmap
 
 The roadmap is a learning path as much as a feature list. Each version adds one conceptual layer.
@@ -818,7 +870,8 @@ beyond the Llama family. The roadmap was a reading order, and it is finished.
 
 ## Design principles
 
-1. **No CGo, ever.** `CGO_ENABLED=0` is the only supported configuration.
+1. **No CGo, ever.** `CGO_ENABLED=0` is the only supported configuration; the CUDA driver is
+   loaded through purego's `dlopen`, not an `import "C"` wrapper.
 2. **Scheduling and caching are first-class.** The kernel is not the whole engine; continuous
    batching and KV reuse are what separate a serving engine from a script.
 3. **GGUF is the model format.** No proprietary formats, no Python conversion step.

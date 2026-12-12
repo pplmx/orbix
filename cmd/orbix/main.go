@@ -60,6 +60,8 @@ func run(args []string) error {
 		return cmdServe(args[1:])
 	case "healthcheck":
 		return cmdHealthcheck(args[1:])
+	case "gpu-info":
+		return cmdGPUInfo(args[1:])
 	case "model":
 		return cmdModel(args[1:])
 	// The same courtesy help gets, for the other flag every CLI has. Before this,
@@ -98,7 +100,7 @@ func run(args []string) error {
 // was unreachable in behaviour as well as redundant in code.
 func helpFor(command string) error {
 	switch command {
-	case "run", "chat", "serve", "bench", "healthcheck", "version", "model":
+	case "run", "chat", "serve", "bench", "healthcheck", "gpu-info", "version", "model":
 		return run([]string{command, "-h"})
 	case "help":
 		usage()
@@ -127,6 +129,7 @@ Commands:
   bench                  Measure generation throughput; --suite runs every scenario
   model inspect <path>   Print GGUF metadata, tensor types, quantization
   healthcheck            Probe a running server's /healthz
+  gpu-info               Print CUDA devices and the driver version
   version                Print version and build info
   help                   Print this message
 

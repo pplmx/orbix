@@ -95,17 +95,21 @@ type Options struct {
 	// them inside each matvec/matmul instead of widening them at load.
 	//
 	// Memory drops by the ratio between float32 and the encoded block (4/0.5625 = 7.11x for
-	// Q4_0, 4/1.0625 = 3.76x for Q8_0). Throughput is a smaller and narrower result: the fused
-	// loop decodes every weight on every call, so it wins only while the weight read dominates,
-	// as it does for one sequence reading a large matrix; a batch that amortises one widened
-	// read over several rows can be faster than the fused form. internal/qmat's package comment
-	// has the measured figures and the command that produces them. The numbers never change:
-	// the fused path decodes each block to the same float32 values the widening path holds and
-	// accumulates in the same order, and its tests compare bit patterns.
+	// Q4_0, 4/1.0625 = 3.76x for Q8_0). Throughput is a smaller result and depends on the shape:
+	// the fused loop decodes every weight on every call, so one sequence reading a large matrix
+	// gains only when the row dots keep several accumulators in flight; a batch amortises one
+	// widened read over several rows, and the fused path has to interleave those rows to keep up.
+	// On Qwen2.5-0.5B Q4_0 with 128 workers it measured 20.71 vs 19.24 tok/s for one sequence and
+	// 51.61 vs 46.63 for eight, so the batched form is not a blanket loss. internal/qmat's
+	// package comment has the conditions and the command. The numbers never change: the fused
+	// path decodes each block to the same float32 values the widening path holds and accumulates
+	// in the same order, and its tests compare bit patterns.
 	//
 	// Only 2-D Q4_0/Q8_0 tensors whose row ends on a block boundary are kept; everything else
 	// (F32 norms and biases, other formats, the 3-D expert stacks) is widened exactly as before.
-	// False selects the float32 reference path, which is what every existing test runs.
+	// That coverage, plus the slower load, is why the option stays off by default even where the
+	// fused path wins; a deployment should measure its own checkpoint. False selects the float32
+	// reference path, which is what every existing test runs.
 	QuantizedWeights bool
 }
 

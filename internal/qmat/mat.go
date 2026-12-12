@@ -110,14 +110,16 @@ func (m *Matrix) MatVec(run *kernel.Runner, dst, v []float32, n, k int) error {
 		return fmt.Errorf("qmat: dst has %d values, need %d", len(dst), n)
 	}
 	dst, v = dst[:n], v[:k]
-	parts := min(run.Parts(n*k), n)
-	// The generic arm decodes a block into scratch; the row arm decodes inside the dot product.
-	// Allocating the scratch only for the first is what keeps the common formats from adding a
-	// per-call allocation the float32 kernel does not have.
-	var scratch []float32
-	if m.codec.DotRow == nil {
-		scratch = make([]float32, max(parts, 1)*m.codec.Block)
+	if m.codec.DotRow != nil {
+		// The scheduling unit is a group of four output rows, not one row: a group shares a
+		// worker so its four accumulators stay in one goroutine, and the group is the unit the
+		// row routine interleaves.
+		m.dotRowGroups(run, dst, v, n)
+		return nil
 	}
+	// The generic arm decodes one block into scratch and adds it in place.
+	parts := min(run.Parts(n*k), n)
+	scratch := make([]float32, max(parts, 1)*m.codec.Block)
 	if parts <= 1 {
 		m.matVecRows(dst, v, 0, n, scratch)
 		return nil
@@ -129,29 +131,18 @@ func (m *Matrix) MatVec(run *kernel.Runner, dst, v []float32, n, k int) error {
 		if lo >= hi {
 			return
 		}
-		var workerScratch []float32
-		if scratch != nil {
-			workerScratch = scratch[slot*m.codec.Block : (slot+1)*m.codec.Block]
-		}
-		m.matVecRows(dst, v, lo, hi, workerScratch)
+		m.matVecRows(dst, v, lo, hi, scratch[slot*m.codec.Block:(slot+1)*m.codec.Block])
 	})
 	return nil
 }
 
-// matVecRows computes output rows [lo,hi), one complete dot product per row.
+// matVecRows computes output rows [lo,hi) for a format without a row dot product, decoding a
+// block at a time into scratch and accumulating immediately in ascending order.
 //
-// Each row is decoded a block at a time into scratch, and the block's weights are accumulated
-// immediately in ascending order. Keeping the scratch at one block is what bounds the memory
-// this path adds over the kernel: it is 128 bytes for Q4_0, against the row itself at 3.5 KiB
-// widened.
+// Keeping the scratch at one block is what bounds the memory this path adds over the kernel: it
+// is 128 bytes for Q4_0, against the row itself at 3.5 KiB widened.
 func (m *Matrix) matVecRows(dst, v []float32, lo, hi int, scratch []float32) {
 	rowBytes := m.rowBytes()
-	if dot := m.codec.DotRow; dot != nil {
-		for row := lo; row < hi; row++ {
-			dst[row] = dot(m.raw[row*rowBytes:], v)
-		}
-		return
-	}
 	block, blockBytes := m.codec.Block, m.codec.Bytes
 	for row := lo; row < hi; row++ {
 		src := m.raw[row*rowBytes:]
@@ -166,6 +157,62 @@ func (m *Matrix) matVecRows(dst, v []float32, lo, hi int, scratch []float32) {
 		dst[row] = sum
 	}
 }
+
+// dotRows fills dst[lo:hi] with the dot products of encoded rows lo..hi-1 against v.
+//
+// Whole groups of four go through DotRow4, which keeps four accumulators in flight; the
+// remainder goes through DotRow one row at a time. The two produce identical bits, so where the
+// group boundaries fall is a performance decision only -- a row is never split across a group.
+func (m *Matrix) dotRows(dst, v []float32, lo, hi int) {
+	rowBytes := m.rowBytes()
+	row := lo
+	if dot4 := m.codec.DotRow4; dot4 != nil {
+		for ; row+4 <= hi; row += 4 {
+			a := m.raw[row*rowBytes:]
+			b := m.raw[(row+1)*rowBytes:]
+			c := m.raw[(row+2)*rowBytes:]
+			d := m.raw[(row+3)*rowBytes:]
+			var s0, s1, s2, s3 float32
+			s0, s1, s2, s3 = dot4(a, b, c, d, v)
+			dst[row], dst[row+1], dst[row+2], dst[row+3] = s0, s1, s2, s3
+		}
+	}
+	dot := m.codec.DotRow
+	for ; row < hi; row++ {
+		dst[row] = dot(m.raw[row*rowBytes:], v)
+	}
+}
+
+// dotRowGroups fills dst with the dot products of dst's rows against v, scheduling groups of
+// four output rows across the runner's workers.
+//
+// The group is the unit of both work and interleaving: a whole group runs on one goroutine so its
+// four accumulators stay in one place, and the column count is divided by four rather than by
+// one, so no worker's share ends in a one-row remainder.
+func (m *Matrix) dotRowGroups(run *kernel.Runner, dst, v []float32, n int) {
+	groups := (n + dotGroup - 1) / dotGroup
+	parts := min(run.Parts(n*m.cols), groups)
+	if parts <= 1 {
+		m.dotRows(dst, v, 0, n)
+		return
+	}
+	chunk := (groups + parts - 1) / parts
+	run.Parallel(parts, func(c, slot int) {
+		g := c * chunk
+		if g >= groups {
+			return
+		}
+		lo := g * dotGroup
+		hi := min((g+chunk)*dotGroup, n)
+		m.dotRows(dst, v, lo, hi)
+	})
+}
+
+// dotGroup is the number of rows dotRows interleaves at once. Four is where the measurement
+// stopped improving: from one row to four, Q4_0 goes 1118 -> 840 ns/row and Q8_0 958 -> 800
+// (BenchmarkRowDotRows in internal/quant); eight rows measured 1408 ns/row because the
+// accumulators and row pointers no longer fit in registers.
+const dotGroup = 4
 
 // MatMulTransposed computes dst = a @ mᵀ where m is stored as n x k and a is rows x k,
 // splitting output columns across the runner's workers.
@@ -188,25 +235,23 @@ func (m *Matrix) MatMulTransposed(run *kernel.Runner, dst, a []float32, rows, n,
 		return fmt.Errorf("qmat: dst has %d values, need %d", len(dst), rows*n)
 	}
 	dst, a = dst[:rows*n], a[:rows*k]
+	if rows == 1 && m.codec.DotRow != nil {
+		// One sequence decoding: the output columns are weight rows, so group them in fours and
+		// hand whole groups to workers. Scheduling by column here would leave each worker with
+		// a remainder of one to three columns done one row at a time.
+		m.dotRowGroups(run, dst, a, n)
+		return nil
+	}
 	parts := min(run.Parts(rows*n*k), n)
 	if parts <= 1 {
 		m.matMulCols(dst, a, rows, n, 0, n)
 		return nil
 	}
 	chunk := (n + parts - 1) / parts
-	// A one-row batch takes the row dot product and needs no decoded-row scratch.
-	rowDot := rows == 1 && m.codec.DotRow != nil
 	run.Parallel(parts, func(c, slot int) {
 		lo := c * chunk
 		hi := min(lo+chunk, n)
 		if lo >= hi {
-			return
-		}
-		if rowDot {
-			rowBytes := m.rowBytes()
-			for j := lo; j < hi; j++ {
-				dst[j] = m.codec.DotRow(m.raw[j*rowBytes:], a)
-			}
 			return
 		}
 		buf := getScratch(m.cols)
@@ -259,46 +304,73 @@ func putScratch(buf []float32) {
 // matMulCols computes columns [jlo,jhi) of dst = a @ mᵀ.
 //
 // Every column is a weight row, so a column range is a range of encoded rows and the split
-// never mixes two workers in one dot product. The loop is j outermost: one weight row is
-// decoded once into buf, then dotted against every activation row. That order is the reason the
-// batch cost stays flat: the decode is paid once per weight row, not once per activation row.
-// An accumulator per activation row with a block-at-a-time decode measures slower, because its
-// inner update strides through a by the column count (BenchmarkMatMulTransposed).
+// never mixes two workers in one dot product. One weight row is decoded once into buf, then
+// added to the activation rows' accumulators; that order is the reason the batch cost stays
+// flat: the decode is paid once per weight row, not once per activation row.
 func (m *Matrix) matMulCols(dst, a []float32, rows, n, jlo, jhi int) {
-	if rows == 1 && m.codec.DotRow != nil {
-		// One activation row is the single-sequence decode case, and it is a MatVec with the
-		// output indexed differently. The row routine is bit-identical to the block loop below,
-		// so taking it here is not a numerical change.
-		rowBytes := m.rowBytes()
-		for j := jlo; j < jhi; j++ {
-			dst[j] = m.codec.DotRow(m.raw[j*rowBytes:], a)
-		}
-		return
-	}
 	buf := getScratch(m.cols)
 	defer putScratch(buf)
 	m.matMulColsRow(dst, a, rows, n, jlo, jhi, buf)
 }
 
-// matMulColsRow computes columns [jlo,jhi) by decoding each weight row into buf once and then
-// taking one dot product per activation row.
+// matMulColsRow computes columns [jlo,jhi) by decoding each weight row into buf once and adding
+// it to every activation row.
 //
-// Each output element is still a sum over p in ascending order, so this is the same arithmetic
-// as decoding the whole matrix and calling the kernel; the only thing shared between rows is the
-// decoded weight row, which is read-only during the dots.
+// The activation rows are interleaved in groups of four (and then two) with the accumulators in
+// local variables, so four or two independent addition chains are in flight while the weight
+// row is walked. Each output element still sums p in ascending order: a group's `s0..s3` each
+// receive `a[r][p]*buf[p]` for p increasing, which is the same sequence the per-row dot product
+// adds. The grouping is therefore invisible in the result and only changes how many accumulators
+// the core can overlap.
+//
+// The loop over activation rows cannot be innermost with a slice of accumulators: that form was
+// measured against this one and lost (BenchmarkMulVariants), because every weight then does a
+// load and store of each accumulator instead of keeping it in a register.
 //
 // buf must hold Cols floats; the decode writes the whole row into it before the dots read it.
 func (m *Matrix) matMulColsRow(dst, a []float32, rows, n, jlo, jhi int, buf []float32) {
 	block, blockBytes, rowBytes := m.codec.Block, m.codec.Bytes, m.rowBytes()
+	cols := m.cols
 	for j := jlo; j < jhi; j++ {
 		src := m.raw[j*rowBytes:]
-		for b := range m.cols / block {
+		for b := range cols / block {
 			m.codec.Decode(buf[b*block:b*block+block], src[b*blockBytes:])
 		}
-		for i := range rows {
-			aRow := a[i*m.cols : (i+1)*m.cols]
+		i := 0
+		for ; i+4 <= rows; i += 4 {
+			a0 := a[i*cols : (i+1)*cols]
+			a1 := a[(i+1)*cols : (i+2)*cols]
+			a2 := a[(i+2)*cols : (i+3)*cols]
+			a3 := a[(i+3)*cols : (i+4)*cols]
+			var s0, s1, s2, s3 float32
+			for p := range cols {
+				w := buf[p]
+				s0 += a0[p] * w
+				s1 += a1[p] * w
+				s2 += a2[p] * w
+				s3 += a3[p] * w
+			}
+			dst[i*n+j] = s0
+			dst[(i+1)*n+j] = s1
+			dst[(i+2)*n+j] = s2
+			dst[(i+3)*n+j] = s3
+		}
+		for ; i+2 <= rows; i += 2 {
+			a0 := a[i*cols : (i+1)*cols]
+			a1 := a[(i+1)*cols : (i+2)*cols]
+			var s0, s1 float32
+			for p := range cols {
+				w := buf[p]
+				s0 += a0[p] * w
+				s1 += a1[p] * w
+			}
+			dst[i*n+j] = s0
+			dst[(i+1)*n+j] = s1
+		}
+		for ; i < rows; i++ {
+			aRow := a[i*cols : (i+1)*cols]
 			var sum float32
-			for p := range m.cols {
+			for p := range cols {
 				sum += aRow[p] * buf[p]
 			}
 			dst[i*n+j] = sum

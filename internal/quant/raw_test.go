@@ -203,6 +203,48 @@ func TestDotRowMatchesDecodeThenDot(t *testing.T) {
 	}
 }
 
+// TestDotRows4MatchesDotRow is the four-row routine's contract: four accumulators in one loop
+// must produce exactly the four bits that four separate row products produce.
+//
+// The comparison is per row, because the point of the routine is instruction-level parallelism:
+// it may interleave the four rows' additions but it may not change any one row's order. A test
+// that only checked a combined value would accept an implementation that mixed the rows.
+func TestDotRows4MatchesDotRow(t *testing.T) {
+	cases := []struct {
+		name string
+		typ  gguf.QuantType
+		raw  func(seed uint32) []byte
+		cols int
+	}{
+		{"Q4_0", gguf.Q4_0, q4_0BlockForTest, 256},
+		{"Q8_0", gguf.Q8_0, q8_0BlockForTest, 256},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			codec, ok := BlockCodecFor(tc.typ)
+			if !ok || codec.DotRow == nil || codec.DotRow4 == nil {
+				t.Fatalf("%s has no four-row dot product", tc.name)
+			}
+			rows := [4][]byte{tc.raw(11), tc.raw(23), tc.raw(37), tc.raw(41)}
+			for trial := range 4 {
+				v := make([]float32, tc.cols)
+				for i := range v {
+					v[i] = float32(math.Sin(float64(i)*(1.7+0.21*float64(trial)))) * 0.6
+				}
+				s0, s1, s2, s3 := codec.DotRow4(rows[0], rows[1], rows[2], rows[3], v)
+				got := [4]float32{s0, s1, s2, s3}
+				for r := range 4 {
+					want := codec.DotRow(rows[r], v)
+					if math.Float32bits(got[r]) != math.Float32bits(want) {
+						t.Fatalf("trial %d row %d: DotRow4 = %v (bits %#x), DotRow = %v (bits %#x)",
+							trial, r, got[r], math.Float32bits(got[r]), want, math.Float32bits(want))
+					}
+				}
+			}
+		})
+	}
+}
+
 // q4_0BlockForTest returns eight Q4_0 blocks whose scale is maxAbs/7 rounded to fp16 -- not a
 // power of two -- and whose nibbles vary per byte. The non-exact scale is deliberate: a scale of
 // 0.0625 would make every decoded weight an exact binary fraction and hide a wrong accumulation

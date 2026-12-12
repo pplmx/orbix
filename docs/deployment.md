@@ -186,9 +186,10 @@ is more than most single nodes should hand to one pod; [Configuration](configura
 the 26-29 GiB band for checkpoints advertised as 7B. That is a property of the default widening
 path, not a misconfiguration, and it is why this project runs small checkpoints. A memory-bound
 7B deployment can try `--quantized-weights` instead: it removes most of the expansion for 2-D
-Q4_0/Q8_0 matrices, but pays the batched-throughput cost above, so measure it on the node class
-before changing the manifest. If you do enable it, lower `requests.memory` to the encoded figure
-plus the cache and the widened remainder -- the 4 GiB in the table is for the default path.
+Q4_0/Q8_0 matrices and measured faster single-stream and batch-8 decode on the Qwen checkpoint,
+but only some tensor formats are kept and load is slower, so measure it on the node class before
+changing the manifest. If you do enable it, lower `requests.memory` to the encoded figure plus
+the cache and the widened remainder -- the 4 GiB in the table is for the default path.
 
 ## The model volume
 
@@ -771,8 +772,9 @@ see the exit-status list above.
   router inside orbix.
 - **The weight footprint depends on the load path.** `serve` widens to float32 by default: four
   bytes per parameter at rest, whatever the file size. `--quantized-weights` keeps 2-D Q4_0/Q8_0
-  matrices encoded (about 5.6x less RSS on the example) at a batched-throughput cost; it is not a
-  drop-in default.
+  matrices encoded (about 5.6x less RSS on the example) and measured faster decode on both the
+  single-stream and batch-8 shapes, at a small load-time cost; it is not a drop-in default
+  because other formats and expert stacks still widen, so measure the checkpoint first.
 - **HTTP latency has no endpoint label.** The duration histogram is whole-handler and includes
   an entire stream; per-route SLOs need ingress or access-log data. TTFT covers streams only, and
   a blocking-only deployment has no TTFT samples.

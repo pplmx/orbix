@@ -139,6 +139,10 @@ func TestMatVecMatchesTheWidenedPathBits(t *testing.T) {
 		{"128x96", 128, 96},
 		{"8x64", 8, 64},
 		{"2048x64", 2048, 64},
+		// Rows that are not a multiple of four leave a remainder for the one-row routine; a
+		// matrix of only multiples of four would never run it.
+		{"6x64", 6, 64},
+		{"10x32", 10, 32},
 	}
 	formats := []struct {
 		name string
@@ -193,19 +197,49 @@ func TestMatVecMatchesTheWidenedPathBits(t *testing.T) {
 	}
 }
 
-// TestMatMulTransposedMatchesTheWidenedPathBits covers both internal loops: rows <= cols takes
-// the one-accumulator-per-row arm, and rows > cols takes the decoded-row arm. Both must match
-// the float32 kernel bit for bit, at every worker count.
+// TestMatMulTransposedMatchesTheWidenedPathBits covers the batched loop's interleaved groups:
+// four activation rows at a time with register accumulators, then a two-row group, then one row
+// for the remainder. Every form must match the float32 kernel bit for bit at every worker count.
+//
+// It runs over the three row-dot situations: Q4_0 and Q8_0 (which take the row routines), and
+// Q4_1 (which has no row routine and goes through the generic decoded-row path). The 63-column
+// shape leaves a remainder in the column loop; the activation counts cover each remainder arm
+// (8 and 32 are whole groups of four, 7 and 65 end in one, 2 ends in a pair).
 func TestMatMulTransposedMatchesTheWidenedPathBits(t *testing.T) {
-	const rows, cols = 64, 32
-	raw := q4_0Raw(rows, cols, 0x1234567)
-	m, err := qmat.New(rows, cols, gguf.Q4_0, raw)
+	shapes := []struct {
+		name       string
+		rows, cols int
+	}{
+		{"64x32", 64, 32},
+		{"63x32", 63, 32},
+	}
+	formats := []struct {
+		name string
+		typ  gguf.QuantType
+		raw  func(rows, cols int, seed uint32) []byte
+	}{
+		{"Q4_0", gguf.Q4_0, q4_0Raw},
+		{"Q8_0", gguf.Q8_0, q8_0Raw},
+		{"Q4_1", gguf.Q4_1, q4_1Raw},
+	}
+	for _, f := range formats {
+		for _, shape := range shapes {
+			t.Run(f.name+"/"+shape.name, func(t *testing.T) {
+				testMatMulTransposedBits(t, f.typ, f.raw, shape.rows, shape.cols)
+			})
+		}
+	}
+}
+
+func testMatMulTransposedBits(t *testing.T, typ gguf.QuantType, rawFn func(rows, cols int, seed uint32) []byte, rows, cols int) {
+	raw := rawFn(rows, cols, 0x1234567)
+	m, err := qmat.New(rows, cols, typ, raw)
 	if err != nil {
 		t.Fatalf("qmat.New: %v", err)
 	}
-	wide := widened(t, gguf.Q4_0, raw, rows*cols)
+	wide := widened(t, typ, raw, rows*cols)
 
-	for _, activations := range []int{1, 2, 7, 32, 64, 65, 200} {
+	for _, activations := range []int{1, 2, 7, 8, 32, 64, 65, 200} {
 		a := make([]float32, activations*cols)
 		for i := range a {
 			a[i] = float32(math.Sin(float64(i)*0.9)) * 0.5

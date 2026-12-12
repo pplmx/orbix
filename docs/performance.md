@@ -704,7 +704,7 @@ that stopped visiting nearly every entry could get there, which is a different a
 than a faster version of this one. The engine as a whole is bounded by the bandwidth and
 multiply-add arithmetic above, where the same request moves 2.3 GiB of weights per token.
 
-**Quantized weights: memory for throughput.** The default load path widens every tensor to
+**Quantized weights: memory and throughput.** The default load path widens every tensor to
 float32, which is why a 0.5B checkpoint is 2.3 GiB resident. `--quantized-weights` (serve and
 bench) instead keeps 2-D Q4_0/Q8_0 matrices in their encoded blocks and decodes each block
 inside the multiply; `internal/qmat` does that with the same float32 values and accumulation
@@ -716,21 +716,25 @@ Qwen2.5-0.5B Q4_0, three runs each:
 | resident weights     | 2,520,383,488 B | 422,496,256 B (5.97x less) |
 | RSS after load       |         2.99 GB |       0.53 GB (5.61x less) |
 | load time            |         2.547 s |            2.782 s (+9.2%) |
-| single-stream decode |     18.81 tok/s |        19.91 tok/s (+5.8%) |
-| batch-8 decode       |     45.34 tok/s |       40.49 tok/s (-10.7%) |
+| single-stream decode |     19.24 tok/s |        20.71 tok/s (+7.6%) |
+| batch-8 decode       |     46.63 tok/s |       51.61 tok/s (+10.7%) |
 
-The trade is explicit and the flag is off by default: it buys memory, gives a small
-single-stream gain, and costs batched throughput, because a batched pass amortises each widened
-weight across eight rows while the fused path still decodes it per row. It is for
-memory-bound or low-concurrency deployments; a throughput-bound server should keep the float32
-path until the per-projection dispatch overhead is addressed. Only 2-D Q4_0/Q8_0 tensors whose
-row ends on a 32-weight block boundary are kept encoded; other formats, 3-D expert stacks and
-F32 norms and biases are widened exactly as before.
+The batched result is newer than the first version of this section, which reported 40.49 tok/s at
+batch eight and called the batched form a loss. That was true of a loop that finished one
+activation row's dot product before starting the next; the current loop decodes a weight row once
+and keeps four activation rows' accumulators in flight, and each output element still sums p in
+ascending order. The single-stream row dots interleave four output rows for the same reason.
+The flag is still off by default, but the reason is coverage rather than a throughput loss: only
+2-D Q4_0/Q8_0 tensors whose row ends on a 32-weight block boundary are kept encoded, so other
+formats and 3-D expert stacks widen exactly as before, and load is 9.2% slower. Batches of two or
+three use a two-row/one-row remainder rather than the four-row group and gain less. Measure the
+checkpoint before enabling it; the command below prints both arms.
 
 ```sh
 MODEL=/path/to/qwen2.5-0.5b-instruct-q4_0.gguf ORBIX_BENCH_WORKERS=128 \
   go test -run '^$' -bench BenchmarkDecodeStepQuantized -benchtime=2s -count=3 \
   -timeout 30m ./internal/llama/
+# add ORBIX_BENCH_BATCH=8 for the batched shape
 ```
 
 **Conclusion.** A 100x speed-up is not reachable for this code path on this host. One stream

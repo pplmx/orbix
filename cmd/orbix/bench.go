@@ -33,8 +33,8 @@ func cmdBench(args []string) error {
 	cache := registerCacheFlags(fs, true)
 	prefixCache := fs.Bool("prefix-cache", false, "reuse KV blocks across requests that share a prompt prefix")
 	quantizedWeights := fs.Bool("quantized-weights", false,
-		"keep Q4_0/Q8_0 matrices encoded instead of widening them at load; compare this "+
-			"before choosing it, because batched decode is slower even though memory is lower")
+		"keep Q4_0/Q8_0 matrices encoded instead of widening them at load; compare both "+
+			"paths before choosing, because only some tensor formats are kept and load is slower")
 	policy := fs.String("policy", "fifo", "admission policy when more requests are ready than --concurrency: fifo, shortest, or fair")
 	requests := fs.Int("requests", 0, "total requests; 0 means one per concurrency slot")
 	prompt := fs.String("prompt", "Once upon a time", "prompt for each request")

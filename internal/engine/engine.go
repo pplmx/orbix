@@ -347,9 +347,11 @@ type Options struct {
 	PrefixCache bool
 	// QuantizedWeights keeps Q4_0/Q8_0 matrices in their encoded form instead of
 	// widening them at load. See llama.Options.QuantizedWeights: memory falls by
-	// about the file-to-float32 ratio, single-stream decode improves a few percent,
-	// and batched decode is slower on current hardware -- the two are a trade, not
-	// a free win. False is the float32 reference path.
+	// about the file-to-float32 ratio, and decode measured faster for one sequence
+	// and for a batch of eight once the fused row dots interleave accumulators.
+	// The option stays off by default because only some tensor formats are kept
+	// and load is slower; measure the checkpoint. False is the float32 reference
+	// path.
 	QuantizedWeights bool
 }
 

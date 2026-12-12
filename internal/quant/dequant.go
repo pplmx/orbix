@@ -51,6 +51,15 @@ type BlockCodec struct {
 	// caller's whole reason for using it is that the numbers may not move. A format without
 	// this field uses the decode-into-scratch path instead.
 	DotRow func(src []byte, v []float32) float32
+	// DotRow4, when non-nil, computes four rows' dot products with the same v in one pass.
+	//
+	// It exists for instruction-level parallelism, not to compute anything different: each of
+	// the four results must be bit-identical to DotRow called on that row. A single row's dot
+	// product has one accumulator, so its additions form a dependency chain that a modern core
+	// cannot overlap; four rows give four independent chains and the decode arithmetic fills
+	// the gaps between them. The four rows must be different matrices' rows with the same shape;
+	// nothing here reads across them.
+	DotRow4 func(a, b, c, d []byte, v []float32) (s0, s1, s2, s3 float32)
 }
 
 // BlockCodecFor returns t's block layout, and reports false for a type this build cannot
@@ -61,7 +70,13 @@ func BlockCodecFor(t gguf.QuantType) (BlockCodec, bool) {
 	if !ok {
 		return BlockCodec{}, false
 	}
-	return BlockCodec{Block: c.block, Bytes: c.size, Decode: c.decode, DotRow: rowDots[t]}, true
+	return BlockCodec{
+		Block:   c.block,
+		Bytes:   c.size,
+		Decode:  c.decode,
+		DotRow:  rowDots[t],
+		DotRow4: rowDots4[t],
+	}, true
 }
 
 // rowDots holds the formats whose row dot product is written out block by block.
@@ -72,6 +87,12 @@ func BlockCodecFor(t gguf.QuantType) (BlockCodec, bool) {
 var rowDots = map[gguf.QuantType]func(src []byte, v []float32) float32{
 	gguf.Q4_0: dotRowQ4_0,
 	gguf.Q8_0: dotRowQ8_0,
+}
+
+// rowDots4 is rowDots' four-row form, for the same two formats.
+var rowDots4 = map[gguf.QuantType]func(a, b, c, d []byte, v []float32) (float32, float32, float32, float32){
+	gguf.Q4_0: dotRows4Q4_0,
+	gguf.Q8_0: dotRows4Q8_0,
 }
 
 // dotRowQ4_0 computes one Q4_0 row's dot product with v.
@@ -113,6 +134,68 @@ func dotRowQ8_0(src []byte, v []float32) float32 {
 		}
 	}
 	return sum
+}
+
+// dotRows4Q4_0 computes four Q4_0 rows' dot products with v, interleaving four accumulators.
+//
+// The two nibble halves are still summed in two passes per row, low nibbles first, for the
+// reason dotRowQ4_0 gives; within a pass the only change from four separate calls is that the
+// four additions per weight are written next to each other. Each accumulator therefore sees
+// exactly the products dotRowQ4_0 would add, in the same order.
+func dotRows4Q4_0(r0, r1, r2, r3 []byte, v []float32) (s0, s1, s2, s3 float32) {
+	const blockBytes = 18
+	for b := range len(v) / q4_0BlockSize {
+		base := b * q4_0BlockSize
+		off := b * blockBytes
+		b0 := r0[off:]
+		b1 := r1[off:]
+		b2 := r2[off:]
+		b3 := r3[off:]
+		d0 := f16.ToFloat32(binary.LittleEndian.Uint16(b0[0:]))
+		d1 := f16.ToFloat32(binary.LittleEndian.Uint16(b1[0:]))
+		d2 := f16.ToFloat32(binary.LittleEndian.Uint16(b2[0:]))
+		d3 := f16.ToFloat32(binary.LittleEndian.Uint16(b3[0:]))
+		for j := range q4_0BlockSize / 2 {
+			vp := v[base+j]
+			s0 += float32(int(b0[2+j]&0x0f)-8) * d0 * vp
+			s1 += float32(int(b1[2+j]&0x0f)-8) * d1 * vp
+			s2 += float32(int(b2[2+j]&0x0f)-8) * d2 * vp
+			s3 += float32(int(b3[2+j]&0x0f)-8) * d3 * vp
+		}
+		for j := range q4_0BlockSize / 2 {
+			vp := v[base+j+q4_0BlockSize/2]
+			s0 += float32(int(b0[2+j]>>4)-8) * d0 * vp
+			s1 += float32(int(b1[2+j]>>4)-8) * d1 * vp
+			s2 += float32(int(b2[2+j]>>4)-8) * d2 * vp
+			s3 += float32(int(b3[2+j]>>4)-8) * d3 * vp
+		}
+	}
+	return s0, s1, s2, s3
+}
+
+// dotRows4Q8_0 computes four Q8_0 rows' dot products with v, interleaving four accumulators.
+func dotRows4Q8_0(r0, r1, r2, r3 []byte, v []float32) (s0, s1, s2, s3 float32) {
+	const blockBytes = 34
+	for b := range len(v) / q8_0BlockSize {
+		base := b * q8_0BlockSize
+		off := b * blockBytes
+		b0 := r0[off:]
+		b1 := r1[off:]
+		b2 := r2[off:]
+		b3 := r3[off:]
+		d0 := f16.ToFloat32(binary.LittleEndian.Uint16(b0[0:]))
+		d1 := f16.ToFloat32(binary.LittleEndian.Uint16(b1[0:]))
+		d2 := f16.ToFloat32(binary.LittleEndian.Uint16(b2[0:]))
+		d3 := f16.ToFloat32(binary.LittleEndian.Uint16(b3[0:]))
+		for j := range q8_0BlockSize {
+			vp := v[base+j]
+			s0 += float32(int8(b0[2+j])) * d0 * vp
+			s1 += float32(int8(b1[2+j])) * d1 * vp
+			s2 += float32(int8(b2[2+j])) * d2 * vp
+			s3 += float32(int8(b3[2+j])) * d3 * vp
+		}
+	}
+	return s0, s1, s2, s3
 }
 
 // codecs holds the types this package can decode.

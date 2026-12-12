@@ -67,9 +67,10 @@ COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certifica
 COPY --from=build /out/orbix /orbix
 
 # The default address is ":8080", which is every interface. Inside a container that is what a
-# port mapping needs, so it is left alone -- but note that the server has no authentication
-# (docs/usage.md, "No CORS and no authentication"), so publish it only on a network you trust or
-# put an authenticating proxy in front.
+# port mapping needs, so it is left alone -- but authentication is opt-in ("--api-key", or
+# ORBIX_API_KEY) and off by default, so publish it only on a network you trust or use the key or
+# an authenticating proxy. docs/usage.md, "No CORS, and authentication that is off by default",
+# has the flags and their defaults.
 # A container process runs as root unless told otherwise, and root in a container is root on
 # the host's kernel. The binary needs no privileges: it reads a checkpoint, holds a port above
 # 1024, and writes nothing. A numeric uid is used because `scratch` has no /etc/passwd -- a name
@@ -92,6 +93,9 @@ EXPOSE 8080
 # calls net.Listen), which is what makes a 200 mean "weights resident" rather than "process not
 # dead". --start-period covers a load that takes longer than the interval: measured, Qwen2.5-0.5B
 # at 1.84 GiB takes about 2.9 s, and a paged 7B checkpoint on a slow disk can take a minute.
+# The probe speaks plain HTTP on the container port; if --tls-cert/--tls-key are enabled inside
+# the container, this healthcheck fails and the Deployment's httpGet probes need scheme: HTTPS
+# (and a trusted certificate) or TLS must terminate at an ingress instead.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
     CMD ["/orbix", "healthcheck", "--addr", "http://127.0.0.1:8080", "--quiet"]
 

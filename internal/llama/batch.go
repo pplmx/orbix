@@ -461,6 +461,9 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 	}
 	b := m.dbuf
 	b.n = n
+	if n == 1 {
+		b.ensureHeadScores()
+	}
 
 	// The pass itself, so the single-stream quantized shape can run it inside a kernel session
 	// (see the call site below). Every error path is unchanged: the work stops where it did
@@ -505,7 +508,7 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 	// those are exactly the row dots the device took over, so its participants would spin with
 	// no work to wait for. The selective upload keeps q/k/v/o on the CPU, and there the session
 	// is the shape that makes those projections fast.
-	if n == 1 && m.W.Quantized() && !m.gpuCoversAll {
+	if n == 1 && m.W.Quantized() && !m.gpuCoversAll && (!m.gpuFast || m.gpuFastSession) {
 		var err error
 		m.run.RunSession(func() { err = step() })
 		if err != nil {
@@ -545,7 +548,11 @@ type decodeBatch struct {
 	expertProj []float32   // [n, ffn] MoE scratch, see batch
 	expertFFN  []float32   // [n, hidden]
 	scores     [][]float32 // per sequence, one head's logits over its own context
-	logits     []float32   // [n, vocab] one row per sequence
+	// headScores is allocated only for a single-sequence decode, where it gives every head its
+	// own logits buffer so the head loop can run in parallel without two workers writing the
+	// same slice. For n > 1 the serial per-sequence loop keeps scores.
+	headScores [][]float32
+	logits     []float32 // [n, vocab] one row per sequence
 }
 
 // newDecodeBatch allocates scratch for n sequences.
@@ -576,7 +583,23 @@ func newDecodeBatch(cfg Config, n int) *decodeBatch {
 	for i := range b.scores {
 		b.scores[i] = make([]float32, cfg.ContextLen)
 	}
+	if n == 1 {
+		b.ensureHeadScores()
+	}
 	return b
+}
+
+// ensureHeadScores allocates one attention-logit buffer per head when a reused decode batch
+// starts serving a single sequence. The steady-state single-stream path gets them from
+// newDecodeBatch; this covers a batch that was first used for n > 1.
+func (b *decodeBatch) ensureHeadScores() {
+	if b.headScores != nil {
+		return
+	}
+	b.headScores = make([][]float32, b.cfg.Heads)
+	for i := range b.headScores {
+		b.headScores[i] = make([]float32, b.cfg.ContextLen)
+	}
 }
 
 // embed copies one sequence's token embedding into its row.
@@ -674,16 +697,31 @@ func (b *decodeBatch) attention(m *Model, caches []Cache, l int) error {
 				return err
 			}
 		}
-
 		if _, _, err := cache.appendKV(l, kRow, vRow, pos); err != nil {
 			return err
 		}
-		m2 := pos + 1
-		for h := range cfg.Heads {
+	}
+
+	// A single-sequence decode has one position but several heads, and the heads are the only
+	// independent work: each reads the same cache and q row, writes a disjoint out slice, and
+	// needs its own logits buffer. n > 1 keeps the serial per-sequence loop.
+	if n == 1 && m.parallelAttention {
+		b.ensureHeadScores()
+		cache := caches[0]
+		m2 := cache.Len() + 1
+		qRow := b.q[:qdim]
+		var (
+			attMu  sync.Mutex
+			attErr error
+		)
+		m.run.Parallel(cfg.Heads, func(h, _ int) {
 			kv := h / group
 			keys, values, err := cache.spans(l, kv, m2)
 			if err != nil {
-				return err
+				attMu.Lock()
+				attErr = err
+				attMu.Unlock()
+				return
 			}
 			if w := windowFor(cfg, l); w > 0 {
 				keys = trimSpans(keys, w)
@@ -691,9 +729,37 @@ func (b *decodeBatch) attention(m *Model, caches []Cache, l int) error {
 			}
 			nWin := spanRows(keys)
 			qh := qRow[h*cfg.HeadDim : (h+1)*cfg.HeadDim]
-			out := b.attn[r*qdim+h*cfg.HeadDim : r*qdim+(h+1)*cfg.HeadDim]
-			if err := attend(qh, keys, values, nWin, b.scores[r], out, params); err != nil {
-				return err
+			out := b.attn[h*cfg.HeadDim : (h+1)*cfg.HeadDim]
+			if err := attend(qh, keys, values, nWin, b.headScores[h], out, params); err != nil {
+				attMu.Lock()
+				attErr = err
+				attMu.Unlock()
+			}
+		})
+		if attErr != nil {
+			return attErr
+		}
+	} else {
+		for r := range n {
+			cache := caches[r]
+			m2 := cache.Len() + 1
+			qRow := b.q[r*qdim : (r+1)*qdim]
+			for h := range cfg.Heads {
+				kv := h / group
+				keys, values, err := cache.spans(l, kv, m2)
+				if err != nil {
+					return err
+				}
+				if w := windowFor(cfg, l); w > 0 {
+					keys = trimSpans(keys, w)
+					values = trimSpans(values, w)
+				}
+				nWin := spanRows(keys)
+				qh := qRow[h*cfg.HeadDim : (h+1)*cfg.HeadDim]
+				out := b.attn[r*qdim+h*cfg.HeadDim : r*qdim+(h+1)*cfg.HeadDim]
+				if err := attend(qh, keys, values, nWin, b.scores[r], out, params); err != nil {
+					return err
+				}
 			}
 		}
 	}

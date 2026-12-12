@@ -17,7 +17,9 @@ It links glibc (the CUDA binding uses purego's dynamic imports, so `CGO_ENABLED=
 static), which is why the container image carries a Debian base. libcuda is optional and only
 `gpu-info` or `serve --gpu-device` asks for it: the default path does not load it and runs on a
 machine with no GPU. Optimizing a CPU default, `serve --gpu-device N` and `bench --gpu-device N`
-opt a single-stream decode into a CUDA row-dot path.
+opt a single-stream decode into a CUDA row-dot path. `--gpu-fast` is the larger opt-in: it uses
+cuBLAS on FP32 device weights and is explicitly not bit-exact; it is off by default and the exact
+path is unchanged.
 
 ```bash
 CGO_ENABLED=0 go install github.com/pplmx/orbix/cmd/orbix@latest
@@ -162,6 +164,7 @@ read to do something, what you look things up in, and what records how a decisio
 | Dequantization | [`internal/quant`](internal/quant/doc.go)       | F32/F16/BF16, Q4/Q5/Q8, IQ4_NL, Q2_K–Q6_K                                                    |
 | Kernels        | [`internal/kernel`](internal/kernel/doc.go)     | MatMul, MatVec, RMSNorm, Softmax, SiLU                                                       |
 | CUDA driver    | [`internal/cuda`](internal/cuda/doc.go)         | Driver API over dlopen and Q4_0/Q8_0 row-dot kernels; used by the opt-in `--gpu-device` path |
+| cuBLAS         | [`internal/cublas`](internal/cublas/doc.go)     | Pure-Go dlopen binding for the opt-in FP32 `--gpu-fast` projections                          |
 | Tokenizer      | [`internal/tokenize`](internal/tokenize/doc.go) | SentencePiece and byte-level BPE                                                             |
 | Chat templates | [`internal/chat`](internal/chat/doc.go)         | The Jinja2 subset a checkpoint's template needs                                              |
 | Engine         | [`internal/engine`](internal/engine/doc.go)     | Continuous batching, admission policy, KV cache                                              |

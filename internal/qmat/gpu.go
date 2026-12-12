@@ -28,9 +28,16 @@ type GPUStats struct {
 	Matrices int
 	// WeightBytes is the encoded size of those matrices.
 	WeightBytes int64
-	// Calls is how many MatVec, MatVecMany and MatMulTransposed calls the device handled.
+	// FastMatrices and FastWeightBytes describe the dequantized cuBLAS weights: how many
+	// matrices are resident and their FP32 size on the device. They are zero when --gpu-fast is
+	// not in use.
+	FastMatrices    int
+	FastWeightBytes int64
+	// Calls is how many jobs the device handled: MatVec, MatVecMany, MatMulTransposed, FastMatVec
+	// or FastMatVecMany.
 	Calls uint64
-	// Launches is how many kernels those calls ran: MatVecMany is one call per matrix.
+	// Launches is how many kernels those jobs ran: a many-matrix call is one launch per matrix,
+	// and the fast path's grouped SGEMMVs are counted there.
 	Launches uint64
 	// Rows is how many output rows the kernels computed. It exists to answer "did the large
 	// projection actually run on the device", which a call count alone cannot.
@@ -64,12 +71,14 @@ type GPU struct {
 	mu     sync.Mutex
 	closed bool
 
-	matrices    atomic.Int64
-	weightBytes atomic.Int64
-	calls       atomic.Uint64
-	launches    atomic.Uint64
-	rows        atomic.Uint64
-	deviceNanos atomic.Uint64
+	matrices     atomic.Int64
+	weightBytes  atomic.Int64
+	fastMatrices atomic.Int64
+	fastWeighted atomic.Int64
+	calls        atomic.Uint64
+	launches     atomic.Uint64
+	rows         atomic.Uint64
+	deviceNanos  atomic.Uint64
 }
 
 type gpuJob struct {
@@ -86,6 +95,9 @@ type gpuState struct {
 	q8       *cuda.Kernel
 	mats     map[*Matrix]gpuMatrix
 	weighted int64
+	// fast, when non-nil, is the cuBLAS dequantized path's state: the handle and the FP32
+	// device copy of every uploaded matrix. It is created by UploadFast on the worker.
+	fast *fastState
 
 	vBuf   cuda.Buffer
 	vCap   int
@@ -195,20 +207,22 @@ func (g *GPU) Device() int { return g.device }
 // Stats returns a snapshot of the counters.
 func (g *GPU) Stats() GPUStats {
 	return GPUStats{
-		Device:      g.device,
-		Matrices:    int(g.matrices.Load()),
-		WeightBytes: g.weightBytes.Load(),
-		Calls:       g.calls.Load(),
-		Launches:    g.launches.Load(),
-		Rows:        g.rows.Load(),
-		DeviceNanos: g.deviceNanos.Load(),
+		Device:          g.device,
+		Matrices:        int(g.matrices.Load()),
+		WeightBytes:     g.weightBytes.Load(),
+		FastMatrices:    int(g.fastMatrices.Load()),
+		FastWeightBytes: g.fastWeighted.Load(),
+		Calls:           g.calls.Load(),
+		Launches:        g.launches.Load(),
+		Rows:            g.rows.Load(),
+		DeviceNanos:     g.deviceNanos.Load(),
 	}
 }
 
 // Active reports whether any matrix is resident on the device. A model whose checkpoint kept
 // nothing encoded is not using the GPU even when a device was opened, and the session decision
 // in DecodeStep reads this rather than the mere existence of the backend.
-func (g *GPU) Active() bool { return g.matrices.Load() > 0 }
+func (g *GPU) Active() bool { return g.matrices.Load() > 0 || g.fastMatrices.Load() > 0 }
 
 // dispatch sends one job to the worker and waits for it.
 func (g *GPU) dispatch(fn func(*gpuState) error) error {
@@ -501,6 +515,12 @@ func (st *gpuState) ensureOut(rows int) error {
 // close frees the device state in the order the driver requires: module, buffers, context.
 func (st *gpuState) close() (err error) {
 	var errs []error
+	if st.fast != nil {
+		if e := st.fast.close(st.ctx); e != nil {
+			errs = append(errs, e)
+		}
+		st.fast = nil
+	}
 	if st.module != nil {
 		if e := st.module.Close(); e != nil {
 			errs = append(errs, e)

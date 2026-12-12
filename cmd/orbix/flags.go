@@ -109,6 +109,17 @@ func matrixCount(n int) string {
 	return fmt.Sprintf("%d matrices", n)
 }
 
+// gpuFastFlag registers --gpu-fast, the non-bit-exact cuBLAS path. It is separate from
+// --gpu-device because the exact row-dot path and the fast path answer different questions:
+// one is bit-identical and one is faster but tolerance-compared. The command validators require
+// an explicit device when the flag is set.
+func gpuFastFlag(fs *flag.FlagSet) *bool {
+	return fs.Bool("gpu-fast", false,
+		"run single-row Q4_0/Q8_0 projections through cuBLAS on FP32 device weights; requires "+
+			"--gpu-device. Not bit-exact: compared with a tolerance, unlike the exact row-dot path. "+
+			"Attention, prefill and batches stay on the CPU; measure the checkpoint before choosing it")
+}
+
 // gpuDeviceOption maps --gpu-device's -1 sentinel onto the options pointer: nil is the CPU.
 func gpuDeviceOption(device int) *int {
 	if device < 0 {

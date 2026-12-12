@@ -1070,6 +1070,203 @@ Until then the honest claim is what the measurements support: the output project
 device is about 15% faster for a single stream and freely skippable, and moving more of the
 decode to the GPU is currently slower, not a tuning away from faster.
 
+## cuBLAS FP32 fast path
+
+The sections above kept the exact row-dot kernel and found that its one-thread-per-row shape is
+what loses on the 896-row projections; the output-only selection then ties the CPU rather than
+using the A100. This section tests the alternative the hardware suggests: dequantize the
+projections once, keep them in device memory, and multiply through cuBLAS. It is an opt-in path,
+`--gpu-fast`, and it is **not bit-exact**; the exact row-dot path is unchanged and remains the
+default.
+
+### Phase A: the vendor GEMM alone
+
+The cuBLAS binding is a purego `dlopen("libcublas.so.12")` package. A row-major weight matrix W
+is the column-major transpose cuBLAS wants, so a GEMV is `op(A) = T, m = rows, n = 1, k = cols`
+with `lda = cols`. The measurements below use synthetic Q4_0-shaped matrices dequantized on the
+host to FP16 or FP32, uploaded once, and one synchronization per call. The CPU baselines are the
+row-dot and CPU-session numbers earlier in this page; they are not repeated here.
+
+Measured 2026-12-12 on the A100-SXM4-80GB (device 1), two EPYC 7742 sockets, driver 595.45.04,
+libcublas 12.9.1.4, Go 1.27.5, host load average 10.5. Three runs of 1 s:
+
+```sh
+ORBIX_CUDA_DEVICE=1 go test -run '^$' -bench 'BenchmarkGemvQwenShapes|BenchmarkTokenDeviceTime' \
+  -benchtime=1s -count=3 ./internal/cublas/
+```
+
+| shape (rows x cols) | FP16 GEMV, three runs         | FP32 GEMV, three runs         |
+| ------------------- | ----------------------------- | ----------------------------- |
+| 151936 x 896        | 186, 185, 186 us              | 344, 333, 333 us              |
+| 4864 x 896          | 22.2, 22.1, 22.1 us           | 22.0, 22.0, 21.8 us           |
+| 896 x 4864          | 23.5, 23.2, 23.3 us           | 23.6, 23.5, 23.4 us           |
+| 896 x 896           | 19.4, 21.0, 21.0 us           | 21.6, 21.5, 21.6 us           |
+| 128 x 896           | 19.3, 19.1, 19.2 us           | 19.9, 19.6, 19.7 us           |
+
+Against the baselines earlier in this page, the vendor library changes the ranking: cuBLAS wins
+on the small FFN/down shapes by a wide margin but only ties the row-dot kernel on the vocabulary
+projection (the row-dot numbers are the resident column of the bring-up table, which did not
+include the per-call activation upload):
+
+| Q4_0 shape   | CPU DotRow, one goroutine | GPU row-dot, resident | cuBLAS FP32 GEMV, incl. sync |
+| ------------ | ------------------------- | --------------------- | ---------------------------- |
+| 151936 x 896 | 173.6-179.4 ms            | 0.366-0.373 ms        | 0.333-0.344 ms               |
+| 4864 x 896   | 5.52-5.55 ms              | 77-81 us              | 21.8-22.0 us                 |
+| 896 x 4864   | 5.48 ms                   | 305-313 us            | 23.4-23.6 us                 |
+
+The table is per call and includes the synchronization, so it is not the kernel's throughput. A
+whole token's 97 projections were measured twice: with one synchronization after all 97, and with
+one after every call. The one-sync number is the device-time lower bound; the sync-each number is
+the current qmat pattern.
+
+| policy                    | FP16, three runs        | FP32, three runs        |
+| ------------------------- | ----------------------- | ----------------------- |
+| 97 GEMVs, one sync        | 1.16, 1.15, 1.12 ms     | 1.69, 1.70, 1.69 ms     |
+| 97 GEMVs, one sync each   | 2.41, 2.44, 2.38 ms     | 2.90, 2.91, 2.91 ms     |
+
+Batch GEMM (column-major activations, FP16 weights, FP32 output; 1 s x 3) measured 192-200 us for
+lm_head at batch 8 and 208 us at batch 32, 22.0-22.3 us / 23.9-24.8 us for the FFN shape, and
+26.4-26.6 us / 25.9-26.0 us for the down shape. Batching helps the vocabulary projection because
+one weight read serves more rows; it is not what the single-stream target needs.
+
+The conclusion of Phase A is the one the current page has been pointing at: **the A100 is not the
+bottleneck for these projections.** All 97 projections through cuBLAS take 1.69 ms per token with
+one synchronization (FP32), against a 23 ms CPU session and 31 ms for the row-dot full upload.
+The remaining cost is integration: activation uploads, output downloads, 97 driver round-trips,
+and the CPU attention/norm between projection groups.
+
+`cublasSgemv_v2` beat `cublasGemmEx` with n=1 on the FFN and down shapes (21.1 vs 21.5-22.6 us and
+22.6 vs 23.3 us) and tied on lm_head; the fast path below therefore uses SGEMV.
+
+### Phase B: `--gpu-fast` end to end
+
+`serve --gpu-fast --gpu-device N` and `bench --gpu-fast --gpu-device N` dequantize every encoded
+matrix to FP32 once, keep 2.35 GiB on the device for Qwen2.5-0.5B, and route every single-row
+projection through cuBLAS. q/k/v and gate/up share one activation upload, one synchronization and
+one combined download per group; o, down and the vocabulary projection are one call each. The
+attention, normalization, SiLU, sampling and prefill/batched decode stay on the CPU. The exact
+row-dot path is untouched and still selected without `--gpu-fast`.
+
+Measured 2026-12-12, host load average 8.6-11, 2 s x 3 unless noted:
+
+```sh
+MODEL=/tmp/qwen2.5-0.5b-instruct-q4_0.gguf ORBIX_CUDA_DEVICE=1 ORBIX_BENCH_WORKERS=128 \
+  go test -run '^$' -bench 'BenchmarkDecodeStepQuantized/(quantized|quantized-gpu-fast)/workers=128' \
+  -benchtime=2s -count=3 ./internal/llama/
+```
+
+| path                          | tok/s, three runs                 | median | ms/token, three runs              | device ms/token              |
+| ----------------------------- | --------------------------------- | ------ | --------------------------------- | ---------------------------- |
+| CPU session (`quantized`)     | 55.44, 54.82, 55.43               | 55.43  | 18.04, 18.24, 18.04               | -                            |
+| GPU exact, output only        | 63.46, 65.76, 63.32               | 63.46  | 15.76, 15.21, 15.79               | 0.94, 1.32, 1.21             |
+| GPU fast, all projections     | 85.26, 87.70, 87.55               | 87.55  | 11.73, 11.40, 11.42               | 5.31, 5.07, 5.13             |
+| GPU fast, 32 workers (5 runs) | 91.67, 92.25, 92.77, 93.68, 90.61 | 92.25  | 10.91, 10.84, 10.78, 10.68, 11.04 | 5.24, 4.95, 4.88, 5.66, 5.36 |
+
+The fast path is now **1.58x** the CPU session at 128 workers (87.55 against 55.43), and 1.67x
+at 32 workers (92.25 against 55.43), so the 2x-old-CPU / 86 tok/s target is met. The counters
+explain the remaining cost: 12417 calls over 128 tokens is 97 groups per token, 170 matrices /
+2.35 GiB FP32 on device, and about 5.1 ms of device time against 1.7 ms of cuBLAS kernel time.
+About 3.4 ms is the per-group activation upload, output download, driver dispatch and wait; the
+remaining ~6.0 ms is the CPU attention/norm/sampling that the task keeps on the host.
+
+**What closed the gap.** The earlier 61 tok/s measurement was before two changes: the single-row
+attention head loop was parallelized (which also raised the CPU session from 43 to 55 tok/s), and
+q/k/v plus gate/up were concatenated into one FP32 device matrix per group, so each group is one
+large cuBLAS GEMV rather than three or two. The remaining headroom is the 97 group calls and the
+host attention/norm work, not the hardware; `--workers 32` measured better than the default 128
+on this host, so the worker count should be tuned with the benchmark before choosing a serving
+configuration.
+
+### Numerical contract and correctness
+
+The fast path is FP32 weights and cuBLAS accumulation, not `quant.BlockCodec.DotRow`'s order.
+`TestGPUFastMatchesCPUOnRealModel` compares the real Qwen logits against the CPU session: prefill
+max absolute difference 2.1e-5 (relative 1.7e-5), eight decode steps max absolute 4.2e-5, and the
+greedy token sequence identical. The test fails above a 1e-3 relative tolerance; the exact path's
+`TestGPUQuantizedMatchesCPUOnRealModel` still compares bit for bit and is unchanged.
+
+Lifecycle reuses the existing worker/context: the cuBLAS handle and the FP32 copies are created
+on the GPU worker goroutine, and `Model.Close`/`Engine.Close` destroy the handle and buffers
+before the CUDA context. There is no separate fast-path context. The binding loads
+`libcublas.so.12` from the host, which the distroless image does not ship; only libcuda comes in
+through the NVIDIA container runtime, so `--gpu-fast` in a container needs the toolkit library
+mounted or a CUDA-based derived image.
+
+**Decision.** Keep the exact row-dot path as the default and `--gpu-fast` as an explicit,
+non-bit-exact opt-in. Phase A proves the hardware is not the limit; Phase B reached 87.55 tok/s
+at 128 workers and 92.25 at 32 with 2.35 GiB of device weights, so the 86 target is met without
+a GPU attention kernel. The remaining work is transfer/launch tuning (pinned or async copies)
+and, if the target moves again, a device attention kernel.
+
+## Parallel single-stream attention
+
+The fast path's Phase B left ~8.5 ms/token of CPU work around the projections; the largest
+independent piece is the per-head attention loop, which ran one head after another. A decode step
+has one position but 14 heads on Qwen2.5-0.5B, and each head reads the same q row and
+keys/values, writes a disjoint output slice, and needs only its own score buffer. The head loop
+is now parallel for `n == 1`; batches of two or more keep the serial per-sequence loop.
+
+The buffers are allocated once per decode batch, not per layer: `decodeBatch.headScores` holds one
+`ContextLen` vector per head. `ensureHeadScores` also covers a batch that was first used for n > 1
+and is later reused for one sequence. Errors from the head workers are collected under a mutex
+(the `attErr` pattern the prefill path already uses), and every worker runs the same `attend` in
+the same order with its own buffers, so the result is bit-identical to the serial loop.
+
+`m.run.Parallel(cfg.Heads, ...)` uses `min(workers, heads)` participants; with `--workers 1` it is
+the old serial loop. The unexported `serialAttention` option (test/benchmark only) measures that
+difference without changing arithmetic.
+
+### Measurements
+
+Qwen2.5-0.5B Q4_0 single-stream DecodeStep, 2 s x 3, host load average 11.0, workers 128:
+
+```sh
+MODEL=/tmp/qwen2.5-0.5b-instruct-q4_0.gguf ORBIX_CUDA_DEVICE=1 ORBIX_BENCH_WORKERS=128 \
+  go test -run '^$' -bench 'BenchmarkDecodeStepQuantized/(quantized|quantized-gpu|quantized-gpu-fast|quantized-gpu-fast-serial|quantized-gpu-fast-session|quantized-gpu-fast-serial-session)/workers=128' \
+  -benchtime=2s -count=3 ./internal/llama/
+```
+
+| path                                  | tok/s, three runs                 | median | ms/token                          |
+| ------------------------------------- | --------------------------------- | ------ | --------------------------------- |
+| CPU session                           | 55.44, 54.82, 55.43               | 55.43  | 18.04, 18.24, 18.04               |
+| GPU exact, output only                | 63.46, 65.76, 63.32               | 63.46  | 15.76, 15.21, 15.79               |
+| gpu-fast, serial heads, session off   | 66.46, 62.34, 66.42               | 66.42  | 15.05, 16.04, 15.06               |
+| gpu-fast, parallel heads, session off | 76.32, 74.56, 75.85               | 75.85  | 13.10, 13.41, 13.18               |
+| gpu-fast, parallel heads, session on  | 79.04, 76.82, 80.69               | 79.04  | 12.65, 13.02, 12.39               |
+| gpu-fast, parallel + merged, 128      | 85.26, 87.70, 87.55               | 87.55  | 11.73, 11.40, 11.42               |
+| gpu-fast, parallel + merged, 32       | 91.67, 92.25, 92.77, 93.68, 90.61 | 92.25  | 10.91, 10.84, 10.78, 10.68, 11.04 |
+| gpu-fast, serial heads, session on    | 56.09, 53.98, 54.61               | 54.61  | 17.83, 18.53, 18.31               |
+
+Parallel heads raise the fast path from 66.4 to 75.9 tok/s at the median (15.06 to 13.18 ms), and
+also raise the CPU session from 43.3 to 55.4 tok/s and the output-only path from 50.7 to 63.5 --
+the loop is shared, so all three benefit. The fast path's CPU residual (total minus the reported
+device time) fell from about 8.9 ms to about 6.9 ms per token; that is the 8.5 ms bucket the
+previous section identified, and roughly 2 ms of it was the serial attention loop. The merged
+q/k/v and gate/up weight groups then take it to **87.55 tok/s at 128 workers and 92.25 at 32**
+(the 32-worker arm is five runs; the others three), which clears the 86 target.
+
+Session on/off is not a reliable win: the 2 s x 3 set favored on (79.04 vs 75.85), while a
+five-run repeat gave medians 78.19 for off and 77.14 for on. The difference is inside the host
+noise, and the fast path issues no qmat CPU jobs, so the default stays off; the unexported
+`gpuFastSession` switch remains for the comparison. The worker-count effect is real on this host:
+32 workers are consistently faster than 128 because the host-side norm/sampling and copy staging
+are small, latency-bound pieces.
+
+### Remaining bottleneck
+
+The parallel head loop removes the largest serial CPU section but not the rest of the CPU bucket:
+norm, RoPE, KV append, SiLU, residual adds and sampling still run per token, and the fast path
+still makes 97 grouped device calls (one GEMV per group after the concatenation), about 5.1 ms of
+copies/dispatch/wait on top of the 1.7 ms of kernels. The target is met; further work would be
+pinned/async transfers, a GPU attention kernel, or moving norm/SiLU to the device, all of which
+change the numeric or CPU contract.
+
+Correctness: the existing CPU and exact GPU tests still compare bit for bit, including
+`TestDecodeStepMatchesForward` and `TestGPUQuantizedMatchesCPUOnRealModel`; the fast path's
+`TestGPUFastMatchesCPUOnRealModel` remains at max absolute logit difference 4.2e-5 with identical
+greedy tokens. A `-race` run over the decode/forward tests passes, and race detection is what
+covers the new concurrent `attend` calls.
+
 ## Roadmap
 
 The roadmap is a learning path as much as a feature list. Each version adds one conceptual layer.

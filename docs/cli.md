@@ -105,6 +105,14 @@ falling back when the device cannot be used. On the measured Qwen2.5-0.5B Q4_0 t
 projection it moves measured about 15% faster for a single stream, while moving the feed-forward
 projections as well is slower; [Performance](performance.md) has the numbers and why.
 
+`--gpu-fast` is the larger opt-in: it requires `--gpu-device`, dequantizes every 2-D matrix to
+FP32 in device memory and runs the single-row projections through cuBLAS. It is explicitly **not
+bit-exact** -- the fast path is compared with a tolerance while the exact row-dot path stays
+bit-identical and remains the default. On the measured Qwen2.5-0.5B Q4_0, with parallel
+single-stream attention and concatenated qkv/gateup groups, it reaches about 87.5 tok/s at 128
+workers and 92.3 at 32 against a 55 tok/s CPU session, meeting the 2x-old-CPU target;
+[Performance](performance.md#parallel-single-stream-attention) has the breakdown.
+
 A one-off `bench` prints `first token:` -- the same latency the suite's FIRST column reports --
 and, when `--gpu-device` is on, a closing `gpu:` line with the device's dispatch, kernel and row
 counts and the time it spent in jobs. Those are the counters a reader uses to confirm the

@@ -48,6 +48,9 @@ func (s *Stream) check(op string) error {
 	return s.ctx.check(op)
 }
 
+// Handle is the raw CUstream value, for libraries such as cuBLAS that take the stream directly.
+func (s *Stream) Handle() uintptr { return s.handle }
+
 // Sync waits until all work queued on the stream has completed.
 func (s *Stream) Sync() error {
 	if err := s.check("cuStreamSynchronize"); err != nil {

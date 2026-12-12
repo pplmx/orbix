@@ -37,6 +37,15 @@ type Model struct {
 	// serial kernel.
 	run *kernel.Runner
 
+	// parallelAttention runs a single-sequence decode's head loop through run. It is on by
+	// default; serialAttention is the benchmark/test switch that restores the serial loop
+	// without changing the arithmetic.
+	parallelAttention bool
+	// gpuFastSession is set for GPUFast: on the fast path the session is what dispatches the
+	// parallel attention heads without a spawn per layer, and the count-five measurement
+	// favored it (86.02 vs 81.24 tok/s median). The off switch is gpuFastSessionOff.
+	gpuFastSession bool
+
 	// Scratch buffers, sized once. Reusing them across tokens is what keeps the
 	// per-token cost to the kernels' own allocations rather than to growing these.
 	//
@@ -100,6 +109,12 @@ type Model struct {
 	// job, so a matrix that stays on the CPU costs a map lookup instead of a channel round trip
 	// to the device worker. It is written once at load and read-only afterwards.
 	gpuMats map[*qmat.Matrix]struct{}
+
+	// gpuFast selects the non-bit-exact cuBLAS path: every encoded projection is dequantized to
+	// FP32 on the device, and gpuFastMats is that set. It is independent of gpuMats because the
+	// fast path uploads every projection, not the exact path's size-filtered subset.
+	gpuFast     bool
+	gpuFastMats map[*qmat.Matrix]struct{}
 }
 
 // Options controls how a Model runs. The zero value is the default: one worker
@@ -156,6 +171,21 @@ type Options struct {
 	// 30-32 tok/s against 42-44 for the CPU session), while the shipped floor selects one
 	// matrix on Qwen2.5-0.5B. Not settable from the CLI.
 	gpuAll bool
+
+	// serialAttention disables the n == 1 parallel head loop for the benchmark comparison. It
+	// does not change the arithmetic: each head still runs the same attend with its own buffer.
+	serialAttention bool
+	// gpuFastSessionOff disables the spin session on the fast path for the measurement
+	// comparison. Without it GPUFast keeps the session, which dispatches the parallel attention
+	// heads; the fast path issues no qmat CPU jobs, so the session's only work is that dispatch.
+	gpuFastSessionOff bool
+
+	// GPUFast runs every 2-D Q4_0/Q8_0 projection through cuBLAS on FP32 device copies of the
+	// dequantized weights. It is explicitly non-bit-exact: FP32 weights and cuBLAS's accumulation
+	// order differ from quant.BlockCodec.DotRow, so callers compare with a tolerance. It requires
+	// GPUDevice and leaves attention, normalization and sampling on the CPU; batch and prefill
+	// still use the CPU path. The exact row-dot path is unaffected and remains the default.
+	GPUFast bool
 }
 
 // New loads a model from a GGUF file and prepares its scratch buffers.
@@ -165,6 +195,9 @@ func New(path string) (*Model, error) {
 
 // NewWithOptions is New with explicit run options.
 func NewWithOptions(path string, opts Options) (*Model, error) {
+	if opts.GPUFast && opts.GPUDevice == nil {
+		return nil, fmt.Errorf("llama: GPUFast requires GPUDevice")
+	}
 	quantized := opts.QuantizedWeights || opts.GPUDevice != nil
 	w, err := loadWeights(path, quantized)
 	if err != nil {
@@ -180,19 +213,21 @@ func NewWithOptions(path string, opts Options) (*Model, error) {
 		return nil, err
 	}
 	m := &Model{
-		W:         w,
-		rope:      r,
-		ropeLocal: local,
-		run:       kernel.NewRunner(workers(opts.Workers)),
-		x:         make([]float32, cfg.Hidden),
-		xn:        make([]float32, cfg.Hidden),
-		q:         make([]float32, cfg.Heads*cfg.HeadDim),
-		k:         make([]float32, cfg.kvDim()),
-		v:         make([]float32, cfg.kvDim()),
-		attn:      make([]float32, cfg.Heads*cfg.HeadDim),
-		attnOut:   make([]float32, cfg.Hidden),
-		gate:      make([]float32, cfg.FFN),
-		up:        make([]float32, cfg.FFN),
+		W:                 w,
+		rope:              r,
+		ropeLocal:         local,
+		run:               kernel.NewRunner(workers(opts.Workers)),
+		parallelAttention: !opts.serialAttention,
+		gpuFastSession:    opts.GPUFast && !opts.gpuFastSessionOff,
+		x:                 make([]float32, cfg.Hidden),
+		xn:                make([]float32, cfg.Hidden),
+		q:                 make([]float32, cfg.Heads*cfg.HeadDim),
+		k:                 make([]float32, cfg.kvDim()),
+		v:                 make([]float32, cfg.kvDim()),
+		attn:              make([]float32, cfg.Heads*cfg.HeadDim),
+		attnOut:           make([]float32, cfg.Hidden),
+		gate:              make([]float32, cfg.FFN),
+		up:                make([]float32, cfg.FFN),
 		// Only a MoE model needs these, and their size comes from the config rather
 		// than from a guess: a model with no experts gets nil and never allocates.
 		routerLogits: make([]float32, max(cfg.Experts, 0)),
@@ -202,6 +237,11 @@ func NewWithOptions(path string, opts Options) (*Model, error) {
 	}
 	if opts.GPUDevice != nil {
 		if err := m.enableGPU(*opts.GPUDevice, opts.gpuAll); err != nil {
+			return nil, err
+		}
+	}
+	if opts.GPUFast {
+		if err := m.enableGPUFast(); err != nil {
 			return nil, err
 		}
 	}

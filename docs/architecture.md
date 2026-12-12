@@ -163,4 +163,13 @@ the uploaded matrices, and `internal/llama` chooses it only for a single activat
 `Options.GPUDevice` is set; prefill, batches of two or more and every other format stay on the
 CPU. The seam is deliberately inside the existing matvec helpers rather than a `Backend`
 interface, for the reason the diagram gives: one path exists, and the opt-in is a measurement,
-not a second engine. [Performance](performance.md) records why the option defaults off.
+not a second engine.
+
+[`internal/cublas`](../internal/cublas/doc.go) is the second device mode: a purego binding to the
+vendor GEMM library. With `Options.GPUFast`/`--gpu-fast`, qmat keeps FP32 dequantized copies of
+every encoded matrix and routes each single-row projection through cuBLAS, grouped so q/k/v and
+gate/up share one activation upload. The attention, normalization and sampling still run on the
+CPU, and prefill and batches stay there too. This mode is deliberately **not bit-exact** and is
+compared with a tolerance; the row-dot path above remains the exact default. Both modes share the
+same worker, context and Close lifecycle, and [Performance](performance.md) records the measured
+ceiling of each.

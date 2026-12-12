@@ -362,6 +362,11 @@ type Options struct {
 	// device, driver or upload is unusable; it does not fall back to the CPU. See
 	// llama.Options.GPUDevice for the dispatch rules.
 	GPUDevice *int
+
+	// GPUFast runs every single-row projection through cuBLAS on FP32 device copies of the
+	// dequantized weights. It requires GPUDevice, is explicitly non-bit-exact, and leaves
+	// attention, normalization and sampling on the CPU. See llama.Options.GPUFast.
+	GPUFast bool
 }
 
 // New loads a model and returns an engine for it.
@@ -370,6 +375,7 @@ func New(path string, opts Options) (*Engine, error) {
 		Workers:          opts.Workers,
 		QuantizedWeights: opts.QuantizedWeights,
 		GPUDevice:        opts.GPUDevice,
+		GPUFast:          opts.GPUFast,
 	})
 	if err != nil {
 		return nil, err

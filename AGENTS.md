@@ -126,7 +126,7 @@ done | awk 'NR==1{p=$0;n=1;next}{n++; if($0!=p)ch++; p=$0}
 
 1. 标准库已覆盖的用标准库：`flag`、`encoding/json`、`net/http`、`crypto/rand`，服务端访问日志用 `log/slog`（`serve --log-format`）。
 2. 库的能力要有实际去处。本项目 0 个配置文件、只有 `ORBIX_MODEL` 与 `ORBIX_API_KEY` 两个生产环境变量（后者仅 `serve` 认证用），配置合并类库无从发挥；测试另用 `ORBIX_CUDA_DEVICE` 选卡。
-3. 规模匹配。**9** 个命令（`run`/`bench`/`chat`/`serve`/`healthcheck`/`model`/`version`/`gpu-info`/`help`），`serve` 的 **22** 个 flag 是单命令最多（2026-12-12 新增 6 个 opt-in 生产 flag、`--quantized-weights`、`--api-key-file` 与 `--gpu-device`）；`flag` 加 `cmd/orbix/flags.go` 的共用注册已够，新增项由 `cmd/orbix/serve_guard.go` 单独注册与校验，仍未需要框架。命令数或单命令参数数显著增加时重新评估。
+3. 规模匹配。**9** 个命令（`run`/`bench`/`chat`/`serve`/`healthcheck`/`model`/`version`/`gpu-info`/`help`），`serve` 的 **23** 个 flag 是单命令最多（2026-12-12 新增 6 个 opt-in 生产 flag、`--quantized-weights`、`--api-key-file`、`--gpu-device` 与 `--gpu-fast`）；`flag` 加 `cmd/orbix/flags.go` 的共用注册已够，新增项由 `cmd/orbix/serve_guard.go` 单独注册与校验，仍未需要框架。命令数或单命令参数数显著增加时重新评估。
 4. 维护状态看**默认分支的最新提交**，不看 `pushed_at`（会被无关推送刷新）。低提交量的成熟库不等于不可用。
 5. 采用 `github.com/ebitengine/purego`（v0.11.3，Apache-2.0）：它是 `CGO_ENABLED=0` 下调用 CUDA 驱动 API 的唯一实用路径。`libcuda.so.1` 的 `cu*` 函数只有 C ABI，而硬约束禁止 `import "C"`；purego 用 `dlopen`/`dlsym` 加 syscall 汇编完成加载与调用，承担了「自己写各平台 C ABI 绑定」这件事。它只被 `internal/cuda` 的 `linux && amd64` 文件 import，其他平台编译 stub，不链接它；也没有额外的运行时初始化步骤——第一次调用 `Available`/`Devices` 才 dlopen。升级或替换前先确认它仍支持 `go.mod` 的 Go 版本与五个交叉编译目标。
 

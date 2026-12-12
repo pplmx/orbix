@@ -2,6 +2,7 @@ package llama
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 	"strconv"
@@ -309,6 +310,147 @@ func TestGPUQuantizedMatchesCPUOnRealModel(t *testing.T) {
 	}
 }
 
+// TestGPUFastMatchesCPUOnRealModel is the tolerance check for the non-bit-exact cuBLAS path on
+// trained weights. The exact path is covered separately by TestGPUQuantizedMatchesCPUOnRealModel;
+// this one exists because the fast path deliberately trades bit equality for speed, and a
+// silently wrong weight layout would still look plausible at this tolerance, so the test also
+// requires the greedy tokens to agree.
+//
+// Run with:
+//
+//	MODEL=/tmp/qwen2.5-0.5b-instruct-q4_0.gguf ORBIX_CUDA_DEVICE=1 \
+//	  go test -run TestGPUFastMatchesCPUOnRealModel -v ./internal/llama/
+func TestGPUFastMatchesCPUOnRealModel(t *testing.T) {
+	path := realModelPath(t)
+	device := gpuTestDevice(t)
+
+	cpu, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("CPU load: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := cpu.Close(); err != nil {
+			t.Errorf("CPU model Close: %v", err)
+		}
+	})
+	fast, err := NewWithOptions(path, Options{Workers: 4, GPUDevice: &device, GPUFast: true})
+	if err != nil {
+		t.Fatalf("fast load: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := fast.Close(); err != nil {
+			t.Errorf("fast model Close: %v", err)
+		}
+	})
+	stats, ok := fast.GPUStats()
+	if !ok {
+		t.Fatal("GPUStats reports no backend after a fast load")
+	}
+	if stats.FastMatrices != len(fast.W.quantizedMatrices()) {
+		t.Fatalf("fast upload has %d matrices, want all %d encoded",
+			stats.FastMatrices, len(fast.W.quantizedMatrices()))
+	}
+	if stats.FastWeightBytes <= 0 {
+		t.Fatalf("fast upload reports %d weight bytes", stats.FastWeightBytes)
+	}
+	t.Logf("fast upload: %d matrices, %.2f GiB FP32 on device",
+		stats.FastMatrices, float64(stats.FastWeightBytes)/(1<<30))
+
+	cfg := cpu.Config()
+	prompt := make([]int32, 72)
+	for i := range prompt {
+		prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+	cpuCache, err := NewKVCache(cfg, len(prompt)+16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fastCache, err := NewKVCache(cfg, len(prompt)+16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpuPrefill, err := cpu.Prefill(cpuCache, prompt, 0)
+	if err != nil {
+		t.Fatalf("CPU Prefill: %v", err)
+	}
+	fastPrefill, err := fast.Prefill(fastCache, prompt, 0)
+	if err != nil {
+		t.Fatalf("fast Prefill: %v", err)
+	}
+	maxAbs, maxRel := compareLogits(t, "prefill", cpuPrefill, fastPrefill)
+	t.Logf("prefill logits: max abs %.6g, max rel %.6g", maxAbs, maxRel)
+	cpuTokens := []int32{argmax(cpuPrefill)}
+	fastTokens := []int32{argmax(fastPrefill)}
+	for step := range 8 {
+		pos := len(prompt) + step
+		want, err := cpu.Forward(cpuCache, int(cpuTokens[step]), pos)
+		if err != nil {
+			t.Fatalf("CPU Forward at %d: %v", pos, err)
+		}
+		got, err := fast.Forward(fastCache, int(cpuTokens[step]), pos)
+		if err != nil {
+			t.Fatalf("fast Forward at %d: %v", pos, err)
+		}
+		maxAbs, _ = compareLogits(t, fmt.Sprintf("Forward at %d", pos), want, got)
+		cpuTokens = append(cpuTokens, argmax(want))
+		fastTokens = append(fastTokens, argmax(got))
+	}
+	if len(cpuTokens) != len(fastTokens) {
+		t.Fatalf("token lengths differ: %d vs %d", len(cpuTokens), len(fastTokens))
+	}
+	for i := range cpuTokens {
+		if cpuTokens[i] != fastTokens[i] {
+			t.Fatalf("greedy token %d differs: CPU %d, fast %d", i, cpuTokens[i], fastTokens[i])
+		}
+	}
+	after, _ := fast.GPUStats()
+	if after.Calls == 0 {
+		t.Fatal("fast path made no device calls")
+	}
+	t.Logf("calls %d, rows %d, device %v; max logit difference %.6g",
+		after.Calls, after.Rows,
+		time.Duration(after.DeviceNanos), maxAbs)
+}
+
+// compareLogits reports the largest absolute and relative difference between two logit vectors
+// and fails if the relative difference is beyond the fast path's documented tolerance. The
+// threshold is far below a wrong matrix, scale or transpose, which moves logits by order one;
+// the measured FP32 fast path on Qwen2.5-0.5B stayed below 2e-5.
+func compareLogits(t *testing.T, what string, want, got []float32) (maxAbs, maxRel float64) {
+	t.Helper()
+	if len(want) != len(got) {
+		t.Fatalf("%s: %d values, want %d", what, len(got), len(want))
+	}
+	for i := range want {
+		diff := math.Abs(float64(got[i] - want[i]))
+		if diff > maxAbs {
+			maxAbs = diff
+		}
+		denom := math.Abs(float64(want[i]))
+		if denom < 1 {
+			denom = 1
+		}
+		if rel := diff / denom; rel > maxRel {
+			maxRel = rel
+		}
+	}
+	if maxRel > 1e-3 {
+		t.Fatalf("%s: max relative logit difference %.6g exceeds the 1e-3 fast-path tolerance",
+			what, maxRel)
+	}
+	return maxAbs, maxRel
+}
+
+func argmax(v []float32) int32 {
+	best := int32(0)
+	for i := range v {
+		if v[i] > v[best] {
+			best = int32(i)
+		}
+	}
+	return best
+}
+
 // BenchmarkDecodeQuantized measures the shape a single streaming request runs: a 72-token prompt
 // and 128 decode steps, reported as tokens per second of the decode loop. The prefill is outside
 // the measurement because the two paths share it in shape and the question is the per-token cost.
@@ -464,14 +606,21 @@ func BenchmarkDecodeStepQuantized(b *testing.B) {
 		if decodeBatchSize(b) == 1 {
 			if device, ok := benchmarkGPUDevice(b); ok {
 				for _, arm := range []struct {
-					name string
-					all  bool
+					name           string
+					all            bool
+					fast           bool
+					serial         bool
+					fastSessionOff bool
 				}{
-					{"quantized-gpu", false},
-					{"quantized-gpu-all", true},
+					{"quantized-gpu", false, false, false, false},
+					{"quantized-gpu-all", true, false, false, false},
+					{"quantized-gpu-fast", false, true, false, false},
+					{"quantized-gpu-fast-session-off", false, true, false, true},
+					{"quantized-gpu-fast-serial", false, true, true, false},
+					{"quantized-gpu-fast-serial-session-off", false, true, true, true},
 				} {
 					b.Run(fmt.Sprintf("%s/workers=%d/batch=1", arm.name, workers), func(b *testing.B) {
-						benchmarkDecodeStepGPUArm(b, path, workers, device, arm.all)
+						benchmarkDecodeStepGPUArm(b, path, workers, device, arm.all, arm.fast, arm.serial, arm.fastSessionOff)
 					})
 				}
 			}
@@ -483,9 +632,10 @@ func BenchmarkDecodeStepQuantized(b *testing.B) {
 // false is the shipped selective upload, all true is the every-matrix upload the performance
 // page compares against it. The metrics are the per-token rates plus the counters that prove
 // which matrices ran on the device.
-func benchmarkDecodeStepGPUArm(b *testing.B, path string, workers, device int, all bool) {
+func benchmarkDecodeStepGPUArm(b *testing.B, path string, workers, device int, all, fast, serial, fastSessionOff bool) {
 	b.Helper()
-	m, err := NewWithOptions(path, Options{Workers: workers, GPUDevice: &device, gpuAll: all})
+	m, err := NewWithOptions(path, Options{Workers: workers, GPUDevice: &device, gpuAll: all, GPUFast: fast,
+		serialAttention: serial, gpuFastSessionOff: fastSessionOff})
 	if err != nil {
 		b.Fatalf("load: %v", err)
 	}
@@ -506,6 +656,7 @@ func benchmarkDecodeStepGPUArm(b *testing.B, path string, workers, device int, a
 		b.Fatal(err)
 	}
 	stepTokens := make([]int32, 1)
+	base, _ := m.GPUStats()
 	b.ReportAllocs()
 	b.ResetTimer()
 	var decodeNanos int64
@@ -531,10 +682,12 @@ func benchmarkDecodeStepGPUArm(b *testing.B, path string, workers, device int, a
 	b.ReportMetric(float64(decodeNanos)/float64(decodeTokens*b.N)/1e6, "ms/token")
 	stats, _ := m.GPUStats()
 	b.ReportMetric(float64(stats.Matrices), "gpu-matrices")
-	b.ReportMetric(float64(stats.WeightBytes)/(1<<20), "gpu-MiB")
-	b.ReportMetric(float64(stats.Calls), "gpu-calls")
-	b.ReportMetric(float64(stats.Rows), "gpu-rows")
-	b.ReportMetric(float64(stats.DeviceNanos)/float64(decodeTokens*b.N)/1e6, "gpu-ms/token")
+	b.ReportMetric(float64(stats.FastMatrices), "fast-matrices")
+	b.ReportMetric(float64(stats.WeightBytes+stats.FastWeightBytes)/(1<<20), "gpu-MiB")
+	b.ReportMetric(float64(stats.Calls-base.Calls), "gpu-calls")
+	b.ReportMetric(float64(stats.Launches-base.Launches), "gpu-kernels")
+	b.ReportMetric(float64(stats.Rows-base.Rows), "gpu-rows")
+	b.ReportMetric(float64(stats.DeviceNanos-base.DeviceNanos)/float64(decodeTokens*b.N)/1e6, "gpu-ms/token")
 }
 
 // benchmarkWorkers returns the fan-out list the decode benchmarks sweep, defaulting to a small

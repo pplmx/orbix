@@ -47,8 +47,9 @@ func TestServeAndBenchRejectImpossibleGPUDevice(t *testing.T) {
 	}
 }
 
-// TestGPUDeviceFlagIsDocumentedInHelp keeps the opt-in discoverable: a flag that changes where
-// the projections run, and that implies another flag, has to say so in its own help text.
+// TestGPUDeviceFlagIsDocumentedInHelp keeps the opt-ins discoverable: flags that change where
+// the projections run, and that imply or require another flag, have to say so in their own help
+// text.
 func TestGPUDeviceFlagIsDocumentedInHelp(t *testing.T) {
 	for _, command := range []string{"serve", "bench"} {
 		t.Run(command, func(t *testing.T) {
@@ -63,6 +64,31 @@ func TestGPUDeviceFlagIsDocumentedInHelp(t *testing.T) {
 			if !strings.Contains(out, "quantized-weights") {
 				t.Errorf("%s help does not say that --gpu-device implies --quantized-weights:\n%s",
 					command, out)
+			}
+			if !strings.Contains(out, "-gpu-fast") {
+				t.Errorf("%s help does not list --gpu-fast:\n%s", command, out)
+			}
+			if !strings.Contains(out, "bit-exact") {
+				t.Errorf("%s help does not say the fast path is not bit-exact:\n%s", command, out)
+			}
+		})
+	}
+}
+
+// TestGPUFastRequiresADevice checks the flag combination the loaders cannot recover from: the
+// fast path runs on a CUDA device, so --gpu-fast with -1 is refused before a checkpoint is read.
+func TestGPUFastRequiresADevice(t *testing.T) {
+	for _, command := range []string{"serve", "bench"} {
+		t.Run(command, func(t *testing.T) {
+			err := run([]string{command, "--model", "/nonexistent/gpu-fast-check.gguf", "--gpu-fast"})
+			if err == nil {
+				t.Fatal("the command accepted --gpu-fast without --gpu-device")
+			}
+			if !strings.Contains(err.Error(), "--gpu-fast") || !strings.Contains(err.Error(), "--gpu-device") {
+				t.Fatalf("error = %v, want it to name both flags", err)
+			}
+			if strings.Contains(err.Error(), "no such file") {
+				t.Fatalf("the model was opened before the flags were validated: %v", err)
 			}
 		})
 	}

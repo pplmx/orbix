@@ -36,6 +36,7 @@ func cmdBench(args []string) error {
 		"keep Q4_0/Q8_0 matrices encoded instead of widening them at load; compare both "+
 			"paths before choosing, because only some tensor formats are kept and load is slower")
 	gpuDevice := gpuDeviceFlag(fs)
+	gpuFast := gpuFastFlag(fs)
 	policy := fs.String("policy", "fifo", "admission policy when more requests are ready than --concurrency: fifo, shortest, or fair")
 	requests := fs.Int("requests", 0, "total requests; 0 means one per concurrency slot")
 	prompt := fs.String("prompt", "Once upon a time", "prompt for each request")
@@ -57,6 +58,7 @@ func cmdBench(args []string) error {
 		prefixCache: *prefixCache,
 		cache:       cache,
 		gpuDevice:   *gpuDevice,
+		gpuFast:     *gpuFast,
 		visit:       fs.Visit,
 	}); err != nil {
 		return err
@@ -113,6 +115,7 @@ func cmdBench(args []string) error {
 		PrefixCache:      *prefixCache,
 		QuantizedWeights: *quantizedWeights,
 		GPUDevice:        gpuDeviceOption(*gpuDevice),
+		GPUFast:          *gpuFast,
 	})
 	if err != nil {
 		return err
@@ -137,6 +140,10 @@ func cmdBench(args []string) error {
 		fmt.Printf("gpu:         device %d, %s, %s encoded on the device "+
 			"(single-row Q4_0/Q8_0 projections only)\n",
 			st.Device, matrixCount(st.Matrices), humanBytes(st.WeightBytes))
+		if st.FastMatrices > 0 {
+			fmt.Printf("gpu fast:    %s, %s dequantized to FP32 for cuBLAS (non-bit-exact)\n",
+				matrixCount(st.FastMatrices), humanBytes(st.FastWeightBytes))
+		}
 	}
 	if pool := eng.Pool(); pool != nil {
 		fmt.Printf("kv cache:    paged, %d blocks x %d positions = %.2f MiB shared\n",
@@ -312,6 +319,7 @@ type benchFlags struct {
 	prefixCache bool
 	cache       cacheFlags
 	gpuDevice   int
+	gpuFast     bool
 	// visit reports the flags that were set explicitly, which the suite check needs: a
 	// default is indistinguishable from an explicit equal value, and the point there is to
 	// tell the operator their flag did nothing.
@@ -329,6 +337,9 @@ type benchFlags struct {
 func validateBenchFlags(v benchFlags) error {
 	if v.gpuDevice < -1 {
 		return fmt.Errorf("bench: --gpu-device must be -1 (CPU) or a non-negative device index, got %d", v.gpuDevice)
+	}
+	if v.gpuFast && v.gpuDevice < 0 {
+		return fmt.Errorf("bench: --gpu-fast requires --gpu-device (the fast path runs on a CUDA device)")
 	}
 	if v.concurrency < 1 {
 		return fmt.Errorf("bench: --concurrency must be at least 1")

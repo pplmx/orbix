@@ -47,6 +47,18 @@ func (c *Context) Upload([]byte) (Buffer, error) { return Buffer{}, ErrUnsupport
 // CopyTo reports ErrUnsupported.
 func (c *Context) CopyTo(Buffer, []byte) error { return ErrUnsupported }
 
+// AllocHost reports ErrUnsupported.
+func (c *Context) AllocHost(int) (HostBuffer, error) { return HostBuffer{}, ErrUnsupported }
+
+// FreeHost reports ErrUnsupported.
+func (c *Context) FreeHost(HostBuffer) error { return ErrUnsupported }
+
+// CopyToAsync reports ErrUnsupported.
+func (c *Context) CopyToAsync(*Stream, Buffer, HostBuffer, int) error { return ErrUnsupported }
+
+// CopyFromAsync reports ErrUnsupported.
+func (c *Context) CopyFromAsync(*Stream, HostBuffer, Buffer, int) error { return ErrUnsupported }
+
 // CopyFrom reports ErrUnsupported.
 func (c *Context) CopyFrom(Buffer, []byte) error { return ErrUnsupported }
 
@@ -79,6 +91,9 @@ type Stream struct{}
 
 // NewStream reports ErrUnsupported.
 func (c *Context) NewStream() (*Stream, error) { return nil, ErrUnsupported }
+
+// Handle reports zero on this platform.
+func (s *Stream) Handle() uintptr { return 0 }
 
 // Sync reports ErrUnsupported.
 func (s *Stream) Sync() error { return ErrUnsupported }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"unsafe"
 )
 
 // ErrUnavailable reports that libcuda could not be loaded or initialized, or that the driver
@@ -94,6 +95,37 @@ func (b Buffer) Ptr() DevicePtr { return b.ptr }
 
 // Size is the allocation's length in bytes.
 func (b Buffer) Size() int { return b.size }
+
+// HostBuffer is page-locked host memory owned by a Context. Asynchronous copies require the
+// host side to be pinned; a Go slice can be moved by the runtime and the driver would have to
+// stage an unpinned copy. The zero value is empty and safe to Free.
+type HostBuffer struct {
+	ptr  unsafe.Pointer
+	size int
+}
+
+// Ptr is the host address of the pinned allocation.
+func (h HostBuffer) Ptr() unsafe.Pointer { return h.ptr }
+
+// Size is the allocation's length in bytes.
+func (h HostBuffer) Size() int { return h.size }
+
+// Bytes views the pinned allocation as a byte slice. The slice aliases host memory and is only
+// valid until FreeHost; callers must not retain it past that point.
+func (h HostBuffer) Bytes() []byte {
+	if h.ptr == nil || h.size == 0 {
+		return nil
+	}
+	return unsafe.Slice((*byte)(h.ptr), h.size)
+}
+
+// Float32s views the pinned allocation as float32 values. The length is Size()/4.
+func (h HostBuffer) Float32s() []float32 {
+	if h.ptr == nil || h.size < 4 {
+		return nil
+	}
+	return unsafe.Slice((*float32)(h.ptr), h.size/4)
+}
 
 // Dim3 is a kernel grid or block size. A zero component is rejected by Launch, so callers
 // building one dimension of blocks write Dim3{X: n, Y: 1, Z: 1}.

@@ -67,7 +67,70 @@ func (m *Model) Close() error {
 	m.gpu = nil
 	m.gpuMats = nil
 	m.gpuCoversAll = false
+	m.gpuFast = false
+	m.gpuFastMats = nil
 	return gpu.Close()
+}
+
+// enableGPUFast uploads every encoded matrix's FP32 copy and turns on the cuBLAS dispatch. It
+// runs after enableGPU, whose worker owns the context the cuBLAS handle needs.
+func (m *Model) enableGPUFast() error {
+	mats := m.W.quantizedMatrices()
+	if len(mats) == 0 {
+		return fmt.Errorf("llama: GPUFast requested, but the checkpoint kept no matrices encoded")
+	}
+	grouped := make(map[*qmat.Matrix]struct{})
+	fail := func(err error) error {
+		if cerr := m.gpu.Close(); cerr != nil {
+			return errors.Join(fmt.Errorf("llama: %w", err), fmt.Errorf("llama: close GPU after failed fast upload: %w", cerr))
+		}
+		m.gpu = nil
+		return fmt.Errorf("llama: %w", err)
+	}
+	for i := range m.W.Layers {
+		layer := &m.W.Layers[i]
+		if layer.qwq != nil && layer.qwk != nil && layer.qwv != nil {
+			grp, err := m.gpu.UploadFastGroup([]*qmat.Matrix{layer.qwq, layer.qwk, layer.qwv})
+			if err != nil {
+				return fail(err)
+			}
+			layer.fastQKV = grp
+			grouped[layer.qwq], grouped[layer.qwk], grouped[layer.qwv] = struct{}{}, struct{}{}, struct{}{}
+		}
+		if layer.qGate != nil && layer.qUp != nil {
+			grp, err := m.gpu.UploadFastGroup([]*qmat.Matrix{layer.qGate, layer.qUp})
+			if err != nil {
+				return fail(err)
+			}
+			layer.fastGateUp = grp
+			grouped[layer.qGate], grouped[layer.qUp] = struct{}{}, struct{}{}
+		}
+	}
+	individual := make([]*qmat.Matrix, 0, len(mats))
+	for _, q := range mats {
+		if _, ok := grouped[q]; !ok {
+			individual = append(individual, q)
+		}
+	}
+	if err := m.gpu.UploadFast(individual); err != nil {
+		return fail(err)
+	}
+	m.gpuFast = true
+	m.gpuFastMats = make(map[*qmat.Matrix]struct{}, len(mats))
+	for _, q := range mats {
+		m.gpuFastMats[q] = struct{}{}
+	}
+	return nil
+}
+
+// gpuFastHas reports whether q has an FP32 cuBLAS copy. The dispatch consults this before
+// sending a job so a matrix outside the fast set costs a map lookup rather than a round trip.
+func (m *Model) gpuFastHas(q *qmat.Matrix) bool {
+	if !m.gpuFast || q == nil {
+		return false
+	}
+	_, ok := m.gpuFastMats[q]
+	return ok
 }
 
 // gpuHas reports whether q was uploaded to the device. It is the dispatch test: a matrix that

@@ -39,6 +39,10 @@ var (
 	cuMemFree            func(uint64) CUresult
 	cuMemcpyHtoD         func(uint64, unsafe.Pointer, uint64) CUresult
 	cuMemcpyDtoH         func(unsafe.Pointer, uint64, uint64) CUresult
+	cuMemHostAlloc       func(*unsafe.Pointer, uintptr, uint32) CUresult
+	cuMemFreeHost        func(unsafe.Pointer) CUresult
+	cuMemcpyHtoDAsync    func(uint64, unsafe.Pointer, uint64, uintptr) CUresult
+	cuMemcpyDtoHAsync    func(unsafe.Pointer, uint64, uint64, uintptr) CUresult
 	cuModuleLoadData     func(*uintptr, unsafe.Pointer) CUresult
 	cuModuleUnload       func(uintptr) CUresult
 	cuModuleGetFunction  func(*uintptr, uintptr, *byte) CUresult
@@ -87,6 +91,10 @@ func load() error {
 			{"cuMemFree_v2", &cuMemFree},
 			{"cuMemcpyHtoD_v2", &cuMemcpyHtoD},
 			{"cuMemcpyDtoH_v2", &cuMemcpyDtoH},
+			{"cuMemHostAlloc", &cuMemHostAlloc},
+			{"cuMemFreeHost", &cuMemFreeHost},
+			{"cuMemcpyHtoDAsync_v2", &cuMemcpyHtoDAsync},
+			{"cuMemcpyDtoHAsync_v2", &cuMemcpyDtoHAsync},
 			{"cuModuleLoadData", &cuModuleLoadData},
 			{"cuModuleUnload", &cuModuleUnload},
 			{"cuModuleGetFunction", &cuModuleGetFunction},
@@ -374,6 +382,86 @@ func (c *Context) CopyFrom(buf Buffer, dst []byte) error {
 		return &DriverError{Op: "cuMemcpyDtoH", Code: r}
 	}
 	runtime.KeepAlive(dst)
+	return nil
+}
+
+// AllocHost allocates page-locked host memory for asynchronous copies. The caller must call
+// FreeHost from the same goroutine before the context is closed.
+func (c *Context) AllocHost(nbytes int) (HostBuffer, error) {
+	if err := c.check("cuMemHostAlloc"); err != nil {
+		return HostBuffer{}, err
+	}
+	if nbytes <= 0 {
+		return HostBuffer{}, fmt.Errorf("cuda: alloc host %d bytes: size must be positive", nbytes)
+	}
+	var ptr unsafe.Pointer
+	if r := cuMemHostAlloc(&ptr, uintptr(nbytes), 0); r != 0 {
+		return HostBuffer{}, &DriverError{Op: "cuMemHostAlloc", Code: r}
+	}
+	return HostBuffer{ptr: ptr, size: nbytes}, nil
+}
+
+// FreeHost releases a page-locked host allocation. It is a no-op for the zero HostBuffer.
+func (c *Context) FreeHost(buf HostBuffer) error {
+	if err := c.check("cuMemFreeHost"); err != nil {
+		return err
+	}
+	if buf.ptr == nil {
+		return nil
+	}
+	if r := cuMemFreeHost(buf.ptr); r != 0 {
+		return &DriverError{Op: "cuMemFreeHost", Code: r}
+	}
+	return nil
+}
+
+// CopyToAsync enqueues a host-to-device copy of nbytes from pinned host memory on stream. The
+// caller must synchronize the stream before relying on the device contents.
+func (c *Context) CopyToAsync(stream *Stream, dst Buffer, src HostBuffer, nbytes int) error {
+	if err := c.check("cuMemcpyHtoDAsync"); err != nil {
+		return err
+	}
+	if stream == nil || stream.ctx != c {
+		return fmt.Errorf("cuda: copy to device: stream belongs to another context")
+	}
+	if err := stream.check("cuMemcpyHtoDAsync"); err != nil {
+		return err
+	}
+	if nbytes < 0 || nbytes > dst.Size() || nbytes > src.Size() {
+		return fmt.Errorf("cuda: copy %d bytes from %d pinned into %d device bytes",
+			nbytes, src.Size(), dst.Size())
+	}
+	if nbytes == 0 {
+		return nil
+	}
+	if r := cuMemcpyHtoDAsync(uint64(dst.Ptr()), src.ptr, uint64(nbytes), stream.handle); r != 0 {
+		return &DriverError{Op: "cuMemcpyHtoDAsync", Code: r}
+	}
+	return nil
+}
+
+// CopyFromAsync enqueues a device-to-host copy of nbytes into pinned host memory on stream. The
+// caller must synchronize the stream before reading the host buffer.
+func (c *Context) CopyFromAsync(stream *Stream, dst HostBuffer, src Buffer, nbytes int) error {
+	if err := c.check("cuMemcpyDtoHAsync"); err != nil {
+		return err
+	}
+	if stream == nil || stream.ctx != c {
+		return fmt.Errorf("cuda: copy from device: stream belongs to another context")
+	}
+	if err := stream.check("cuMemcpyDtoHAsync"); err != nil {
+		return err
+	}
+	if nbytes < 0 || nbytes > src.Size() || nbytes > dst.Size() {
+		return fmt.Errorf("cuda: copy %d bytes from %d device into %d pinned bytes",
+			nbytes, src.Size(), dst.Size())
+	}
+	if nbytes == 0 {
+		return nil
+	}
+	if r := cuMemcpyDtoHAsync(dst.ptr, uint64(src.Ptr()), uint64(nbytes), stream.handle); r != 0 {
+		return &DriverError{Op: "cuMemcpyDtoHAsync", Code: r}
+	}
 	return nil
 }
 

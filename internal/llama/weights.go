@@ -78,6 +78,12 @@ type layer struct {
 	qExpertGate        []*qmat.Matrix
 	qExpertUp          []*qmat.Matrix
 	qExpertDown        []*qmat.Matrix
+
+	// fastQKV and fastGateUp are the cuBLAS fast path's concatenated device matrices. When
+	// non-nil, one GEMV serves the whole group; the component q matrices above are then not in
+	// the individual fast upload, though they remain in the exact row-dot dispatch.
+	fastQKV    *qmat.FastGroup
+	fastGateUp *qmat.FastGroup
 }
 
 // Weights is a fully loaded Llama model.
@@ -599,6 +605,12 @@ func (m *Model) outputQuant() *qmat.Matrix {
 // block to the values quant.Decode would produce and accumulates in the kernel's order.
 func (m *Model) matVec(dst, w []float32, q *qmat.Matrix, v []float32, n, k int) error {
 	if q != nil {
+		if m.gpuFastHas(q) {
+			handled, err := m.gpu.FastMatVec(q, dst, v, n, k)
+			if handled || err != nil {
+				return err
+			}
+		}
 		if m.gpuHas(q) {
 			handled, err := m.gpu.MatVec(q, dst, v, n, k)
 			if handled || err != nil {
@@ -626,6 +638,19 @@ func (m *Model) matVecQKV(dstQ, dstK, dstV, x []float32, layer *layer) error {
 			{Dst: dstK[:kvdim], Matrix: layer.qwk},
 			{Dst: dstV[:kvdim], Matrix: layer.qwv},
 		}
+		if m.gpuFast && layer.fastQKV != nil {
+			handled, err := m.gpu.FastGroupMatVec(layer.fastQKV,
+				[][]float32{dstQ[:qdim], dstK[:kvdim], dstV[:kvdim]}, x)
+			if handled || err != nil {
+				return err
+			}
+		}
+		if m.gpuFast && m.gpuFastHas(layer.qwq) && m.gpuFastHas(layer.qwk) && m.gpuFastHas(layer.qwv) {
+			handled, err := m.gpu.FastMatVecMany(x, targets[:])
+			if handled || err != nil {
+				return err
+			}
+		}
 		if m.gpu != nil && m.gpuHas(layer.qwq) && m.gpuHas(layer.qwk) && m.gpuHas(layer.qwv) {
 			handled, err := m.gpu.MatVecMany(x, targets[:])
 			if handled || err != nil {
@@ -652,6 +677,19 @@ func (m *Model) matVecGateUp(dstGate, dstUp, x []float32, layer *layer) error {
 			{Dst: dstGate[:cfg.FFN], Matrix: layer.qGate},
 			{Dst: dstUp[:cfg.FFN], Matrix: layer.qUp},
 		}
+		if m.gpuFast && layer.fastGateUp != nil {
+			handled, err := m.gpu.FastGroupMatVec(layer.fastGateUp,
+				[][]float32{dstGate[:cfg.FFN], dstUp[:cfg.FFN]}, x)
+			if handled || err != nil {
+				return err
+			}
+		}
+		if m.gpuFast && m.gpuFastHas(layer.qGate) && m.gpuFastHas(layer.qUp) {
+			handled, err := m.gpu.FastMatVecMany(x, targets[:])
+			if handled || err != nil {
+				return err
+			}
+		}
 		if m.gpu != nil && m.gpuHas(layer.qGate) && m.gpuHas(layer.qUp) {
 			handled, err := m.gpu.MatVecMany(x, targets[:])
 			if handled || err != nil {
@@ -670,6 +708,12 @@ func (m *Model) matVecGateUp(dstGate, dstUp, x []float32, layer *layer) error {
 // q is set. It is matVec's counterpart for the batched paths and exists for the same reason.
 func (m *Model) matMulTransposed(dst, w []float32, q *qmat.Matrix, a []float32, rows, n, k int) error {
 	if q != nil {
+		if rows == 1 && m.gpuFastHas(q) {
+			handled, err := m.gpu.FastMatVec(q, dst, a, n, k)
+			if handled || err != nil {
+				return err
+			}
+		}
 		if m.gpuHas(q) && rows == 1 {
 			handled, err := m.gpu.MatMulTransposed(q, dst, a, rows, n, k)
 			if handled || err != nil {

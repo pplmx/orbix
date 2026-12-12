@@ -340,14 +340,14 @@ func (m *Matrix) matMulCols(dst, a []float32, rows, n, jlo, jhi int) {
 // matMulColsRow computes columns [jlo,jhi) by decoding each weight row into buf once and adding
 // it to every activation row.
 //
-// The activation rows are interleaved in groups of four, three, two, then one with the
-// accumulators in local variables, so as many independent addition chains as the remainder allows
-// are in flight while the weight row is walked. Each output element still sums p in ascending
-// order: a group's `s0..s3` each receive `a[r][p]*buf[p]` for p increasing, which is the same
-// sequence the per-row dot product adds. The grouping is therefore invisible in the result and
-// only changes how many accumulators the core can overlap. Without the three-row arm a batch of
-// three ran a two-row group and then one serial row, whose single accumulator was the slowest
-// part of the step.
+// The activation rows are interleaved in groups of four, five, three, two, then one with the
+// accumulators in local variables, so as many independent addition chains as the shape allows
+// are in flight while the weight row is walked. The five-row group exists because a batch of five
+// otherwise ran four rows and then one serial row; a batch of six now runs two three-row groups.
+// Each output element still sums p in ascending order: a group's `s0..s4` each receive
+// `a[r][p]*buf[p]` for p increasing, which is the same sequence the per-row dot product adds. The
+// grouping is therefore invisible in the result and only changes how many accumulators the core
+// can overlap.
 //
 // The loop over activation rows cannot be innermost with a slice of accumulators: that form was
 // measured against this one and lost (BenchmarkMulVariants), because every weight then does a
@@ -377,8 +377,13 @@ func (m *Matrix) matMulColsRow(dst, a []float32, rows, n, jlo, jhi int, buf []fl
 		for b := range cols / block {
 			m.codec.Decode(buf[b*block:b*block+block], src[b*blockBytes:])
 		}
+		// Four-row groups first, but stop early on a remainder of five or six: five is one
+		// five-row group instead of four rows plus a serial one, and six is two three-row
+		// groups instead of four plus two. Both partitions were measured against the
+		// alternatives (BenchmarkMulVariants); four can never be left over because the loop
+		// consumes it.
 		i := 0
-		for ; i+4 <= rows; i += 4 {
+		for ; i+4 <= rows && rows-i != 5 && rows-i != 6; i += 4 {
 			a0 := a[i*cols : (i+1)*cols]
 			a1 := a[(i+1)*cols : (i+2)*cols]
 			a2 := a[(i+2)*cols : (i+3)*cols]
@@ -396,7 +401,31 @@ func (m *Matrix) matMulColsRow(dst, a []float32, rows, n, jlo, jhi int, buf []fl
 			dst[(i+2)*n+j] = s2
 			dst[(i+3)*n+j] = s3
 		}
-		for ; i+3 <= rows; i += 3 {
+		rem := rows - i
+		if rem == 5 {
+			a0 := a[i*cols : (i+1)*cols]
+			a1 := a[(i+1)*cols : (i+2)*cols]
+			a2 := a[(i+2)*cols : (i+3)*cols]
+			a3 := a[(i+3)*cols : (i+4)*cols]
+			a4 := a[(i+4)*cols : (i+5)*cols]
+			var s0, s1, s2, s3, s4 float32
+			for p := range cols {
+				w := buf[p]
+				s0 += a0[p] * w
+				s1 += a1[p] * w
+				s2 += a2[p] * w
+				s3 += a3[p] * w
+				s4 += a4[p] * w
+			}
+			dst[i*n+j] = s0
+			dst[(i+1)*n+j] = s1
+			dst[(i+2)*n+j] = s2
+			dst[(i+3)*n+j] = s3
+			dst[(i+4)*n+j] = s4
+			i += 5
+			rem = 0
+		}
+		for ; rem >= 3; rem -= 3 {
 			a0 := a[i*cols : (i+1)*cols]
 			a1 := a[(i+1)*cols : (i+2)*cols]
 			a2 := a[(i+2)*cols : (i+3)*cols]
@@ -410,8 +439,9 @@ func (m *Matrix) matMulColsRow(dst, a []float32, rows, n, jlo, jhi int, buf []fl
 			dst[i*n+j] = s0
 			dst[(i+1)*n+j] = s1
 			dst[(i+2)*n+j] = s2
+			i += 3
 		}
-		for ; i+2 <= rows; i += 2 {
+		for ; rem >= 2; rem -= 2 {
 			a0 := a[i*cols : (i+1)*cols]
 			a1 := a[(i+1)*cols : (i+2)*cols]
 			var s0, s1 float32
@@ -422,8 +452,9 @@ func (m *Matrix) matMulColsRow(dst, a []float32, rows, n, jlo, jhi int, buf []fl
 			}
 			dst[i*n+j] = s0
 			dst[(i+1)*n+j] = s1
+			i += 2
 		}
-		for ; i < rows; i++ {
+		if rem == 1 {
 			aRow := a[i*cols : (i+1)*cols]
 			var sum float32
 			for p := range cols {

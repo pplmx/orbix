@@ -264,6 +264,87 @@ func (m *Matrix) mulPair2(dst, a []float32, n int, work []float32) {
 	}
 }
 
+// mulComboSizes is the measurement harness for remainder strategies: after decoding one weight
+// row, it walks the activation rows in the given group sizes, each group with its own register
+// accumulators. Every output still sums p ascending; only the partition of rows changes.
+func (m *Matrix) mulComboSizes(dst, a []float32, rows, n int, buf []float32, sizes []int) {
+	cols := m.cols
+	for j := 0; j < n; j++ {
+		m.benchDecodeRow(buf, j)
+		i := 0
+		for _, size := range sizes {
+			switch size {
+			case 1:
+				a0 := a[i*cols : (i+1)*cols]
+				var s0 float32
+				for p := range cols {
+					s0 += a0[p] * buf[p]
+				}
+				dst[i*n+j] = s0
+			case 2:
+				a0 := a[i*cols : (i+1)*cols]
+				a1 := a[(i+1)*cols : (i+2)*cols]
+				var s0, s1 float32
+				for p := range cols {
+					w := buf[p]
+					s0 += a0[p] * w
+					s1 += a1[p] * w
+				}
+				dst[i*n+j], dst[(i+1)*n+j] = s0, s1
+			case 3:
+				a0 := a[i*cols : (i+1)*cols]
+				a1 := a[(i+1)*cols : (i+2)*cols]
+				a2 := a[(i+2)*cols : (i+3)*cols]
+				var s0, s1, s2 float32
+				for p := range cols {
+					w := buf[p]
+					s0 += a0[p] * w
+					s1 += a1[p] * w
+					s2 += a2[p] * w
+				}
+				dst[i*n+j], dst[(i+1)*n+j], dst[(i+2)*n+j] = s0, s1, s2
+			case 4:
+				a0 := a[i*cols : (i+1)*cols]
+				a1 := a[(i+1)*cols : (i+2)*cols]
+				a2 := a[(i+2)*cols : (i+3)*cols]
+				a3 := a[(i+3)*cols : (i+4)*cols]
+				var s0, s1, s2, s3 float32
+				for p := range cols {
+					w := buf[p]
+					s0 += a0[p] * w
+					s1 += a1[p] * w
+					s2 += a2[p] * w
+					s3 += a3[p] * w
+				}
+				dst[i*n+j], dst[(i+1)*n+j] = s0, s1
+				dst[(i+2)*n+j], dst[(i+3)*n+j] = s2, s3
+			case 5:
+				a0 := a[i*cols : (i+1)*cols]
+				a1 := a[(i+1)*cols : (i+2)*cols]
+				a2 := a[(i+2)*cols : (i+3)*cols]
+				a3 := a[(i+3)*cols : (i+4)*cols]
+				a4 := a[(i+4)*cols : (i+5)*cols]
+				var s0, s1, s2, s3, s4 float32
+				for p := range cols {
+					w := buf[p]
+					s0 += a0[p] * w
+					s1 += a1[p] * w
+					s2 += a2[p] * w
+					s3 += a3[p] * w
+					s4 += a4[p] * w
+				}
+				dst[i*n+j], dst[(i+1)*n+j] = s0, s1
+				dst[(i+2)*n+j], dst[(i+3)*n+j] = s2, s3
+				dst[(i+4)*n+j] = s4
+			}
+			i += size
+		}
+		if i != rows {
+			panic("mulComboSizes: sizes do not cover rows")
+		}
+	}
+}
+
 // BenchmarkMulVariants compares the three loop orders on the projections that dominate a decode
 // step. Both the small-activation (batch 8) and prefill-sized (72) shapes are measured, because
 // the best order for eight accumulators need not be the best for seventy-two.
@@ -277,7 +358,7 @@ func BenchmarkMulVariants(b *testing.B) {
 	}
 	for _, s := range shapes {
 		m := mulMatrix(b, s.rows, s.cols)
-		for _, batch := range []int{2, 3, 8, 72} {
+		for _, batch := range []int{2, 3, 5, 6, 7, 8, 12, 16, 72} {
 			a := mulActivations(batch, s.cols)
 			dst := make([]float32, batch*s.rows)
 			buf := make([]float32, s.cols)
@@ -318,6 +399,24 @@ func BenchmarkMulVariants(b *testing.B) {
 						run  func()
 					}{"blockfused3", func() { m.mulBlockFused3(dst, a, batch, s.rows) }},
 				)
+			}
+			remaining := map[int][][]int{
+				5:  {{4, 1}, {3, 2}, {5}},
+				6:  {{4, 2}, {3, 3}, {5, 1}},
+				7:  {{4, 3}, {5, 2}, {3, 4}},
+				12: {{4, 4, 4}, {3, 3, 3, 3}, {5, 5, 2}},
+				16: {{4, 4, 4, 4}, {5, 5, 3, 3}},
+			}[batch]
+			for _, sizes := range remaining {
+				sizes := sizes
+				name := "combo"
+				for _, g := range sizes {
+					name += strconv.Itoa(g)
+				}
+				variants = append(variants, struct {
+					name string
+					run  func()
+				}{name, func() { m.mulComboSizes(dst, a, batch, s.rows, buf, sizes) }})
 			}
 			for _, variant := range variants {
 				name := s.name + "/batch=" + strconv.Itoa(batch) + "/" + variant.name

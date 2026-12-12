@@ -41,9 +41,17 @@
 // now lead it: 31.20 against 29.94 and 34.99 against 31.08 tok/s (before the batched arm changed,
 // 22.02 and 27.58). A batch of three used to finish with one activation row on a single
 // accumulator; the three-row arm removed it, and a batch of two decodes two weight rows per
-// iteration for four accumulators. Resident memory is unchanged by that: weight bytes
-// 2,520,383,488 -> 422,496,256 (5.97x), RSS after load 2.99 GB -> 533 MB (5.61x), load 2.55 s ->
-// 2.78 s.
+// iteration for four accumulators. Five and six had the same problem one shape over: five ran a
+// four-row group and a serial row, six a four-row group and a two-row one. The remainder is now
+// partitioned as a five-row group for five and two three-row groups for six, the same split the
+// five-row arm gives a remainder of five after longer runs (9 and 13), with 10 and 14 ending in
+// two three-row groups; 12 and 16 are whole four-row groups and keep that arm. Batch 5 went from
+// 42.88 to 47.49 tok/s (widened 39.38); batch 6 measured 49.06 against 42.75, its row-loop gain
+// sitting inside the step's other costs. Every batch from one to eight now leads the widened
+// path. Batches above eight were checked at 12 and 16: both are whole four-row groups, and the
+// serial comparison put that partition ahead of three- and five-row groupings, so the rule stops
+// at the sizes that actually have a remainder. Resident memory is unchanged by that: weight bytes 2,520,383,488 -> 422,496,256 (5.97x),
+// RSS after load 2.99 GB -> 533 MB (5.61x), load 2.55 s -> 2.78 s.
 //
 // Four output rows at a time was also compared with one at a time for the single-sequence path on
 // cold copies of the output projection, a rotating set larger than the last-level cache

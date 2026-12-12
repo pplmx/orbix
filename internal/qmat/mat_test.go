@@ -2,6 +2,7 @@ package qmat_test
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -239,7 +240,7 @@ func testMatMulTransposedBits(t *testing.T, typ gguf.QuantType, rawFn func(rows,
 	}
 	wide := widened(t, typ, raw, rows*cols)
 
-	for _, activations := range []int{1, 2, 3, 5, 6, 7, 8, 32, 64, 65, 200} {
+	for _, activations := range []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 14, 32, 64, 65, 200} {
 		a := make([]float32, activations*cols)
 		for i := range a {
 			a[i] = float32(math.Sin(float64(i)*0.9)) * 0.5
@@ -293,6 +294,54 @@ func TestMatMulTransposedPair2UsesBothScratchRows(t *testing.T) {
 		if i, g, w, ok := bitEqual(got, want); !ok {
 			t.Fatalf("%d workers: dst[%d] = %v (bits %#x), want %v (bits %#x)",
 				workers, i, g, math.Float32bits(g), w, math.Float32bits(w))
+		}
+	}
+}
+
+// TestMatMulTransposedRemainderArmsParallel covers the remainder partition on shapes large enough
+// to fan out, so every group arm runs in the parallel path with its own scratch slot: fours while
+// the remainder is not five or six, then a five-row group, then three-row groups (two for a
+// batch of six), two-row groups, and a single row. The small shapes in the bit test above never
+// reach the parallel branch, which is how a scratch-slot bug slipped through once already.
+func TestMatMulTransposedRemainderArmsParallel(t *testing.T) {
+	const matrixRows, cols = 256, 512
+	formats := []struct {
+		name string
+		typ  gguf.QuantType
+		raw  func(rows, cols int, seed uint32) []byte
+	}{
+		{"Q4_0", gguf.Q4_0, q4_0Raw},
+		{"Q8_0", gguf.Q8_0, q8_0Raw},
+		{"Q4_1", gguf.Q4_1, q4_1Raw},
+	}
+	for _, f := range formats {
+		for _, rows := range []int{3, 4, 5, 6, 7, 9, 10, 13, 14} {
+			t.Run(fmt.Sprintf("%s/batch=%d", f.name, rows), func(t *testing.T) {
+				raw := f.raw(matrixRows, cols, 0xA11CE)
+				m, err := qmat.New(matrixRows, cols, f.typ, raw)
+				if err != nil {
+					t.Fatalf("qmat.New: %v", err)
+				}
+				wide := widened(t, f.typ, raw, matrixRows*cols)
+				act := make([]float32, rows*cols)
+				for i := range act {
+					act[i] = float32(math.Sin(float64(i)*0.7)) * 0.5
+				}
+				want := make([]float32, rows*matrixRows)
+				if err := kernel.MatMulTransposed(want, act, wide, rows, matrixRows, cols); err != nil {
+					t.Fatalf("kernel.MatMulTransposed: %v", err)
+				}
+				for _, workers := range []int{1, 4, 128} {
+					got := make([]float32, rows*matrixRows)
+					if err := m.MatMulTransposed(kernel.NewRunner(workers), got, act, rows, matrixRows, cols); err != nil {
+						t.Fatalf("%d workers: %v", workers, err)
+					}
+					if i, g, w, ok := bitEqual(got, want); !ok {
+						t.Fatalf("%d workers: dst[%d] = %v (bits %#x), want %v (bits %#x)",
+							workers, i, g, math.Float32bits(g), w, math.Float32bits(w))
+					}
+				}
+			})
 		}
 	}
 }

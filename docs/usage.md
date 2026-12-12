@@ -1047,6 +1047,21 @@ a larger body cannot describe a prompt the model could attend over. Anything ove
 `413` without reading the rest; unbounded, a 64 MiB request spent 82 seconds being read and
 tokenized before the server could say it was too long.
 
+### Rotating keys, certificates and models
+
+The server reads API keys and the TLS pair once at startup; there is no reload call and no file
+watcher. `--api-key` accepts several keys, so a rotation can overlap: add the new key, restart or
+roll every process, move clients and the `/metrics` scrape to the new key, then remove the old key
+and restart again. Until every process has the new set, a request carrying only the new key gets
+401 from a process that has not rolled. TLS rotates the same way: mount the new pair, restart, and
+keep both certificates trusted during the overlap. [Deployment](deployment.md#rotating-keys-and-certificates)
+has the Kubernetes Secret and rollout steps.
+
+A process also serves exactly one checkpoint. `--model` is not hot-swapped, the model name is
+fixed at load, and a request naming another model is `404 model_not_found`. To add or replace a
+model, run another process or Deployment with its own volume and Service; the server is not a
+multi-model gateway. [Deployment](deployment.md#multiple-models) covers the boundary.
+
 ## In a container
 
 The repository ships a `Dockerfile` that builds the binary and puts it in a `scratch` image.

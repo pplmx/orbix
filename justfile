@@ -30,6 +30,17 @@ RANGE := env("RANGE", "origin/main..HEAD")
 MODEL := env("MODEL", "")
 FIXTURE := env("FIXTURE", ".cache/stress.gguf")
 
+# The soak target drives a server that is already running, so the caller owns its checkpoint,
+# hardening flags and lifetime. Every value has an environment default so `just soak` works
+# against a local server without arguments; SOAK_PID enables RSS/thread sampling from /proc.
+SOAK_ADDR := env("SOAK_ADDR", "http://127.0.0.1:8080")
+SOAK_DURATION := env("SOAK_DURATION", "5m")
+SOAK_CONCURRENCY := env("SOAK_CONCURRENCY", "8")
+SOAK_MAX_TOKENS := env("SOAK_MAX_TOKENS", "64")
+SOAK_MODEL := env("SOAK_MODEL", "")
+SOAK_API_KEY := env("SOAK_API_KEY", "")
+SOAK_PID := env("SOAK_PID", "0")
+
 # The local gate. `just` with no arguments runs this.
 default: check
 
@@ -129,6 +140,23 @@ stress:
     @mkdir -p .cache
     @CGO_ENABLED=1 go build -race -o .cache/orbix-race ./cmd/orbix
     @scripts/stress.sh .cache/orbix-race "{{MODEL}}"
+
+# soak a running server with mixed chat, SSE, disconnect, JSON and embeddings load
+soak:
+    @# This recipe does not start a server on purpose: the checkpoint, authentication, rate limit
+    @# and lifetime belong to whoever started it, and a soak pointed at staging must not spawn a
+    @# local process instead. Start `orbix serve`, then run `just soak` with SOAK_ADDR,
+    @# SOAK_API_KEY, SOAK_MODEL and (for process sampling) SOAK_PID set. docs/deployment.md,
+    @# "Soak and mixed load", has the start command and what the exit status means.
+    @command -v python3 >/dev/null 2>&1 || { \
+        echo "python3 not found: soak.py is standard library only but still needs Python" >&2; \
+        exit 1; \
+    }
+    @test -x scripts/soak.py || { \
+        echo "soak: scripts/soak.py is missing or not executable" >&2; \
+        exit 1; \
+    }
+    @python3 scripts/soak.py --addr "{{SOAK_ADDR}}" --duration "{{SOAK_DURATION}}" --concurrency "{{SOAK_CONCURRENCY}}" --max-tokens "{{SOAK_MAX_TOKENS}}" --model "{{SOAK_MODEL}}" --api-key "{{SOAK_API_KEY}}" --pid "{{SOAK_PID}}"
 
 # cross-check a GGUF file against an independent parser, tensor by tensor
 xcheck:

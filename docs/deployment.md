@@ -228,6 +228,25 @@ The Deployment ships two replicas for node drains and rolling updates. A single 
 valid deployment for a lab, but a voluntary disruption then takes the service down; use
 `maxUnavailable: 1` (or no PDB) with one replica rather than a PDB that blocks every drain.
 
+### Multiple models
+
+One process serves one checkpoint, and the model name is fixed at load: `general.name` from the
+GGUF, or `orbix` when the file has no such key. There is no hot swap. `--model` is read once, the
+weights are widened or kept encoded at load, and a request naming another model is `404
+model_not_found` -- a boundary of the server, not a missing flag.
+
+Two models are two Deployments (or two processes outside Kubernetes), each with its own
+`--model`, volume, resource plan and Service. A Service selects one model's pods; a request sent
+to the wrong Service gets that 404. If clients should keep one address, put an ingress or router
+in front that maps the request's `model` to the right Service. orbix does not do that routing,
+and the per-model capacity model is unchanged: the replicas share no weights, KV cache or prefix
+cache, and each pays the full footprint.
+
+Replacing a model file is a restart or a new Deployment, not a reload. The volume is read-only to
+the server and the file is opened at startup; a changed file under a running process is not
+noticed. Treat a model change and a code change as separate rollouts: verify `/readyz` on the new
+pods, then move traffic.
+
 ### Horizontal Pod Autoscaling is a weak fit
 
 HPA is not part of the manifests on purpose. The reasons are specific to a CPU inference server:
@@ -427,6 +446,37 @@ engine request is cancelled and the stream ends with an in-band chunk carrying
 `finish_reason: "error"` and no `[DONE]`; non-streaming completions and embeddings answer 504.
 A client must read the in-band error rather than infer success from the 200.
 
+### Rotating keys and certificates
+
+Both are read and validated at startup; there is no reload endpoint and no file watcher. The
+key set accepts overlap, so a rotation is add, roll, switch the callers, remove, roll again:
+
+1. Add the new key beside the old one in the Secret or environment (`ORBIX_API_KEY=old,new`; the
+   flag accepts a comma-separated list too), then roll the Deployment. Every new pod accepts
+   both keys; clients still use the old one.
+2. Move clients and the Prometheus scrape to the new key and confirm `auth_failures_total` and
+   401s stop. The scrape's bearer token is a client credential too, so it moves in this step.
+3. Remove the old key and roll again.
+
+During step 1 the old pods still accept only the old key, so a client using the new key gets a
+401 until every pod has rolled. That is why the new key is added first and clients move second;
+`maxUnavailable: 0` keeps each old pod until its replacement is Ready, so the overlap is a
+rolling window rather than a gap. A Kubernetes Secret consumed through `env` is copied into the
+container at start --
+updating the Secret does not change a running pod, and a restart/rollout is what applies it.
+Prefer `ORBIX_API_KEY` from a Secret over `--api-key` in the pod spec, where the value is
+visible in the object; when both are given the flag wins, so do not leave a stale flag behind.
+
+TLS follows the same shape with a harder overlap: `--tls-cert` and `--tls-key` are loaded once,
+and a certificate rotation is a restart. Mount the pair from a Secret, replace the Secret, and
+roll the Deployment; keep the old Secret and certificate trusted by clients or the ingress until
+every pod has the new one. A bad pair is validated before the model is opened and exits fast,
+which the readiness probe and the rollout report as a failed new ReplicaSet rather than a pod
+that serves plaintext. If TLS terminates at the ingress, rotate the ingress certificate
+independently and leave the backend and its probes on plain HTTP. If the server itself serves
+TLS, change the Service protocol and the probe scheme in the same change and test it on staging;
+a probe speaking HTTP to a TLS port fails closed.
+
 ## Metrics and alerting
 
 `/metrics` carries the engine families and three HTTP families in Prometheus text format. The
@@ -622,6 +672,96 @@ to use the whole window, and enough blocks for the concurrent requests the SLO a
 `--prefix-cache`, add the index's retained prefixes: the pool is the working set for in-flight
 requests plus the index, and sizing it for concurrency alone leaves the free-block floor near a
 handful ([Configuration](configuration.md) measures the paged cache's floor).
+
+## Soak and mixed load
+
+A benchmark runs a burst; a soak asks whether the process still drains after hundreds of mixed
+requests and whether any served path returns something outside 2xx. The harness is
+[`scripts/soak.py`](../scripts/soak.py) -- standard library only -- and `just soak` is the same
+script with the environment defaults below. It drives an **already running** server: the
+checkpoint, API key, rate limit and lifetime belong to the deployment under test, so the recipe
+does not start or stop one.
+
+Start the server under the flags the soak should exercise, then point the script at it:
+
+```bash
+orbix serve --model /models/qwen2.5-0.5b-instruct-q4_0.gguf --addr :8080 \
+  --quantized-weights --api-key "$ORBIX_API_KEY" \
+  --rate-limit 500 --rate-burst 500 \
+  --blocks 2048 --block-size 16 --max-active 8 --max-queued 64 --prefix-cache &
+SOAK_PID=$!
+export SOAK_ADDR=http://127.0.0.1:8080
+export SOAK_API_KEY="$ORBIX_API_KEY"
+export SOAK_MODEL=qwen2.5-0.5b-instruct
+export SOAK_PID
+just soak
+```
+
+The recipe reads `SOAK_ADDR`, `SOAK_DURATION` (default `5m`), `SOAK_CONCURRENCY` (8),
+`SOAK_MAX_TOKENS` (64), `SOAK_MODEL`, `SOAK_API_KEY` and `SOAK_PID` (0 disables process
+sampling). The equivalent direct invocation is:
+
+```bash
+python3 scripts/soak.py --addr http://127.0.0.1:8080 --api-key "$ORBIX_API_KEY" \
+  --model qwen2.5-0.5b-instruct --duration 5m --concurrency 8 --max-tokens 64 --pid "$SOAK_PID"
+```
+
+Each worker cycles through five shapes: a non-streaming chat completion, a streaming chat read
+to `[DONE]`, a streaming chat closed after its first data event, a chat with
+`response_format: {"type": "json_object"}` whose content is parsed as JSON, and an embeddings
+request. The early disconnect is intentional and is a 2xx: the point is to make the engine
+cancel a sequence, which appears in
+`orbix_requests_finished_by_reason_total{reason="cancel"|"abandoned"}`. The script prints a
+warning if disconnects produced none, because then the cancel path was not exercised. A run
+shorter than a few seconds is a smoke test: it may not reach every shape, and the default 5m is
+what gives all five roughly equal counts.
+
+At the end it reads `/metrics` with the same bearer token (a scrape without one is a 401 and a
+failed run), waits up to `--drain-timeout` (120s) for `orbix_requests_active` and
+`orbix_requests_queued` to reach zero, and prints the server deltas for
+`requests_finished_by_reason`, `http_responses_total`, `tokens_generated_total`,
+`auth_failures_total`, `rate_limited_total` and the two refusal counters. With `--pid` on Linux
+it also samples `/proc/<pid>/status` and reports max RSS and thread count. That is a process on
+the same host: the PID inside a Kubernetes container namespace is not the host PID, so run the
+script from the pod (or use the container metrics from cAdvisor) when measuring a cluster pod.
+
+The exit status is part of the contract:
+
+- **0** -- every client request was 2xx, no server-counter 5xx, no transport or protocol failure,
+  and active/queued returned to zero.
+- **1** -- any non-2xx (4xx included), a transport error, an invalid JSON/embeddings body, an SSE
+  stream without `[DONE]`, a 5xx visible in the server's status counter, or a drain timeout.
+- **2** -- argument or address error before any load.
+
+A rate limit below the soak's offered rate therefore produces 429s and a failed run. That is
+deliberate: raise `--rate-limit`/`--rate-burst` above the mixed load, or lower
+`SOAK_CONCURRENCY`; do not treat 429 as an expected soak result. The soak does not replace
+`just check` or `orbix bench`: it checks drains and errors on a real process, and the benchmark
+is what measures throughput.
+
+### One recorded run
+
+A single run on 2026-12-12 against the quantized-weight path, recorded here as a shape to compare
+when rerunning, not as a threshold. The host is shared; its load average was about 25 during the
+run, so the latency figures are this machine at that moment.
+
+| Item          | Value                                                                                                                                                           |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Server        | Qwen2.5-0.5B-Instruct Q4_0, `--quantized-weights --blocks 2048 --block-size 16 --max-active 8 --max-queued 64 --prefix-cache --rate-limit 500 --rate-burst 500` |
+| Soak          | `--duration 300s --concurrency 8 --max-tokens 64`, 517 requests over the five shapes                                                                            |
+| Client result | 517 2xx, 0 4xx, 0 5xx, 0 transport, 0 protocol; 103 intentional disconnects                                                                                     |
+| Latency       | p50 3.02s, p95 10.97s, max 14.26s for the whole request/stream                                                                                                  |
+| Engine result | `cancel=103`, `stop=312`, `length=0`, `error=0`; 8,423 tokens generated                                                                                         |
+| Drain         | `active=0`, `queued=0`, reported after 0.0s of polling                                                                                                          |
+| Process       | max RSS 1.81 GiB, max threads 133 (Go runtime threads, not request concurrency)                                                                                 |
+| Counters      | `auth_failures_total=0`, `rate_limited_total=0`, both refusal counters 0                                                                                        |
+
+The RSS is the encoded-weight path: roughly 0.39 GiB (422 MB) of encoded weights plus the pool's
+768 MiB virtual reservation (committed lazily) and the Go runtime, not the
+four-bytes-per-parameter figure. The `cancel=103` count is
+the point of the disconnect shape -- one cancelled sequence per early close -- and the final
+`active=queued=0` is the drain check. A run with a 429, a 404 or a non-zero final gauge exits 1;
+see the exit-status list above.
 
 ## Limits
 

@@ -80,6 +80,12 @@ func (m *Model) Embed(caches []Cache, sequences [][]int32) ([][]float32, error) 
 		if _, err := m.Prefill(cache, seq, 0); err != nil {
 			return nil, fmt.Errorf("llama: embed sequence %d: %w", i, err)
 		}
+		// GPUFull's Prefill uploads the CPU KV into a device slot. Embedding
+		// has no sequence finish path to release it, so do it here or the
+		// fixed slot table fills after a few embedding requests.
+		if m.deviceAttention {
+			defer m.ReleaseDeviceKV(cache)
+		}
 
 		// Prefill has just run the whole batch, and b.x holds one row of last-layer residual
 		// per position: embedBatch writes the token embedding into each row and every layer

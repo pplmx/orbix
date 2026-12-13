@@ -44,7 +44,8 @@ type Model struct {
 	parallelAttention bool
 	// deviceAttention keeps the single-sequence qkv projection, RoPE, KV append, attention and
 	// output projection on the device. It requires GPUFast and is an unexported experiment
-	// switch: the CPU prefill still runs, its KV is uploaded once, and decode then uses the
+	// switch: single-device GPUFull prefills on the device too; PP/TP/DCP still run the CPU
+	// prefill and upload its KV once, and decode then uses the
 	// device cache. Exact and CPU paths are unaffected.
 	deviceAttention bool
 	// pp holds one pipeline stage per entry; ppRanges are the global [start,end) layer ranges

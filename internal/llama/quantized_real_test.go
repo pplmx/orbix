@@ -2248,3 +2248,98 @@ func TestExpertParallelPagedCache(t *testing.T) {
 	got := run(pool.New())
 	compareLogits(t, "EP paged cache", want, got)
 }
+
+// TestGPUFullPrefillSingleToken isolates the batched-prefill stack at rows=1, where it must
+// match the CPU fast path exactly enough for the same tolerance as a normal prefill.
+func TestGPUFullPrefillSingleToken(t *testing.T) {
+	path := realModelPath(t)
+	device := gpuTestDevice(t)
+	fast, err := NewWithOptions(path, Options{Workers: 8, GPUDevice: &device, GPUFast: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fast.Close() })
+	dev, err := NewWithOptions(path, Options{Workers: 8, GPUDevice: &device, GPUFast: true, GPUFull: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = dev.Close() })
+	cfg := fast.Config()
+	prompt := []int32{7}
+	fc, _ := NewKVCache(cfg, 16)
+	dc, _ := NewKVCache(cfg, 16)
+	want, err := fast.Prefill(fc, prompt, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := dev.Prefill(dc, prompt, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compareLogits(t, "GPU prefill rows=1", want, got)
+}
+
+// TestGPUFullPrefillLongPrompt compares GPU batched prefill with the CPU prefill at the three
+// real prompt lengths, then checks eight device decode steps against the CPU reference. It also
+// records the prefill timings the 4k target is about.
+func TestGPUFullPrefillLongPrompt(t *testing.T) {
+	path := realModelPath(t)
+	device := gpuTestDevice(t)
+	cpu, err := NewWithOptions(path, Options{Workers: 32, QuantizedWeights: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cpu.Close() })
+	gpu, err := NewWithOptions(path, Options{Workers: 32, GPUDevice: &device, GPUFast: true, GPUFull: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = gpu.Close() })
+	cfg := cpu.Config()
+	for _, n := range []int{512, 1024, 4096} {
+		t.Run(fmt.Sprintf("prompt=%d", n), func(t *testing.T) {
+			prompt := make([]int32, n)
+			for i := range prompt {
+				prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+			}
+			cc, _ := NewKVCache(cfg, n+32)
+			gc, _ := NewKVCache(cfg, n+32)
+			c0 := time.Now()
+			want, err := cpu.Prefill(cc, prompt, 0)
+			if err != nil {
+				t.Fatalf("CPU prefill: %v", err)
+			}
+			cpuTime := time.Since(c0)
+			g0 := time.Now()
+			got, err := gpu.Prefill(gc, prompt, 0)
+			if err != nil {
+				t.Fatalf("GPU prefill: %v", err)
+			}
+			gpuTime := time.Since(g0)
+			compareLogits(t, fmt.Sprintf("GPU prefill %d", n), want, got)
+			token := argmax(want)
+			for step := range 8 {
+				w, err := cpu.DecodeStep([]Cache{cc}, []int32{token})
+				if err != nil {
+					t.Fatalf("CPU step %d: %v", step, err)
+				}
+				g, err := gpu.DecodeStep([]Cache{gc}, []int32{token})
+				if err != nil {
+					t.Fatalf("GPU step %d: %v", step, err)
+				}
+				compareLogits(t, fmt.Sprintf("GPU decode %d step %d", n, step), w, g)
+				if argmax(w) != argmax(g) {
+					t.Fatalf("GPU decode %d step %d greedy differs", n, step)
+				}
+				token = argmax(w)
+			}
+			t.Logf("prompt %d: CPU prefill %v, GPU prefill %v (%.1fx)", n, cpuTime, gpuTime, cpuTime.Seconds()/gpuTime.Seconds())
+			if err := cc.Reset(); err != nil {
+				t.Fatal(err)
+			}
+			if err := gc.Reset(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

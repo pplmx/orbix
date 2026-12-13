@@ -223,6 +223,37 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 	if err := m.embedBatch(b, tokens); err != nil {
 		return nil, err
 	}
+	// The single-device whole-layer path can run the prompt itself: one batched GEMM stack and
+	// a causal prefill attention kernel keep the hidden rows and KV on the device. The CPU
+	// prefill below remains the fallback and the reference for every other mode.
+	if m.deviceAttention && m.gpu != nil && len(m.pp) == 0 && len(m.tp) == 0 && len(m.dcp) == 0 {
+		seq, err := m.deviceSlotFor(cache)
+		if err != nil {
+			return nil, err
+		}
+		half := cfg.RopeDim / 2
+		cos := make([][]float32, cfg.Layers)
+		sin := make([][]float32, cfg.Layers)
+		for l := range cfg.Layers {
+			rot := m.ropeFor(l)
+			cos[l] = make([]float32, n*half)
+			sin[l] = make([]float32, n*half)
+			for i := range n {
+				pos := startPos + i
+				if pos >= len(rot.cos) {
+					return nil, fmt.Errorf("llama: GPU prefill position %d outside the rope table (%d)", pos, len(rot.cos))
+				}
+				copy(cos[l][i*half:(i+1)*half], rot.cos[pos])
+				copy(sin[l][i*half:(i+1)*half], rot.sin[pos])
+			}
+		}
+		out, err := m.gpu.DevicePrefill(seq, startPos, b.x[:n*cfg.Hidden], cos, sin)
+		if err != nil {
+			return nil, err
+		}
+		cache.setLen(startPos + n)
+		return out, nil
+	}
 	for l := range cfg.Layers {
 		if err := m.attentionBatch(b, cache, l, startPos); err != nil {
 			return nil, err

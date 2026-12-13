@@ -25,7 +25,8 @@ attention and routing stay on the CPU. `--parallel dcp` splits decode KV heads a
 prefill and the FFN remain replicated. PCP is an internal, sequential CPU prefill prototype and
 is not wired to the CLI. `--gpu-full` additionally keeps the whole layer
 (RMSNorm/residual, device KV/attention, FFN and final projection) on the GPU for up to eight live
-sequences. These opt-ins are non-bit-exact and off by default; the exact path is unchanged.
+sequences; on the single-device path it also runs prompt prefill with batched GEMM and causal
+prefill attention. These opt-ins are non-bit-exact and off by default; the exact path is unchanged.
 
 ```bash
 CGO_ENABLED=0 go install github.com/pplmx/orbix/cmd/orbix@latest

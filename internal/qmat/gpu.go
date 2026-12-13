@@ -106,6 +106,8 @@ type gpuState struct {
 	nccl *nccl.Comm
 	// ep is the optional expert-parallel FFN state.
 	ep *epState
+	// prefill holds the batched device-prefill activation buffers.
+	prefill *prefillState
 
 	vBuf   cuda.Buffer
 	vCap   int
@@ -537,6 +539,10 @@ func (st *gpuState) ensureOut(rows int) error {
 // close frees the device state in the order the driver requires: module, buffers, context.
 func (st *gpuState) close() (err error) {
 	var errs []error
+	if st.prefill != nil {
+		st.prefill.free(st.ctx)
+		st.prefill = nil
+	}
 	if st.ep != nil {
 		if e := st.ep.close(st.ctx); e != nil {
 			errs = append(errs, e)

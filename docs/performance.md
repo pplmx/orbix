@@ -1513,6 +1513,37 @@ This is still a per-sequence device forward for a batch: eight sequences are loo
 stream, which is why the batch-8 aggregate is close to the single-stream rate rather than eight
 times it. The next step is one batched GEMM + batched attention launch per layer.
 
+## GPU batched prefill
+
+`--gpu-full` now prefills a single sequence on the device as well. `qmat.DevicePrefill` uploads
+the embedded rows once, runs every layer's RMSNorm, q/k/v GEMM, bias, batch RoPE, KV append,
+causal prefill attention, o GEMM, residual, FFN, residual, and finally the last row's final norm
+and lm_head. The projection weights stay resident; the hidden rows and KV never return to the
+host, and only the final token's logits are downloaded. The rows>1 projections use cuBLAS
+`GemmEx`; the causal attention is the new PTX `attention_prefill` kernel (one block per query head,
+static 32-key tiles, online softmax). The CPU prefill is still the fallback and the reference for
+the exact/CPU path and for PP/TP/DCP, whose KV is uploaded after their CPU prefill.
+
+| prompt | CPU prefill             | GPU prefill | ratio |
+| ------ | ----------------------- | ----------- | ----- |
+| 512    | 3.82 s                  | 125 ms      | 30.6x |
+| 1,024  | 9.54 s                  | 227 ms      | 42.0x |
+| 4,096  | 66.3 s                  | **2.40 s**  | 27.6x |
+| 8,192  | 215 s (earlier CPU run) | **8.15 s**  | 26.4x |
+
+The 4k target (<10 s) is met with margin. These timings are the prefill call alone on one A100,
+with the CPU reference built from the same Qwen2.5-0.5B Q4_0 checkpoint; the test is
+`TestGPUFullPrefillLongPrompt` for 512/1k/4k, while 8k is a timing-only run. The implementation
+keeps one GEMM per projection and one attention pass per layer; at 4k the remaining cost is the
+prefill attention kernel plus the cuBLAS projections, not host transfers. No per-kernel event
+breakdown was recorded; the total is the reported number. Blackwell/tensor-core paths are not
+used.
+
+Limitations: single sequence, head dimension <=64 (the Qwen head is 64), causal prefill only,
+and PP/TP/DCP still use the CPU prefill. The batched GEMM and prefill attention are additive to
+the existing exact/CPU paths; a device failure returns an error rather than silently changing
+numerics.
+
 ## Pipeline parallel
 
 `--gpu-devices 4,5,6,7 --parallel pp` splits the transformer layers into contiguous stages, one

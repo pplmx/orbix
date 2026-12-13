@@ -38,10 +38,13 @@ type DeviceAttentionConfig struct {
 // have been uploaded with UploadFastGroup and O with UploadFast; the biases are host copies and
 // are uploaded by InitDeviceAttention.
 type DeviceAttentionLayer struct {
-	QKV      *FastGroup
-	O        *Matrix
-	GateUp   *FastGroup
-	Down     *Matrix
+	QKV    *FastGroup
+	O      *Matrix
+	GateUp *FastGroup
+	Down   *Matrix
+	// FFN is this layer's local gate/up width and down column count. Zero means the global
+	// config FFN; tensor-parallel stages set it to their shard width.
+	FFN      int
 	AttnNorm []float32
 	FFNNorm  []float32
 	QBias    []float32
@@ -63,24 +66,26 @@ type deviceAttentionState struct {
 
 	layers []deviceAttentionLayerState
 
-	qkvBuf     cuda.Buffer
-	attnBuf    cuda.Buffer
-	oBuf       cuda.Buffer
-	ffnBuf     cuda.Buffer
-	ffnOutBuf  cuda.Buffer
-	xDev       cuda.Buffer
-	xnDev      cuda.Buffer
-	logitsDev  cuda.Buffer
-	ropeDev    cuda.Buffer
-	logitsPin  cuda.HostBuffer
-	ropePin    cuda.HostBuffer
-	outputNorm cuda.Buffer
-	scoresBuf  cuda.Buffer
-	cosBuf     cuda.Buffer
-	sinBuf     cuda.Buffer
-	cosPin     cuda.HostBuffer
-	sinPin     cuda.HostBuffer
-	kvPin      cuda.HostBuffer
+	qkvBuf       cuda.Buffer
+	attnBuf      cuda.Buffer
+	oBuf         cuda.Buffer
+	ffnBuf       cuda.Buffer
+	ffnOutBuf    cuda.Buffer
+	xDev         cuda.Buffer
+	xnDev        cuda.Buffer
+	logitsDev    cuda.Buffer
+	ropeDev      cuda.Buffer
+	logitsPin    cuda.HostBuffer
+	ropePin      cuda.HostBuffer
+	tpMidPin     cuda.HostBuffer
+	tpPartialPin cuda.HostBuffer
+	outputNorm   cuda.Buffer
+	scoresBuf    cuda.Buffer
+	cosBuf       cuda.Buffer
+	sinBuf       cuda.Buffer
+	cosPin       cuda.HostBuffer
+	sinPin       cuda.HostBuffer
+	kvPin        cuda.HostBuffer
 }
 
 type deviceAttentionLayerState struct {
@@ -88,6 +93,7 @@ type deviceAttentionLayerState struct {
 	o        *Matrix
 	gateUp   *FastGroup
 	down     *Matrix
+	ffn      int
 	attnNorm cuda.Buffer
 	ffnNorm  cuda.Buffer
 	qb       cuda.Buffer
@@ -190,6 +196,14 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 				return fmt.Errorf("qmat: alloc pinned logits: %w", err)
 			}
 		}
+		if state.tpMidPin, err = st.ctx.AllocHost(cfg.Hidden * 4); err != nil {
+			_ = module.Close()
+			return fmt.Errorf("qmat: alloc pinned TP mid: %w", err)
+		}
+		if state.tpPartialPin, err = st.ctx.AllocHost(cfg.Hidden * 4); err != nil {
+			_ = module.Close()
+			return fmt.Errorf("qmat: alloc pinned TP partial: %w", err)
+		}
 		half := cfg.RopeDim / 2
 		ropeBytes := 2 * cfg.Layers * half * 4
 		if state.ropeDev, err = alloc(ropeBytes, "whole-layer rope tables"); err != nil {
@@ -251,7 +265,14 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 			if _, ok := st.fast.mats[layer.Down]; !ok {
 				return fmt.Errorf("qmat: device layer %d down matrix was not uploaded", i)
 			}
-			ls := deviceAttentionLayerState{qkv: layer.QKV, o: layer.O, gateUp: layer.GateUp, down: layer.Down}
+			ffn := layer.FFN
+			if ffn == 0 {
+				ffn = cfg.FFN
+			}
+			if ffn <= 0 || ffn > cfg.FFN {
+				return fmt.Errorf("qmat: device layer %d has FFN width %d outside (0,%d]", i, ffn, cfg.FFN)
+			}
+			ls := deviceAttentionLayerState{qkv: layer.QKV, o: layer.O, gateUp: layer.GateUp, down: layer.Down, ffn: ffn}
 			uploadBias := func(v []float32, n int, what string) (cuda.Buffer, error) {
 				if v == nil {
 					v = zeros(n)
@@ -675,17 +696,17 @@ func (g *GPU) DeviceForward(seq, pos int, x []float32, cos, sin [][]float32) ([]
 				return fmt.Errorf("qmat: layer %d down matrix disappeared", l)
 			}
 			if err := fast.handle.SgemvRowMajor(uintptr(gateBuf.Ptr()), uintptr(st.attn.xnDev.Ptr()),
-				uintptr(st.attn.ffnBuf.Ptr()), 2*cfg.FFN, cfg.Hidden); err != nil {
+				uintptr(st.attn.ffnBuf.Ptr()), 2*ls.ffn, cfg.Hidden); err != nil {
 				return err
 			}
-			siluPtr, ffnArg := st.attn.ffnBuf.Ptr(), int32(cfg.FFN)
+			siluPtr, ffnArg := st.attn.ffnBuf.Ptr(), int32(ls.ffn)
 			if err := st.attn.siluK.LaunchOn(fast.stream,
-				cuda.Dim3{X: uint32((cfg.FFN + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+				cuda.Dim3{X: uint32((ls.ffn + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
 				[]unsafe.Pointer{unsafe.Pointer(&siluPtr), unsafe.Pointer(&ffnArg)}); err != nil {
 				return err
 			}
 			if err := fast.handle.SgemvRowMajor(uintptr(downBuf.Ptr()), uintptr(st.attn.ffnBuf.Ptr()),
-				uintptr(st.attn.ffnOutBuf.Ptr()), cfg.Hidden, cfg.FFN); err != nil {
+				uintptr(st.attn.ffnOutBuf.Ptr()), cfg.Hidden, ls.ffn); err != nil {
 				return err
 			}
 			xPtr2, downPtr := st.attn.xDev.Ptr(), st.attn.ffnOutBuf.Ptr()
@@ -775,7 +796,7 @@ func (g *GPU) DeviceFFN(layer int, x []float32) ([]float32, error) {
 			return fmt.Errorf("qmat: upload FFN input: %w", err)
 		}
 		if err := fast.handle.SgemvRowMajor(uintptr(gateBuf.Ptr()), uintptr(st.fast.xBuf.Ptr()),
-			uintptr(st.attn.ffnBuf.Ptr()), 2*cfg.FFN, cfg.Hidden); err != nil {
+			uintptr(st.attn.ffnBuf.Ptr()), 2*ls.ffn, cfg.Hidden); err != nil {
 			return err
 		}
 		siluPtr := st.attn.ffnBuf.Ptr()
@@ -787,7 +808,7 @@ func (g *GPU) DeviceFFN(layer int, x []float32) ([]float32, error) {
 			return err
 		}
 		if err := fast.handle.SgemvRowMajor(uintptr(downBuf.Ptr()), uintptr(st.attn.ffnBuf.Ptr()),
-			uintptr(st.attn.ffnOutBuf.Ptr()), cfg.Hidden, cfg.FFN); err != nil {
+			uintptr(st.attn.ffnOutBuf.Ptr()), cfg.Hidden, ls.ffn); err != nil {
 			return err
 		}
 		if err := st.ctx.CopyFromAsync(fast.stream, fast.outPin, st.attn.ffnOutBuf, cfg.Hidden*4); err != nil {
@@ -838,6 +859,16 @@ func (st *deviceAttentionState) close(ctx *cuda.Context) error {
 	}
 	if st.ropePin.Size() > 0 {
 		if err := ctx.FreeHost(st.ropePin); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if st.tpMidPin.Size() > 0 {
+		if err := ctx.FreeHost(st.tpMidPin); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if st.tpPartialPin.Size() > 0 {
+		if err := ctx.FreeHost(st.tpPartialPin); err != nil {
 			errs = append(errs, err)
 		}
 	}

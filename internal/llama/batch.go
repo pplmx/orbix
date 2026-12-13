@@ -232,7 +232,11 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 	}
 	cache.setLen(startPos + n)
 	if m.deviceAttention {
-		if m.pp != nil {
+		if len(m.tp) > 0 {
+			if err := m.uploadTPKV(cache); err != nil {
+				return nil, err
+			}
+		} else if m.pp != nil {
 			if err := m.uploadPPKV(cache); err != nil {
 				return nil, err
 			}
@@ -478,6 +482,52 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 			if err := b.embed(m, i, int(tok)); err != nil {
 				return nil, err
 			}
+		}
+		if len(m.tp) > 0 {
+			cfg := m.W.Config
+			for i := range tokens {
+				cache := caches[i]
+				seq, err := m.deviceSlotFor(cache)
+				if err != nil {
+					return nil, err
+				}
+				pos := cache.Len()
+				hidden := b.x[i*cfg.Hidden : (i+1)*cfg.Hidden]
+				for l := range cfg.Layers {
+					rot := m.ropeFor(l)
+					if pos >= len(rot.cos) {
+						return nil, fmt.Errorf("llama: TP position %d outside the rope table (%d)", pos, len(rot.cos))
+					}
+					partials := make([]float32, cfg.Hidden)
+					var mid []float32
+					for r, g := range m.tp {
+						gotMid, part, err := g.DeviceTPLayer(seq, l, pos, hidden, rot.cos[pos], rot.sin[pos])
+						if err != nil {
+							return nil, err
+						}
+						if r == 0 {
+							mid = gotMid
+						}
+						for j := range partials {
+							partials[j] += part[j]
+						}
+						m.tpAllReduceCalls++
+						m.tpAllReduceBytes += uint64(cfg.Hidden * 4)
+					}
+					for j := range hidden {
+						hidden[j] = mid[j] + partials[j]
+					}
+				}
+				logits, err := m.tp[0].DeviceTPFinish(hidden)
+				if err != nil {
+					return nil, err
+				}
+				copy(b.logits[i*cfg.VocabSize:(i+1)*cfg.VocabSize], logits)
+			}
+			for _, c := range caches {
+				c.setLen(c.Len() + 1)
+			}
+			return b.logits, nil
 		}
 		if m.pp != nil {
 			for i := range tokens {

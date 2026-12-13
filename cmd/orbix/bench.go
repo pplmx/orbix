@@ -145,13 +145,32 @@ func cmdBench(args []string) error {
 	fmt.Printf("prompt:      %d tokens\n", len(promptTokens))
 	fmt.Printf("generating:  %d tokens x %d requests, concurrency %d, %s policy, workers %d\n",
 		*maxTokens, total, *concurrency, schedPolicy, eng.Model().Runner().Workers())
-	if pp := eng.Model().PPGPUStats(); len(pp) > 0 {
+	if tp := eng.Model().TPGPUStats(); len(tp) > 0 {
+		widths := eng.Model().TPWidths()
+		for i, st := range tp {
+			fmt.Printf("gpu-tp:      rank %d device %d FFN width %d, %s fast weights\n",
+				i, st.Device, widths[i], humanBytes(st.FastWeightBytes))
+		}
+		fmt.Printf("gpu-full:    whole-layer device forward, %d TP ranks (non-bit-exact)\n", len(tp))
+	} else if pp := eng.Model().PPGPUStats(); len(pp) > 0 {
 		ranges := eng.Model().PPRanges()
 		for i, st := range pp {
 			fmt.Printf("gpu-pp:      stage %d device %d layers [%d,%d), %s fast weights\n",
 				i, st.Device, ranges[i][0], ranges[i][1], humanBytes(st.FastWeightBytes))
 		}
 		fmt.Printf("gpu-full:    whole-layer device forward, %d PP stages (non-bit-exact)\n", len(pp))
+	} else if st, ok := eng.Model().GPUStats(); ok {
+		fmt.Printf("gpu:         device %d, %s, %s encoded on the device "+
+			"(single-row Q4_0/Q8_0 projections only)\n",
+			st.Device, matrixCount(st.Matrices), humanBytes(st.WeightBytes))
+		if st.FastMatrices > 0 {
+			fmt.Printf("gpu fast:    %s, %s dequantized to FP32 for cuBLAS (non-bit-exact)\n",
+				matrixCount(st.FastMatrices), humanBytes(st.FastWeightBytes))
+		}
+		if *gpuFull {
+			fmt.Printf("gpu-full:    whole-layer device forward (RMSNorm/residual + KV/attention + FFN + " +
+				"final norm/lm_head; up to 8 live sequences; non-bit-exact)\n")
+		}
 	} else if st, ok := eng.Model().GPUStats(); ok {
 		fmt.Printf("gpu:         device %d, %s, %s encoded on the device "+
 			"(single-row Q4_0/Q8_0 projections only)\n",
@@ -365,12 +384,12 @@ func validateBenchFlags(v benchFlags) error {
 	if err != nil {
 		return fmt.Errorf("bench: %w", err)
 	}
-	if v.parallel != "" && v.parallel != "pp" {
-		return fmt.Errorf("bench: --parallel %q is not supported; only pp is implemented", v.parallel)
+	if v.parallel != "" && v.parallel != "pp" && v.parallel != "tp" {
+		return fmt.Errorf("bench: --parallel %q is not supported; use pp or tp", v.parallel)
 	}
 	if len(devices) > 0 {
-		if v.parallel != "pp" {
-			return fmt.Errorf("bench: --gpu-devices requires --parallel pp")
+		if v.parallel != "pp" && v.parallel != "tp" {
+			return fmt.Errorf("bench: --gpu-devices requires --parallel pp or tp")
 		}
 		if !v.gpuFast || !v.gpuFull {
 			return fmt.Errorf("bench: --gpu-devices requires --gpu-fast and --gpu-full")

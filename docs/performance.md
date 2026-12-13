@@ -1570,6 +1570,55 @@ memory, not P2P; there is no batch pipeline scheduler, so no bubble filling; eac
 device KV slots; and the exact/CPU paths remain the default. The next step for PP is a real
 micro-batch scheduler (fill the ring with sequences) and then P2P staging, not more layer splitting.
 
+## Tensor parallel
+
+Phase A of tensor parallelism splits only the FFN. Every rank owns the full attention
+projections, norms and KV; gate/up are sharded by output rows and down by input columns. Each
+layer runs the replicated attention, then its local gate/up → SiLU → local down, and the host
+sums the ranks' partial hidden rows. That all-reduce and broadcast is the whole TP communication
+path: no NCCL, no P2P, one host reduction per layer.
+
+`--gpu-devices 4,5,6,7 --parallel tp` (or TP2) selects it; it requires `--gpu-fast` and
+`--gpu-full`, and is exclusive with `--gpu-device`. Every rank keeps a full device KV cache, so
+the memory reduction is limited to weights: TP4's local FFN width is 1216 rows per rank; rank 0
+holds the 986.6 MiB fast set including lm_head, the other three hold 467.2 MiB each. Actual
+`nvidia-smi` while serving TP4 at `--max-active 8` showed 7679/7159/7159/7159 MiB; the replicated
+eight-slot KV (about 6.4 GiB) dominates, not the weights.
+
+### Correctness
+
+`TestTensorParallelMatchesSingle` loads the same Qwen2.5-0.5B and compares TP2/TP4 against the
+single-device whole-layer reference for eight decode steps; every logit is inside the fast-path
+tolerance and every greedy token agrees. `TestTensorParallelBatchMatchesSingle` does the same for
+eight sequences through TP4. The TP tests log all-reduce work: 48 calls / 172,032 bytes per token
+for TP2 and 96 calls / 344,064 bytes for TP4 (24 layers x ranks x hidden x 4 bytes).
+
+### Performance
+
+Qwen2.5-0.5B Q4_0, `ORBIX_BENCH_WORKERS=32`, 2 s x 3:
+
+| path   | batch 1, tok/s (median)     | batch 8, tok/s (median)     | ms/token batch 1 |
+| ------ | --------------------------- | --------------------------- | ---------------- |
+| single | 295.2, 294.2, 295.2 (295.2) | 316.1, 288.3, 311.8 (311.8) | 3.39             |
+| TP2    | 99.04, 104.9, 100.3 (100.3) | 111.4, 109.7, 108.2 (109.7) | 9.5-10.1         |
+| TP4    | 53.71, 54.86, 52.58 (53.71) | 59.60, 59.93, 59.66 (59.66) | 18.2-19.0        |
+
+TP is far slower, and batch does not rescue it. The cause is structural to this phase: each layer
+pauses for every rank's `DeviceTPLayer` synchronization and a host all-reduce, then the next layer
+starts; there is no overlap between the per-rank attention and FFN work. TP2 makes 48 host
+synchronizations per token and TP4 96, versus 24 for a whole-layer single-device pass. The
+per-card weights do fall, but the replicated KV and the serialized per-layer all-reduce prevent a
+throughput win.
+
+CLI smoke: `serve --gpu-devices 4,5,6,7 --parallel tp --gpu-fast --gpu-full --max-active 8`
+started, answered four concurrent completions with 200, and shut down cleanly; the banner prints
+each rank's FFN width and fast-weight figure.
+
+Limitations and next steps: attention heads are not sharded (phase B), KV is replicated, all-reduce
+is host memory with one synchronization per layer, and TP is not recommended for throughput yet.
+A useful next step would shard attention heads and replace the per-layer host sum with NCCL or
+P2P, then compare against the single-device and PP paths again.
+
 ## Roadmap
 
 The roadmap is a learning path as much as a feature list. Each version adds one conceptual layer.

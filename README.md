@@ -18,9 +18,10 @@ static), which is why the container image carries a Debian base. libcuda is opti
 `gpu-info` or `serve --gpu-device` asks for it: the default path does not load it and runs on a
 machine with no GPU. Optimizing a CPU default, `serve --gpu-device N` and `bench --gpu-device N`
 opt a single-stream decode into a CUDA row-dot path. `--gpu-fast` is the larger opt-in: it uses
-cuBLAS on FP32 device weights and is explicitly not bit-exact; `--gpu-devices` with `--parallel pp` splits layers into pipeline stages; `--gpu-full` additionally keeps
-the whole layer (RMSNorm/residual, device KV/attention, FFN and final projection) on the GPU for up to eight live sequences (also non-bit-exact). Both
-are off by default and the exact path is unchanged.
+cuBLAS on FP32 device weights and is explicitly not bit-exact; `--gpu-devices` with `--parallel pp` splits layers into pipeline stages, while `--parallel tp`
+splits the FFN across tensor-parallel ranks. `--gpu-full` additionally keeps the whole layer
+(RMSNorm/residual, device KV/attention, FFN and final projection) on the GPU for up to eight live
+sequences. These opt-ins are non-bit-exact and off by default; the exact path is unchanged.
 
 ```bash
 CGO_ENABLED=0 go install github.com/pplmx/orbix/cmd/orbix@latest

@@ -126,14 +126,14 @@ func gpuFastFlag(fs *flag.FlagSet) *bool {
 // single-device path; a comma-separated list requires --parallel pp and the whole-layer flags.
 func gpuDevicesFlag(fs *flag.FlagSet) *string {
 	return fs.String("gpu-devices", "",
-		"comma-separated CUDA devices for pipeline parallelism, e.g. 4,5,6,7; requires "+
+		"comma-separated CUDA devices for pp/tp parallelism, e.g. 4,5,6,7; requires "+
 			"--parallel pp, --gpu-fast and --gpu-full, and is exclusive with --gpu-device")
 }
 
 // parallelFlag registers the multi-device strategy name. Only pp is implemented today.
 func parallelFlag(fs *flag.FlagSet) *string {
 	return fs.String("parallel", "",
-		"multi-device strategy: pp (pipeline, one stage per --gpu-devices entry); empty means "+
+		"multi-device strategy: pp (pipeline) or tp (tensor, FFN sharded); empty means "+
 			"the single-device --gpu-device and --gpu-full path")
 }
 

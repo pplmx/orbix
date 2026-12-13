@@ -51,6 +51,13 @@ type Model struct {
 	// and the last stage owns the final norm/lm_head.
 	pp       []*qmat.GPU
 	ppRanges [][2]int
+	// tp holds one tensor-parallel rank per device. Every rank has the full attention and a
+	// shard of the FFN; rank 0 owns the final norm/lm_head.
+	tp []*qmat.GPU
+	// tpWidths is each rank's local FFN width; the counters describe host all-reduce work.
+	tpWidths         []int
+	tpAllReduceCalls uint64
+	tpAllReduceBytes uint64
 	// deviceSlots and deviceSlotFree map a cache to one of the fixed device KV slots. A Model is
 	// not safe for concurrent use, but ReleaseDeviceKV is called from the engine's finish path,
 	// so the map has its own lock.
@@ -238,8 +245,8 @@ func NewWithOptions(path string, opts Options) (*Model, error) {
 		if opts.GPUDevice != nil {
 			return nil, fmt.Errorf("llama: GPUDevices and GPUDevice are mutually exclusive")
 		}
-		if opts.Parallel != "pp" {
-			return nil, fmt.Errorf("llama: GPUDevices requires Parallel=pp, got %q", opts.Parallel)
+		if opts.Parallel != "pp" && opts.Parallel != "tp" {
+			return nil, fmt.Errorf("llama: GPUDevices requires Parallel=pp or tp, got %q", opts.Parallel)
 		}
 		if !opts.GPUFast || !opts.GPUFull {
 			return nil, fmt.Errorf("llama: pipeline parallel requires GPUFull and GPUFast")
@@ -286,8 +293,17 @@ func NewWithOptions(path string, opts Options) (*Model, error) {
 		logits:       make([]float32, cfg.VocabSize),
 	}
 	if len(opts.GPUDevices) > 0 {
-		if err := m.enablePP(opts.GPUDevices); err != nil {
-			return nil, err
+		switch opts.Parallel {
+		case "pp":
+			if err := m.enablePP(opts.GPUDevices); err != nil {
+				return nil, err
+			}
+		case "tp":
+			if err := m.enableTP(opts.GPUDevices); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, fmt.Errorf("llama: unsupported parallel mode %q", opts.Parallel)
 		}
 		return m, nil
 	}

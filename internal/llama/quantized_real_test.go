@@ -1222,3 +1222,295 @@ func TestPipelineParallelBatchMatchesSingle(t *testing.T) {
 		}
 	}
 }
+
+// TestTensorParallelMatchesSingle compares TP2/TP4 (FFN row/column shards plus host all-reduce)
+// with the single-device whole-layer reference on real weights. Attention and its KV are
+// replicated; only the FFN is sharded in this phase.
+func TestTensorParallelMatchesSingle(t *testing.T) {
+	path := realModelPath(t)
+	spec := os.Getenv("ORBIX_PP_DEVICES")
+	if spec == "" {
+		spec = "4,5,6,7"
+	}
+	var all []int
+	for _, f := range strings.Split(spec, ",") {
+		n, err := strconv.Atoi(strings.TrimSpace(f))
+		if err != nil || n < 0 {
+			t.Fatalf("ORBIX_PP_DEVICES %q: bad device %q", spec, f)
+		}
+		all = append(all, n)
+	}
+	if len(all) < 4 {
+		t.Fatalf("ORBIX_PP_DEVICES needs four devices, got %v", all)
+	}
+	refDev := all[3]
+	ref, err := NewWithOptions(path, Options{Workers: 32, GPUDevice: &refDev, GPUFast: true, GPUFull: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	cfg := ref.Config()
+	prompt := make([]int32, 16)
+	for i := range prompt {
+		prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+	rc, err := NewKVCache(cfg, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ref.Prefill(rc, prompt, 0); err != nil {
+		t.Fatalf("reference prefill: %v", err)
+	}
+	refLogits := make([][]float32, 8)
+	token := int32(5)
+	for step := range 8 {
+		out, err := ref.DecodeStep([]Cache{rc}, []int32{token})
+		if err != nil {
+			t.Fatalf("reference step %d: %v", step, err)
+		}
+		refLogits[step] = append([]float32(nil), out...)
+		token = argmax(out)
+	}
+	if err := ref.Close(); err != nil {
+		t.Fatalf("reference Close: %v", err)
+	}
+
+	for _, ranks := range []int{2, 4} {
+		t.Run(fmt.Sprintf("tp%d", ranks), func(t *testing.T) {
+			devices := all[:ranks]
+			m, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true, GPUFull: true,
+				GPUDevices: devices, Parallel: "tp"})
+			if err != nil {
+				t.Fatalf("TP load: %v", err)
+			}
+			t.Cleanup(func() { _ = m.Close() })
+			if widths := m.TPWidths(); len(widths) != ranks {
+				t.Fatalf("%d TP widths for %d ranks", len(widths), ranks)
+			}
+			cache, err := NewKVCache(cfg, 32)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.Prefill(cache, prompt, 0); err != nil {
+				t.Fatalf("TP prefill: %v", err)
+			}
+			token := int32(5)
+			for step := range 8 {
+				out, err := m.DecodeStep([]Cache{cache}, []int32{token})
+				if err != nil {
+					t.Fatalf("TP step %d: %v", step, err)
+				}
+				compareLogits(t, fmt.Sprintf("TP%d step %d", ranks, step), refLogits[step], out)
+				if argmax(out) != argmax(refLogits[step]) {
+					t.Fatalf("TP%d step %d greedy differs", ranks, step)
+				}
+				token = argmax(out)
+			}
+			calls, bytes := m.TPAllReduce()
+			t.Logf("TP%d widths %v, all-reduce %d calls / %d bytes", ranks, m.TPWidths(), calls, bytes)
+		})
+	}
+}
+
+// BenchmarkTensorParallel measures TP1/TP2/TP4 with FFN sharding and host all-reduce. The TP
+// ranks duplicate attention/KV, so this is the phase-A comparison, not a full TP implementation.
+func BenchmarkTensorParallel(b *testing.B) {
+	path := realModelPath(b)
+	spec := os.Getenv("ORBIX_PP_DEVICES")
+	if spec == "" {
+		spec = "4,5,6,7"
+	}
+	var all []int
+	for _, f := range strings.Split(spec, ",") {
+		n, err := strconv.Atoi(strings.TrimSpace(f))
+		if err != nil || n < 0 {
+			b.Fatalf("ORBIX_PP_DEVICES %q: bad device %q", spec, f)
+		}
+		all = append(all, n)
+	}
+	if len(all) < 4 {
+		b.Fatalf("ORBIX_PP_DEVICES needs four devices, got %v", all)
+	}
+	batch := decodeBatchSize(b)
+	for _, ranks := range []int{1, 2, 4} {
+		name := fmt.Sprintf("tp%d", ranks)
+		devices := all[:ranks]
+		opts := &Options{Workers: 32, GPUFast: true, GPUFull: true}
+		if ranks == 1 {
+			opts.GPUDevice = &devices[0]
+		} else {
+			opts.GPUDevices = devices
+			opts.Parallel = "tp"
+		}
+		b.Run(fmt.Sprintf("%s/batch=%d", name, batch), func(b *testing.B) {
+			m, err := NewWithOptions(path, *opts)
+			if err != nil {
+				b.Fatalf("load: %v", err)
+			}
+			b.Cleanup(func() { _ = m.Close() })
+			cfg := m.Config()
+			promptLen := 72
+			if batch > 1 {
+				promptLen = 8
+			}
+			prompts := make([][]int32, batch)
+			for j := range prompts {
+				prompts[j] = make([]int32, promptLen)
+				for i := range prompts[j] {
+					prompts[j][i] = int32((i*7 + j + 1) % cfg.VocabSize)
+				}
+			}
+			caches := make([]Cache, batch)
+			for j := range caches {
+				c, err := NewKVCache(cfg, promptLen+128)
+				if err != nil {
+					b.Fatal(err)
+				}
+				caches[j] = c
+			}
+			stepTokens := make([]int32, batch)
+			base, _ := m.GPUStats()
+			b.ResetTimer()
+			var decodeNanos int64
+			for range b.N {
+				for j := range caches {
+					if err := caches[j].Reset(); err != nil {
+						b.Fatal(err)
+					}
+					if _, err := m.Prefill(caches[j], prompts[j], 0); err != nil {
+						b.Fatal(err)
+					}
+				}
+				start := time.Now()
+				for step := range 128 {
+					for j := range batch {
+						stepTokens[j] = prompts[j][step%promptLen]
+					}
+					if _, err := m.DecodeStep(caches, stepTokens); err != nil {
+						b.Fatal(err)
+					}
+				}
+				decodeNanos += time.Since(start).Nanoseconds()
+			}
+			b.StopTimer()
+			tokens := float64(128 * batch * b.N)
+			b.ReportMetric(tokens/(float64(decodeNanos)/1e9), "tok/s")
+			b.ReportMetric(float64(decodeNanos)/tokens/1e6, "ms/token")
+			stats, _ := m.GPUStats()
+			b.ReportMetric(float64(stats.DeviceNanos-base.DeviceNanos)/tokens/1e6, "gpu-ms/token")
+			if tp := m.TPGPUStats(); len(tp) > 0 {
+				var weights int64
+				for _, st := range tp {
+					weights += st.FastWeightBytes
+				}
+				b.ReportMetric(float64(weights)/(1<<20), "weights-MiB")
+				calls, bytes := m.TPAllReduce()
+				b.ReportMetric(float64(calls)/tokens, "allreduce-calls/token")
+				b.ReportMetric(float64(bytes)/tokens, "allreduce-B/token")
+			}
+		})
+	}
+}
+
+// TestTensorParallelBatchMatchesSingle checks the TP4 batched path against a single device for
+// eight sequences. Two steps are enough to catch a wrong shard/all-reduce while keeping the
+// test's six contexts and nine models manageable.
+func TestTensorParallelBatchMatchesSingle(t *testing.T) {
+	path := realModelPath(t)
+	spec := os.Getenv("ORBIX_PP_DEVICES")
+	if spec == "" {
+		spec = "4,5,6,7"
+	}
+	var devices []int
+	for _, f := range strings.Split(spec, ",") {
+		n, err := strconv.Atoi(strings.TrimSpace(f))
+		if err != nil || n < 0 {
+			t.Fatalf("ORBIX_PP_DEVICES %q: bad device %q", spec, f)
+		}
+		devices = append(devices, n)
+	}
+	if len(devices) < 4 {
+		t.Fatalf("ORBIX_PP_DEVICES needs four devices, got %v", devices)
+	}
+	const batch = 8
+	ref, err := NewWithOptions(path, Options{Workers: 32, GPUDevice: &devices[3], GPUFast: true, GPUFull: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	cfg := ref.Config()
+	prompts := make([][]int32, batch)
+	for j := range prompts {
+		prompts[j] = make([]int32, 8)
+		for i := range prompts[j] {
+			prompts[j][i] = int32((i*11 + j*7 + 1) % cfg.VocabSize)
+		}
+	}
+	mk := func() []Cache {
+		c := make([]Cache, batch)
+		for j := range c {
+			x, err := NewKVCache(cfg, 32)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c[j] = x
+		}
+		return c
+	}
+	fc := mk()
+	for j := range fc {
+		if _, err := ref.Prefill(fc[j], prompts[j], 0); err != nil {
+			t.Fatalf("reference prefill %d: %v", j, err)
+		}
+	}
+	tokens := make([]int32, batch)
+	for j := range tokens {
+		tokens[j] = int32((j*7 + 3) % cfg.VocabSize)
+	}
+	var refLogits [][]float32
+	for step := range 2 {
+		out, err := ref.DecodeStep(fc, tokens)
+		if err != nil {
+			t.Fatalf("reference step %d: %v", step, err)
+		}
+		if step == 0 {
+			refLogits = make([][]float32, 2)
+		}
+		refLogits[step] = append([]float32(nil), out...)
+		for j := range tokens {
+			tokens[j] = argmax(out[j*cfg.VocabSize : (j+1)*cfg.VocabSize])
+		}
+	}
+	if err := ref.Close(); err != nil {
+		t.Fatalf("reference Close: %v", err)
+	}
+	tp, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true, GPUFull: true,
+		GPUDevices: devices, Parallel: "tp"})
+	if err != nil {
+		t.Fatalf("TP load: %v", err)
+	}
+	t.Cleanup(func() { _ = tp.Close() })
+	pc := mk()
+	for j := range pc {
+		if _, err := tp.Prefill(pc[j], prompts[j], 0); err != nil {
+			t.Fatalf("TP prefill %d: %v", j, err)
+		}
+	}
+	tokens = tokens[:0]
+	for j := range batch {
+		tokens = append(tokens, int32((j*7+3)%cfg.VocabSize))
+	}
+	for step := range 2 {
+		out, err := tp.DecodeStep(pc, tokens)
+		if err != nil {
+			t.Fatalf("TP step %d: %v", step, err)
+		}
+		for j := range batch {
+			want := refLogits[step][j*cfg.VocabSize : (j+1)*cfg.VocabSize]
+			got := out[j*cfg.VocabSize : (j+1)*cfg.VocabSize]
+			compareLogits(t, fmt.Sprintf("TP4 batch8 step %d seq %d", step, j), want, got)
+			if argmax(want) != argmax(got) {
+				t.Fatalf("TP4 batch8 step %d seq %d greedy differs", step, j)
+			}
+			tokens[j] = argmax(want)
+		}
+	}
+}

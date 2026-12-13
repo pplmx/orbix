@@ -177,3 +177,30 @@ func TestPipelineFlags(t *testing.T) {
 		t.Fatalf("parseGPUDevices(4, 5,6) = %v, %v", got, err)
 	}
 }
+
+// TestTensorParallelFlags checks that --parallel tp is accepted with a device list and still
+// requires the fast/full backend, before a checkpoint is opened.
+func TestTensorParallelFlags(t *testing.T) {
+	for _, command := range []string{"serve", "bench"} {
+		t.Run(command+"/help", func(t *testing.T) {
+			out := captureStderr(t, func() {
+				if err := run([]string{command, "-h"}); err != nil && !errors.Is(err, flag.ErrHelp) {
+					t.Fatalf("%s -h: %v", command, err)
+				}
+			})
+			if !strings.Contains(out, "tp") {
+				t.Errorf("%s help does not mention the tp strategy:\n%s", command, out)
+			}
+		})
+		t.Run(command+"/no-fast-full", func(t *testing.T) {
+			err := run([]string{command, "--model", "/nonexistent/tp-check.gguf",
+				"--gpu-devices", "4,5", "--parallel", "tp"})
+			if err == nil || !strings.Contains(err.Error(), "--gpu-fast") {
+				t.Fatalf("error = %v, want the missing --gpu-fast/--gpu-full requirement", err)
+			}
+			if strings.Contains(err.Error(), "no such file") {
+				t.Fatalf("the checkpoint was opened before flags were validated: %v", err)
+			}
+		})
+	}
+}

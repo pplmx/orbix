@@ -32,6 +32,27 @@ type Matrix struct {
 	raw    []byte
 }
 
+// Dequantize expands the matrix into dst row-major. The caller sizes dst to rows*cols; it is the
+// load-time expansion sharding and other host-side transforms use.
+func (m *Matrix) Dequantize(dst []float32) error { return m.dequantize(dst) }
+
+// NewFloat32 builds an F32 matrix from row-major host weights. It is how tensor-parallel shards
+// become ordinary uploadable matrices without a second codec.
+func NewFloat32(rows, cols int, data []float32) (*Matrix, error) {
+	if len(data) < rows*cols {
+		return nil, fmt.Errorf("qmat: F32 matrix %dx%d needs %d values, got %d", rows, cols, rows*cols, len(data))
+	}
+	raw := make([]byte, rows*cols*4)
+	for i, v := range data[:rows*cols] {
+		u := math.Float32bits(v)
+		raw[i*4] = byte(u)
+		raw[i*4+1] = byte(u >> 8)
+		raw[i*4+2] = byte(u >> 16)
+		raw[i*4+3] = byte(u >> 24)
+	}
+	return New(rows, cols, gguf.F32, raw)
+}
+
 // New returns a matrix of rows x cols weights encoded as format in raw.
 //
 // cols is the contiguous dimension, so every row must be a whole number of format blocks and

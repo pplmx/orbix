@@ -309,11 +309,23 @@ The full set, in the order the handler writes them:
 | `orbix_kv_pool_used_fraction`             | gauge     | paged                           | Share of blocks in use                                        |
 | `orbix_trace_spans_dropped_total`         | counter   | `--otlp-endpoint`               | Spans discarded, for any of the four causes the text names    |
 | `orbix_model_info`                        | gauge     | always                          | Constant 1, labelled `model` with the checkpoint being served |
+| `orbix_gpu_matrices`                      | gauge     | GPU backend                     | Encoded matrices resident, per `rank` GPU context             |
+| `orbix_gpu_fast_matrices`                 | gauge     | GPU backend                     | Dequantized cuBLAS matrices resident, per `rank`              |
+| `orbix_gpu_weight_bytes`                  | gauge     | GPU backend                     | Encoded weight bytes resident, per `rank`                     |
+| `orbix_gpu_fast_weight_bytes`             | gauge     | GPU backend                     | FP32 weight bytes resident, per `rank`                        |
+| `orbix_gpu_calls_total`                   | counter   | GPU backend                     | Device jobs handled, per `rank`                               |
+| `orbix_gpu_kernels_total`                 | counter   | GPU backend                     | Kernels launched, per `rank`                                  |
+| `orbix_gpu_rows_total`                    | counter   | GPU backend                     | Output rows computed, per `rank`                              |
+| `orbix_gpu_device_ms_total`               | counter   | GPU backend                     | Cumulative worker time inside GPU jobs, per `rank`            |
 | `orbix_auth_failures_total`               | counter   | `--api-key` or `--api-key-file` | Requests refused for a missing or wrong API key               |
 | `orbix_rate_limited_total`                | counter   | `--rate-limit`                  | Requests refused with 429 by the token bucket                 |
 | `orbix_http_responses_total`              | counter   | always                          | Responses by `status` code, including 401/429/504             |
 | `orbix_http_request_duration_seconds`     | histogram | always                          | Whole-handler duration, 1 ms to 120 s buckets                 |
 | `orbix_time_to_first_token_seconds`       | histogram | always                          | Streamed first content; blocking replies have no sample       |
+
+The GPU families use one label, `rank`: the fixed context index (the single device, or each PP
+stage / TP rank / EP rank / DCP rank). A CPU server omits them entirely rather than exporting
+zeroes that look like a device. Their counters are cumulative and survive a scrape unchanged.
 
 The exposition is written by hand rather than through a client library, for the same reason
 the GGUF parser is: a family is three lines, and the encoder is read by code review rather than

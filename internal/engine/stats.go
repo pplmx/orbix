@@ -206,3 +206,38 @@ func (e *Engine) Stats() Stats {
 	}
 	return st
 }
+
+// GPURankStats is one GPU context's counters, copied out of llama/qmat so the server does not
+// need to know which parallel strategy produced it. DeviceNanos is monotonic per worker.
+type GPURankStats struct {
+	Device          int
+	Matrices        int
+	WeightBytes     int64
+	FastMatrices    int
+	FastWeightBytes int64
+	Calls           uint64
+	Launches        uint64
+	Rows            uint64
+	DeviceNanos     uint64
+}
+
+// GPURanks returns one counter snapshot per GPU context: the single device, or every PP stage /
+// TP rank / EP rank / DCP rank. The array is empty on the CPU path and is safe to scrape.
+func (e *Engine) GPURanks() []GPURankStats {
+	if e.model == nil {
+		return nil
+	}
+	src := e.model.GPURanks()
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]GPURankStats, len(src))
+	for i, st := range src {
+		out[i] = GPURankStats{
+			Device: st.Device, Matrices: st.Matrices, WeightBytes: st.WeightBytes,
+			FastMatrices: st.FastMatrices, FastWeightBytes: st.FastWeightBytes,
+			Calls: st.Calls, Launches: st.Launches, Rows: st.Rows, DeviceNanos: st.DeviceNanos,
+		}
+	}
+	return out
+}

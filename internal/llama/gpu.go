@@ -446,6 +446,11 @@ func (m *Model) enableDeviceAttention() error {
 // active sequences. GPUFull refuses a batch larger than this rather than reusing a live slot.
 const deviceMaxSeqs = 8
 
+// MaxDeviceSequences is the fixed number of device KV slots the single-device GPUFull path and
+// the multi-device PP/TP/DCP paths allocate. The engine checks it before loading a checkpoint so
+// an impossible --max-active fails at startup instead of at the first over-capacity round.
+const MaxDeviceSequences = deviceMaxSeqs
+
 // deviceSlotFor returns the device KV slot for cache, allocating one on first use. The caller
 // holds no lock beyond this call; the model's forward pass remains single-goroutine.
 func (m *Model) deviceSlotFor(cache Cache) (int, error) {
@@ -701,4 +706,24 @@ func gatherHeadKV(cache Cache, layer, kv, n, headDim int) (kHost, vHost []float3
 		}
 	}
 	return kHost, vHost, nil
+}
+
+// GPURanks returns the GPU backend counters in rank/stage order, one entry per context. It is
+// empty for the CPU path. The mode-specific methods stay for callers that want stage geometry;
+// this is the observability view.
+func (m *Model) GPURanks() []qmat.GPUStats {
+	switch {
+	case len(m.dcp) > 0:
+		return m.DCPGPUStats()
+	case len(m.tp) > 0:
+		return m.TPGPUStats()
+	case len(m.ep) > 0:
+		return m.EPGPUStats()
+	case len(m.pp) > 0:
+		return m.PPGPUStats()
+	case m.gpu != nil:
+		return []qmat.GPUStats{m.gpu.Stats()}
+	default:
+		return nil
+	}
 }

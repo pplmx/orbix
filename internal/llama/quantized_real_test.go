@@ -2129,3 +2129,122 @@ func TestPrefillContextParallel2(t *testing.T) {
 		})
 	}
 }
+
+// TestGPUFullPagedCacheMatchesContiguous checks that the device KV upload accepts the paged
+// cache's spans as well as the contiguous cache. The two caches hold the same prompt and must
+// return the same decode logits.
+func TestGPUFullPagedCacheMatchesContiguous(t *testing.T) {
+	path := realModelPath(t)
+	device := gpuTestDevice(t)
+	m, err := NewWithOptions(path, Options{Workers: 32, GPUDevice: &device, GPUFast: true, GPUFull: true})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	cfg := m.Config()
+	prompt := make([]int32, 16)
+	for i := range prompt {
+		prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+	run := func(cache Cache) []float32 {
+		if _, err := m.Prefill(cache, prompt, 0); err != nil {
+			t.Fatalf("prefill: %v", err)
+		}
+		out, err := m.DecodeStep([]Cache{cache}, []int32{5})
+		if err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		return append([]float32(nil), out...)
+	}
+	contiguous, err := NewKVCache(cfg, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := run(contiguous)
+	pool, err := NewBlockPool(cfg, BlockPoolOptions{BlockSize: 16, Blocks: 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	paged := pool.New()
+	got := run(paged)
+	compareLogits(t, "GPUFull paged cache", want, got)
+}
+
+// TestDecodeContextParallelPagedCache checks that the DCP KV upload accepts the paged cache's
+// spans as well as the contiguous cache; both must produce the same decode logits.
+func TestDecodeContextParallelPagedCache(t *testing.T) {
+	path := realModelPath(t)
+	m, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true, GPUFull: true,
+		GPUDevices: []int{4, 5}, Parallel: "dcp"})
+	if err != nil {
+		t.Fatalf("DCP load: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	cfg := m.Config()
+	prompt := make([]int32, 16)
+	for i := range prompt {
+		prompt[i] = int32((i*5 + 3) % cfg.VocabSize)
+	}
+	run := func(cache Cache) []float32 {
+		if _, err := m.Prefill(cache, prompt, 0); err != nil {
+			t.Fatalf("prefill: %v", err)
+		}
+		out, err := m.DecodeStep([]Cache{cache}, []int32{5})
+		if err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		return append([]float32(nil), out...)
+	}
+	contiguous, err := NewKVCache(cfg, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := run(contiguous)
+	pool, err := NewBlockPool(cfg, BlockPoolOptions{BlockSize: 16, Blocks: 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := run(pool.New())
+	compareLogits(t, "DCP paged cache", want, got)
+}
+
+// TestExpertParallelPagedCache checks that the EP path, whose expert dispatch is independent of
+// the cache layout, gives the same logits with the paged and contiguous caches.
+func TestExpertParallelPagedCache(t *testing.T) {
+	path := os.Getenv("ORBIX_EP_MODEL")
+	if path == "" {
+		t.Skip("set ORBIX_EP_MODEL to run the TinyMixtral expert-parallel paged-cache comparison")
+	}
+	m, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true,
+		GPUDevices: []int{4, 5}, Parallel: "ep"})
+	if err != nil {
+		t.Fatalf("EP load: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	cfg := m.Config()
+	prompt := make([]int32, 16)
+	for i := range prompt {
+		prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+	run := func(cache Cache) []float32 {
+		if _, err := m.Prefill(cache, prompt, 0); err != nil {
+			t.Fatalf("prefill: %v", err)
+		}
+		out, err := m.DecodeStep([]Cache{cache}, []int32{5})
+		if err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		return append([]float32(nil), out...)
+	}
+	contiguous, err := NewKVCache(cfg, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := run(contiguous)
+	pool, err := NewBlockPool(cfg, BlockPoolOptions{BlockSize: 16, Blocks: 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := run(pool.New())
+	compareLogits(t, "EP paged cache", want, got)
+}

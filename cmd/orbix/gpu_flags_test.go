@@ -5,6 +5,8 @@ import (
 	"flag"
 	"strings"
 	"testing"
+
+	"github.com/pplmx/orbix/internal/gguftest"
 )
 
 // TestGPUDeviceOptionMapsTheSentinel pins the mapping that keeps the two meanings of 0 apart:
@@ -256,5 +258,19 @@ func TestDecodeContextParallelFlags(t *testing.T) {
 				t.Fatalf("the checkpoint was opened before flags were validated: %v", err)
 			}
 		})
+	}
+}
+
+// TestGPUFullMaxActiveRejected checks the startup guard for more sequences than the device path
+// has KV slots. It must fail before the checkpoint is opened.
+func TestGPUFullMaxActiveRejected(t *testing.T) {
+	path := gguftest.Model{NoEOS: true, ContextLen: 64}.Write(t, t.TempDir())
+	err := run([]string{"serve", "--model", path,
+		"--gpu-device", "0", "--gpu-fast", "--gpu-full", "--max-active", "9"})
+	if err == nil || !strings.Contains(err.Error(), "at most") {
+		t.Fatalf("error = %v, want the device-slot limit", err)
+	}
+	if strings.Contains(err.Error(), "no such file") {
+		t.Fatalf("the checkpoint was opened before the limit was checked: %v", err)
 	}
 }

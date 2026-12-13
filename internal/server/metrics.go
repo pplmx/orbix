@@ -161,6 +161,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	// the difference between throughput on a 15M and a 7B model is the whole reading.
 	b.labeled("model_info", "Checkpoint the engine is serving.", "gauge", 1,
 		"model", s.cfg.ModelName)
+	b.gpuSeries(s.eng.GPURanks())
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
@@ -169,6 +170,39 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 		// client that went away mid-scrape has nothing to receive.
 		return
 	}
+}
+
+// gpuSeries writes the engine's GPU counters, one sample per GPU context. The rank label is
+// the fixed context index (single device, PP stage, TP/EP/DCP rank), so its cardinality is
+// bounded by the number of devices the engine opened; a CPU server exports no GPU families
+// rather than a misleading all-zero gauge.
+func (b *metricsBuilder) gpuSeries(ranks []engine.GPURankStats) {
+	if len(ranks) == 0 {
+		return
+	}
+	values := func(get func(engine.GPURankStats) float64) []labeledValue {
+		out := make([]labeledValue, len(ranks))
+		for i, st := range ranks {
+			out[i] = labeledValue{label: fmt.Sprintf("%d", i), value: get(st)}
+		}
+		return out
+	}
+	b.labeledSeries("gpu_matrices", "Encoded matrices resident on the GPU context, per rank.", "gauge", "rank",
+		values(func(st engine.GPURankStats) float64 { return float64(st.Matrices) }))
+	b.labeledSeries("gpu_fast_matrices", "Dequantized cuBLAS matrices resident on the GPU context, per rank.", "gauge", "rank",
+		values(func(st engine.GPURankStats) float64 { return float64(st.FastMatrices) }))
+	b.labeledSeries("gpu_weight_bytes", "Encoded weight bytes resident on the GPU context, per rank.", "gauge", "rank",
+		values(func(st engine.GPURankStats) float64 { return float64(st.WeightBytes) }))
+	b.labeledSeries("gpu_fast_weight_bytes", "Dequantized FP32 weight bytes resident on the GPU context, per rank.", "gauge", "rank",
+		values(func(st engine.GPURankStats) float64 { return float64(st.FastWeightBytes) }))
+	b.labeledSeries("gpu_calls_total", "Device jobs handled by the GPU context, in cumulative total, per rank.", "counter", "rank",
+		values(func(st engine.GPURankStats) float64 { return float64(st.Calls) }))
+	b.labeledSeries("gpu_kernels_total", "Kernels launched by the GPU context, in cumulative total, per rank.", "counter", "rank",
+		values(func(st engine.GPURankStats) float64 { return float64(st.Launches) }))
+	b.labeledSeries("gpu_rows_total", "Output rows computed by the GPU context, in cumulative total, per rank.", "counter", "rank",
+		values(func(st engine.GPURankStats) float64 { return float64(st.Rows) }))
+	b.labeledSeries("gpu_device_ms_total", "Worker time spent inside GPU jobs, in cumulative milliseconds, per rank.", "counter", "rank",
+		values(func(st engine.GPURankStats) float64 { return float64(st.DeviceNanos) / 1e6 }))
 }
 
 // metricsBuilder accumulates one exposition response.

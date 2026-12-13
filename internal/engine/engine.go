@@ -383,6 +383,21 @@ type Options struct {
 
 // New loads a model and returns an engine for it.
 func New(path string, opts Options) (*Engine, error) {
+	maxActive := opts.MaxActive
+	if maxActive <= 0 {
+		maxActive = 8
+	}
+	// The device modes allocate a fixed number of KV slots per context; an engine that admits
+	// more active sequences than that would fail on the first over-capacity round. Reject it at
+	// startup, before a checkpoint is read, where the sentence still names the flag.
+	if opts.GPUFull && maxActive > llama.MaxDeviceSequences && len(opts.GPUDevices) == 0 {
+		return nil, fmt.Errorf("engine: --gpu-full supports at most %d active sequences, got %d",
+			llama.MaxDeviceSequences, maxActive)
+	}
+	if len(opts.GPUDevices) > 0 && opts.Parallel != "ep" && maxActive > llama.MaxDeviceSequences {
+		return nil, fmt.Errorf("engine: parallel %q supports at most %d active sequences, got %d",
+			opts.Parallel, llama.MaxDeviceSequences, maxActive)
+	}
 	m, err := llama.NewWithOptions(path, llama.Options{
 		Workers:          opts.Workers,
 		QuantizedWeights: opts.QuantizedWeights,
@@ -394,10 +409,6 @@ func New(path string, opts Options) (*Engine, error) {
 	})
 	if err != nil {
 		return nil, err
-	}
-	maxActive := opts.MaxActive
-	if maxActive <= 0 {
-		maxActive = 8
 	}
 	maxQueued := opts.MaxQueued
 	if maxQueued <= 0 {

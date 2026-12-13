@@ -1,0 +1,52 @@
+# Four GPUs in one pod, one PP stage per GPU. --gpu-devices is exclusive with --gpu-device, so
+# this patch adds the device list rather than changing the single-device flag: the base args carry
+# no GPU flags at all, which is what lets each overlay append its own.
+#
+# --workers 32 matches the CPU quota below (four CPUs per GPU); the GOMAXPROCS the Go runtime
+# derives follows the limit, and the kernel workers are goroutines on top of it. Raise both
+# together or neither.
+- op: replace
+  path: /spec/replicas
+  value: 1
+- op: replace
+  path: /spec/strategy/rollingUpdate/maxSurge
+  value: 0
+- op: replace
+  path: /spec/strategy/rollingUpdate/maxUnavailable
+  value: 1
+- op: replace
+  path: /spec/template/spec/containers/0/resources/requests/cpu
+  value: "16"
+- op: replace
+  path: /spec/template/spec/containers/0/resources/limits/cpu
+  value: "16"
+- op: add
+  path: /spec/template/spec/containers/0/resources/requests/nvidia.com~1gpu
+  value: "4"
+- op: add
+  path: /spec/template/spec/containers/0/resources/limits/nvidia.com~1gpu
+  value: "4"
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --gpu-devices
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: "0,1,2,3"
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --parallel
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: pp
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --gpu-fast
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --gpu-full
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --workers
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: "32"

@@ -1,22 +1,23 @@
-# GPU variant of the base deployment.
+# GPU variant of the base deployment: one NVIDIA GPU per pod on the single-device path.
 #
-# This overlay keeps the namespace, model volume, Service and PodDisruptionBudget from the base
-# and patches only the Deployment: one NVIDIA GPU per pod, the NVIDIA runtime class, a GPU-node
-# selector, the usual device-plugin toleration, and the --gpu-device argument. Apply it instead
-# of the base directory when the target node pool has GPUs:
+# This overlay keeps the namespace, model volume, Service and PodDisruptionBudget from the base,
+# inherits the runtime class, GPU-node selector and device-plugin toleration from ../gpu-common,
+# and patches only the Deployment's GPU request and flags. Apply it instead of the base
+# directory when the target node pool has GPUs:
 #
 #   kubectl apply -k deploy/kubernetes/overlays/gpu
 #
-# The base Deployment's securityContext, probes, resources and PVC references are inherited; the
-# patch deliberately does not restate them.
+# The multi-GPU and multi-replica variants are overlays/gpu-dp, gpu-pp4, gpu-tp2, gpu-ep2 and
+# gpu-dcp2; docs/deployment.md, "GPU parallel deployment matrix", picks between them.
 #
-# The base image tag must contain the --gpu-device flag. The published 0.4.0 predates it; build
-# and publish an image from the commit being deployed (or replace the image tag) before applying
-# this overlay, otherwise the container exits with "flag provided but not defined: -gpu-device".
+# The image must be built from Dockerfile.gpu for the --gpu-fast/--gpu-full flags and the
+# libcublas/libnccl runtime libraries; the base's distroless image carries neither. Set the image
+# from your registry (docs/deployment.md, "The GPU image") -- and note that the published 0.4.0
+# predates every flag this overlay passes.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
-  - ../../base
+  - ../gpu-common
 patches:
   - path: gpu-patch.yaml
     target:

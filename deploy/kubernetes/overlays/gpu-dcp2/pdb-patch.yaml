@@ -1,0 +1,6 @@
+# One replica cannot keep a minAvailable: 1 promise while being evicted.
+- op: remove
+  path: /spec/minAvailable
+- op: add
+  path: /spec/maxUnavailable
+  value: 1

@@ -102,6 +102,36 @@ for i in $(seq 1 120); do curl -sf "$url" && { ok=1; break; }; sleep 1; done
 
 Printing "ready" is not evidence that anything is ready.
 
+## GPU libraries
+
+The GPU paths load their libraries at run time, so a missing one is a load failure rather than a
+start-up error, and each missing library has its own sentence. The image builds only carry what
+the file system has; the host driver is injected, never baked in.
+
+| Symptom                                                  | Missing piece                                           | Fix                                                                                                                                                                                                            |
+| -------------------------------------------------------- | ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CUDA driver unavailable: dlopen libcuda.so.1: ...`      | the host driver, not in any image                       | inject it: Docker `--gpus all`, podman a CDI spec plus `--device nvidia.com/gpu=all` (or `--runtime nvidia-container-runtime`), Kubernetes the GPU overlay with `runtimeClassName: nvidia` and a device plugin |
+| `qmat: open cuBLAS: cublas: dlopen libcublas.so.12: ...` | cuBLAS, which the distroless `Dockerfile` does not have | deploy an image built from `Dockerfile.gpu`; `--gpu-fast`/`--gpu-full` need it                                                                                                                                 |
+| `llama: DCP requires libnccl.so.2 for the o all-reduce`  | NCCL, absent from a custom base image                   | install a pinned `libnccl2`; `Dockerfile.gpu`'s CUDA runtime base already has `libnccl2=2.27.3-1+cuda12.9`                                                                                                     |
+| `llama: TP NCCL rank 1: nccl: ...`                       | NCCL present, a collective failed                       | usually `/dev/shm` (a pod defaults to 64 MiB; the TP/DCP overlays mount 1 GiB), a driver/CUDA mismatch, or ranks not seeing the same cards; `NCCL_DEBUG=INFO` prints NCCL's diagnosis                          |
+
+TP is the one path that treats a missing library as a slowdown instead of an error: without
+`libnccl.so.2` it all-reduces on the host, and the startup banner says `(host all-reduce)` where
+a working NCCL run says `(NCCL)`. A present library that fails to initialise is a load error, not
+a fallback, because falling back would hide the failure the operator asked about.
+
+Check the libraries inside the image, without a GPU:
+
+```bash
+podman run --rm --entrypoint /bin/sh <image> -c \
+  'ldconfig -p | grep -E "libcublas\.so\.12|libnccl\.so\.2"; ldd "$(ldconfig -p | sed -n "s/.*=> //p" | grep libnccl | head -1)"'
+```
+
+`scripts/verify_gpu_image.sh` does exactly this and then runs `orbix gpu-info` when a runtime is
+available; [Deployment](deployment.md#the-gpu-image) has the build. The distroless image can
+still run `gpu-info` with the driver injected -- it only needs libcuda -- so `gpu-info` passing
+does not mean the image has cuBLAS.
+
 ## Verifying that a test can tell right from wrong
 
 A test's discriminating power comes from changing the code and rerunning, not from reading it.

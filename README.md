@@ -109,11 +109,12 @@ overrides it to keep the manifests and volume instructions at the number they al
 checkpoint mounted `600` owned by root will not be readable, so either leave it world-readable or
 chown it to that uid. The image contains no libcuda: GPU access needs the host's NVIDIA runtime to
 inject the driver. [Usage](docs/usage.md#in-a-container) covers both. The base Kubernetes
-manifests are CPU deployments; `deploy/kubernetes/overlays/gpu` is the opt-in GPU overlay
-(`runtimeClassName: nvidia`, one `nvidia.com/gpu` request=limit per pod, `--gpu-device 0`), and
-[Deployment](docs/deployment.md#gpu-containers) explains the device-plugin, selector and driver
-requirements. It needs an image built from this tree: the published `0.4.0` predates the GPU
-flag.
+manifests are CPU deployments; `deploy/kubernetes/overlays/` holds the GPU variants -- `gpu`
+(one card, whole-layer), `gpu-dp` (four replicas) and the multi-GPU
+`gpu-pp4`/`gpu-tp2`/`gpu-ep2`/`gpu-dcp2` matrix -- each requesting `nvidia.com/gpu` as both
+request and limit on the `nvidia` runtime class. They need an image built from this tree with
+`Dockerfile.gpu` (the distroless image has neither libcublas nor libnccl); [Deployment](docs/deployment.md#gpu-parallel-deployment-matrix)
+has the build, the cluster requirements and the matrix.
 
 **Shutdown has two timeouts and the smaller one wins.** `docker stop` sends SIGTERM, waits ten
 seconds by default, then SIGKILLs; `serve` holds in-flight responses for `--shutdown-grace`,

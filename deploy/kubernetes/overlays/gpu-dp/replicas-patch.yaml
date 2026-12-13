@@ -1,0 +1,13 @@
+# Four replicas, and a rollout that never needs a GPU the pool does not have: the base's
+# maxSurge: 1 would schedule a fifth one-GPU pod while the old one drains, and on a four-GPU pool
+# that pod stays Pending and the rollout never progresses. Taking one replica down at a time is
+# the trade.
+- op: replace
+  path: /spec/replicas
+  value: 4
+- op: replace
+  path: /spec/strategy/rollingUpdate/maxSurge
+  value: 0
+- op: replace
+  path: /spec/strategy/rollingUpdate/maxUnavailable
+  value: 1

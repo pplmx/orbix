@@ -1,0 +1,46 @@
+# The expert stacks are widened to F32 on the CPU before the per-rank slices are uploaded, so
+# this overlay raises memory as well as CPU: the 0.5B base request does not fit a 4x248M MoE
+# checkpoint. Recompute both for the checkpoint you mount (docs/performance.md, "Expert
+# parallel" has the measured per-rank fast-weight figure).
+- op: replace
+  path: /spec/replicas
+  value: 1
+- op: replace
+  path: /spec/strategy/rollingUpdate/maxSurge
+  value: 0
+- op: replace
+  path: /spec/strategy/rollingUpdate/maxUnavailable
+  value: 1
+- op: replace
+  path: /spec/template/spec/containers/0/resources/requests/cpu
+  value: "8"
+- op: replace
+  path: /spec/template/spec/containers/0/resources/limits/cpu
+  value: "8"
+- op: replace
+  path: /spec/template/spec/containers/0/resources/requests/memory
+  value: 8Gi
+- op: replace
+  path: /spec/template/spec/containers/0/resources/limits/memory
+  value: 12Gi
+- op: add
+  path: /spec/template/spec/containers/0/resources/requests/nvidia.com~1gpu
+  value: "2"
+- op: add
+  path: /spec/template/spec/containers/0/resources/limits/nvidia.com~1gpu
+  value: "2"
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --gpu-devices
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: "0,1"
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --parallel
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: ep
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --gpu-fast

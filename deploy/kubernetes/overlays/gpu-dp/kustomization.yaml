@@ -1,0 +1,24 @@
+# Data-parallel GPU overlay: four replicas of the single-device path, one GPU per pod. The
+# ClusterIP Service from the base balances requests; every replica holds the whole checkpoint, so
+# this scales throughput, not context length or time-to-first-token.
+#
+# It inherits everything from ../gpu -- runtime class, selector, toleration, one nvidia.com/gpu,
+# --gpu-device 0 --gpu-fast --gpu-full, the non-root/read-only securityContext and the probes --
+# and patches only the replica count and the rollout strategy, because a surge pod would ask a
+# four-GPU pool for a fifth GPU.
+#
+#   kubectl apply -k deploy/kubernetes/overlays/gpu-dp
+#
+# docs/deployment.md, "GPU parallel deployment matrix", has the capacity arithmetic and the
+# measured four-replica data-parallel number.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../gpu
+patches:
+  - path: replicas-patch.yaml
+    target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: orbix

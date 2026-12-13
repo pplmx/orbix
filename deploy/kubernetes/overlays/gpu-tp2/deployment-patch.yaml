@@ -1,0 +1,54 @@
+- op: replace
+  path: /spec/replicas
+  value: 1
+- op: replace
+  path: /spec/strategy/rollingUpdate/maxSurge
+  value: 0
+- op: replace
+  path: /spec/strategy/rollingUpdate/maxUnavailable
+  value: 1
+- op: replace
+  path: /spec/template/spec/containers/0/resources/requests/cpu
+  value: "8"
+- op: replace
+  path: /spec/template/spec/containers/0/resources/limits/cpu
+  value: "8"
+- op: add
+  path: /spec/template/spec/containers/0/resources/requests/nvidia.com~1gpu
+  value: "2"
+- op: add
+  path: /spec/template/spec/containers/0/resources/limits/nvidia.com~1gpu
+  value: "2"
+# NCCL carries its intra-node handshake through /dev/shm. A pod gets 64 MiB there by default,
+# which is the usual cause of "NCCL error ... shared memory" at startup; an in-memory emptyDir
+# lifts the limit without a writable root filesystem.
+- op: add
+  path: /spec/template/spec/volumes/-
+  value:
+    name: shm
+    emptyDir:
+      medium: Memory
+      sizeLimit: 1Gi
+- op: add
+  path: /spec/template/spec/containers/0/volumeMounts/-
+  value:
+    name: shm
+    mountPath: /dev/shm
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --gpu-devices
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: "0,1"
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --parallel
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: tp
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --gpu-fast
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --gpu-full

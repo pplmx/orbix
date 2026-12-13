@@ -1,0 +1,103 @@
+# A container for `orbix serve` on the GPU paths.
+#
+# The runtime stage in Dockerfile is distroless and cannot run --gpu-fast, --gpu-full or the
+# parallel modes: the binary loads cuBLAS and NCCL with dlopen() at run time, and the distroless
+# base has neither library. This image keeps the same build stage and replaces only the runtime
+# with the NVIDIA CUDA runtime, which supplies the glibc loader the binary already needs plus
+# the two libraries the GPU paths open:
+#
+#   libcublas.so.12  -- --gpu-fast/--gpu-full (internal/cublas), installed in the base image as
+#                       libcublas-12-9=12.9.1.4-1
+#   libnccl.so.2     -- --parallel tp/dcp (internal/nccl), installed in the base image as
+#                       libnccl2=2.27.3-1+cuda12.9
+#
+# Both versions are read from the base image's own config (`NV_LIBCUBLAS_PACKAGE` and
+# `NV_LIBNCCL_PACKAGE`), so the runtime stage does no package installation of its own: the
+# image is the base tag plus the binary. scripts/verify_gpu_image.sh asserts both libraries
+# resolve with ldconfig inside the built image, and that `orbix gpu-info` can open a device.
+#
+# It does NOT contain libcuda or the NVIDIA driver. Those are injected by the host's NVIDIA
+# container runtime (CDI devices, `--gpus`, or a Kubernetes device plugin with
+# runtimeClassName: nvidia); without one, gpu-info reports the driver as unavailable and the
+# default CPU path runs unchanged.
+#
+# What this image is NOT: it does not contain a model. Mount one at /models and point --model
+# at it, as the Kubernetes overlays do. It is also not a smaller image than the base: the CUDA
+# runtime is roughly 2.3 GiB compressed, which is what carrying cuBLAS and NCCL costs.
+#
+#   podman build --format docker -f Dockerfile.gpu -t orbix-gpu:dev .
+#   scripts/verify_gpu_image.sh orbix-gpu:dev
+#
+# --format docker matters: HEALTHCHECK lives in the image config, which is a Docker-format
+# field; buildah's default OCI export drops it, and an image config checked through that path
+# reports no healthcheck. The Kubernetes overlays do not use HEALTHCHECK (they use probes), but
+# `podman inspect` and `docker run` do.
+
+# ---------------------------------------------------------------- build
+FROM --platform=$BUILDPLATFORM golang:1.27 AS build
+
+# The target platform, so one Dockerfile builds a correct image for each architecture a
+# manifest lists. Without it the build stage cross-compiles with the builder's GOARCH.
+ARG TARGETOS
+ARG TARGETARCH
+
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+
+# The same flags Dockerfile's build stage uses. -buildvcs=false because .dockerignore excludes
+# .git; the release metadata comes from the build args instead.
+ARG VERSION=
+ARG COMMIT=
+ARG DATE=
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build \
+        -buildvcs=false \
+        -trimpath \
+        -ldflags "-s -w \
+            -X main.version=${VERSION:-dev} \
+            -X main.commit=${COMMIT:-none} \
+            -X main.date=${DATE:-unknown}" \
+        -o /out/orbix ./cmd/orbix
+
+# ---------------------------------------------------------------- runtime
+#
+# Pinned by tag rather than by digest on purpose: the tag is a multi-arch manifest (amd64 and
+# arm64), and a digest would pin one architecture and silently produce an amd64 binary for the
+# other's manifest entry. The version tag is immutable in practice; docs/deployment.md records
+# the amd64 manifest digest to pin when a deployment needs one. Base changes (a new CUDA patch
+# release) are deliberate and need the verification script rerun.
+FROM nvidia/cuda:12.9.1-runtime-ubuntu24.04
+
+COPY --from=build /out/orbix /orbix
+
+# Keep the working directory out of the base's /root: this image runs as uid 65534, not the
+# base's default user, and the server writes nothing to disk.
+WORKDIR /
+
+# The base installs ca-certificates as part of its CUDA apt setup (it needs HTTPS to reach
+# developer.download.nvidia.com), so OTLP/HTTP over TLS works without a COPY here. Verified in
+# the built image by scripts/verify_gpu_image.sh.
+
+# A container process runs as root unless told otherwise. The binary needs no privileges: it
+# reads a checkpoint, holds a port above 1024, writes nothing, and opens the injected driver
+# libraries read-only. 65534 is the numeric uid the base manifests and volumes already use.
+ARG UID=65534
+ARG GID=65534
+USER $UID:$GID
+
+EXPOSE 8080
+
+# The probe is the binary's own client, not a shell one-liner, so it asks for /healthz and
+# decodes the body -- a 200 from an unrelated process on the same port does not pass. This base
+# image does have a shell, but using it here would make the probe diverge from Dockerfile's.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
+    CMD ["/orbix", "healthcheck", "--addr", "http://127.0.0.1:8080", "--quiet"]
+
+# SIGTERM is what `docker stop` sends, and serve waits on it for --shutdown-grace. Declared
+# rather than defaulted so the signal is visible in the image config.
+STOPSIGNAL SIGTERM
+
+ENTRYPOINT ["/orbix"]
+CMD ["serve", "--model", "/models/model.gguf", "--addr", ":8080"]

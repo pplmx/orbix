@@ -1,0 +1,32 @@
+# Expert-parallel GPU overlay: one pod owns two GPUs and splits the MoE experts across them.
+# Attention, the router, the residual and sampling stay on the CPU; each rank holds only its
+# contiguous expert slice. This is a correctness/memory prototype, not a throughput claim
+# (docs/performance.md, "Expert parallel").
+#
+# It inherits the runtime class, selector, toleration, securityContext and probes from
+# ../gpu-common and patches the GPU count, the CPU/memory quota, the args, the rollout strategy
+# and the PDB.
+#
+#   kubectl apply -k deploy/kubernetes/overlays/gpu-ep2
+#
+# Model restriction: a mixture-of-experts checkpoint is required -- TinyMixtral-4x248M-MoE Q8_0
+# is the measured one, with 4 experts and top-2 routing. A dense model is refused at load with
+# "EP requires a mixture-of-experts model". EP needs only --gpu-fast; --gpu-full refuses MoE
+# layers and must not be passed.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../gpu-common
+patches:
+  - path: deployment-patch.yaml
+    target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: orbix
+  - path: pdb-patch.yaml
+    target:
+      group: policy
+      version: v1
+      kind: PodDisruptionBudget
+      name: orbix

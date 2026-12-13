@@ -1,0 +1,40 @@
+# The fragment every GPU overlay includes: the NVIDIA runtime class, the GPU-node selector
+# and the device-plugin toleration. It deliberately does not choose a GPU count or a
+# parallelism strategy -- those belong to the concrete overlay -- so applying this directory
+# on its own is not a deployment. Apply one of the overlays that reference it instead:
+#
+#   kubectl apply -k deploy/kubernetes/overlays/gpu       # one GPU per pod, single device
+#   kubectl apply -k deploy/kubernetes/overlays/gpu-dp    # one GPU per pod, four replicas
+#   kubectl apply -k deploy/kubernetes/overlays/gpu-pp4   # four GPUs, pipeline parallel
+#   kubectl apply -k deploy/kubernetes/overlays/gpu-tp2   # two GPUs, tensor parallel
+#   kubectl apply -k deploy/kubernetes/overlays/gpu-ep2   # two GPUs, expert parallel
+#   kubectl apply -k deploy/kubernetes/overlays/gpu-dcp2  # two GPUs, decode context parallel
+#
+# docs/deployment.md, "GPU parallel deployment matrix", has the model/flag matrix and the
+# cluster prerequisites.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+# Every GPU overlay deploys the CUDA image, not the base's distroless one: --gpu-fast and
+# --gpu-full dlopen libcublas.so.12, and TP/DCP additionally need libnccl.so.2. `dev` is the
+# local tag Dockerfile.gpu builds under (just gpu-image); before applying to a cluster, tag or
+# digest the image you actually pushed:
+#
+#   images:
+#     - name: ghcr.io/pplmx/orbix
+#       newName: registry.example.com/orbix-gpu
+#       digest: sha256:<digest>
+#
+# docs/deployment.md, "The GPU image", has the build and verification commands.
+images:
+  - name: ghcr.io/pplmx/orbix
+    newName: ghcr.io/pplmx/orbix-gpu
+    newTag: dev
+patches:
+  - path: gpu-common-patch.yaml
+    target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: orbix

@@ -41,6 +41,11 @@ SOAK_MODEL := env("SOAK_MODEL", "")
 SOAK_API_KEY := env("SOAK_API_KEY", "")
 SOAK_PID := env("SOAK_PID", "0")
 
+# Hosts whose default podman storage cannot be used -- several graph drivers in one root, a stale
+# database, or a build kept out of the default store -- pass the root/runroot/storage-driver flags
+# here. `gpu-image` forwards them to the build and to the verifier so both see the same image.
+PODMAN_STORE_ARGS := env("PODMAN_STORE_ARGS", "")
+
 # The local gate. `just` with no arguments runs this.
 default: check
 
@@ -118,6 +123,31 @@ docker:
         -t orbix:dev \
         .
     @docker run --rm orbix:dev version
+
+# build the GPU container image and verify the libraries its paths load
+gpu-image:
+    @# Dockerfile.gpu exists because the distroless runtime in Dockerfile cannot run --gpu-fast,
+    @# --gpu-full or the parallel modes: the binary dlopens libcublas.so.12 and libnccl.so.2, and
+    @# only the CUDA runtime base carries them. The build runs here with podman because that is
+    @# what scripts/verify_gpu_image.sh drives; docker works too, with the same command minus
+    @# --format.
+    @#
+    @# --format docker is not cosmetic: HEALTHCHECK is Docker image-config metadata and buildah's
+    @# default OCI export drops it, which the verify script then reports as a failure.
+    @#
+    @# The first build pulls about 2.3 GiB of CUDA runtime base, most of it the cuBLAS package.
+    @command -v podman >/dev/null 2>&1 || { \
+        echo "podman not found: build Dockerfile.gpu with docker, then run scripts/verify_gpu_image.sh" >&2; \
+        exit 1; \
+    }
+    podman {{PODMAN_STORE_ARGS}} build --format docker \
+        --build-arg VERSION={{VERSION}} \
+        --build-arg COMMIT={{COMMIT}} \
+        --build-arg DATE={{DATE}} \
+        -f Dockerfile.gpu \
+        -t orbix-gpu:dev \
+        .
+    ORBIX_PODMAN="podman {{PODMAN_STORE_ARGS}}" scripts/verify_gpu_image.sh orbix-gpu:dev
 
 # drive a race-enabled server with concurrent mixed load
 stress:

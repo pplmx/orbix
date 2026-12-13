@@ -1,0 +1,20 @@
+# JSON6902 patch against the base Deployment, shared by every GPU overlay. The node selector
+# key is a placeholder: label the GPU nodes with a key your cluster actually carries (NVIDIA
+# GPU Feature Discovery publishes labels such as nvidia.com/gpu.product), or delete the
+# selector and rely on the toleration alone when the pool has no other tenants.
+#
+# The base Deployment's securityContext, probes, resources and PVC references are inherited;
+# this fragment restates none of them.
+- op: add
+  path: /spec/template/spec/runtimeClassName
+  value: nvidia
+- op: add
+  path: /spec/template/spec/nodeSelector
+  value:
+    orbix.example.com/gpu-node: "true"
+- op: add
+  path: /spec/template/spec/tolerations
+  value:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule

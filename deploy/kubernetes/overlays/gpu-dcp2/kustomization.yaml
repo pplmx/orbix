@@ -1,0 +1,32 @@
+# Decode-context-parallel GPU overlay: one pod owns two GPUs and splits the KV heads (one of
+# Qwen2.5's two per rank), with the q heads GQA maps to them. The o partials are NCCL-all-reduced,
+# the FFN and norms are replicated, and the CPU prefill stays whole-model. This is a
+# correctness/memory prototype for long contexts, not a throughput win (docs/performance.md,
+# "Decode context parallel").
+#
+# It inherits the runtime class, selector, toleration, securityContext and probes from
+# ../gpu-common and patches the GPU count, the CPU quota, the args, the rollout strategy, the PDB
+# and a shared-memory volume for NCCL.
+#
+#   kubectl apply -k deploy/kubernetes/overlays/gpu-dcp2
+#
+# Model restriction: exactly two ranks (the prototype is hard-wired to two), an even q/KV head
+# split (Qwen2.5-0.5B: 14 q / 2 KV), and libnccl.so.2 in the image -- unlike TP, DCP fails at
+# load when NCCL is missing instead of falling back.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../gpu-common
+patches:
+  - path: deployment-patch.yaml
+    target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: orbix
+  - path: pdb-patch.yaml
+    target:
+      group: policy
+      version: v1
+      kind: PodDisruptionBudget
+      name: orbix

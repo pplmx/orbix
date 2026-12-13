@@ -13,6 +13,7 @@ expression, and a manifest can be valid YAML with a probe that points nowhere.
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import sys
@@ -196,7 +197,9 @@ def check_metadata(path: Path, document: dict[str, Any], report: Report) -> str 
     return kind
 
 
-def validate_kubernetes(report: Report) -> None:
+def validate_kubernetes(
+    report: Report,
+) -> tuple[dict[tuple[str, str], dict[str, Any]], list[tuple[Path, dict[str, Any]]]]:
     files = sorted(KUBERNETES_BASE_DIR.glob("*.yaml"))
     if not files:
         report.fail(KUBERNETES_BASE_DIR, "<directory>", "contains no *.yaml manifests")
@@ -237,6 +240,11 @@ def validate_kubernetes(report: Report) -> None:
     for path, kustomization in objects:
         if kustomization.get("kind") == "Kustomization":
             validate_kustomization(path, kustomization, report)
+
+    base_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for _, document in objects:
+        base_by_key[object_key(document)] = document
+    return base_by_key, deployments
 
 
 def validate_deployment(
@@ -750,7 +758,297 @@ def validate_kustomization(
         )
 
 
-GPU_OVERLAY_DIR = KUBERNETES_DIR / "overlays" / "gpu"
+OVERLAYS_DIR = KUBERNETES_DIR / "overlays"
+GPU_RESOURCE = "nvidia.com/gpu"
+# The image every GPU overlay renders, produced by gpu-common's images transformer. It is the one
+# Dockerfile.gpu builds; `dev` is a local build tag rather than a release, because no GPU image
+# has been published. A cluster replaces it with the tag or digest it built and pushed
+# (docs/deployment.md, "The GPU image").
+GPU_IMAGE = "ghcr.io/pplmx/orbix-gpu:dev"
+
+# What each directory under deploy/kubernetes/overlays must render to. `flags` is the complete
+# GPU/parallel flag set the container args must carry; gpu-common carries none. `gpus` None marks
+# the shared fragment, replicas None says the directory keeps the base's replica count. `zero_surge`
+# is the rollout rule for a pool sized exactly to the overlay: a maxSurge pod would need a GPU the
+# pool does not have.
+OVERLAY_MATRIX: dict[str, dict[str, Any]] = {
+    "gpu-common": {
+        "gpus": None,
+        "replicas": None,
+        "flags": {},
+        "zero_surge": False,
+    },
+    "gpu": {
+        "gpus": 1,
+        "replicas": 2,
+        "flags": {"gpu-device": "0", "gpu-fast": True, "gpu-full": True},
+        "zero_surge": False,
+    },
+    "gpu-dp": {
+        "gpus": 1,
+        "replicas": 4,
+        "flags": {"gpu-device": "0", "gpu-fast": True, "gpu-full": True},
+        "zero_surge": True,
+    },
+    "gpu-pp4": {
+        "gpus": 4,
+        "replicas": 1,
+        "flags": {
+            "gpu-devices": "0,1,2,3",
+            "parallel": "pp",
+            "gpu-fast": True,
+            "gpu-full": True,
+            "workers": "32",
+        },
+        "zero_surge": True,
+    },
+    "gpu-tp2": {
+        "gpus": 2,
+        "replicas": 1,
+        "flags": {
+            "gpu-devices": "0,1",
+            "parallel": "tp",
+            "gpu-fast": True,
+            "gpu-full": True,
+        },
+        "zero_surge": True,
+    },
+    "gpu-ep2": {
+        "gpus": 2,
+        "replicas": 1,
+        "flags": {
+            "gpu-devices": "0,1",
+            "parallel": "ep",
+            "gpu-fast": True,
+        },
+        "zero_surge": True,
+    },
+    "gpu-dcp2": {
+        "gpus": 2,
+        "replicas": 1,
+        "flags": {
+            "gpu-devices": "0,1",
+            "parallel": "dcp",
+            "gpu-fast": True,
+            "gpu-full": True,
+        },
+        "zero_surge": True,
+    },
+}
+
+# The flags this check owns. --workers is here because the matrix fixes it for PP4; every other
+# flag is inherited from the base Deployment and is not this matrix's contract.
+GPU_FLAGS = ("gpu-device", "gpu-devices", "parallel", "gpu-fast", "gpu-full", "workers")
+
+# MaxDeviceSequences in internal/llama/gpu.go: the single-device whole-layer path and every
+# non-EP parallel path own this many device KV slots, and engine.New refuses a larger
+# --max-active before it loads a checkpoint.
+DEVICE_KV_SLOTS = 8
+
+
+def object_name(document: dict[str, Any]) -> str:
+    name = value_at(document, "metadata.name")
+    return name if isinstance(name, str) else ""
+
+
+def object_key(document: dict[str, Any]) -> tuple[str, str]:
+    kind = document.get("kind")
+    return (kind if isinstance(kind, str) else "", object_name(document))
+
+
+def select_target(
+    objects: dict[tuple[str, str], dict[str, Any]], target: Any
+) -> list[dict[str, Any]]:
+    """The manifests a kustomize patch target selects; no target selects everything."""
+    if not isinstance(target, dict):
+        return list(objects.values())
+    kind = target.get("kind")
+    name = target.get("name")
+    group = target.get("group", "")
+    version = target.get("version")
+    selected = []
+    for document in objects.values():
+        if isinstance(kind, str) and document.get("kind") != kind:
+            continue
+        if isinstance(name, str) and object_name(document) != name:
+            continue
+        api_version = document.get("apiVersion")
+        api_version = api_version if isinstance(api_version, str) else ""
+        if isinstance(group, str) and group:
+            if not api_version.startswith(group + "/"):
+                continue
+            if isinstance(version, str) and version and api_version.split("/", 1)[1] != version:
+                continue
+        elif "/" in api_version:
+            continue
+        selected.append(document)
+    return selected
+
+
+def parse_index(part: str) -> int | None:
+    """A JSON pointer array index: digits only, so '-1' or '+1' is not one."""
+    if not part.isdigit():
+        return None
+    return int(part)
+
+
+def apply_json6902(document: dict[str, Any], operation: Any) -> str | None:
+    """Apply one JSON6902 operation in place; return the failure, or None on success."""
+    if not isinstance(operation, dict):
+        return f"is {type(operation).__name__}, not a mapping"
+    op = operation.get("op")
+    if op not in ("add", "remove", "replace", "test"):
+        return f"op {op!r} is not supported by this check"
+    pointer = operation.get("path")
+    if not isinstance(pointer, str) or not pointer.startswith("/"):
+        return f"path {pointer!r} is not a JSON6902 pointer"
+    parts = [part.replace("~1", "/").replace("~0", "~") for part in pointer[1:].split("/")]
+    parent: Any = document
+    for part in parts[:-1]:
+        if isinstance(parent, list):
+            index = parse_index(part)
+            if index is None or index >= len(parent):
+                return f"path {pointer!r} does not exist"
+            parent = parent[index]
+        elif isinstance(parent, dict):
+            if part not in parent:
+                return f"path {pointer!r} does not exist"
+            parent = parent[part]
+        else:
+            return f"path {pointer!r} does not exist"
+    key = parts[-1]
+    value = copy.deepcopy(operation.get("value"))
+    if op == "test":
+        if isinstance(parent, dict):
+            actual = parent.get(key, MISSING)
+        elif isinstance(parent, list) and parse_index(key) is not None:
+            index = parse_index(key)
+            actual = parent[index] if index is not None and index < len(parent) else MISSING
+        else:
+            actual = MISSING
+        return None if actual == value else f"path {pointer!r} holds {shown(actual)}, not {shown(value)}"
+    if op == "remove":
+        if isinstance(parent, dict):
+            if key not in parent:
+                return f"path {pointer!r} does not exist"
+            del parent[key]
+            return None
+        if isinstance(parent, list):
+            index = parse_index(key)
+            if index is None or index >= len(parent):
+                return f"path {pointer!r} does not exist"
+            del parent[index]
+            return None
+        return f"path {pointer!r} does not exist"
+    if op == "replace":
+        if isinstance(parent, dict):
+            if key not in parent:
+                return f"path {pointer!r} does not exist, so there is nothing to replace"
+            parent[key] = value
+            return None
+        if isinstance(parent, list):
+            index = parse_index(key)
+            if index is None or index >= len(parent):
+                return f"path {pointer!r} does not exist, so there is nothing to replace"
+            parent[index] = value
+            return None
+        return f"path {pointer!r} does not exist, so there is nothing to replace"
+    if isinstance(parent, dict):
+        parent[key] = value
+        return None
+    if isinstance(parent, list):
+        if key == "-":
+            parent.append(value)
+            return None
+        index = parse_index(key)
+        if index is None or index > len(parent):
+            return f"path {pointer!r} is not an appendable array index"
+        parent.insert(index, value)
+        return None
+    return f"path {pointer!r} has no parent that can hold a value"
+
+
+def split_image(reference: str) -> tuple[str, str, str]:
+    """Split an image reference into repository, tag and digest; missing parts are ''."""
+    digest = ""
+    if "@" in reference:
+        reference, digest = reference.split("@", 1)
+    tag = ""
+    slash = reference.rfind("/")
+    colon = reference.rfind(":")
+    if colon > slash:
+        reference, tag = reference[:colon], reference[colon + 1 :]
+    return reference, tag, digest
+
+
+def apply_images_transformer(
+    path: Path,
+    kustomization: dict[str, Any],
+    objects: dict[tuple[str, str], dict[str, Any]],
+    report: Report,
+) -> None:
+    """Apply the kustomize `images` transformer, which renames container images."""
+    images = kustomization.get("images")
+    if images is None:
+        return
+    if not isinstance(images, list):
+        report.fail(path, "images", "must be a list")
+        return
+    for index, entry in enumerate(images):
+        where = f"images[{index}]"
+        if not isinstance(entry, dict):
+            report.fail(path, where, "must be a mapping")
+            continue
+        name = entry.get("name")
+        if not isinstance(name, str) or not name:
+            report.fail(path, f"{where}.name", f"must be a non-empty string, is {shown(name)}")
+            continue
+        new_name = entry.get("newName", name)
+        if not isinstance(new_name, str) or not new_name:
+            report.fail(path, f"{where}.newName", f"must be a non-empty string, is {shown(new_name)}")
+            continue
+        new_tag = entry.get("newTag")
+        if new_tag is not None and (not isinstance(new_tag, str) or not new_tag):
+            report.fail(path, f"{where}.newTag", f"must be a non-empty string, is {shown(new_tag)}")
+            continue
+        digest = entry.get("digest")
+        if digest is not None and (not isinstance(digest, str) or not digest.startswith("sha256:")):
+            report.fail(path, f"{where}.digest", f"must be a sha256 digest, is {shown(digest)}")
+            continue
+        replaced = 0
+        for document in objects.values():
+            if document.get("kind") != "Deployment":
+                continue
+            pod = mapping_at(document, "spec", "template", "spec") or {}
+            containers = pod.get("containers")
+            if not isinstance(containers, list):
+                continue
+            for container in containers:
+                if not isinstance(container, dict):
+                    continue
+                current = container.get("image")
+                if not isinstance(current, str):
+                    continue
+                repository, tag, current_digest = split_image(current)
+                if repository != name:
+                    continue
+                rebuilt = new_name
+                if isinstance(digest, str) and digest:
+                    rebuilt += "@" + digest
+                elif isinstance(new_tag, str) and new_tag:
+                    rebuilt += ":" + new_tag
+                elif tag:
+                    rebuilt += ":" + tag
+                if not (isinstance(digest, str) and digest) and current_digest:
+                    rebuilt += "@" + current_digest
+                container["image"] = rebuilt
+                replaced += 1
+        report.check(
+            path,
+            f"{where}.name",
+            replaced > 0,
+            f"images entry {name!r} matches no container in the composed Deployment",
+        )
 
 
 def read_patch_operations(path: Path, report: Report) -> list[dict[str, Any]]:
@@ -768,11 +1066,8 @@ def read_patch_operations(path: Path, report: Report) -> list[dict[str, Any]]:
     for index, document in enumerate(documents):
         if document is None:
             continue
-        if isinstance(document, list):
-            candidates = document
-        elif isinstance(document, dict):
-            candidates = [document]
-        else:
+        candidates = document if isinstance(document, list) else [document]
+        if not isinstance(document, list) and not isinstance(document, dict):
             report.fail(path, f"document {index}", "must be a list of patch operations")
             continue
         for operation in candidates:
@@ -785,202 +1080,491 @@ def read_patch_operations(path: Path, report: Report) -> list[dict[str, Any]]:
     return operations
 
 
-def patch_operation(
-    operations: list[dict[str, Any]], path: str
-) -> dict[str, Any] | None:
-    for operation in operations:
-        if operation.get("path") == path:
-            return operation
+def compose_overlay(
+    directory: Path,
+    base_objects: dict[tuple[str, str], dict[str, Any]],
+    report: Report,
+    stack: tuple[Path, ...] = (),
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Render one overlay the way kustomize would: resources first, then images, then patches.
+
+    Only the subset this repository uses is implemented -- resources, patches with a target,
+    the images transformer, JSON6902 add/remove/replace -- because the point is to assert the
+    rendered pod spec, not to be a second kustomize. A field the renderer meets but does not
+    understand is reported as a failure instead of being ignored.
+    """
+    kustomization_path = directory / "kustomization.yaml"
+    if not kustomization_path.is_file():
+        report.fail(kustomization_path, "<file>", "overlay kustomization is missing")
+        return {}
+    kustomizations = [
+        document
+        for document in read_documents(kustomization_path, report)
+        if document.get("kind") == "Kustomization"
+    ]
+    if not kustomizations:
+        report.fail(kustomization_path, "kind", "must define one Kustomization")
+        return {}
+    kustomization = kustomizations[0]
+    validate_kustomization(kustomization_path, kustomization, report)
+    for field in ("configMapGenerator", "secretGenerator", "helmCharts", "components"):
+        if field in kustomization:
+            report.fail(
+                kustomization_path,
+                field,
+                "is not implemented by this check; add it to compose_overlay before using it",
+            )
+    objects: dict[tuple[str, str], dict[str, Any]] = {}
+    resources = kustomization.get("resources")
+    if not isinstance(resources, list) or not resources:
+        report.fail(kustomization_path, "resources", "must list at least one manifest")
+        return objects
+    for resource in resources:
+        if not isinstance(resource, str) or not resource:
+            continue
+        target = (directory / resource).resolve()
+        if target == KUBERNETES_BASE_DIR.resolve():
+            objects.update(copy.deepcopy(base_objects))
+        elif (target / "kustomization.yaml").is_file():
+            if target in stack:
+                report.fail(
+                    kustomization_path,
+                    "resources",
+                    f"{resource!r} makes the overlay graph cyclic",
+                )
+                continue
+            objects.update(compose_overlay(target, base_objects, report, stack + (directory,)))
+        elif target.is_file():
+            for document in read_documents(target, report):
+                kind = check_metadata(target, document, report)
+                if kind is not None:
+                    objects[object_key(document)] = document
+        # A missing target was already reported by validate_kustomization.
+    apply_images_transformer(kustomization_path, kustomization, objects, report)
+    apply_overlay_patches(kustomization_path, kustomization, objects, report)
+    return objects
+
+
+def apply_overlay_patches(
+    path: Path,
+    kustomization: dict[str, Any],
+    objects: dict[tuple[str, str], dict[str, Any]],
+    report: Report,
+) -> None:
+    patches = kustomization.get("patches")
+    if patches is None:
+        return
+    if not isinstance(patches, list):
+        report.fail(path, "patches", "must be a list")
+        return
+    for index, entry in enumerate(patches):
+        where = f"patches[{index}]"
+        if not isinstance(entry, dict):
+            report.fail(path, where, "must be a mapping")
+            continue
+        operations: list[dict[str, Any]] = []
+        if "path" in entry:
+            patch_path = (path.parent / str(entry["path"])).resolve()
+            if not patch_path.is_file():
+                report.fail(path, f"{where}.path", f"{display(patch_path)} does not exist")
+                continue
+            operations = read_patch_operations(patch_path, report)
+        elif "patch" in entry:
+            try:
+                parsed = list(yaml.safe_load_all(str(entry["patch"])))
+            except yaml.YAMLError as exc:
+                report.fail(path, f"{where}.patch", f"is not valid YAML: {exc}")
+                continue
+            for document in parsed:
+                if isinstance(document, list):
+                    operations.extend(item for item in document if isinstance(item, dict))
+                elif isinstance(document, dict):
+                    operations.append(document)
+        else:
+            report.fail(path, where, "must define path or patch")
+            continue
+        selected = select_target(objects, entry.get("target"))
+        report.check(
+            path,
+            f"{where}.target",
+            bool(selected),
+            "selects no manifest in the composed overlay",
+        )
+        for document in selected:
+            for op_index, operation in enumerate(operations):
+                failure = apply_json6902(document, operation)
+                report.check(
+                    path,
+                    f"{where}.operations[{op_index}]",
+                    failure is None,
+                    f"{operation.get('op')} {operation.get('path')!r} did not apply: {failure}",
+                )
+
+
+def gpu_flag_values(args: list[Any]) -> dict[str, Any]:
+    """The GPU/parallel flags in an args list, normalized to flag name -> value."""
+    values: dict[str, Any] = {}
+    for name in ("gpu-device", "gpu-devices", "parallel", "workers"):
+        value = flag_value(args, "--" + name)
+        if value is not MISSING:
+            values[name] = value
+    for name in ("gpu-fast", "gpu-full"):
+        if any(
+            isinstance(argument, str)
+            and (argument == "--" + name or argument.startswith("--" + name + "="))
+            for argument in args
+        ):
+            values[name] = True
+    return values
+
+
+def as_int(value: Any) -> int | None:
+    if is_int(value):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            return None
     return None
 
 
-def validate_gpu_overlay(report: Report) -> None:
-    """Assert the GPU overlay carries the fields a GPU pod needs and inherits the base ones."""
-    kustomization_path = GPU_OVERLAY_DIR / "kustomization.yaml"
-    patch_path = GPU_OVERLAY_DIR / "gpu-patch.yaml"
-    if not kustomization_path.is_file():
-        report.fail(kustomization_path, "<file>", "the GPU overlay kustomization is missing")
-        return
-    if not patch_path.is_file():
-        report.fail(patch_path, "<file>", "the GPU overlay patch is missing")
-        return
-
-    kustomization: dict[str, Any] | None = None
-    for document in read_documents(kustomization_path, report):
-        if document.get("kind") == "Kustomization":
-            kustomization = document
-            break
-    if kustomization is None:
-        report.fail(kustomization_path, "kind", "must define one Kustomization")
-        return
-    validate_kustomization(kustomization_path, kustomization, report)
-    resources = kustomization.get("resources")
+def validate_overlay_matrix(
+    path: Path,
+    name: str,
+    expected: dict[str, Any],
+    deployment: dict[str, Any],
+    report: Report,
+) -> None:
+    spec = mapping_at(deployment, "spec") or {}
+    pod = mapping_at(spec, "template", "spec") or {}
+    containers = pod.get("containers")
+    container = (
+        containers[0]
+        if isinstance(containers, list) and containers and isinstance(containers[0], dict)
+        else {}
+    )
+    args = container.get("args")
+    args = args if isinstance(args, list) else []
     report.check(
-        kustomization_path,
-        "resources",
-        isinstance(resources, list) and "../../base" in resources,
-        "must include ../../base so the GPU variant inherits the base Service, "
-        "PDB, volume and securityContext instead of duplicating them",
+        path,
+        "spec.template.spec.containers[0].args",
+        bool(args) and args[0] == "serve",
+        f"must start with the entrypoint's subcommand 'serve', is {shown(args[:1])}",
     )
 
-    patches = kustomization.get("patches")
-    if not isinstance(patches, list) or not patches:
-        report.fail(kustomization_path, "patches", "must define the GPU patch")
-        return
-    patch_entry = next(
-        (item for item in patches if isinstance(item, dict) and item.get("path") == "gpu-patch.yaml"),
-        None,
+    flags = gpu_flag_values(args)
+    report.check(
+        path,
+        "gpu flags",
+        flags == expected["flags"],
+        f"renders {shown(flags)}, the matrix in docs/deployment.md says {shown(expected['flags'])}",
     )
     report.check(
-        kustomization_path,
-        "patches[0].path",
-        patch_entry is not None,
-        "must reference gpu-patch.yaml",
+        path,
+        "--gpu-device vs --gpu-devices",
+        not ("gpu-device" in flags and "gpu-devices" in flags),
+        "are mutually exclusive; serve refuses a command that passes both",
     )
-    if patch_entry is None:
-        return
-    target = patch_entry.get("target")
-    report.check(
-        kustomization_path,
-        "patches[0].target",
-        isinstance(target, dict)
-        and target.get("kind") == "Deployment"
-        and target.get("name") == "orbix",
-        "must target the base orbix Deployment",
-    )
+    parallel = flags.get("parallel")
+    if parallel is not None:
+        report.check(
+            path,
+            "--parallel",
+            parallel in ("pp", "tp", "ep", "dcp"),
+            f"is {shown(parallel)}; serve accepts pp, tp, ep or dcp",
+        )
+        report.check(
+            path,
+            "--parallel",
+            "gpu-devices" in flags,
+            "requires --gpu-devices; serve refuses --parallel without it",
+        )
+        report.check(
+            path,
+            "--gpu-fast",
+            flags.get("gpu-fast") is True,
+            "every parallel mode runs its projections through cuBLAS and needs --gpu-fast",
+        )
+        if parallel == "ep":
+            report.check(
+                path,
+                "--gpu-full",
+                "gpu-full" not in flags,
+                "EP keeps attention and the router on the CPU and the engine ignores --gpu-full; "
+                "do not pass a flag that does not select anything",
+            )
+        else:
+            report.check(
+                path,
+                "--gpu-full",
+                flags.get("gpu-full") is True,
+                f"--parallel {parallel} needs --gpu-full; serve refuses the combination otherwise",
+            )
+    elif "gpu-full" in flags:
+        report.check(
+            path,
+            "--gpu-full",
+            flags.get("gpu-fast") is True,
+            "requires --gpu-fast",
+        )
 
-    operations = read_patch_operations(patch_path, report)
+    devices = flags.get("gpu-devices")
+    gpus = expected["gpus"]
+    if isinstance(devices, str):
+        fields = devices.split(",")
+        parsed = [as_int(field) for field in fields]
+        invalid = [field for field, value in zip(fields, parsed) if value is None or value < 0]
+        report.check(
+            path,
+            "--gpu-devices",
+            not invalid,
+            f"must be comma-separated non-negative device indices, has {shown(invalid)}",
+        )
+        report.check(
+            path,
+            "--gpu-devices",
+            gpus is not None and len(parsed) == gpus,
+            f"lists {len(parsed)} device(s), but the pod requests {gpus} nvidia.com/gpu",
+        )
+        report.check(
+            path,
+            "--gpu-devices",
+            len(set(parsed)) == len(parsed),
+            f"repeats a device: {shown(devices)}",
+        )
 
-    runtime_class = patch_operation(operations, "/spec/template/spec/runtimeClassName")
+    resources = container.get("resources")
+    resources = resources if isinstance(resources, dict) else {}
+    request = (resources.get("requests") or {}).get(GPU_RESOURCE, MISSING)
+    limit = (resources.get("limits") or {}).get(GPU_RESOURCE, MISSING)
+    if gpus is None:
+        report.check(
+            path,
+            f"resources.{GPU_RESOURCE}",
+            request is MISSING and limit is MISSING,
+            "the shared fragment must not request a GPU; the concrete overlay decides the count",
+        )
+    else:
+        report.check(
+            path,
+            f"resources.requests.{GPU_RESOURCE}",
+            as_int(request) == gpus,
+            f"is {shown(request)}, matrix says {gpus}",
+        )
+        report.check(
+            path,
+            f"resources.limits.{GPU_RESOURCE}",
+            as_int(limit) == gpus,
+            f"is {shown(limit)}; an extended resource must have limit == request == {gpus}",
+        )
+
+    replicas = spec.get("replicas", 1)
+    if expected["replicas"] is not None:
+        report.check(
+            path,
+            "spec.replicas",
+            replicas == expected["replicas"],
+            f"is {shown(replicas)}, matrix says {expected['replicas']}",
+        )
+    rolling = mapping_at(spec, "strategy", "rollingUpdate") or {}
+    if expected["zero_surge"]:
+        report.check(
+            path,
+            "spec.strategy.rollingUpdate.maxSurge",
+            rolling.get("maxSurge", MISSING) == 0,
+            "must be 0: a surge pod needs one more GPU than the overlay's replica count",
+        )
+        report.check(
+            path,
+            "spec.strategy.rollingUpdate.maxUnavailable",
+            rolling.get("maxUnavailable", MISSING) == 1,
+            "must be 1 so a rollout can still make progress with maxSurge: 0",
+        )
+
     report.check(
-        patch_path,
-        "runtimeClassName",
-        runtime_class is not None and runtime_class.get("value") == "nvidia",
-        "must set runtimeClassName to nvidia so the device plugin can inject the driver",
+        path,
+        "spec.template.spec.runtimeClassName",
+        pod.get("runtimeClassName") == "nvidia",
+        "must be nvidia so the device plugin injects the driver",
     )
-
-    selector = patch_operation(operations, "/spec/template/spec/nodeSelector")
-    selector_value = selector.get("value") if selector is not None else None
+    node_selector = pod.get("nodeSelector")
     report.check(
-        patch_path,
-        "nodeSelector",
-        isinstance(selector_value, dict) and bool(selector_value),
+        path,
+        "spec.template.spec.nodeSelector",
+        isinstance(node_selector, dict) and bool(node_selector),
         "must carry a non-empty GPU-node selector placeholder (replace the key for the cluster)",
     )
-
-    tolerations = patch_operation(operations, "/spec/template/spec/tolerations")
-    toleration_value = tolerations.get("value") if tolerations is not None else None
-    has_gpu_toleration = isinstance(toleration_value, list) and any(
+    tolerations = pod.get("tolerations")
+    has_gpu_toleration = isinstance(tolerations, list) and any(
         isinstance(item, dict)
         and item.get("key") == "nvidia.com/gpu"
         and item.get("operator") == "Exists"
-        for item in toleration_value
+        for item in tolerations
     )
     report.check(
-        patch_path,
-        "tolerations",
+        path,
+        "spec.template.spec.tolerations",
         has_gpu_toleration,
         "must tolerate nvidia.com/gpu so the pod can land on a tainted GPU node",
     )
-
-    request = patch_operation(
-        operations,
-        "/spec/template/spec/containers/0/resources/requests/nvidia.com~1gpu",
-    )
-    limit = patch_operation(
-        operations,
-        "/spec/template/spec/containers/0/resources/limits/nvidia.com~1gpu",
-    )
-    request_value = request.get("value") if request is not None else None
-    limit_value = limit.get("value") if limit is not None else None
     report.check(
-        patch_path,
-        "resources.requests.nvidia.com/gpu",
-        request_value == "1" and limit_value == "1",
-        "must request and limit exactly one nvidia.com/gpu; an extended resource with "
-        "request != limit is rejected by the API server",
+        path,
+        "spec.template.spec.containers[0].image",
+        container.get("image") == GPU_IMAGE,
+        f"must be {GPU_IMAGE}, the Dockerfile.gpu image; the distroless base image has neither "
+        "libcublas nor libnccl",
     )
 
-    arg_values = [
-        operation.get("value")
-        for operation in operations
-        if operation.get("path") == "/spec/template/spec/containers/0/args/-"
-    ]
+    max_active = as_int(flag_value(args, "--max-active"))
+    if (
+        max_active is not None
+        and (parallel is not None or "gpu-full" in flags)
+        and parallel != "ep"
+    ):
+        report.check(
+            path,
+            "--max-active",
+            max_active <= DEVICE_KV_SLOTS,
+            f"is {max_active}, but the device paths own {DEVICE_KV_SLOTS} KV slots; "
+            "engine.New refuses a larger --max-active",
+        )
+
+
+def validate_overlay_pdb(
+    path: Path,
+    deployment: dict[str, Any],
+    objects: dict[tuple[str, str], dict[str, Any]],
+    report: Report,
+) -> None:
+    budget = next(
+        (document for document in objects.values() if document.get("kind") == "PodDisruptionBudget"),
+        None,
+    )
+    if budget is None:
+        report.fail(path, "PodDisruptionBudget", "composing the overlay produced no PDB")
+        return
+    validate_pdb(path, budget, [(path, deployment)], report)
+    spec = mapping_at(budget, "spec") or {}
+    replicas = (mapping_at(deployment, "spec") or {}).get("replicas", 1)
+    replicas = replicas if is_int(replicas) else 1
+    max_unavailable = spec.get("maxUnavailable", MISSING)
+    min_available = spec.get("minAvailable", MISSING)
+    allowed = False
+    if is_int(max_unavailable):
+        allowed = max_unavailable >= 1
+    elif is_int(min_available):
+        allowed = min_available < replicas
     report.check(
-        patch_path,
-        "args",
-        arg_values[-4:] == ["--gpu-device", "0", "--gpu-fast", "--gpu-full"],
-        "must append --gpu-device 0, --gpu-fast and --gpu-full to the inherited args",
+        path,
+        "PodDisruptionBudget.spec",
+        allowed,
+        f"with {replicas} replica(s) and {shown(spec)} every voluntary eviction is refused; "
+        "a single-replica overlay needs maxUnavailable: 1",
     )
 
-    # The GPU overlay deliberately does not restate the base's securityContext or probes. Prove
-    # that the base it inherits actually has the non-root/read-only and readiness fields the
-    # deployment promises, rather than treating "not overridden" as "present".
-    base_path = KUBERNETES_BASE_DIR / "deployment.yaml"
-    base_deployment: dict[str, Any] | None = None
-    for document in read_documents(base_path, report):
-        if document.get("kind") == "Deployment":
-            base_deployment = document
-            break
-    if base_deployment is None:
-        report.fail(base_path, "kind", "must define the base Deployment")
-    else:
-        base_pod = mapping_at(base_deployment, "spec", "template", "spec") or {}
-        pod_security = base_pod.get("securityContext")
-        pod_security = pod_security if isinstance(pod_security, dict) else {}
-        base_containers = base_pod.get("containers")
-        base_container = (
-            base_containers[0]
-            if isinstance(base_containers, list)
-            and base_containers
-            and isinstance(base_containers[0], dict)
-            else {}
-        )
-        container_security = base_container.get("securityContext")
-        container_security = (
-            container_security if isinstance(container_security, dict) else {}
-        )
+
+def validate_overlay_service(
+    path: Path,
+    deployment: dict[str, Any],
+    objects: dict[tuple[str, str], dict[str, Any]],
+    report: Report,
+) -> None:
+    service = next(
+        (document for document in objects.values() if document.get("kind") == "Service"),
+        None,
+    )
+    if service is None:
+        report.fail(path, "Service", "composing the overlay produced no Service")
+        return
+    service_spec = mapping_at(service, "spec") or {}
+    selector = service_spec.get("selector")
+    report.check(
+        path,
+        "Service.spec.type",
+        service_spec.get("type") == "ClusterIP",
+        f"must stay ClusterIP, is {shown(service_spec.get('type'))}",
+    )
+    pod_labels = mapping_at(deployment, "spec", "template", "metadata", "labels") or {}
+    selector = selector if isinstance(selector, dict) and selector else {}
+    report.check(
+        path,
+        "Service.spec.selector",
+        bool(selector)
+        and all(pod_labels.get(key, MISSING) == value for key, value in selector.items()),
+        f"{shown(selector)} matches no pod label set {shown(pod_labels)}; the Service would "
+        "balance over no pod at all",
+    )
+    pod = mapping_at(deployment, "spec", "template", "spec") or {}
+    containers = pod.get("containers")
+    container = containers[0] if isinstance(containers, list) and containers else {}
+    container = container if isinstance(container, dict) else {}
+    ports = container.get("ports")
+    port_names = {
+        port.get("name")
+        for port in ports if isinstance(port, dict) and isinstance(port.get("name"), str)
+    } if isinstance(ports, list) else set()
+    ports = service_spec.get("ports")
+    if isinstance(ports, list) and ports:
+        target = ports[0].get("targetPort") if isinstance(ports[0], dict) else None
         report.check(
-            base_path,
-            "spec.template.spec.securityContext.runAsNonRoot",
-            pod_security.get("runAsNonRoot") is True
-            and pod_security.get("runAsUser") == 65534,
-            "the GPU overlay inherits a non-root base; this base is not non-root (65534)",
-        )
-        report.check(
-            base_path,
-            "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem",
-            container_security.get("readOnlyRootFilesystem") is True,
-            "the GPU overlay inherits a read-only root filesystem; the base does not set one",
-        )
-        readiness = base_container.get("readinessProbe")
-        readiness_path = (
-            readiness.get("httpGet", {}).get("path")
-            if isinstance(readiness, dict) and isinstance(readiness.get("httpGet"), dict)
-            else None
-        )
-        report.check(
-            base_path,
-            "spec.template.spec.containers[0].readinessProbe.httpGet.path",
-            readiness_path in PROBE_PATHS,
-            f"the GPU overlay inherits readiness; the base path is {shown(readiness_path)}, "
-            f"want one of {sorted(PROBE_PATHS)}",
+            path,
+            "Service.spec.ports[0].targetPort",
+            isinstance(target, str) and target in port_names,
+            f"is {shown(target)}, which names none of the container ports {sorted(port_names)}",
         )
 
-    inherited = ("securityContext", "startupProbe", "livenessProbe", "readinessProbe")
-    for field in inherited:
-        overridden = any(
-            isinstance(operation.get("path"), str)
-            and field in operation["path"]
-            for operation in operations
+
+def validate_gpu_overlays(
+    report: Report, base_objects: dict[tuple[str, str], dict[str, Any]]
+) -> None:
+    """Compose every overlay and assert the GPU matrix this repository ships."""
+    if not OVERLAYS_DIR.is_dir():
+        report.fail(OVERLAYS_DIR, "<directory>", "contains no overlays")
+        return
+    overlay_dirs = sorted(path for path in OVERLAYS_DIR.iterdir() if path.is_dir())
+    names = {path.name for path in overlay_dirs}
+    for missing in sorted(set(OVERLAY_MATRIX) - names):
+        report.fail(
+            OVERLAYS_DIR,
+            "<directory>",
+            f"OVERLAY_MATRIX names {missing!r}, but deploy/kubernetes/overlays has no such directory",
         )
+    claims = {
+        (namespace_of(document), object_name(document))
+        for document in base_objects.values()
+        if document.get("kind") == "PersistentVolumeClaim"
+    }
+    for directory in overlay_dirs:
+        expected = OVERLAY_MATRIX.get(directory.name)
         report.check(
-            patch_path,
-            field,
-            not overridden,
-            f"must not override the base {field}; the GPU variant inherits the non-root/read-only "
-            "securityContext and the probes the base manifest already validates",
+            OVERLAYS_DIR,
+            f"overlays/{directory.name}",
+            expected is not None,
+            "is not listed in OVERLAY_MATRIX; add its expected GPU count, replicas and flags",
         )
+        if expected is None:
+            continue
+        kustomization_path = directory / "kustomization.yaml"
+        objects = compose_overlay(directory, base_objects, report)
+        deployments = [
+            document for document in objects.values() if document.get("kind") == "Deployment"
+        ]
+        deployment = next(
+            (document for document in deployments if object_name(document) == "orbix"),
+            None,
+        )
+        if deployment is None:
+            report.fail(
+                kustomization_path,
+                "Deployment",
+                "composing the overlay produced no orbix Deployment",
+            )
+            continue
+        validate_deployment(kustomization_path, deployment, claims, report)
+        validate_overlay_matrix(kustomization_path, directory.name, expected, deployment, report)
+        validate_overlay_pdb(kustomization_path, deployment, objects, report)
+        validate_overlay_service(kustomization_path, deployment, objects, report)
 
 
 def validate_prometheus(report: Report) -> None:
@@ -1058,8 +1642,8 @@ def validate_rule(path: Path, where: str, rule: Any, report: Report) -> None:
 
 def main() -> int:
     report = Report()
-    validate_kubernetes(report)
-    validate_gpu_overlay(report)
+    base_objects, _ = validate_kubernetes(report)
+    validate_gpu_overlays(report, base_objects)
     validate_prometheus(report)
 
     if report.failures:

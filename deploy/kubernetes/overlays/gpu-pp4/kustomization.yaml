@@ -1,0 +1,31 @@
+# Pipeline-parallel GPU overlay: one pod owns four GPUs and splits the transformer layers into
+# four contiguous stages. Every replica is one whole model across four cards, so this is one
+# replica and a four-GPU node; raise it only on a pool with four GPUs per replica.
+#
+# It inherits the runtime class, selector, toleration, securityContext and probes from
+# ../gpu-common and patches the GPU count, the CPU quota, the args, the rollout strategy and the
+# PodDisruptionBudget. The one-replica PDB must switch from minAvailable: 1 to maxUnavailable: 1,
+# or a node drain can never evict the only pod.
+#
+#   kubectl apply -k deploy/kubernetes/overlays/gpu-pp4
+#
+# Model restriction: a dense Llama/Qwen checkpoint (Qwen2.5-0.5B is the measured one). PP uploads
+# each layer's encoded projections; mixture-of-experts models belong to gpu-ep2.
+# docs/deployment.md, "GPU parallel deployment matrix", has the measured PP4 numbers.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../gpu-common
+patches:
+  - path: deployment-patch.yaml
+    target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: orbix
+  - path: pdb-patch.yaml
+    target:
+      group: policy
+      version: v1
+      kind: PodDisruptionBudget
+      name: orbix

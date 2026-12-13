@@ -1,0 +1,8 @@
+# One replica means minAvailable: 1 makes every voluntary eviction impossible: the disruption
+# controller has no pod it may take. maxUnavailable: 1 says the honest thing for a single pod --
+# a drain restarts inference -- and leaves the base selector untouched.
+- op: remove
+  path: /spec/minAvailable
+- op: add
+  path: /spec/maxUnavailable
+  value: 1

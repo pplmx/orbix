@@ -173,3 +173,9 @@ CPU, and prefill and batches stay there too. This mode is deliberately **not bit
 compared with a tolerance; the row-dot path above remains the exact default. Both modes share the
 same worker, context and Close lifecycle, and [Performance](performance.md) records the measured
 ceiling of each.
+
+[`internal/parallel`](../internal/parallel/doc.go) is an off-path planner, not a backend: it
+computes contiguous expert shards and prefill/KV context chunks for the EP/PCP/DCP strategies
+and is tested without a CUDA context. PP and TP have their own serving paths in `internal/llama`;
+the EP and context-parallel planners are the skeletons those paths will consume once a MoE or
+long-context checkpoint is available.

@@ -130,11 +130,13 @@ func gpuDevicesFlag(fs *flag.FlagSet) *string {
 			"--parallel pp, --gpu-fast and --gpu-full, and is exclusive with --gpu-device")
 }
 
-// parallelFlag registers the multi-device strategy name. Only pp is implemented today.
+// parallelFlag registers the multi-device strategy name. PP and TP are wired
+// into the engine; the EP/PCP/DCP planners exist but have no serving path yet.
 func parallelFlag(fs *flag.FlagSet) *string {
 	return fs.String("parallel", "",
-		"multi-device strategy: pp (pipeline) or tp (tensor, FFN sharded); empty means "+
-			"the single-device --gpu-device and --gpu-full path")
+		"multi-device strategy: pp (pipeline) or tp (tensor: q-head and FFN shards); "+
+			"ep/pcp/dcp are planned but not wired; empty means the single-device "+
+			"--gpu-device and --gpu-full path")
 }
 
 // parseGPUDevices turns "4,5,6,7" into a slice, refusing negatives, duplicates and empty

@@ -1635,6 +1635,26 @@ replicated norms/residuals/intermediate hidden, rank-0 lm_head. NCCL buffers and
 context add some memory. The next steps are P2P communication that removes the host barrier,
 KV/lm_head sharding, and a batched TP scheduler; none are in this prototype.
 
+### EP and context-parallel status
+
+The data-parallel, pipeline-parallel and tensor-parallel paths above are wired into the engine
+and measured on Qwen2.5-0.5B. Expert parallel (EP) and prefill/decode context parallel
+(PCP/DCP) are not wired: the repository has planners and synthetic tests, not a serving path.
+
+[`internal/parallel`](../internal/parallel/plan.go) computes contiguous expert ranges
+(`PlanExperts`), routes expert ids to their owner (`Route`), and splits prefill positions or KV
+heads into contiguous context chunks (`PlanContext`, `PlanKVHeads`). The planners reject empty
+ranges, duplicate expert ids and out-of-range experts, and their tests cover completeness and
+remainders without a CUDA context.
+
+Why they stop there: EP needs a mixture-of-experts checkpoint whose expert tensors can be
+uploaded to the device, and PCP/DCP need a long-context workload where splitting the sequence
+buys more than the all-gather costs. The only checkpoint used for these measurements is dense
+Qwen2.5-0.5B, so an EP or context-parallel throughput number would measure the synthetic fixture,
+not the strategy. The next implementation step is to wire the planner into a MoE/long-context
+checkpoint and record the all-gather/all-to-all cost; until then, do not read the planner tests
+as an inference speed result.
+
 ## Roadmap
 
 The roadmap is a learning path as much as a feature list. Each version adds one conceptual layer.
@@ -1663,7 +1683,8 @@ schedule; the distinction matters because a reader who wants v0.5's notes will n
 
 Every version on that list is complete, which means less than a green checklist suggests: each
 layer has an implementation correct against its reference and small enough to read. It does not
-mean production-ready -- there is no GPU path, no queuing beyond one process, and no architecture
+mean production-ready -- the GPU paths are single-node only, there is no queuing beyond one
+process, and no architecture
 beyond the Llama family. The roadmap was a reading order, and it is finished.
 
 ## Design principles

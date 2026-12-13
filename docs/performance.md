@@ -1751,6 +1751,39 @@ to two ranks and an even q/KV split, and long-context decode was not benchmarked
 GPU was shared. The next step is PCP position splitting with host all-gather, then moving prefill
 attention onto the DCP ranks.
 
+## Prefill context parallel
+
+PCP is a two-rank CPU prototype (`PrefillContextParallel2`, not wired into the CLI). The prompt is
+split into two contiguous position chunks. Rank 0 holds a replicated CPU model and prefills the
+first chunk into its cache; its K/V is then copied into rank 1's empty cache (the host
+all-gather), and rank 1 prefills the second chunk with that prefix and produces the last logits.
+Each rank recomputes the full model for its own positions; only the K/V crosses between ranks.
+
+The prototype is **sequential**, because the existing CPU prefill has no per-layer split: rank 1
+cannot start until rank 0's K/V is gathered. It still exercises the position split, the explicit
+K/V gather and the last-rank logits path, and it avoids the full prompt's quadratic attention on
+each chunk.
+
+### Correctness and cost
+
+`TestPrefillContextParallel2` compares the final logits with a full CPU prefill for prompts of
+512, 1,024 and 4,096 tokens; all are within the fast-path tolerance and greedy tokens agree.
+
+| prompt | full CPU | PCP2   | ratio | K/V all-gather |
+| ------ | -------- | ------ | ----- | -------------- |
+| 512    | 3.91 s   | 3.97 s | 1.02x | 6 MiB          |
+| 1,024  | 8.80 s   | 8.31 s | 0.94x | 12 MiB         |
+| 4,096  | 64.9 s   | 51.0 s | 0.79x | 50 MiB         |
+
+The 4k case is faster only because the two halves' attention is quadratic in half the positions;
+the two prefills still run one after the other. At 512/1k the all-gather and the second model's
+setup cancel the saving. There is no parallel-rank speedup to claim.
+
+Limitations: CPU-only, sequential, K/V gather via a full contiguous-cache copy (paged cache not
+supported by the helper), two replicated full models, no CLI wiring. A real PCP would split each
+layer's QKV across ranks, all-gather K/V per layer, and run the two causal attention halves
+concurrently; that is the next step, along with 8k/16k verification.
+
 ## Roadmap
 
 The roadmap is a learning path as much as a feature list. Each version adds one conceptual layer.

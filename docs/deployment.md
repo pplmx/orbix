@@ -1127,6 +1127,26 @@ the point of the disconnect shape -- one cancelled sequence per early close -- a
 `active=queued=0` is the drain check. A run with a 429, a 404 or a non-zero final gauge exits 1;
 see the exit-status list above.
 
+### GPU parallel soak
+
+The same mixed harness against a four-GPU PP deployment on one A100 host, Qwen2.5-0.5B Q4_0,
+`--gpu-devices 0,1,2,3 --parallel pp --gpu-fast --gpu-full --workers 32 --max-active 8
+--max-queued 64 --blocks 2048 --block-size 16`. Both runs drained to `active=0 queued=0` with
+every offered request 2xx:
+
+| Concurrency | Requests in 60 s |     p50 |     p95 | 2xx/5xx |
+| ----------- | ---------------: | ------: | ------: | ------- |
+| 8           |              175 |  2.72 s |  5.74 s | 175 / 0 |
+| 32          |              194 | 12.47 s | 17.24 s | 194 / 0 |
+
+The important sizing result is the 503 path, not the second latency row: with `--max-queued 16`
+the 32-request run was refused with `too many requests waiting (16 queued for 8 active slots)`.
+Raising the queue to 64 removed the 5xx but moved the cost into queueing latency. Size
+`max-active + max-queued` for the offered concurrency, then set a rate limit or add replicas when
+the latency target binds. `/metrics` exposes the per-rank `orbix_gpu_calls_total`,
+`orbix_gpu_kernels_total` and `orbix_gpu_device_ms_total` families, so a scrape can confirm that
+every PP stage is doing work rather than one rank carrying the token.
+
 ## Limits
 
 - **CPU inference by default; the GPU paths are prototypes.** `internal/cuda` binds the driver and

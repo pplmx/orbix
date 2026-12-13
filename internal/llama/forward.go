@@ -56,6 +56,7 @@ type Model struct {
 	tp []*qmat.GPU
 	// tpWidths is each rank's local FFN width; the counters describe host all-reduce work.
 	tpWidths         []int
+	tpHeads          []int
 	tpAllReduceCalls uint64
 	tpAllReduceBytes uint64
 	// deviceSlots and deviceSlotFree map a cache to one of the fixed device KV slots. A Model is

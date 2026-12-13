@@ -37,6 +37,21 @@ func (m *Model) enableTP(devices []int) error {
 	if start != cfg.FFN {
 		return fmt.Errorf("llama: TP FFN split covers %d of %d rows", start, cfg.FFN)
 	}
+	headWidths := make([]int, len(devices))
+	headStarts := make([]int, len(devices))
+	hbase, hrem := cfg.Heads/len(devices), cfg.Heads%len(devices)
+	head := 0
+	for i := range devices {
+		w := hbase
+		if i < hrem {
+			w++
+		}
+		headStarts[i], headWidths[i] = head, w
+		head += w
+	}
+	if head != cfg.Heads {
+		return fmt.Errorf("llama: TP q-head split covers %d of %d heads", head, cfg.Heads)
+	}
 	ranks := make([]*qmat.GPU, 0, len(devices))
 	fail := func(err error) error {
 		for _, g := range ranks {
@@ -52,6 +67,8 @@ func (m *Model) enableTP(devices []int) error {
 		ranks = append(ranks, g)
 		local := widths[r]
 		ffnStart := starts[r]
+		qStart := headStarts[r]
+		qHeads := headWidths[r]
 		layers := make([]qmat.DeviceAttentionLayer, 0, cfg.Layers)
 		for l := range cfg.Layers {
 			layer := &m.W.Layers[l]
@@ -59,9 +76,17 @@ func (m *Model) enableTP(devices []int) error {
 				layer.qGate == nil || layer.qUp == nil || layer.qDown == nil {
 				return fail(fmt.Errorf("llama: TP layer %d is missing an encoded projection", l))
 			}
-			qkv, err := g.UploadFastGroup([]*qmat.Matrix{layer.qwq, layer.qwk, layer.qwv})
+			qLocal, err := shardQ(layer, qStart, qHeads, cfg.Hidden, cfg.HeadDim)
+			if err != nil {
+				return fail(fmt.Errorf("llama: TP rank %d layer %d q shard: %w", r, l, err))
+			}
+			qkv, err := g.UploadFastGroup([]*qmat.Matrix{qLocal, layer.qwk, layer.qwv})
 			if err != nil {
 				return fail(fmt.Errorf("llama: TP rank %d layer %d qkv: %w", r, l, err))
+			}
+			oLocal, err := shardO(layer, qStart, qHeads, cfg.HeadDim)
+			if err != nil {
+				return fail(fmt.Errorf("llama: TP rank %d layer %d o shard: %w", r, l, err))
 			}
 			gateUp, err := shardGateUp(g, layer, ffnStart, local, cfg.Hidden)
 			if err != nil {
@@ -71,18 +96,24 @@ func (m *Model) enableTP(devices []int) error {
 			if err != nil {
 				return fail(fmt.Errorf("llama: TP rank %d layer %d down: %w", r, l, err))
 			}
-			if err := g.UploadFast([]*qmat.Matrix{layer.qwo, down}); err != nil {
+			if err := g.UploadFast([]*qmat.Matrix{oLocal, down}); err != nil {
 				return fail(fmt.Errorf("llama: TP rank %d layer %d o/down: %w", r, l, err))
+			}
+			qb := layer.qBias
+			if len(qb) >= (qStart+qHeads)*cfg.HeadDim {
+				qb = qb[qStart*cfg.HeadDim : (qStart+qHeads)*cfg.HeadDim]
 			}
 			layers = append(layers, qmat.DeviceAttentionLayer{
 				QKV:      qkv,
-				O:        layer.qwo,
+				O:        oLocal,
 				GateUp:   gateUp,
 				Down:     down,
 				FFN:      local,
+				QHeads:   qHeads,
+				QStart:   qStart,
 				AttnNorm: layer.attnNorm,
 				FFNNorm:  layer.ffnNorm,
-				QBias:    layer.qBias,
+				QBias:    qb,
 				KBias:    layer.kBias,
 				VBias:    layer.vBias,
 			})
@@ -121,10 +152,43 @@ func (m *Model) enableTP(devices []int) error {
 	}
 	m.tp = ranks
 	m.tpWidths = widths
+	m.tpHeads = headWidths
 	m.deviceAttention = true
 	m.deviceSlots = make(map[Cache]int, deviceMaxSeqs)
 	m.deviceSlotFree = make([]bool, deviceMaxSeqs)
 	return nil
+}
+
+// shardQ builds one rank's q-projection row slice: qStart*headDim rows of the full q matrix.
+func shardQ(layer *layer, qStart, qHeads, hidden, headDim int) (*qmat.Matrix, error) {
+	full := make([]float32, layer.qwq.Rows()*hidden)
+	if err := layer.qwq.Dequantize(full); err != nil {
+		return nil, err
+	}
+	localRows := qHeads * headDim
+	startRow := qStart * headDim
+	shard := make([]float32, localRows*hidden)
+	for r := range localRows {
+		copy(shard[r*hidden:(r+1)*hidden], full[(startRow+r)*hidden:(startRow+r+1)*hidden])
+	}
+	return qmat.NewFloat32(localRows, hidden, shard)
+}
+
+// shardO builds one rank's output-projection column slice: the columns belonging to its local q
+// heads, giving a hidden x (qHeads*headDim) matrix.
+func shardO(layer *layer, qStart, qHeads, headDim int) (*qmat.Matrix, error) {
+	rows := layer.qwo.Rows()
+	full := make([]float32, rows*layer.qwo.Cols())
+	if err := layer.qwo.Dequantize(full); err != nil {
+		return nil, err
+	}
+	localCols := qHeads * headDim
+	startCol := qStart * headDim
+	shard := make([]float32, rows*localCols)
+	for r := range rows {
+		copy(shard[r*localCols:(r+1)*localCols], full[r*layer.qwo.Cols()+startCol:r*layer.qwo.Cols()+startCol+localCols])
+	}
+	return qmat.NewFloat32(rows, localCols, shard)
 }
 
 // shardGateUp builds this rank's [gate | up] row shard as one F32 matrix and uploads it as a
@@ -205,6 +269,9 @@ func (m *Model) TPGPUStats() []qmat.GPUStats {
 
 // TPWidths returns the FFN row width assigned to each rank.
 func (m *Model) TPWidths() []int { return m.tpWidths }
+
+// TPHeads returns the local q-head count per rank.
+func (m *Model) TPHeads() []int { return m.tpHeads }
 
 // TPAllReduce returns how many host reductions and bytes the TP decode path performed.
 func (m *Model) TPAllReduce() (calls, bytes uint64) { return m.tpAllReduceCalls, m.tpAllReduceBytes }

@@ -1286,6 +1286,19 @@ func TestTensorParallelMatchesSingle(t *testing.T) {
 			if widths := m.TPWidths(); len(widths) != ranks {
 				t.Fatalf("%d TP widths for %d ranks", len(widths), ranks)
 			}
+			heads := m.TPHeads()
+			if len(heads) != ranks {
+				t.Fatalf("%d TP head counts for %d ranks", len(heads), ranks)
+			}
+			wantHeads := []int{7, 7}
+			if ranks == 4 {
+				wantHeads = []int{4, 4, 3, 3}
+			}
+			for i := range wantHeads {
+				if heads[i] != wantHeads[i] {
+					t.Fatalf("TP%d head split %v, want %v", ranks, heads, wantHeads)
+				}
+			}
 			cache, err := NewKVCache(cfg, 32)
 			if err != nil {
 				t.Fatal(err)

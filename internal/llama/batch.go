@@ -498,24 +498,36 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 					if pos >= len(rot.cos) {
 						return nil, fmt.Errorf("llama: TP position %d outside the rope table (%d)", pos, len(rot.cos))
 					}
-					partials := make([]float32, cfg.Hidden)
-					var mid []float32
-					for r, g := range m.tp {
-						gotMid, part, err := g.DeviceTPLayer(seq, l, pos, hidden, rot.cos[pos], rot.sin[pos])
+					attnSum := make([]float32, cfg.Hidden)
+					for _, g := range m.tp {
+						part, err := g.DeviceTPAttention(seq, l, pos, hidden, rot.cos[pos], rot.sin[pos])
 						if err != nil {
 							return nil, err
 						}
-						if r == 0 {
-							mid = gotMid
+						for j := range attnSum {
+							attnSum[j] += part[j]
 						}
-						for j := range partials {
-							partials[j] += part[j]
+						m.tpAllReduceCalls++
+						m.tpAllReduceBytes += uint64(cfg.Hidden * 4)
+					}
+					mid := make([]float32, cfg.Hidden)
+					for j := range mid {
+						mid[j] = hidden[j] + attnSum[j]
+					}
+					ffnSum := make([]float32, cfg.Hidden)
+					for _, g := range m.tp {
+						part, err := g.DeviceTPFFN(l, mid)
+						if err != nil {
+							return nil, err
+						}
+						for j := range ffnSum {
+							ffnSum[j] += part[j]
 						}
 						m.tpAllReduceCalls++
 						m.tpAllReduceBytes += uint64(cfg.Hidden * 4)
 					}
 					for j := range hidden {
-						hidden[j] = mid[j] + partials[j]
+						hidden[j] = mid[j] + ffnSum[j]
 					}
 				}
 				logits, err := m.tp[0].DeviceTPFinish(hidden)

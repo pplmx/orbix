@@ -44,7 +44,10 @@ type DeviceAttentionLayer struct {
 	Down   *Matrix
 	// FFN is this layer's local gate/up width and down column count. Zero means the global
 	// config FFN; tensor-parallel stages set it to their shard width.
-	FFN      int
+	FFN int
+	// QHeads and QStart select the local query heads; zero QHeads means all cfg.Heads.
+	QHeads   int
+	QStart   int
 	AttnNorm []float32
 	FFNNorm  []float32
 	QBias    []float32
@@ -94,6 +97,8 @@ type deviceAttentionLayerState struct {
 	gateUp   *FastGroup
 	down     *Matrix
 	ffn      int
+	qHeads   int
+	qStart   int
 	attnNorm cuda.Buffer
 	ffnNorm  cuda.Buffer
 	qb       cuda.Buffer
@@ -272,7 +277,16 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 			if ffn <= 0 || ffn > cfg.FFN {
 				return fmt.Errorf("qmat: device layer %d has FFN width %d outside (0,%d]", i, ffn, cfg.FFN)
 			}
-			ls := deviceAttentionLayerState{qkv: layer.QKV, o: layer.O, gateUp: layer.GateUp, down: layer.Down, ffn: ffn}
+			qHeads := layer.QHeads
+			if qHeads == 0 {
+				qHeads = cfg.Heads
+			}
+			if qHeads <= 0 || layer.QStart < 0 || layer.QStart+qHeads > cfg.Heads {
+				return fmt.Errorf("qmat: device layer %d q heads [%d,%d) outside [0,%d)",
+					i, layer.QStart, layer.QStart+qHeads, cfg.Heads)
+			}
+			ls := deviceAttentionLayerState{qkv: layer.QKV, o: layer.O, gateUp: layer.GateUp,
+				down: layer.Down, ffn: ffn, qHeads: qHeads, qStart: layer.QStart}
 			uploadBias := func(v []float32, n int, what string) (cuda.Buffer, error) {
 				if v == nil {
 					v = zeros(n)
@@ -286,7 +300,7 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 				}
 				return b, nil
 			}
-			if ls.qb, err = uploadBias(layer.QBias, qdim, "q bias"); err != nil {
+			if ls.qb, err = uploadBias(layer.QBias, qHeads*cfg.HeadDim, "q bias"); err != nil {
 				return err
 			}
 			if ls.kb, err = uploadBias(layer.KBias, kvdim, "k bias"); err != nil {
@@ -484,6 +498,7 @@ func (g *GPU) DeviceAttention(seq, layer, pos int, x, cos, sin []float32) (out, 
 		headsArg3, kvHeadsArg3, headDimArg3 := int32(cfg.Heads), int32(cfg.KVHeads), int32(cfg.HeadDim)
 		maxPosArg3, nposArg, groupArg := int32(cfg.MaxPos), int32(pos+1), int32(group)
 		scaleArg := cfg.Scale
+		qStartArg := int32(0)
 		if err := st.attn.attnK.LaunchOn(fast.stream,
 			cuda.Dim3{X: uint32(cfg.Heads), Y: 1, Z: 1},
 			cuda.Dim3{X: 128, Y: 1, Z: 1},
@@ -492,7 +507,7 @@ func (g *GPU) DeviceAttention(seq, layer, pos int, x, cos, sin []float32) (out, 
 				unsafe.Pointer(&scoresPtr), unsafe.Pointer(&outPtr),
 				unsafe.Pointer(&headsArg3), unsafe.Pointer(&kvHeadsArg3), unsafe.Pointer(&headDimArg3),
 				unsafe.Pointer(&maxPosArg3), unsafe.Pointer(&nposArg), unsafe.Pointer(&groupArg),
-				unsafe.Pointer(&scaleArg),
+				unsafe.Pointer(&scaleArg), unsafe.Pointer(&qStartArg),
 			}); err != nil {
 			return err
 		}
@@ -662,12 +677,13 @@ func (g *GPU) DeviceForward(seq, pos int, x []float32, cos, sin [][]float32) ([]
 			headsArg3, kvHeadsArg3, headDimArg3 := int32(cfg.Heads), int32(cfg.KVHeads), int32(cfg.HeadDim)
 			maxPosArg3, nposArg, groupArg := int32(cfg.MaxPos), int32(pos+1), int32(cfg.Heads/cfg.KVHeads)
 			scaleArg := cfg.Scale
+			qStartArg := int32(0)
 			if err := st.attn.attnK.LaunchOn(fast.stream,
 				cuda.Dim3{X: uint32(cfg.Heads), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
 				[]unsafe.Pointer{unsafe.Pointer(&attnQPtr), unsafe.Pointer(&attnKPtr), unsafe.Pointer(&attnVPtr),
 					unsafe.Pointer(&scoresPtr), unsafe.Pointer(&attnOutPtr),
 					unsafe.Pointer(&headsArg3), unsafe.Pointer(&kvHeadsArg3), unsafe.Pointer(&headDimArg3),
-					unsafe.Pointer(&maxPosArg3), unsafe.Pointer(&nposArg), unsafe.Pointer(&groupArg), unsafe.Pointer(&scaleArg)}); err != nil {
+					unsafe.Pointer(&maxPosArg3), unsafe.Pointer(&nposArg), unsafe.Pointer(&groupArg), unsafe.Pointer(&scaleArg), unsafe.Pointer(&qStartArg)}); err != nil {
 				return err
 			}
 			if err := fast.handle.SgemvRowMajor(uintptr(oBuf.Ptr()), uintptr(st.attn.attnBuf.Ptr()),

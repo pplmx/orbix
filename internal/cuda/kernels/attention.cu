@@ -71,14 +71,15 @@ extern "C" __global__ void attention_decode(const float* q,
                                             float* scores,
                                             float* out,
                                             int heads, int kvHeads, int headDim,
-                                            int maxPos, int npos, int group, float scale) {
+                                            int maxPos, int npos, int group, float scale,
+                                            int qHeadStart) {
     int h = blockIdx.x;
     if (h >= heads) {
         return;
     }
     int tid = threadIdx.x;
     int nthreads = blockDim.x;
-    int kv = h / group;
+    int kv = (qHeadStart + h) / group;
     const float* qh = q + h * headDim;
     const float* kh = kcache + (long long)kv * maxPos * headDim;
     const float* vh = vcache + (long long)kv * maxPos * headDim;

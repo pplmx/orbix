@@ -126,8 +126,10 @@ It still requires `--gpu-fast` and `--gpu-full`; the last stage owns the final n
 See [Performance](performance.md#pipeline-parallel) for PP2/PP4 numbers and the per-card memory
 split.
 
-`--parallel tp` keeps attention and KV replicated on every rank and splits the FFN: gate/up by
-output rows and down by input columns, with a host all-reduce of each layer's local FFN partial.
+`--parallel tp` shards q attention heads (7/7 for TP2, 4/4/3/3 for TP4) and the FFN: each rank
+projects and attends only its local heads, uses the o columns for those heads, and runs a local
+gate/up→SiLU→down shard. KV heads and the KV cache stay replicated; two host all-reduces per layer
+sum the attention and FFN partials.
 It is a correctness/memory prototype, not a throughput win yet; [Performance](performance.md#tensor-parallel)
 has the TP2/TP4 numbers, the per-layer all-reduce byte count, and the remaining attention-head
 work.

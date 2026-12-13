@@ -193,6 +193,7 @@ func TestAttentionKernels(t *testing.T) {
 		kcp, vcp, scp, op := kBuf.Ptr(), vBuf.Ptr(), scoresBuf.Ptr(), outBuf.Ptr()
 		hd, kvd, hdim, mp, np, grp := heads, kvHeads, headDim, maxPos, npos, 2
 		scaleArg := 1 / float32(math.Sqrt(float64(headDim)))
+		qStartArg := int32(0)
 		if err := ks["attention_decode"].Launch(
 			cuda.Dim3{X: uint32(hd), Y: 1, Z: 1},
 			cuda.Dim3{X: 128, Y: 1, Z: 1},
@@ -200,7 +201,7 @@ func TestAttentionKernels(t *testing.T) {
 				unsafe.Pointer(&qptr), unsafe.Pointer(&kcp), unsafe.Pointer(&vcp),
 				unsafe.Pointer(&scp), unsafe.Pointer(&op),
 				unsafe.Pointer(&hd), unsafe.Pointer(&kvd), unsafe.Pointer(&hdim), unsafe.Pointer(&mp),
-				unsafe.Pointer(&np), unsafe.Pointer(&grp), unsafe.Pointer(&scaleArg),
+				unsafe.Pointer(&np), unsafe.Pointer(&grp), unsafe.Pointer(&scaleArg), unsafe.Pointer(&qStartArg),
 			}); err != nil {
 			t.Fatalf("attention_decode: %v", err)
 		}

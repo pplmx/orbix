@@ -147,9 +147,10 @@ func cmdBench(args []string) error {
 		*maxTokens, total, *concurrency, schedPolicy, eng.Model().Runner().Workers())
 	if tp := eng.Model().TPGPUStats(); len(tp) > 0 {
 		widths := eng.Model().TPWidths()
+		heads := eng.Model().TPHeads()
 		for i, st := range tp {
-			fmt.Printf("gpu-tp:      rank %d device %d FFN width %d, %s fast weights\n",
-				i, st.Device, widths[i], humanBytes(st.FastWeightBytes))
+			fmt.Printf("gpu-tp:      rank %d device %d q heads %d FFN width %d, %s fast weights\n",
+				i, st.Device, heads[i], widths[i], humanBytes(st.FastWeightBytes))
 		}
 		fmt.Printf("gpu-full:    whole-layer device forward, %d TP ranks (non-bit-exact)\n", len(tp))
 	} else if pp := eng.Model().PPGPUStats(); len(pp) > 0 {

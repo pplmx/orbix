@@ -5,6 +5,12 @@ environment variable shared by every command, so a shell can point every command
 checkpoint. `serve` also reads `ORBIX_API_KEY` when neither `--api-key` nor
 `--api-key-file` is given.
 
+The GPU paths also read `ORBIX_CUDA_LIB_DIR` to resolve `libcublas.so.12` and `libnccl.so.2`
+from a non-system toolkit or a mounted library directory; `ORBIX_CUBLAS_LIB` and
+`ORBIX_NCCL_LIB` name the exact files and take precedence. The defaults are the bare sonames,
+which is what the CUDA runtime image and a normal toolkit installation provide. `orbix gpu-info`
+reports whether both images load.
+
 **Figures marked "measured" in this document are snapshots, not thresholds.** They came from one
 machine at one time and move with the checkpoint, the host's load and the allocator. What does
 not move -- a default value, a bound, an arithmetic relation between two cells -- is stated as

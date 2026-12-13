@@ -39,6 +39,7 @@ var (
 	cuCtxSynchronize          func() CUresult
 	cuMemAlloc                func(*uint64, uint64) CUresult
 	cuMemFree                 func(uint64) CUresult
+	cuMemGetInfo              func(*uint64, *uint64) CUresult
 	cuMemcpyHtoD              func(uint64, unsafe.Pointer, uint64) CUresult
 	cuMemcpyDtoH              func(unsafe.Pointer, uint64, uint64) CUresult
 	cuMemHostAlloc            func(*unsafe.Pointer, uintptr, uint32) CUresult
@@ -93,6 +94,7 @@ func load() error {
 			{"cuCtxSynchronize", &cuCtxSynchronize},
 			{"cuMemAlloc_v2", &cuMemAlloc},
 			{"cuMemFree_v2", &cuMemFree},
+			{"cuMemGetInfo_v2", &cuMemGetInfo},
 			{"cuMemcpyHtoD_v2", &cuMemcpyHtoD},
 			{"cuMemcpyDtoH_v2", &cuMemcpyDtoH},
 			{"cuMemHostAlloc", &cuMemHostAlloc},
@@ -380,6 +382,21 @@ func (c *Context) Alloc(nbytes int) (Buffer, error) {
 		return Buffer{}, &DriverError{Op: "cuMemAlloc", Code: r}
 	}
 	return Buffer{ptr: DevicePtr(ptr), size: nbytes}, nil
+}
+
+// MemInfo reports the free and total device memory visible to the current context.
+//
+// The result is a snapshot: another process can consume the free bytes between this call and
+// the next Alloc, which is why callers still handle an allocation failure. It is useful at
+// load time to reject a configuration before a partly allocated model is abandoned.
+func (c *Context) MemInfo() (free, total uint64, err error) {
+	if err := c.check("cuMemGetInfo"); err != nil {
+		return 0, 0, err
+	}
+	if r := cuMemGetInfo(&free, &total); r != 0 {
+		return 0, 0, &DriverError{Op: "cuMemGetInfo", Code: r}
+	}
+	return free, total, nil
 }
 
 // Upload copies data into a new allocation, so the caller can drop data immediately.

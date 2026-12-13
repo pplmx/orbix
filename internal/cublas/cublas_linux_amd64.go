@@ -4,6 +4,8 @@ package cublas
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"unsafe"
 
@@ -85,9 +87,10 @@ var (
 
 func load() error {
 	loadOnce.Do(func() {
-		handle, err := purego.Dlopen("libcublas.so.12", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+		name := libraryPath()
+		handle, err := purego.Dlopen(name, purego.RTLD_NOW|purego.RTLD_GLOBAL)
 		if err != nil {
-			loadErr = fmt.Errorf("cublas: dlopen libcublas.so.12: %w", err)
+			loadErr = fmt.Errorf("cublas: dlopen %s: %w", name, err)
 			return
 		}
 		symbols := []struct {
@@ -110,6 +113,20 @@ func load() error {
 		}
 	})
 	return loadErr
+}
+
+// libraryPath resolves the cuBLAS image at run time. ORBIX_CUBLAS_LIB names an exact file;
+// ORBIX_CUDA_LIB_DIR is the directory form, matching yzma's YZMA_LIB convention for a
+// non-system toolkit install. The bare soname remains the default so the container image and a
+// normal toolkit installation need no configuration.
+func libraryPath() string {
+	if p := os.Getenv("ORBIX_CUBLAS_LIB"); p != "" {
+		return p
+	}
+	if dir := os.Getenv("ORBIX_CUDA_LIB_DIR"); dir != "" {
+		return filepath.Join(dir, "libcublas.so.12")
+	}
+	return "libcublas.so.12"
 }
 
 // Available reports whether libcublas.so.12 could be loaded and its symbols resolved. It does

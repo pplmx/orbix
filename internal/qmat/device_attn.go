@@ -128,6 +128,14 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 		if _, err := st.ensureFast(); err != nil {
 			return err
 		}
+		if need := deviceAttentionBytes(cfg, layers); need > 0 {
+			if free, total, err := st.ctx.MemInfo(); err == nil && free < need+(64<<20) {
+				return fmt.Errorf("qmat: device attention needs %d MiB (KV %d MiB, scratch %d MiB) "+
+					"but only %d MiB of %d MiB is free; reduce --max-active/--context or use a larger device",
+					need>>20, deviceAttentionKVBytes(cfg, layers)>>20, (need-deviceAttentionKVBytes(cfg, layers))>>20,
+					free>>20, total>>20)
+			}
+		}
 		state := &deviceAttentionState{cfg: cfg}
 		module, err := st.ctx.LoadPTX(cuda.AttentionPTX())
 		if err != nil {
@@ -378,6 +386,49 @@ func (g *GPU) UploadDeviceKV(seq, layer, kvHead int, k, v []float32, n int) erro
 		}
 		return nil
 	})
+}
+
+// deviceAttentionKVBytes is the device memory the per-sequence K/V caches take. The two buffers
+// are allocated per layer; the weights are already resident when the preflight runs.
+func deviceAttentionKVBytes(cfg DeviceAttentionConfig, layers []DeviceAttentionLayer) uint64 {
+	perLayer := uint64(cfg.MaxSeqs) * uint64(cfg.KVHeads) * uint64(cfg.MaxPos) *
+		uint64(cfg.HeadDim) * 4 * 2
+	return perLayer * uint64(len(layers))
+}
+
+// deviceAttentionBytes is a conservative load-time estimate of the scratch the whole-layer path
+// allocates after the weights. It is deliberately an over-estimate by a small amount: refusing a
+// configuration that would have fit is recoverable (raise memory or lower --max-active), while
+// allocating half a model and failing is not.
+func deviceAttentionBytes(cfg DeviceAttentionConfig, layers []DeviceAttentionLayer) uint64 {
+	qdim := uint64(cfg.Heads * cfg.HeadDim)
+	kvdim := uint64(cfg.KVHeads * cfg.HeadDim)
+	hidden := uint64(cfg.Hidden)
+	ffn := uint64(cfg.FFN)
+	half := uint64(cfg.RopeDim / 2)
+	need := deviceAttentionKVBytes(cfg, layers)
+	need += (qdim + 2*kvdim) * 4 // qkv
+	need += qdim * 4             // attention output
+	need += hidden * 4           // o projection
+	need += 2 * ffn * 4          // gate/up scratch
+	need += hidden * 4           // FFN down output
+	need += 3 * hidden * 4       // hidden, normed hidden, residual scratch
+	need += 2 * uint64(cfg.Layers) * half * 4
+	need += uint64(cfg.Heads) * uint64(cfg.MaxPos) * 4
+	need += 2 * uint64(cfg.RopeDim/2) * 4
+	if cfg.Final {
+		need += uint64(cfg.VocabSize) * 4
+	}
+	for _, layer := range layers {
+		qHeads := layer.QHeads
+		if qHeads == 0 {
+			qHeads = cfg.Heads
+		}
+		need += uint64(qHeads*cfg.HeadDim) * 4
+		need += 2 * kvdim * 4
+		need += 2 * hidden * 4
+	}
+	return need
 }
 
 // DeviceAttention runs one layer's qkv projection, RoPE, KV append, decode attention and output

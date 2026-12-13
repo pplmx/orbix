@@ -6,15 +6,16 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/pplmx/orbix/internal/cublas"
 	"github.com/pplmx/orbix/internal/cuda"
+	"github.com/pplmx/orbix/internal/nccl"
 )
 
 // cmdGPUInfo implements "orbix gpu-info".
 //
-// It reports what the driver advertises, not what the engine uses: no inference path in orbix
-// runs on the GPU today. The command exists so an operator can tell "no driver", "driver but
-// no device" and "device visible" apart without nvidia-smi, and so the binding has a caller
-// outside its tests.
+// It reports what the driver advertises plus whether the optional cuBLAS/NCCL images load. That
+// is the same preflight the GPU flags need: a driver without cublas passes gpu-info's device
+// section but cannot run --gpu-fast, and a TP/DCP deployment also needs NCCL.
 //
 // The error is returned rather than printed because the three cases already carry their own
 // sentences: ErrUnsupported names the platform, a dlopen failure names libcuda, and a zero
@@ -48,10 +49,16 @@ func cmdGPUInfo(args []string) error {
 		report := struct {
 			DriverVersion string         `json:"driver_version"`
 			Devices       []deviceReport `json:"devices"`
+			Libraries     struct {
+				CUBLAS bool `json:"cublas"`
+				NCCL   bool `json:"nccl"`
+			} `json:"libraries"`
 		}{
 			DriverVersion: driverVersionString(version),
 			Devices:       make([]deviceReport, 0, len(devices)),
 		}
+		report.Libraries.CUBLAS = cublas.Available()
+		report.Libraries.NCCL = nccl.Available()
 		for _, d := range devices {
 			major, minor := d.ComputeCapability()
 			report.Devices = append(report.Devices, deviceReport{
@@ -68,12 +75,20 @@ func cmdGPUInfo(args []string) error {
 
 	fmt.Printf("CUDA driver %s\n", driverVersionString(version))
 	fmt.Printf("devices: %d\n", len(devices))
+	fmt.Printf("libraries: cublas=%s nccl=%s\n", availability(cublas.Available()), availability(nccl.Available()))
 	for _, d := range devices {
 		major, minor := d.ComputeCapability()
 		fmt.Printf("  %d  %s  %d MiB  compute %d.%d\n",
 			d.Index(), d.Name(), d.TotalMem()>>20, major, minor)
 	}
 	return nil
+}
+
+func availability(ok bool) string {
+	if ok {
+		return "available"
+	}
+	return "unavailable"
 }
 
 // driverVersionString renders the encoding cuDriverGetVersion returns, where 13020 is 13.2.

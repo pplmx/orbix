@@ -4,6 +4,8 @@ package nccl
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"unsafe"
 
@@ -75,9 +77,10 @@ var (
 
 func load() error {
 	loadOnce.Do(func() {
-		handle, err := purego.Dlopen("libnccl.so.2", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+		name := libraryPath()
+		handle, err := purego.Dlopen(name, purego.RTLD_NOW|purego.RTLD_GLOBAL)
 		if err != nil {
-			loadErr = fmt.Errorf("nccl: dlopen libnccl.so.2: %w", err)
+			loadErr = fmt.Errorf("nccl: dlopen %s: %w", name, err)
 			return
 		}
 		symbols := []struct {
@@ -101,6 +104,19 @@ func load() error {
 		}
 	})
 	return loadErr
+}
+
+// libraryPath resolves NCCL the same way cublas resolves its library: an exact file wins, then
+// the ORBIX_CUDA_LIB_DIR directory, then the system soname. NCCL is often installed outside the
+// CUDA toolkit, so a container that mounts only libnccl needs no rebuild.
+func libraryPath() string {
+	if p := os.Getenv("ORBIX_NCCL_LIB"); p != "" {
+		return p
+	}
+	if dir := os.Getenv("ORBIX_CUDA_LIB_DIR"); dir != "" {
+		return filepath.Join(dir, "libnccl.so.2")
+	}
+	return "libnccl.so.2"
 }
 
 // Available reports whether libnccl.so.2 loads and its symbols resolve.

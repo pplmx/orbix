@@ -46,6 +46,9 @@ func (c *Context) Sync() error { return ErrUnsupported }
 // Alloc reports ErrUnsupported.
 func (c *Context) Alloc(int) (Buffer, error) { return Buffer{}, ErrUnsupported }
 
+// MemInfo reports ErrUnsupported.
+func (c *Context) MemInfo() (free, total uint64, err error) { return 0, 0, ErrUnsupported }
+
 // Upload reports ErrUnsupported.
 func (c *Context) Upload([]byte) (Buffer, error) { return Buffer{}, ErrUnsupported }
 

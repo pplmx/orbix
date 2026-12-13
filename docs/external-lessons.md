@@ -1,0 +1,82 @@
+# Lessons from goinfer and yzma
+
+Two Go projects solve adjacent problems: [goinfer](https://github.com/townsendmerino/goinfer)
+implements the model itself in Go, while [yzma](https://github.com/hybridgroup/yzma) binds the
+llama.cpp shared libraries through purego. Neither is a dependency of Orbix; this page records
+what is worth copying, what Orbix already does, and what is deliberately deferred.
+
+## goinfer: residency is a contract, not a flag
+
+goinfer's CUDA backend is cgo-free and toolkit-free: it dlopens the driver, loads embedded PTX,
+and keeps a dense model resident. The parts that matter to Orbix are its admission rules, not its
+kernel list:
+
+- **A capability matrix decides admission.** `ResidentBackendFeatures` is compared with the
+  features an architecture needs; a backend that lacks a kernel declines at load instead of
+  dropping a feature silently. Orbix's GPUFull path already refuses QK norm, softcap, sliding
+  windows and MoE rather than approximating them, and its mode validators run before the
+  checkpoint is opened. The difference is that Orbix does not publish the matrix as a report; a
+  reader has to infer it from errors.
+- **VRAM is checked before the model is half loaded.** goinfer computes KV bytes per position,
+  compares them with the free memory at load, and fails an explicit `-ctx` that cannot fit with
+  the required and available sizes in the message. A default that does not fit declines instead
+  of failing the boot. Orbix currently lets `cudaMemAlloc` discover the problem, which can leave
+  a partly initialized stage and an opaque `CUDA_ERROR_OUT_OF_MEMORY`.
+- **The decode path is visible.** goinfer prints a `decode path:` line and exposes it on
+  `/health`; a silent fallback is treated as an operational bug, not a convenience. Orbix's
+  banner and per-rank `orbix_gpu_*` metrics serve the same purpose, but the metrics were added
+  after the paths existed.
+- **Fast prefill is a separate kernel family.** goinfer's fused attention (`attn_fused.cu`) and
+  tensor-core int4 GEMM (`gemm_w4a8_mma.cu`) are not bit-identical to its decode path; it gates
+  them on prompt length, documents the numeric divergence and has tests for start-offset and
+  reused-KV provenance. Orbix still prefills on the CPU, which is now the dominant cost for long
+  prompts in every GPU measurement.
+- **Parity gates are per family and counted honestly.** goinfer runs each model family through a
+  logit-parity gate and reports ran/skipped/failed counts; a missing fixture skips. Orbix has
+  real-checkpoint tests for Qwen and TinyMixtral but no family-wide matrix.
+
+## yzma: the library is an external, versioned dependency
+
+yzma loads llama.cpp with `purego` and `ffi`, so the same Go binary can use CUDA, Metal, Vulkan
+or a CPU build. Its operational lessons are about the boundary:
+
+- **The library location is configuration.** `YZMA_LIB` names a directory; the loader resolves
+  platform filenames from it. Orbix hard-coded `libcublas.so.12` and `libnccl.so.2`, which works
+  in the CUDA image but makes a mounted or non-system toolkit a rebuild.
+- **The version is pinned and the download is verified.** yzma's downloader resolves a release
+  manifest, checks SHA-256 digests, and has a `verify` command; tagged yzma releases pin the
+  compatible llama.cpp version in a table. Orbix pins its CUDA base image by tag and documents
+  the digest, but does not verify the runtime libraries it opens.
+- **Backend load failures are reported.** `GGMLBackendLoadErrors` distinguishes "the backend is
+  absent" from "the backend failed to load"; a silent CPU fallback is the failure mode both
+  projects try to avoid. Orbix's `gpu-info` now reports both optional libraries, and the loader
+  errors carry the resolved path.
+- **The binding is not the engine.** yzma deliberately does not reimplement llama.cpp; Orbix
+  deliberately does, to keep the CPU path pure Go. Copying yzma's dependency would remove the
+  pure-Go property, so only its loader discipline transfers.
+
+## What Orbix adopted
+
+- Device load preflight: `cuda.Context.MemInfo` and `qmat.deviceAttentionBytes` compute the
+  whole-layer scratch plus per-sequence K/V cost before allocating it. A configuration that
+  cannot fit fails with the required and free MiB instead of an allocator error.
+- Configurable GPU libraries: `ORBIX_CUDA_LIB_DIR`, `ORBIX_CUBLAS_LIB` and `ORBIX_NCCL_LIB`
+  resolve the two optional images; the error names the path that failed.
+- `orbix gpu-info` reports `libraries: cublas=... nccl=...` in text and under `libraries` in
+  JSON, so a missing image is distinguishable from a missing driver.
+
+## What is deferred, and why
+
+- **GPU prefill / fused attention / tensor-core int4 GEMM.** This is the largest remaining gap:
+  the CPU prefill is 65 s at 4k and 215 s at 8k on Qwen0.5B, while the decode is already
+  device-resident. A faithful port needs a fused causal-attention kernel and a weight-layout
+  change, not a flag.
+- **A family-wide parity matrix.** Orbix's tests cover the checkpoints it ships; adding 68
+  families and a reference runner is a project, not a patch.
+- **A digest-verified library downloader.** The GPU image already pins the base; a downloader
+  would duplicate the package manager and is only worth it if Orbix ships a runtime without the
+  NVIDIA base image.
+- **Decline-to-CPU fallback for an unsupported GPU model.** Orbix treats a requested GPU that
+  cannot serve the model as an error, which is the safer default for a serving deployment. A
+  fallback mode would need the same capability report and a metric that makes the fallback
+  visible.

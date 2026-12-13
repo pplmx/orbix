@@ -363,3 +363,23 @@ func TestCUresultString(t *testing.T) {
 		t.Errorf("DriverError.Error() = %q, want the operation and the CUresult name", message)
 	}
 }
+
+// TestContextMemInfo checks the driver's free/total snapshot on a real context. The exact
+// numbers belong to the machine; the invariants are what the load-time preflight relies on.
+func TestContextMemInfo(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device")
+	}
+	ctx, err := cuda.Open(0)
+	if err != nil {
+		t.Skipf("device 0 unavailable: %v", err)
+	}
+	defer func() { _ = ctx.Close() }()
+	free, total, err := ctx.MemInfo()
+	if err != nil {
+		t.Fatalf("MemInfo: %v", err)
+	}
+	if total == 0 || free > total {
+		t.Fatalf("free=%d total=%d, want 0 < free <= total", free, total)
+	}
+}

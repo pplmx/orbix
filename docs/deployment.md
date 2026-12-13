@@ -728,23 +728,23 @@ Without either, `gpu-info` exits 1 rather than crashing. The specific surfaces:
 - The embedded PTX targets `compute_80`; the injected driver must be recent enough to JIT it
   (measured with 595.45.04 / CUDA 13.2). A driver that is too old fails module load with
   `CUDA_ERROR_UNSUPPORTED_PTX_VERSION`, which the load reports rather than falling back.
-- `serve --gpu-device N` (or the overlay's appended `--gpu-device 0`) uses one device for the
-  single-sequence decode's over-threshold projections. Prefill and batched decode stay on the
-  CPU, the flag implies `--quantized-weights`, and the default (no flag) never opens the driver.
-  A requested GPU that cannot be opened is a load failure, not a silent CPU fallback: remove
-  `--gpu-device` to run the CPU path. [Performance](performance.md) has the measured result and
-  the output-only limitation.
+- `serve --gpu-device N --gpu-fast` dequantizes the encoded matrices to FP32 and runs the
+  single-row projections through cuBLAS; adding `--gpu-full` keeps the whole decode layer on
+  the device (RMSNorm/residual, KV/attention, FFN and lm_head). `--gpu-device` implies
+  `--quantized-weights`, the default (no flag) never opens the driver, and a requested GPU that
+  cannot be opened is a load failure rather than a silent CPU fallback. Prefill and sampling
+  stay on the CPU. [Performance](performance.md) has the measured results.
 - The overlay keeps the base `runAsUser: 65534`, read-only root filesystem and dropped
   capabilities. Device nodes and driver libraries are injected by the NVIDIA runtime/device
   plugin, not granted by adding a privileged container or a hostPath; do not relax the base
   securityContext to make GPU access work.
 
-**Why the overlay is one GPU and not a GPU "pool".** The current device path moves one matrix's
-row-dot (the output projection) to the GPU and keeps attention and feed-forward on the CPU, so a
-second GPU in the same pod would buy nothing and duplicate the model. A GPU node is useful only
-when the checkpoint qualifies for the encoded Q4_0/Q8_0 path and the single-stream latency is
-worth the dispatch cost; a throughput deployment should stay on the CPU manifests or use a GPU
-engine.
+**One GPU per process.** The device backend opens one CUDA context and owns one set of device
+weights; it does not split a model across GPUs. Parallelism across A100s is therefore
+data-parallel: run one replica per GPU and put a load balancer in front. The local
+[`deploy/gpu-parallel/Caddyfile`](../deploy/gpu-parallel/Caddyfile) is the four-GPU example;
+Kubernetes gets the same shape from the overlay plus a Service and a replica count equal to the
+number of GPUs. Tensor parallelism is not implemented.
 
 ### GPU Kubernetes deployment
 
@@ -781,6 +781,37 @@ NVIDIA runtime/device plugin, so no privileged container or hostPath is needed. 
 `/healthz`; a pod whose GPU cannot be opened never reaches it. `just deploy-check` validates the
 overlay's runtime class, resource request/limit, selector/toleration and the inherited non-root
 and readiness fields.
+
+### Data-parallel multi-GPU
+
+For a local or bare-metal GPU node, start one whole-layer replica per GPU and put Caddy's
+least-connections proxy in front:
+
+```bash
+for spec in "4 18110" "5 18111" "6 18112" "7 18113"; do
+  set -- $spec
+  ./bin/orbix serve --model /models/model.gguf --addr 127.0.0.1:$2 \
+    --workers 32 --max-active 8 --max-queued 16 \
+    --gpu-device $1 --gpu-fast --gpu-full &
+done
+caddy run --config deploy/gpu-parallel/Caddyfile
+```
+
+The Caddyfile sends each request to the replica with the fewest in-flight connections, health
+checks `/healthz` every five seconds, and sets `flush_interval -1` so SSE chunks are not
+buffered. The four-GPU smoke measured 594 requests in 60 s at concurrency 32, all 200, against
+177 requests for one GPU at concurrency 8; p95 was 5.91 s against 4.90 s. That is **3.36x**, not
+4x: Caddy's snapshot of in-flight work can be uneven, prefill is still CPU-bound, and the mixed
+load includes embeddings. All four backends must return their device KV slot on a finished or
+cancelled request; the embedding path had to be fixed to do so before the pool stopped returning
+500s.
+
+In Kubernetes, keep the overlay's one-GPU-per-pod request, set `replicas` to the number of GPUs,
+and let the Service balance connections. A rolling update needs one extra GPU for `maxSurge: 1`;
+on an exactly-sized pool set `maxSurge: 0, maxUnavailable: 1`. The overlay must append
+`--gpu-fast --gpu-full` alongside `--gpu-device 0` for the whole-layer path. This is data
+parallelism: every pod holds the full checkpoint, so memory and time-to-first-token do not shrink
+with more GPUs.
 
 ## Baseline before a rollout
 

@@ -909,8 +909,8 @@ def validate_gpu_overlay(report: Report) -> None:
     report.check(
         patch_path,
         "args",
-        arg_values[-2:] == ["--gpu-device", "0"],
-        "must append --gpu-device 0 to the inherited args",
+        arg_values[-4:] == ["--gpu-device", "0", "--gpu-fast", "--gpu-full"],
+        "must append --gpu-device 0, --gpu-fast and --gpu-full to the inherited args",
     )
 
     # The GPU overlay deliberately does not restate the base's securityContext or probes. Prove

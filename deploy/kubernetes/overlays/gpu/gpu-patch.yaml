@@ -33,3 +33,9 @@
 - op: add
   path: /spec/template/spec/containers/0/args/-
   value: "0"
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --gpu-fast
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --gpu-full

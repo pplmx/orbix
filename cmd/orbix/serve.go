@@ -367,9 +367,13 @@ func cmdServe(args []string) error {
 	if tp := eng.Model().TPGPUStats(); len(tp) > 0 {
 		widths := eng.Model().TPWidths()
 		heads := eng.Model().TPHeads()
+		backend := "host all-reduce"
+		if eng.Model().TPNCCL() {
+			backend = "NCCL"
+		}
 		for i, st := range tp {
-			fmt.Printf("gpu-tp:     rank %d device %d q heads %d FFN width %d, %s fast weights\n",
-				i, st.Device, heads[i], widths[i], humanBytes(st.FastWeightBytes))
+			fmt.Printf("gpu-tp:     rank %d device %d q heads %d FFN width %d, %s fast weights (%s)\n",
+				i, st.Device, heads[i], widths[i], humanBytes(st.FastWeightBytes), backend)
 		}
 		fmt.Printf("gpu-full:   whole-layer device forward, %d TP ranks (non-bit-exact; CPU prefill and sampling)\n", len(tp))
 	} else if pp := eng.Model().PPGPUStats(); len(pp) > 0 {

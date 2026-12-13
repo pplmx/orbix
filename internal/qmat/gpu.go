@@ -10,6 +10,7 @@ import (
 
 	"github.com/pplmx/orbix/internal/cuda"
 	"github.com/pplmx/orbix/internal/gguf"
+	"github.com/pplmx/orbix/internal/nccl"
 )
 
 // ErrGPUClosed is returned by a GPU call made after Close.
@@ -64,9 +65,10 @@ type GPUStats struct {
 // falling back, because falling back after a failed upload or launch would hide the failure that
 // the caller asked for by enabling the device.
 type GPU struct {
-	device int
-	jobs   chan gpuJob
-	done   chan error
+	device  int
+	primary bool
+	jobs    chan gpuJob
+	done    chan error
 
 	mu     sync.Mutex
 	closed bool
@@ -100,6 +102,8 @@ type gpuState struct {
 	fast *fastState
 	// attn is the optional device-KV attention state; nil unless InitDeviceAttention ran.
 	attn *deviceAttentionState
+	// nccl is the optional tensor-parallel communicator, created on this worker's context.
+	nccl *nccl.Comm
 
 	vBuf   cuda.Buffer
 	vCap   int
@@ -121,14 +125,22 @@ type gpuMatrix struct {
 // It fails rather than falls back: a missing driver, an empty device index, a missing PTX image
 // or a device that cannot be used is an error the caller sees at load time, because a
 // --gpu-device that silently ran on the CPU would be a measurement of the wrong thing.
-func OpenGPU(device int) (*GPU, error) {
+func OpenGPU(device int) (*GPU, error) { return openGPU(device, false) }
+
+// OpenGPUPrimary opens a worker on the device's primary context. The tensor-parallel path uses
+// it because NCCL creates and all-reduces on the primary context; an explicit context would make
+// NCCL operate on a different address space.
+func OpenGPUPrimary(device int) (*GPU, error) { return openGPU(device, true) }
+
+func openGPU(device int, primary bool) (*GPU, error) {
 	if device < 0 {
 		return nil, fmt.Errorf("qmat: GPU device %d: device index must not be negative", device)
 	}
 	g := &GPU{
-		device: device,
-		jobs:   make(chan gpuJob),
-		done:   make(chan error, 1),
+		device:  device,
+		primary: primary,
+		jobs:    make(chan gpuJob),
+		done:    make(chan error, 1),
 	}
 	ready := make(chan error, 1)
 	go g.run(ready)
@@ -141,7 +153,13 @@ func OpenGPU(device int) (*GPU, error) {
 // run is the worker goroutine: open the context and kernels, report readiness, then serve jobs
 // until Close closes the channel. It is the only goroutine that calls into internal/cuda.
 func (g *GPU) run(ready chan<- error) {
-	ctx, err := cuda.Open(g.device)
+	var ctx *cuda.Context
+	var err error
+	if g.primary {
+		ctx, err = cuda.OpenPrimary(g.device)
+	} else {
+		ctx, err = cuda.Open(g.device)
+	}
 	if err != nil {
 		ready <- fmt.Errorf("qmat: GPU device %d: %w", g.device, err)
 		return
@@ -517,6 +535,12 @@ func (st *gpuState) ensureOut(rows int) error {
 // close frees the device state in the order the driver requires: module, buffers, context.
 func (st *gpuState) close() (err error) {
 	var errs []error
+	if st.nccl != nil {
+		if e := st.nccl.Close(); e != nil {
+			errs = append(errs, e)
+		}
+		st.nccl = nil
+	}
 	if st.attn != nil {
 		if e := st.attn.close(st.ctx); e != nil {
 			errs = append(errs, e)

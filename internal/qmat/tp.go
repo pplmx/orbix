@@ -5,6 +5,7 @@ import (
 	"unsafe"
 
 	"github.com/pplmx/orbix/internal/cuda"
+	"github.com/pplmx/orbix/internal/nccl"
 )
 
 // DeviceTPLayer runs one layer's replicated attention and local FFN shard on one tensor-parallel
@@ -447,4 +448,149 @@ func (st *gpuState) tpAttentionLocal(seq, layer, pos int, cos, sin []float32) er
 		return err
 	}
 	return nil
+}
+
+// InitNCCL creates this rank's NCCL communicator on the worker that owns the CUDA context.
+// Every rank must call it concurrently with the same id; the caller dispatches all ranks at once.
+func (g *GPU) InitNCCL(rank, nranks int, id nccl.UniqueID) error {
+	return g.dispatch(func(st *gpuState) error {
+		if st.nccl != nil {
+			return fmt.Errorf("qmat: NCCL communicator is already initialized")
+		}
+		comm, err := nccl.InitRank(nranks, rank, id)
+		if err != nil {
+			return err
+		}
+		if err := st.ctx.MakeCurrent(); err != nil {
+			_ = comm.Close()
+			return err
+		}
+		st.nccl = comm
+		return nil
+	})
+}
+
+// DeviceTPAttentionNCCL runs the local q-head attention and all-reduces its o partial in-place on
+// the device. When x is non-nil it is uploaded first (the first layer of a token); later layers
+// leave the hidden row resident in xDev. The attention residual is applied on the device.
+func (g *GPU) DeviceTPAttentionNCCL(seq, layer, pos int, x, cos, sin []float32) error {
+	return g.dispatch(func(st *gpuState) error {
+		if st.attn == nil || st.nccl == nil {
+			return fmt.Errorf("qmat: device TP attention/NCCL is not initialized")
+		}
+		cfg := st.attn.cfg
+		fast := st.fast
+		if x != nil {
+			if len(x) < cfg.Hidden {
+				return fmt.Errorf("qmat: TP input has %d values, need %d", len(x), cfg.Hidden)
+			}
+			if err := fast.ensureX(st.ctx, cfg.Hidden); err != nil {
+				return err
+			}
+			copy(fast.xPin.Float32s()[:cfg.Hidden], x[:cfg.Hidden])
+			if err := st.ctx.CopyToAsync(fast.stream, st.attn.xDev, fast.xPin, cfg.Hidden*4); err != nil {
+				return err
+			}
+		}
+		if err := st.tpAttentionLocal(seq, layer, pos, cos, sin); err != nil {
+			return err
+		}
+		if err := st.nccl.AllReduce(uintptr(st.attn.oBuf.Ptr()), cfg.Hidden, fast.stream.Handle()); err != nil {
+			return err
+		}
+		if err := st.ctx.MakeCurrent(); err != nil {
+			return err
+		}
+		xPtr, oPtr := st.attn.xDev.Ptr(), st.attn.oBuf.Ptr()
+		hiddenArg := int32(cfg.Hidden)
+		if err := st.attn.residualK.LaunchOn(fast.stream,
+			cuda.Dim3{X: uint32((cfg.Hidden + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+			[]unsafe.Pointer{unsafe.Pointer(&xPtr), unsafe.Pointer(&oPtr), unsafe.Pointer(&hiddenArg)}); err != nil {
+			return err
+		}
+		if err := fast.stream.Sync(); err != nil {
+			return fmt.Errorf("qmat: sync NCCL attention: %w", err)
+		}
+		g.calls.Add(1)
+		g.launches.Add(9)
+		g.rows.Add(uint64(cfg.Hidden))
+		return nil
+	})
+}
+
+// DeviceTPFFNNCCL runs the local FFN shard, all-reduces its partial on the device, and applies the
+// FFN residual to the resident hidden.
+func (g *GPU) DeviceTPFFNNCCL(layer int) error {
+	return g.dispatch(func(st *gpuState) error {
+		if st.attn == nil || st.nccl == nil {
+			return fmt.Errorf("qmat: device TP FFN/NCCL is not initialized")
+		}
+		cfg := st.attn.cfg
+		fast := st.fast
+		if err := st.tpFFN(layer); err != nil {
+			return err
+		}
+		if err := st.nccl.AllReduce(uintptr(st.attn.ffnOutBuf.Ptr()), cfg.Hidden, fast.stream.Handle()); err != nil {
+			return err
+		}
+		if err := st.ctx.MakeCurrent(); err != nil {
+			return err
+		}
+		xPtr, fPtr := st.attn.xDev.Ptr(), st.attn.ffnOutBuf.Ptr()
+		hiddenArg := int32(cfg.Hidden)
+		if err := st.attn.residualK.LaunchOn(fast.stream,
+			cuda.Dim3{X: uint32((cfg.Hidden + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+			[]unsafe.Pointer{unsafe.Pointer(&xPtr), unsafe.Pointer(&fPtr), unsafe.Pointer(&hiddenArg)}); err != nil {
+			return err
+		}
+		if err := fast.stream.Sync(); err != nil {
+			return fmt.Errorf("qmat: sync NCCL FFN: %w", err)
+		}
+		g.calls.Add(1)
+		g.launches.Add(5)
+		g.rows.Add(uint64(cfg.Hidden))
+		return nil
+	})
+}
+
+// DeviceTPFinishDevice runs the final norm and lm_head over the resident xDev and downloads logits.
+func (g *GPU) DeviceTPFinishDevice() ([]float32, error) {
+	out := make([]float32, 0)
+	err := g.dispatch(func(st *gpuState) error {
+		if st.attn == nil || !st.attn.cfg.Final {
+			return fmt.Errorf("qmat: device TP finish is not initialized on a final rank")
+		}
+		cfg := st.attn.cfg
+		lmBuf, ok := st.fast.mats[cfg.LMHead]
+		if !ok {
+			return fmt.Errorf("qmat: TP lm_head disappeared")
+		}
+		hiddenArg := int32(cfg.Hidden)
+		epsArg := cfg.Epsilon
+		in, wt, on := st.attn.xDev, st.attn.outputNorm, st.attn.xnDev
+		if err := st.attn.rmsK.LaunchOn(st.fast.stream, cuda.Dim3{X: 1, Y: 1, Z: 1}, cuda.Dim3{X: 256, Y: 1, Z: 1},
+			[]unsafe.Pointer{unsafe.Pointer(&in), unsafe.Pointer(&wt), unsafe.Pointer(&on),
+				unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
+			return err
+		}
+		if err := st.fast.handle.SgemvRowMajor(uintptr(lmBuf.Ptr()), uintptr(st.attn.xnDev.Ptr()),
+			uintptr(st.attn.logitsDev.Ptr()), cfg.VocabSize, cfg.Hidden); err != nil {
+			return err
+		}
+		if err := st.ctx.CopyFromAsync(st.fast.stream, st.attn.logitsPin, st.attn.logitsDev, cfg.VocabSize*4); err != nil {
+			return fmt.Errorf("qmat: download TP logits: %w", err)
+		}
+		if err := st.fast.stream.Sync(); err != nil {
+			return fmt.Errorf("qmat: sync TP finish: %w", err)
+		}
+		out = append([]float32(nil), st.attn.logitsPin.Float32s()[:cfg.VocabSize]...)
+		g.calls.Add(1)
+		g.launches.Add(2)
+		g.rows.Add(uint64(cfg.Hidden))
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }

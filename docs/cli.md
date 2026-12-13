@@ -129,8 +129,9 @@ memory split.
 
 `--parallel tp` shards q attention heads (7/7 for TP2, 4/4/3/3 for TP4) and the FFN: each rank
 projects and attends only its local heads, uses the o columns for those heads, and runs a local
-gate/up→SiLU→down shard. KV heads and the KV cache stay replicated; two host all-reduces per layer
-sum the attention and FFN partials.
+gate/up→SiLU→down shard. KV heads and the KV cache stay replicated; two NCCL in-place all-reduces
+per layer sum the attention and FFN partials, with host all-reduce as the fallback when
+`libnccl.so.2` is unavailable.
 It is a correctness/memory prototype, not a throughput win yet; [Performance](performance.md#tensor-parallel)
 has the TP2/TP4 numbers, the per-layer all-reduce byte count, and the remaining attention-head
 work.

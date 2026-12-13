@@ -23,39 +23,41 @@ var (
 	loadOnce sync.Once
 	loadErr  error
 
-	cuInit               func(uint32) CUresult
-	cuDriverGetVersion   func(*int32) CUresult
-	cuDeviceGetCount     func(*int32) CUresult
-	cuDeviceGet          func(*int32, int32) CUresult
-	cuDeviceGetName      func(*byte, int32, int32) CUresult
-	cuDeviceTotalMem     func(*uint64, int32) CUresult
-	cuDeviceGetAttribute func(*int32, int32, int32) CUresult
-	cuCtxCreate          func(*uintptr, uint32, int32) CUresult
-	cuCtxGetCurrent      func(*uintptr) CUresult
-	cuCtxSetCurrent      func(uintptr) CUresult
-	cuCtxDestroy         func(uintptr) CUresult
-	cuCtxSynchronize     func() CUresult
-	cuMemAlloc           func(*uint64, uint64) CUresult
-	cuMemFree            func(uint64) CUresult
-	cuMemcpyHtoD         func(uint64, unsafe.Pointer, uint64) CUresult
-	cuMemcpyDtoH         func(unsafe.Pointer, uint64, uint64) CUresult
-	cuMemHostAlloc       func(*unsafe.Pointer, uintptr, uint32) CUresult
-	cuMemFreeHost        func(unsafe.Pointer) CUresult
-	cuMemcpyHtoDAsync    func(uint64, unsafe.Pointer, uint64, uintptr) CUresult
-	cuMemcpyDtoHAsync    func(unsafe.Pointer, uint64, uint64, uintptr) CUresult
-	cuModuleLoadData     func(*uintptr, unsafe.Pointer) CUresult
-	cuModuleUnload       func(uintptr) CUresult
-	cuModuleGetFunction  func(*uintptr, uintptr, *byte) CUresult
-	cuLaunchKernel       func(uintptr, uint32, uint32, uint32, uint32, uint32, uint32, uint32, uintptr, unsafe.Pointer, unsafe.Pointer) CUresult
-	cuStreamCreate       func(*uintptr, uint32) CUresult
-	cuStreamDestroy      func(uintptr) CUresult
-	cuStreamSynchronize  func(uintptr) CUresult
-	cuStreamBeginCapture func(uintptr, int32) CUresult
-	cuStreamEndCapture   func(uintptr, *uintptr) CUresult
-	cuGraphInstantiate   func(*uintptr, uintptr, uint64) CUresult
-	cuGraphLaunch        func(uintptr, uintptr) CUresult
-	cuGraphExecDestroy   func(uintptr) CUresult
-	cuGraphDestroy       func(uintptr) CUresult
+	cuInit                    func(uint32) CUresult
+	cuDriverGetVersion        func(*int32) CUresult
+	cuDeviceGetCount          func(*int32) CUresult
+	cuDeviceGet               func(*int32, int32) CUresult
+	cuDeviceGetName           func(*byte, int32, int32) CUresult
+	cuDeviceTotalMem          func(*uint64, int32) CUresult
+	cuDeviceGetAttribute      func(*int32, int32, int32) CUresult
+	cuCtxCreate               func(*uintptr, uint32, int32) CUresult
+	cuDevicePrimaryCtxRetain  func(*uintptr, int32) CUresult
+	cuDevicePrimaryCtxRelease func(int32) CUresult
+	cuCtxGetCurrent           func(*uintptr) CUresult
+	cuCtxSetCurrent           func(uintptr) CUresult
+	cuCtxDestroy              func(uintptr) CUresult
+	cuCtxSynchronize          func() CUresult
+	cuMemAlloc                func(*uint64, uint64) CUresult
+	cuMemFree                 func(uint64) CUresult
+	cuMemcpyHtoD              func(uint64, unsafe.Pointer, uint64) CUresult
+	cuMemcpyDtoH              func(unsafe.Pointer, uint64, uint64) CUresult
+	cuMemHostAlloc            func(*unsafe.Pointer, uintptr, uint32) CUresult
+	cuMemFreeHost             func(unsafe.Pointer) CUresult
+	cuMemcpyHtoDAsync         func(uint64, unsafe.Pointer, uint64, uintptr) CUresult
+	cuMemcpyDtoHAsync         func(unsafe.Pointer, uint64, uint64, uintptr) CUresult
+	cuModuleLoadData          func(*uintptr, unsafe.Pointer) CUresult
+	cuModuleUnload            func(uintptr) CUresult
+	cuModuleGetFunction       func(*uintptr, uintptr, *byte) CUresult
+	cuLaunchKernel            func(uintptr, uint32, uint32, uint32, uint32, uint32, uint32, uint32, uintptr, unsafe.Pointer, unsafe.Pointer) CUresult
+	cuStreamCreate            func(*uintptr, uint32) CUresult
+	cuStreamDestroy           func(uintptr) CUresult
+	cuStreamSynchronize       func(uintptr) CUresult
+	cuStreamBeginCapture      func(uintptr, int32) CUresult
+	cuStreamEndCapture        func(uintptr, *uintptr) CUresult
+	cuGraphInstantiate        func(*uintptr, uintptr, uint64) CUresult
+	cuGraphLaunch             func(uintptr, uintptr) CUresult
+	cuGraphExecDestroy        func(uintptr) CUresult
+	cuGraphDestroy            func(uintptr) CUresult
 )
 
 // CU_DEVICE_ATTRIBUTE values from cuda.h.
@@ -86,6 +88,8 @@ func load() error {
 			{"cuCtxGetCurrent", &cuCtxGetCurrent},
 			{"cuCtxSetCurrent", &cuCtxSetCurrent},
 			{"cuCtxDestroy_v2", &cuCtxDestroy},
+			{"cuDevicePrimaryCtxRetain", &cuDevicePrimaryCtxRetain},
+			{"cuDevicePrimaryCtxRelease_v2", &cuDevicePrimaryCtxRelease},
 			{"cuCtxSynchronize", &cuCtxSynchronize},
 			{"cuMemAlloc_v2", &cuMemAlloc},
 			{"cuMemFree_v2", &cuMemFree},
@@ -215,9 +219,10 @@ func device(index int32) (Device, error) {
 // the caller's OS thread with the one Open recorded, because the driver would otherwise act on
 // whatever context that other thread happens to have current.
 type Context struct {
-	handle uintptr
-	device int
-	thread int
+	handle  uintptr
+	device  int
+	thread  int
+	primary bool
 }
 
 // DeviceIndex is the ordinal the context was opened on.
@@ -243,7 +248,14 @@ func (c *Context) check(op string) error {
 // Close. Open refuses when another context is already current on the calling goroutine, since
 // a second context would silently take over every later call on the first. On failure the
 // goroutine is not left locked.
-func Open(index int) (*Context, error) {
+func Open(index int) (*Context, error) { return open(index, false) }
+
+// OpenPrimary retains the device's primary context. NCCL creates and uses the primary context;
+// a tensor-parallel GPU worker must therefore share it, while the single-device path keeps its
+// explicit context.
+func OpenPrimary(index int) (*Context, error) { return open(index, true) }
+
+func open(index int, primary bool) (*Context, error) {
 	if err := load(); err != nil {
 		return nil, err
 	}
@@ -269,7 +281,12 @@ func Open(index int) (*Context, error) {
 		return nil, fmt.Errorf("cuda: open device %d: a CUDA context is already current on this goroutine; close it first", index)
 	}
 	var handle uintptr
-	if r := cuCtxCreate(&handle, 0, dev); r != 0 {
+	if primary {
+		if r := cuDevicePrimaryCtxRetain(&handle, dev); r != 0 {
+			runtime.UnlockOSThread()
+			return nil, fmt.Errorf("cuda: open device %d primary: %w", index, &DriverError{Op: "cuDevicePrimaryCtxRetain", Code: r})
+		}
+	} else if r := cuCtxCreate(&handle, 0, dev); r != 0 {
 		runtime.UnlockOSThread()
 		return nil, fmt.Errorf("cuda: open device %d: %w", index, &DriverError{Op: "cuCtxCreate", Code: r})
 	}
@@ -277,11 +294,28 @@ func Open(index int) (*Context, error) {
 	// cheap and makes the requirement explicit, so a later change that moves the create call
 	// cannot leave the context current on some other thread without this failing first.
 	if r := cuCtxSetCurrent(handle); r != 0 {
-		cuCtxDestroy(handle)
+		if primary {
+			cuDevicePrimaryCtxRelease(dev)
+		} else {
+			cuCtxDestroy(handle)
+		}
 		runtime.UnlockOSThread()
 		return nil, fmt.Errorf("cuda: open device %d: %w", index, &DriverError{Op: "cuCtxSetCurrent", Code: r})
 	}
-	return &Context{handle: handle, device: index, thread: syscall.Gettid()}, nil
+	return &Context{handle: handle, device: index, thread: syscall.Gettid(), primary: primary}, nil
+}
+
+// MakeCurrent makes this context current on the calling OS thread. NCCL and cuBLAS calls both
+// depend on it, and a collective may leave another context current; the worker restores its own
+// before the next job.
+func (c *Context) MakeCurrent() error {
+	if c.handle == 0 {
+		return fmt.Errorf("cuda: make current: context is closed")
+	}
+	if r := cuCtxSetCurrent(c.handle); r != 0 {
+		return fmt.Errorf("cuda: make current: %w", &DriverError{Op: "cuCtxSetCurrent", Code: r})
+	}
+	return nil
 }
 
 // Close destroys the context and releases the goroutine's OS thread lock. Closing an already
@@ -296,7 +330,23 @@ func (c *Context) Close() error {
 	}
 	handle := c.handle
 	c.handle = 0
-	r := cuCtxDestroy(handle)
+	var r CUresult
+	if c.primary {
+		var dev int32
+		if r = cuDeviceGet(&dev, int32(c.device)); r == 0 {
+			r = cuDevicePrimaryCtxRelease(dev)
+		}
+		// Releasing the retain does not unbind the primary context from this OS thread. Clear it
+		// so a later worker on the same thread can retain and bind it again.
+		if r == 0 {
+			if e := cuCtxSetCurrent(0); e != 0 {
+				r = e
+			}
+		}
+		_ = handle
+	} else {
+		r = cuCtxDestroy(handle)
+	}
 	runtime.UnlockOSThread()
 	if r != 0 {
 		return &DriverError{Op: "cuCtxDestroy", Code: r}

@@ -25,9 +25,14 @@ func Devices() ([]Device, error) { return nil, ErrUnsupported }
 type Context struct{}
 
 // Open reports ErrUnsupported.
+func OpenPrimary(index int) (*Context, error) { return nil, ErrUnsupported }
+
 func Open(index int) (*Context, error) {
 	return nil, fmt.Errorf("cuda: open device %d: %w", index, ErrUnsupported)
 }
+
+// MakeCurrent reports ErrUnsupported.
+func (c *Context) MakeCurrent() error { return ErrUnsupported }
 
 // Close reports ErrUnsupported.
 func (c *Context) Close() error { return ErrUnsupported }

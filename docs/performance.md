@@ -1574,18 +1574,25 @@ steps, not more layer splitting.
 Tensor parallel is complete through the attention-head split. Every rank owns the full KV cache;
 q heads are split 7/7 for TP2 and 4/4/3/3 for TP4. A rank projects only its local q rows, keeps
 full k/v projections (the KV heads are replicated), runs attention for its local heads against
-the full KV, and multiplies by the o columns belonging to those heads. That o result is a partial
-hidden. The FFN is split as before: gate/up by rows, down by columns.
+the full KV, and multiplies by the o columns belonging to those heads. The FFN is split by rows
+(gate/up) and columns (down).
 
-The layer now takes two host all-reduces: one for the local attention partial (giving the
-post-attention hidden, which is then normalized for the FFN) and one for the local FFN partial.
-No NCCL/P2P: the partial vectors travel through host memory and the next stage is broadcast by
-copying the new hidden into each rank. Norms and residuals are replicated on every rank; lm_head
-and the final norm stay on rank 0.
+The TP ranks now share an NCCL communicator (`internal/nccl`, purego over `libnccl.so.2`). A
+local attention partial is all-reduced **in place on the device**, the residual is added on the
+device, then the local FFN runs and its partial is all-reduced and residually added the same way.
+The hidden row never comes back to the host between layers; only the embedding upload at the
+start of a token and the final logits download cross PCIe. There are two NCCL collectives per
+layer, one for attention and one for FFN. Norms, residuals, KV and the intermediate hidden are
+replicated; q/o and the FFN are sharded.
+
+NCCL uses the CUDA primary context, so the TP qmat workers open the primary context
+(`OpenGPUPrimary`) while the single-device and PP paths keep their explicit contexts. If
+`libnccl.so.2` is unavailable the TP path falls back to the host all-reduce and the banner says
+so; the fallback is also what CI without NCCL uses.
 
 `--gpu-devices 4,5,6,7 --parallel tp` (or TP2) selects it; it requires `--gpu-fast` and
-`--gpu-full`, and is exclusive with `--gpu-device`. `qmat.DeviceTPAttention` and
-`qmat.DeviceTPFFN` expose the two halves, and `attention_decode` takes a q-head start so a
+`--gpu-full`, and is exclusive with `--gpu-device`. `qmat.DeviceTPAttentionNCCL` and
+`qmat.DeviceTPFFNNCCL` run the two device phases; `attention_decode` takes a q-head start so a
 rank's local heads map to the correct GQA KV head.
 
 ### Correctness
@@ -1593,16 +1600,16 @@ rank's local heads map to the correct GQA KV head.
 `TestTensorParallelMatchesSingle` checks TP2/TP4 against the single-device whole-layer reference
 for eight decode steps; all logits are within the fast-path tolerance and every greedy token
 agrees. `TestTensorParallelBatchMatchesSingle` repeats the comparison for eight sequences through
-TP4. The tests also assert the head splits are 7/7 and 4/4/3/3. The `-race` sampling and the
-Close/release paths pass.
+TP4, and `TestTensorParallelBatch2MatchesSingle` covers both TP2 and TP4 with a batch of two. The tests also assert the head splits are 7/7 and 4/4/3/3. The `-race` sampling and the
+Close/release paths pass, including repeated model construction on the primary context.
 
 ### Memory
 
 Fast weights per rank for TP4: **881.6, 362.2, 351.8, 351.8 MiB** (rank 0 carries lm_head); total
-1947 MiB, down from 2388 MiB in the FFN-only phase and ~2.5 GiB in the single-device whole-layer
-path. At `--max-active 8`, `nvidia-smi` showed **7559, 7037, 7029, 7029 MiB**: the replicated
-eight-slot KV (about 6.4 GiB) dominates each card, so the weight reduction still does not translate
-into a large per-card memory win.
+1947 MiB, down from ~2.5 GiB in the single-device whole-layer path. At `--max-active 8`,
+`nvidia-smi` showed **7875, 7353, 7345, 7345 MiB** with NCCL; the replicated eight-slot KV (about
+6.4 GiB) plus NCCL/primary-context buffers dominate each card, so the weight reduction still does
+not translate into a large per-card memory win.
 
 ### Performance
 
@@ -1610,22 +1617,23 @@ Qwen2.5-0.5B Q4_0, `ORBIX_BENCH_WORKERS=32`, 2 s x 3:
 
 | path   | batch 1, tok/s (median)     | batch 8, tok/s (median)     | all-reduce/token      |
 | ------ | --------------------------- | --------------------------- | --------------------- |
-| single | 292.5, 275.7, 289.8 (289.8) | 321.7, 288.6, 299.5 (299.5) | –                     |
-| TP2    | 85.69, 85.14, 85.40 (85.40) | 93.66, 95.52, 90.29 (93.66) | 96 calls / 344,064 B  |
-| TP4    | 45.78, 47.21, 46.72 (46.72) | 50.72, 52.64, 52.89 (52.64) | 192 calls / 688,128 B |
+| single | 286.8, 288.2, 283.8 (286.8) | 316.7, 291.3, 316.1 (316.1) | –                     |
+| TP2    | 144.3, 142.2, 141.5 (142.2) | 151.0, 136.9, 137.2 (137.2) | 96 calls / 344,064 B  |
+| TP4    | 106.9, 114.2, 123.0 (114.2) | 134.4, 131.3, 124.8 (131.3) | 192 calls / 688,128 B |
 
-Attention-head TP is slower than the FFN-only phase (TP2 100 → 85 tok/s, TP4 54 → 47) and far
-slower than one device. The layer now has two host barriers and two all-reduces instead of one,
-and every rank still reads the whole KV. Batch does not help: the sequence loop is serial, so the
-aggregate is the single-stream rate with extra barriers.
+NCCL lifts TP2 single-stream from the host all-reduce's 85.4 to 142.2 tok/s and TP4 from 46.7 to
+114.2; batch8 similarly rises from 93.7 to 137.2 (TP2) and 52.6 to 131.3 (TP4). TP2 is still
+about 2x slower than one device, and TP4 about 2.5x, because each layer still has two host-issued
+collectives and the ranks cannot overlap attention and FFN. The per-token collective count is
+unchanged at 96/192 calls for TP2/TP4; NCCL cuts the copy and host-sum cost, not the barrier count.
 
 CLI smoke: TP4 serve with `--max-active 8` answered four concurrent completions with 200 and shut
-down cleanly; the banner prints each rank's q-head count, FFN width and fast-weight figure.
+down cleanly; the banner labels the all-reduce backend (`NCCL` or `host all-reduce`).
 
-Limitations: host all-reduce, no NCCL/P2P, replicated KV heads and KV cache, replicated norms and
-residuals, rank-0 lm_head, no overlap between ranks. The obvious next steps are P2P/NCCL all-reduce,
-sharding the KV heads and lm_head, and a batched pipeline that overlaps attention and FFN across
-micro-batches; none of those are in this prototype.
+Limitations: host-issued NCCL collectives, no overlap between ranks, replicated KV/KV heads,
+replicated norms/residuals/intermediate hidden, rank-0 lm_head. NCCL buffers and the primary
+context add some memory. The next steps are P2P communication that removes the host barrier,
+KV/lm_head sharding, and a batched TP scheduler; none are in this prototype.
 
 ## Roadmap
 

@@ -1634,3 +1634,104 @@ func TestPipelineParallelBatch2And4MatchSingle(t *testing.T) {
 		})
 	}
 }
+
+// TestTensorParallelBatch2MatchesSingle covers the small-batch NCCL path for TP2 and TP4.
+func TestTensorParallelBatch2MatchesSingle(t *testing.T) {
+	path := realModelPath(t)
+	spec := os.Getenv("ORBIX_PP_DEVICES")
+	if spec == "" {
+		spec = "4,5,6,7"
+	}
+	var devices []int
+	for _, f := range strings.Split(spec, ",") {
+		n, err := strconv.Atoi(strings.TrimSpace(f))
+		if err != nil || n < 0 {
+			t.Fatalf("ORBIX_PP_DEVICES %q: bad device %q", spec, f)
+		}
+		devices = append(devices, n)
+	}
+	if len(devices) < 4 {
+		t.Fatalf("ORBIX_PP_DEVICES needs four devices, got %v", devices)
+	}
+	const batch = 2
+	refDev := devices[3]
+	ref, err := NewWithOptions(path, Options{Workers: 32, GPUDevice: &refDev, GPUFast: true, GPUFull: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	cfg := ref.Config()
+	prompts := make([][]int32, batch)
+	for j := range prompts {
+		prompts[j] = make([]int32, 8)
+		for i := range prompts[j] {
+			prompts[j][i] = int32((i*17 + j*3 + 1) % cfg.VocabSize)
+		}
+	}
+	mk := func() []Cache {
+		c := make([]Cache, batch)
+		for j := range c {
+			x, err := NewKVCache(cfg, 32)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c[j] = x
+		}
+		return c
+	}
+	fc := mk()
+	for j := range fc {
+		if _, err := ref.Prefill(fc[j], prompts[j], 0); err != nil {
+			t.Fatalf("reference prefill %d: %v", j, err)
+		}
+	}
+	tokens := []int32{3, 5}
+	var want [][]float32
+	for step := range 3 {
+		out, err := ref.DecodeStep(fc, tokens)
+		if err != nil {
+			t.Fatalf("reference step %d: %v", step, err)
+		}
+		if step == 0 {
+			want = make([][]float32, 3)
+		}
+		want[step] = append([]float32(nil), out...)
+		for j := range tokens {
+			tokens[j] = argmax(out[j*cfg.VocabSize : (j+1)*cfg.VocabSize])
+		}
+	}
+	if err := ref.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, ranks := range []int{2, 4} {
+		t.Run(fmt.Sprintf("tp%d", ranks), func(t *testing.T) {
+			m, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true, GPUFull: true,
+				GPUDevices: devices[:ranks], Parallel: "tp"})
+			if err != nil {
+				t.Fatalf("TP load: %v", err)
+			}
+			t.Cleanup(func() { _ = m.Close() })
+			pc := mk()
+			for j := range pc {
+				if _, err := m.Prefill(pc[j], prompts[j], 0); err != nil {
+					t.Fatalf("TP prefill %d: %v", j, err)
+				}
+			}
+			tokens := []int32{3, 5}
+			for step := range 3 {
+				out, err := m.DecodeStep(pc, tokens)
+				if err != nil {
+					t.Fatalf("TP step %d: %v", step, err)
+				}
+				for j := range batch {
+					w := want[step][j*cfg.VocabSize : (j+1)*cfg.VocabSize]
+					g := out[j*cfg.VocabSize : (j+1)*cfg.VocabSize]
+					compareLogits(t, fmt.Sprintf("TP%d batch2 step %d seq %d", ranks, step, j), w, g)
+					if argmax(w) != argmax(g) {
+						t.Fatalf("TP%d batch2 step %d seq %d greedy differs", ranks, step, j)
+					}
+					tokens[j] = argmax(w)
+				}
+			}
+		})
+	}
+}

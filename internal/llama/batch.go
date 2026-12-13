@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/pplmx/orbix/internal/kernel"
+	"github.com/pplmx/orbix/internal/qmat"
 )
 
 // batch holds the multi-row scratch used by Prefill.
@@ -485,6 +486,52 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 		}
 		if len(m.tp) > 0 {
 			cfg := m.W.Config
+			if m.tpNCCL {
+				// Every rank must enter each NCCL collective in the same order. The layer loop
+				// stays host-sequential, but the ranks themselves are dispatched concurrently;
+				// the hidden row and both residual adds stay on the device between phases.
+				for i := range tokens {
+					cache := caches[i]
+					seq, err := m.deviceSlotFor(cache)
+					if err != nil {
+						return nil, err
+					}
+					pos := cache.Len()
+					hidden := b.x[i*cfg.Hidden : (i+1)*cfg.Hidden]
+					for l := range cfg.Layers {
+						rot := m.ropeFor(l)
+						if pos >= len(rot.cos) {
+							return nil, fmt.Errorf("llama: TP position %d outside the rope table (%d)", pos, len(rot.cos))
+						}
+						first := l == 0
+						if err := m.tpRanks(func(r int, g *qmat.GPU) error {
+							var x []float32
+							if first {
+								x = hidden
+							}
+							return g.DeviceTPAttentionNCCL(seq, l, pos, x, rot.cos[pos], rot.sin[pos])
+						}); err != nil {
+							return nil, err
+						}
+						if err := m.tpRanks(func(_ int, g *qmat.GPU) error {
+							return g.DeviceTPFFNNCCL(l)
+						}); err != nil {
+							return nil, err
+						}
+						m.tpAllReduceCalls += uint64(2 * len(m.tp))
+						m.tpAllReduceBytes += uint64(2 * len(m.tp) * cfg.Hidden * 4)
+					}
+					logits, err := m.tp[0].DeviceTPFinishDevice()
+					if err != nil {
+						return nil, err
+					}
+					copy(b.logits[i*cfg.VocabSize:(i+1)*cfg.VocabSize], logits)
+				}
+				for _, c := range caches {
+					c.setLen(c.Len() + 1)
+				}
+				return b.logits, nil
+			}
 			for i := range tokens {
 				cache := caches[i]
 				seq, err := m.deviceSlotFor(cache)

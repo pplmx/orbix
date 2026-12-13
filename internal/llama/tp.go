@@ -3,7 +3,9 @@ package llama
 import (
 	"fmt"
 	"math"
+	"sync"
 
+	"github.com/pplmx/orbix/internal/nccl"
 	"github.com/pplmx/orbix/internal/qmat"
 )
 
@@ -60,7 +62,7 @@ func (m *Model) enableTP(devices []int) error {
 		return err
 	}
 	for r, dev := range devices {
-		g, err := qmat.OpenGPU(dev)
+		g, err := qmat.OpenGPUPrimary(dev)
 		if err != nil {
 			return fail(fmt.Errorf("llama: TP rank %d: %w", r, err))
 		}
@@ -153,6 +155,27 @@ func (m *Model) enableTP(devices []int) error {
 	m.tp = ranks
 	m.tpWidths = widths
 	m.tpHeads = headWidths
+	if nccl.Available() {
+		id, err := nccl.GetUniqueID()
+		if err != nil {
+			return fail(fmt.Errorf("llama: TP NCCL id: %w", err))
+		}
+		errs := make(chan error, len(ranks))
+		var wg sync.WaitGroup
+		for i, g := range ranks {
+			wg.Go(func() {
+				if err := g.InitNCCL(i, len(ranks), id); err != nil {
+					errs <- fmt.Errorf("llama: TP NCCL rank %d: %w", i, err)
+				}
+			})
+		}
+		wg.Wait()
+		close(errs)
+		if err := <-errs; err != nil {
+			return fail(err)
+		}
+		m.tpNCCL = true
+	}
 	m.deviceAttention = true
 	m.deviceSlots = make(map[Cache]int, deviceMaxSeqs)
 	m.deviceSlotFree = make([]bool, deviceMaxSeqs)
@@ -275,3 +298,23 @@ func (m *Model) TPHeads() []int { return m.tpHeads }
 
 // TPAllReduce returns how many host reductions and bytes the TP decode path performed.
 func (m *Model) TPAllReduce() (calls, bytes uint64) { return m.tpAllReduceCalls, m.tpAllReduceBytes }
+
+// tpRanks runs fn on every rank concurrently and waits. It is used for NCCL collectives, which
+// block until every rank has entered them.
+func (m *Model) tpRanks(fn func(rank int, g *qmat.GPU) error) error {
+	errs := make(chan error, len(m.tp))
+	var wg sync.WaitGroup
+	for r, g := range m.tp {
+		wg.Go(func() {
+			if err := fn(r, g); err != nil {
+				errs <- fmt.Errorf("llama: TP rank %d: %w", r, err)
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	return <-errs
+}
+
+// TPNCCL reports whether the TP path is using NCCL rather than the host all-reduce.
+func (m *Model) TPNCCL() bool { return m.tpNCCL }

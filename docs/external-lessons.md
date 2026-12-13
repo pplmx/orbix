@@ -65,12 +65,31 @@ or a CPU build. Its operational lessons are about the boundary:
 - `orbix gpu-info` reports `libraries: cublas=... nccl=...` in text and under `libraries` in
   JSON, so a missing image is distinguishable from a missing driver.
 
+## Low-precision hardware gates on A100
+
+The tensor-core experiments are a negative result and are recorded so the next attempt does not
+repeat them:
+
+- **FP8 is not available.** A100 is sm80 and has no FP8 tensor core. cuBLAS `GemmEx` with
+  `CUDA_R_8F_E4M3` returns `CUBLAS_STATUS_INVALID_VALUE`; there is no hardware path to measure.
+- **cuBLAS int4 is not available.** `CUDA_R_4I` also returns `INVALID_VALUE`. A 4-bit path needs
+  a custom MMA kernel and a weight layout, not a cuBLAS compute-type switch.
+- **FP16 fast weights missed the logit contract.** Dequantizing the weights to FP16 and using
+  FP16 inputs with FP32 accumulation made 4k prefill 737 ms against 860 ms, but the FP32
+  comparison was 1.5e-2 relative even with the lm_head kept FP32, above the 1e-3 fast-path
+  tolerance.
+- **TF32 and BF16x9 did not pay off.** TF32 reached 8.5e-3 relative; `COMPUTE_32F_EMULATED_16BFX9`
+  was exact but only 1.00x at 4k. An int8 prototype did not produce a trustworthy scaled result
+  and was not carried into the model.
+
+The default remains FP32. A future attempt should start with a custom int4/int8 MMA kernel and a
+residual/compensation scheme validated per GEMM, not with a library compute-type flag.
+
 ## What is deferred, and why
 
-- **GPU prefill / fused attention / tensor-core int4 GEMM.** This is the largest remaining gap:
-  the CPU prefill is 65 s at 4k and 215 s at 8k on Qwen0.5B, while the decode is already
-  device-resident. A faithful port needs a fused causal-attention kernel and a weight-layout
-  change, not a flag.
+- **A custom low-precision MMA kernel.** The library paths above do not exist on A100; see the
+  hardware gates section. GPU prefill itself is implemented with FP32 weights and a
+  FlashAttention-style tile.
 - **A family-wide parity matrix.** Orbix's tests cover the checkpoints it ships; adding 68
   families and a reference runner is a project, not a patch.
 - **A digest-verified library downloader.** The GPU image already pins the base; a downloader

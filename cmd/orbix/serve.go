@@ -364,7 +364,14 @@ func cmdServe(args []string) error {
 	}
 	fmt.Printf("weights:    %s resident (%s)\n",
 		humanBytes(weightsResidentBytes(eng.Model().W)), weightForm)
-	if tp := eng.Model().TPGPUStats(); len(tp) > 0 {
+	if ep := eng.Model().EPGPUStats(); len(ep) > 0 {
+		experts := eng.Model().EPExperts()
+		for i, st := range ep {
+			fmt.Printf("gpu-ep:     rank %d device %d experts %v, %s fast weights\n",
+				i, st.Device, experts[i], humanBytes(st.FastWeightBytes))
+		}
+		fmt.Printf("gpu-full:   expert-parallel FFN, CPU attention/router, %d ranks (non-bit-exact)\n", len(ep))
+	} else if tp := eng.Model().TPGPUStats(); len(tp) > 0 {
 		widths := eng.Model().TPWidths()
 		heads := eng.Model().TPHeads()
 		backend := "host all-reduce"
@@ -843,14 +850,18 @@ func validateServeFlags(v serveFlags) error {
 	if err != nil {
 		return fmt.Errorf("serve: %w", err)
 	}
-	if v.parallel != "" && v.parallel != "pp" && v.parallel != "tp" {
-		return fmt.Errorf("serve: --parallel %q is not supported; use pp or tp", v.parallel)
+	if v.parallel != "" && v.parallel != "pp" && v.parallel != "tp" && v.parallel != "ep" {
+		return fmt.Errorf("serve: --parallel %q is not supported; use pp, tp or ep", v.parallel)
 	}
 	if len(devices) > 0 {
-		if v.parallel != "pp" && v.parallel != "tp" {
-			return fmt.Errorf("serve: --gpu-devices requires --parallel pp or tp")
+		if v.parallel != "pp" && v.parallel != "tp" && v.parallel != "ep" {
+			return fmt.Errorf("serve: --gpu-devices requires --parallel pp, tp or ep")
 		}
-		if !v.gpuFast || !v.gpuFull {
+		if v.parallel == "ep" {
+			if !v.gpuFast {
+				return fmt.Errorf("serve: --parallel ep requires --gpu-fast")
+			}
+		} else if !v.gpuFast || !v.gpuFull {
 			return fmt.Errorf("serve: --gpu-devices requires --gpu-fast and --gpu-full")
 		}
 		if v.gpuDevice >= 0 {

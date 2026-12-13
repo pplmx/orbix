@@ -1637,9 +1637,9 @@ KV/lm_head sharding, and a batched TP scheduler; none are in this prototype.
 
 ### EP and context-parallel status
 
-The data-parallel, pipeline-parallel and tensor-parallel paths above are wired into the engine
-and measured on Qwen2.5-0.5B. Expert parallel (EP) and prefill/decode context parallel
-(PCP/DCP) are not wired: the repository has planners and synthetic tests, not a serving path.
+The data-parallel, pipeline-parallel, tensor-parallel and expert-parallel paths are wired into
+the engine and measured (Expert parallel below uses TinyMixtral). Prefill/decode context
+parallel (PCP/DCP) is not wired yet: it has planners and synthetic tests, not a serving path.
 
 [`internal/parallel`](../internal/parallel/plan.go) computes contiguous expert ranges
 (`PlanExperts`), routes expert ids to their owner (`Route`), and splits prefill positions or KV
@@ -1647,13 +1647,59 @@ heads into contiguous context chunks (`PlanContext`, `PlanKVHeads`). The planner
 ranges, duplicate expert ids and out-of-range experts, and their tests cover completeness and
 remainders without a CUDA context.
 
-Why they stop there: EP needs a mixture-of-experts checkpoint whose expert tensors can be
-uploaded to the device, and PCP/DCP need a long-context workload where splitting the sequence
-buys more than the all-gather costs. The only checkpoint used for these measurements is dense
-Qwen2.5-0.5B, so an EP or context-parallel throughput number would measure the synthetic fixture,
-not the strategy. The next implementation step is to wire the planner into a MoE/long-context
-checkpoint and record the all-gather/all-to-all cost; until then, do not read the planner tests
-as an inference speed result.
+PCP/DCP need a long-context workload where splitting the sequence buys more than the all-gather
+costs; dense Qwen2.5-0.5B at 32k is the available checkpoint, so a context-parallel throughput
+number would still be dominated by the single-device prefill. The next implementation step is to
+wire the planner into the long-context path and record the all-gather cost; until then, do not
+read the planner tests as an inference speed result.
+
+## Expert parallel
+
+The TinyMixtral-4x248M-MoE Q8_0 checkpoint loads on the CPU as a 12-layer, hidden-1024,
+FFN-4096 model with **4 experts and top-2 routing**; its 3-D expert stacks are widened to F32 by
+the loader (Orbix does not keep 3-D Q8_0 encoded), which is sufficient for this EP prototype.
+`--gpu-devices 4,5 --parallel ep --gpu-fast` puts experts 0/1 on GPU4 and 2/3 on GPU5. Attention,
+the router, the residual and the sampling stay on the CPU; each rank owns only its two experts'
+gate/up/down F32 matrices and the expert FFN runs with cuBLAS.
+
+A decode step computes the router on the CPU, dispatches each selected expert's input to its
+owner rank, and sums the returned hidden rows with the routing weight on the host. This is the
+host all-to-all prototype: there is no NCCL, no grouped expert GEMM, and the CPU attention/router
+is replicated logically (one host copy). Batch rows are processed one at a time, so a batch of
+eight issues eight times the per-token expert dispatches.
+
+### Correctness
+
+`TestExpertParallelMatchesCPU` compares eight decode steps of EP2 against the quantized CPU
+reference on the real checkpoint; every logit is within the fast-path tolerance and every greedy
+token agrees, and the test asserts the 2/2 expert split. `TestExpertParallelBatchMatchesCPU`
+repeats this for eight sequences. The model's config is checked as `Experts=4`,
+`ExpertUsed=2` before either model opens.
+
+### Memory and performance
+
+Each rank's fast weights are **1.1 GiB** (two experts, F32). While serving EP2, nvidia-smi showed
+about **+1.6 GiB per rank** including the cuBLAS/context buffers; attention/router weights and the
+full CPU model remain resident once.
+
+On an otherwise idle GPU pair, EP2 single-stream measured **113.0 tok/s** in a 2 s run, against
+**45.9 tok/s** for the quantized CPU path (2 s x 3: 45.86/44.92/45.98); an earlier one-second run
+reached 162 tok/s. Batch 8 measured about **115-121 tok/s** against **45.1 tok/s** on the CPU
+(42.5/45.1/45.3). A second workload started using GPU4-7 at 99% during the runs: the single-stream
+figures then fell as low as 21 tok/s and some model opens failed with CUDA out-of-memory, while
+the CPU reference stayed stable. Treat the EP figures as provisional and rerun on an idle pair:
+`ORBIX_EP_MODEL=/tmp/orbix-models/tiny-mixtral-q8.gguf ORBIX_BENCH_BATCH=8 go test ./internal/llama -run '^$' -bench BenchmarkExpertParallel -benchtime=2s -count=3`.
+The bottleneck is the host per-expert dispatch and the CPU attention/router, not the expert GEMVs;
+batch 8 amplifies the dispatch count instead of batching it.
+
+CLI smoke: EP2 serve answered a completion with 200 and shut down cleanly; the banner names each
+rank's devices and expert ids. Errors are explicit: EP refuses a dense model, a repeated device,
+or a rank count outside 2..Experts.
+
+Limitations and next steps: route tokens into per-expert groups so one batched GEMM serves all
+rows of an expert, replace the host dispatch with NCCL all-to-all, move attention/router to the
+GPU, and measure again. This prototype proves the sharding and routing arithmetic; it is not a
+throughput claim.
 
 ## Roadmap
 

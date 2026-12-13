@@ -1018,6 +1018,9 @@ func (b *decodeBatch) attention(m *Model, caches []Cache, l int) error {
 func (b *decodeBatch) feedForward(m *Model, l int) error {
 	cfg := m.W.Config
 	layer := &m.W.Layers[l]
+	if len(m.ep) > 0 {
+		return m.feedForwardEP(b, l)
+	}
 	if m.deviceAttention {
 		if err := m.normRowWise(rowsFromDecode(b, cfg), layer.ffnNorm); err != nil {
 			return err

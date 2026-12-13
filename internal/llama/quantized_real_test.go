@@ -1735,3 +1735,246 @@ func TestTensorParallelBatch2MatchesSingle(t *testing.T) {
 		})
 	}
 }
+
+// TestExpertParallelMatchesCPU loads the TinyMixtral Q8_0 checkpoint, compares its expert-parallel
+// decode against the quantized CPU path, and checks the routing split is two experts per rank.
+func TestExpertParallelMatchesCPU(t *testing.T) {
+	path := os.Getenv("ORBIX_EP_MODEL")
+	if path == "" {
+		t.Skip("set ORBIX_EP_MODEL to run the TinyMixtral expert-parallel comparison")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Skipf("TinyMixtral checkpoint %s is not present: %v", path, err)
+	}
+	ref, err := NewWithOptions(path, Options{Workers: 32, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("CPU reference load: %v", err)
+	}
+	cfg := ref.Config()
+	if cfg.Experts != 4 || cfg.ExpertUsed != 2 {
+		t.Fatalf("TinyMixtral config Experts=%d ExpertUsed=%d, want 4/2", cfg.Experts, cfg.ExpertUsed)
+	}
+	prompt := make([]int32, 16)
+	for i := range prompt {
+		prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+	rc, err := NewKVCache(cfg, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ref.Prefill(rc, prompt, 0); err != nil {
+		t.Fatalf("reference prefill: %v", err)
+	}
+	refLogits := make([][]float32, 8)
+	token := int32(5)
+	for step := range 8 {
+		out, err := ref.DecodeStep([]Cache{rc}, []int32{token})
+		if err != nil {
+			t.Fatalf("reference step %d: %v", step, err)
+		}
+		refLogits[step] = append([]float32(nil), out...)
+		token = argmax(out)
+	}
+	if err := ref.Close(); err != nil {
+		t.Fatalf("reference Close: %v", err)
+	}
+
+	ep, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true,
+		GPUDevices: []int{4, 5}, Parallel: "ep"})
+	if err != nil {
+		t.Fatalf("EP load: %v", err)
+	}
+	t.Cleanup(func() { _ = ep.Close() })
+	if got := ep.EPExperts(); len(got) != 2 || len(got[0]) != 2 || len(got[1]) != 2 {
+		t.Fatalf("EP expert split = %v, want two experts per rank", got)
+	}
+	cache, err := NewKVCache(cfg, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ep.Prefill(cache, prompt, 0); err != nil {
+		t.Fatalf("EP prefill: %v", err)
+	}
+	token = 5
+	for step := range 8 {
+		out, err := ep.DecodeStep([]Cache{cache}, []int32{token})
+		if err != nil {
+			t.Fatalf("EP step %d: %v", step, err)
+		}
+		compareLogits(t, fmt.Sprintf("EP step %d", step), refLogits[step], out)
+		if argmax(out) != argmax(refLogits[step]) {
+			t.Fatalf("EP step %d greedy differs", step)
+		}
+		token = argmax(out)
+	}
+}
+
+// TestExpertParallelBatchMatchesCPU checks the EP host dispatch for eight sequences against the
+// quantized CPU reference.
+func TestExpertParallelBatchMatchesCPU(t *testing.T) {
+	path := os.Getenv("ORBIX_EP_MODEL")
+	if path == "" {
+		t.Skip("set ORBIX_EP_MODEL to run the TinyMixtral expert-parallel comparison")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Skipf("TinyMixtral checkpoint %s is not present: %v", path, err)
+	}
+	const batch, steps = 8, 3
+	ref, err := NewWithOptions(path, Options{Workers: 32, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("CPU reference load: %v", err)
+	}
+	cfg := ref.Config()
+	prompts := make([][]int32, batch)
+	for j := range prompts {
+		prompts[j] = make([]int32, 8)
+		for i := range prompts[j] {
+			prompts[j][i] = int32((i*11 + j*7 + 1) % cfg.VocabSize)
+		}
+	}
+	mk := func() []Cache {
+		c := make([]Cache, batch)
+		for j := range c {
+			x, err := NewKVCache(cfg, 32)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c[j] = x
+		}
+		return c
+	}
+	fc := mk()
+	for j := range fc {
+		if _, err := ref.Prefill(fc[j], prompts[j], 0); err != nil {
+			t.Fatalf("reference prefill %d: %v", j, err)
+		}
+	}
+	tokens := make([]int32, batch)
+	for j := range tokens {
+		tokens[j] = int32((j*13 + 3) % cfg.VocabSize)
+	}
+	var want [][]float32
+	for step := range steps {
+		out, err := ref.DecodeStep(fc, tokens)
+		if err != nil {
+			t.Fatalf("reference step %d: %v", step, err)
+		}
+		if step == 0 {
+			want = make([][]float32, steps)
+		}
+		want[step] = append([]float32(nil), out...)
+		for j := range tokens {
+			tokens[j] = argmax(out[j*cfg.VocabSize : (j+1)*cfg.VocabSize])
+		}
+	}
+	if err := ref.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ep, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true,
+		GPUDevices: []int{4, 5}, Parallel: "ep"})
+	if err != nil {
+		t.Fatalf("EP load: %v", err)
+	}
+	t.Cleanup(func() { _ = ep.Close() })
+	pc := mk()
+	for j := range pc {
+		if _, err := ep.Prefill(pc[j], prompts[j], 0); err != nil {
+			t.Fatalf("EP prefill %d: %v", j, err)
+		}
+	}
+	tokens = tokens[:0]
+	for j := range batch {
+		tokens = append(tokens, int32((j*13+3)%cfg.VocabSize))
+	}
+	for step := range steps {
+		out, err := ep.DecodeStep(pc, tokens)
+		if err != nil {
+			t.Fatalf("EP step %d: %v", step, err)
+		}
+		for j := range batch {
+			w := want[step][j*cfg.VocabSize : (j+1)*cfg.VocabSize]
+			g := out[j*cfg.VocabSize : (j+1)*cfg.VocabSize]
+			compareLogits(t, fmt.Sprintf("EP batch8 step %d seq %d", step, j), w, g)
+			if argmax(w) != argmax(g) {
+				t.Fatalf("EP batch8 step %d seq %d greedy differs", step, j)
+			}
+			tokens[j] = argmax(w)
+		}
+	}
+}
+
+// BenchmarkExpertParallel compares the quantized CPU reference with EP2 across the two batch
+// shapes the task asks for. Expert dispatch is per selected expert and host-mediated in this
+// prototype, so the numbers are expected to be communication-bound, not a speed claim.
+func BenchmarkExpertParallel(b *testing.B) {
+	path := os.Getenv("ORBIX_EP_MODEL")
+	if path == "" {
+		b.Skip("set ORBIX_EP_MODEL to run the TinyMixtral expert-parallel benchmark")
+	}
+	if _, err := os.Stat(path); err != nil {
+		b.Skipf("TinyMixtral checkpoint %s is not present: %v", path, err)
+	}
+	batch := decodeBatchSize(b)
+	for _, mode := range []string{"cpu", "ep2"} {
+		b.Run(fmt.Sprintf("%s/batch=%d", mode, batch), func(b *testing.B) {
+			opts := Options{Workers: 32, QuantizedWeights: true}
+			if mode == "ep2" {
+				opts.GPUFast = true
+				opts.GPUDevices = []int{4, 5}
+				opts.Parallel = "ep"
+			}
+			m, err := NewWithOptions(path, opts)
+			if err != nil {
+				b.Fatalf("load: %v", err)
+			}
+			b.Cleanup(func() { _ = m.Close() })
+			cfg := m.Config()
+			promptLen := 16
+			prompts := make([][]int32, batch)
+			for j := range prompts {
+				prompts[j] = make([]int32, promptLen)
+				for i := range prompts[j] {
+					prompts[j][i] = int32((i*7 + j + 1) % cfg.VocabSize)
+				}
+			}
+			caches := make([]Cache, batch)
+			for j := range caches {
+				c, err := NewKVCache(cfg, promptLen+128)
+				if err != nil {
+					b.Fatal(err)
+				}
+				caches[j] = c
+			}
+			stepTokens := make([]int32, batch)
+			base, _ := m.GPUStats()
+			b.ResetTimer()
+			var decodeNanos int64
+			for range b.N {
+				for j := range caches {
+					if err := caches[j].Reset(); err != nil {
+						b.Fatal(err)
+					}
+					if _, err := m.Prefill(caches[j], prompts[j], 0); err != nil {
+						b.Fatal(err)
+					}
+				}
+				start := time.Now()
+				for step := range 64 {
+					for j := range batch {
+						stepTokens[j] = prompts[j][step%promptLen]
+					}
+					if _, err := m.DecodeStep(caches, stepTokens); err != nil {
+						b.Fatal(err)
+					}
+				}
+				decodeNanos += time.Since(start).Nanoseconds()
+			}
+			b.StopTimer()
+			tokens := float64(64 * batch * b.N)
+			b.ReportMetric(tokens/(float64(decodeNanos)/1e9), "tok/s")
+			b.ReportMetric(float64(decodeNanos)/tokens/1e6, "ms/token")
+			stats, _ := m.GPUStats()
+			b.ReportMetric(float64(stats.DeviceNanos-base.DeviceNanos)/tokens/1e6, "gpu-ms/token")
+		})
+	}
+}

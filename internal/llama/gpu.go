@@ -61,6 +61,16 @@ func (m *Model) enableGPU(device int, all bool) error {
 // forward pass; a caller stops its inference loop before closing, which is what the engine's
 // Close documents.
 func (m *Model) Close() error {
+	if len(m.ep) > 0 {
+		var errs []error
+		for _, g := range m.ep {
+			if err := g.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		m.ep = nil
+		return errors.Join(errs...)
+	}
 	if len(m.tp) > 0 {
 		var errs []error
 		for _, g := range m.tp {
@@ -173,6 +183,22 @@ func (m *Model) gpuHas(q *qmat.Matrix) bool {
 // It is the reading a banner or a benchmark uses to prove the device path ran: a call count
 // alone would not distinguish a loaded backend from one that fell back on every projection.
 func (m *Model) GPUStats() (qmat.GPUStats, bool) {
+	if len(m.ep) > 0 {
+		var total qmat.GPUStats
+		for i, g := range m.ep {
+			st := g.Stats()
+			if i == 0 {
+				total.Device = st.Device
+			}
+			total.FastMatrices += st.FastMatrices
+			total.FastWeightBytes += st.FastWeightBytes
+			total.Calls += st.Calls
+			total.Launches += st.Launches
+			total.Rows += st.Rows
+			total.DeviceNanos += st.DeviceNanos
+		}
+		return total, true
+	}
 	if len(m.tp) > 0 {
 		var total qmat.GPUStats
 		for i, g := range m.tp {

@@ -1,0 +1,171 @@
+package llama
+
+import (
+	"fmt"
+
+	"github.com/pplmx/orbix/internal/kernel"
+	"github.com/pplmx/orbix/internal/qmat"
+)
+
+// enableEP opens one GPU per expert-parallel rank. Attention, the router and the residual stay
+// on the CPU; each rank holds only its contiguous expert slice (gate/up/down, widened to F32).
+// Routing is per token, so the decode path sends each selected expert's input to its owner rank
+// and sums the returned hidden rows on the host.
+func (m *Model) enableEP(devices []int) error {
+	cfg := m.W.Config
+	if cfg.Experts <= 0 {
+		return fmt.Errorf("llama: EP requires a mixture-of-experts model, got Experts=%d", cfg.Experts)
+	}
+	if len(devices) < 2 || len(devices) > cfg.Experts {
+		return fmt.Errorf("llama: EP needs 2..%d devices, got %d", cfg.Experts, len(devices))
+	}
+	seen := make(map[int]bool, len(devices))
+	for _, d := range devices {
+		if d < 0 || seen[d] {
+			return fmt.Errorf("llama: EP device %d is invalid or repeated", d)
+		}
+		seen[d] = true
+	}
+	widths := make([]int, len(devices))
+	starts := make([]int, len(devices))
+	base, rem := cfg.Experts/len(devices), cfg.Experts%len(devices)
+	start := 0
+	for i := range devices {
+		w := base
+		if i < rem {
+			w++
+		}
+		starts[i], widths[i] = start, w
+		start += w
+	}
+	owner := make([]int, cfg.Experts)
+	local := make([]int, cfg.Experts)
+	for r := range devices {
+		for e := starts[r]; e < starts[r]+widths[r]; e++ {
+			owner[e] = r
+			local[e] = e - starts[r]
+		}
+	}
+	ranks := make([]*qmat.GPU, 0, len(devices))
+	experts := make([][]int, len(devices))
+	fail := func(err error) error {
+		for _, g := range ranks {
+			_ = g.Close()
+		}
+		return err
+	}
+	for r, dev := range devices {
+		g, err := qmat.OpenGPU(dev)
+		if err != nil {
+			return fail(fmt.Errorf("llama: EP rank %d: %w", r, err))
+		}
+		ranks = append(ranks, g)
+		epLayers := make([]qmat.EPLayer, 0, cfg.Layers)
+		for l := range cfg.Layers {
+			layer := &m.W.Layers[l]
+			if len(layer.expertGate) < cfg.Experts || len(layer.expertUp) < cfg.Experts || len(layer.expertDown) < cfg.Experts {
+				return fail(fmt.Errorf("llama: EP layer %d has %d/%d/%d experts, want %d",
+					l, len(layer.expertGate), len(layer.expertUp), len(layer.expertDown), cfg.Experts))
+			}
+			el := qmat.EPLayer{
+				Gate: make([]*qmat.Matrix, 0, widths[r]),
+				Up:   make([]*qmat.Matrix, 0, widths[r]),
+				Down: make([]*qmat.Matrix, 0, widths[r]),
+			}
+			for e := starts[r]; e < starts[r]+widths[r]; e++ {
+				// The GGUF expert slices are already row-major [FFN,Hidden] for gate/up and
+				// [Hidden,FFN] for down; the storage dimension that varies fastest is the
+				// hidden width, not the expert index.
+				gate, err := qmat.NewFloat32(cfg.FFN, cfg.Hidden, layer.expertGate[e])
+				if err != nil {
+					return fail(fmt.Errorf("llama: EP rank %d layer %d expert %d gate: %w", r, l, e, err))
+				}
+				up, err := qmat.NewFloat32(cfg.FFN, cfg.Hidden, layer.expertUp[e])
+				if err != nil {
+					return fail(fmt.Errorf("llama: EP rank %d layer %d expert %d up: %w", r, l, e, err))
+				}
+				down, err := qmat.NewFloat32(cfg.Hidden, cfg.FFN, layer.expertDown[e])
+				if err != nil {
+					return fail(fmt.Errorf("llama: EP rank %d layer %d expert %d down: %w", r, l, e, err))
+				}
+				if err := g.UploadFast([]*qmat.Matrix{gate, up, down}); err != nil {
+					return fail(fmt.Errorf("llama: EP rank %d layer %d expert %d upload: %w", r, l, e, err))
+				}
+				el.Gate = append(el.Gate, gate)
+				el.Up = append(el.Up, up)
+				el.Down = append(el.Down, down)
+			}
+			epLayers = append(epLayers, el)
+			experts[r] = append(experts[r], starts[r])
+		}
+		if err := g.InitEP(qmat.EPConfig{Hidden: cfg.Hidden, FFN: cfg.FFN, Experts: widths[r]}, epLayers); err != nil {
+			return fail(fmt.Errorf("llama: EP rank %d init: %w", r, err))
+		}
+	}
+	m.ep = ranks
+	m.epStarts = starts
+	m.epWidths = widths
+	m.epOwner = owner
+	m.epLocal = local
+	return nil
+}
+
+// feedForwardEP runs one MoE layer with the expert FFNs on their owner GPUs. The CPU performs
+// the norm, router and weighted sum; only the expert inputs/outputs cross to the devices.
+func (m *Model) feedForwardEP(b *decodeBatch, l int) error {
+	cfg := m.W.Config
+	layer := &m.W.Layers[l]
+	if err := m.normRowWise(rowsFromDecode(b, cfg), layer.ffnNorm); err != nil {
+		return err
+	}
+	for row := range b.n {
+		in := b.xn[row*cfg.Hidden : (row+1)*cfg.Hidden]
+		if err := m.matVec(m.routerLogits, layer.router, layer.qRouter, in, cfg.Experts, cfg.Hidden); err != nil {
+			return err
+		}
+		selected, weights := selectExperts(m.routerLogits, cfg.ExpertUsed)
+		clear(m.expertOut)
+		for i, e := range selected {
+			if weights[i] == 0 {
+				continue
+			}
+			out, err := m.ep[m.epOwner[e]].ExpertFFN(l, m.epLocal[e], in)
+			if err != nil {
+				return err
+			}
+			for j := range m.expertOut {
+				m.expertOut[j] += weights[i] * out[j]
+			}
+		}
+		if err := kernel.AddInPlace(b.x[row*cfg.Hidden:(row+1)*cfg.Hidden], m.expertOut); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// EPGPUStats returns one counter snapshot per EP rank.
+func (m *Model) EPGPUStats() []qmat.GPUStats {
+	if len(m.ep) == 0 {
+		return nil
+	}
+	out := make([]qmat.GPUStats, len(m.ep))
+	for i, g := range m.ep {
+		out[i] = g.Stats()
+	}
+	return out
+}
+
+// EPExperts returns each rank's global expert ids.
+func (m *Model) EPExperts() [][]int {
+	if len(m.ep) == 0 {
+		return nil
+	}
+	out := make([][]int, len(m.ep))
+	for r := range m.ep {
+		for e := m.epStarts[r]; e < m.epStarts[r]+m.epWidths[r]; e++ {
+			out[r] = append(out[r], e)
+		}
+	}
+	return out
+}

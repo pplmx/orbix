@@ -104,6 +104,8 @@ type gpuState struct {
 	attn *deviceAttentionState
 	// nccl is the optional tensor-parallel communicator, created on this worker's context.
 	nccl *nccl.Comm
+	// ep is the optional expert-parallel FFN state.
+	ep *epState
 
 	vBuf   cuda.Buffer
 	vCap   int
@@ -535,6 +537,12 @@ func (st *gpuState) ensureOut(rows int) error {
 // close frees the device state in the order the driver requires: module, buffers, context.
 func (st *gpuState) close() (err error) {
 	var errs []error
+	if st.ep != nil {
+		if e := st.ep.close(st.ctx); e != nil {
+			errs = append(errs, e)
+		}
+		st.ep = nil
+	}
 	if st.nccl != nil {
 		if e := st.nccl.Close(); e != nil {
 			errs = append(errs, e)

@@ -136,6 +136,12 @@ It is a correctness/memory prototype, not a throughput win yet; [Performance](pe
 has the TP2/TP4 numbers, the per-layer all-reduce byte count, and the remaining attention-head
 work.
 
+`--parallel ep` is the mixture-of-experts prototype: `--gpu-devices 4,5` gives each rank a
+contiguous half of the experts, while attention, the router and sampling stay on the CPU. It
+requires `--gpu-fast` but not `--gpu-full`; the host routes each selected expert's input to its
+owner and sums the returned hidden rows. [Performance](performance.md#expert-parallel) has the
+TinyMixtral correctness/memory/throughput data and the dispatch bottleneck.
+
 A one-off `bench` prints `first token:` -- the same latency the suite's FIRST column reports --
 and, when `--gpu-device` is on, a closing `gpu:` line with the device's dispatch, kernel and row
 counts and the time it spent in jobs. Those are the counters a reader uses to confirm the

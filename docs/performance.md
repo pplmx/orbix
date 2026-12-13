@@ -1521,10 +1521,11 @@ that range's device KV slots; the last stage also owns the final norm and lm_hea
 still runs the whole model, then copies each stage's KV into that stage's slots. Decode sends the
 hidden row through host memory between stages and downloads logits only at the last one.
 
-`Model.enablePP` builds the stages from `Options.GPUDevices`/`Parallel`; the per-stage qmat config
-has `Final=false` for non-final stages, so `DeviceForward` returns the hidden row instead of
-running the final norm/lm_head. The API is also behind `engine.Options.GPUDevices`/`Parallel` and
-the CLI flags above.
+Each sequence is one micro-batch. Batch decode now runs **one goroutine per sequence**, so while
+stage 0 works on sequence i+1, stage 1 can process sequence i. Stages still serialize their own
+work inside the qmat worker, but the host no longer waits for a whole sequence before launching
+the next. A single sequence keeps the serial stage chain; the goroutine path is only used for
+n > 1.
 
 ### Correctness and memory
 
@@ -1532,9 +1533,9 @@ the CLI flags above.
 against a single-device whole-layer reference; both pass every sequence's logits within the
 fast-path tolerance and keep the same greedy tokens. The stage ranges were `[[0,12],[12,24]]` for
 PP2 and six-layer ranges for PP4, with no gap or overlap.
-
-`TestPipelineParallelBatchMatchesSingle` repeats the comparison for eight sequences through
-PP4 and also passes all per-sequence logits and greedy tokens.
+`TestPipelineParallelBatchMatchesSingle` repeats the comparison for eight sequences through PP4,
+and `TestPipelineParallelBatch2And4MatchSingle` covers batches 2 and 4; all per-sequence logits
+and greedy tokens agree.
 
 Fast-weight upload per stage for PP4: **341.2, 341.2, 341.2, 860.6 MiB** (the last stage carries
 the 151936-row lm_head). At `--max-active 8`, `nvidia-smi` while serving showed **2335, 2335,
@@ -1547,28 +1548,26 @@ the embedding because the CPU still embeds the token.
 
 Qwen2.5-0.5B Q4_0, `ORBIX_BENCH_WORKERS=32`, 2 s x 3:
 
-| path          | batch 1, tok/s (median)     | batch 8, tok/s (median)     | ms/token, batch 1 |
-| ------------- | --------------------------- | --------------------------- | ----------------- |
-| single device | 290.9, 280.3, 256.7 (280.3) | 296.3, 307.3, 306.1 (306.1) | 3.44-3.90         |
-| PP2           | 274.7, 260.9, 269.5 (269.5) | 298.3, 295.6, 312.1 (298.3) | 3.64-3.83         |
-| PP4           | 240.7, 240.3, 238.5 (240.3) | 261.8, 273.0, 267.2 (267.2) | 4.15-4.19         |
+| path          | batch 1, tok/s (median)     | batch 8, tok/s (median)         | batch 8 ms/token |
+| ------------- | --------------------------- | ------------------------------- | ---------------- |
+| single device | 295.1, 288.4, 292.0 (292.0) | 314.6, 307.1, 301.2 (307.1)     | 3.18-3.32        |
+| PP2           | 272.5, 268.6, 260.9 (268.6) | 486.8, 469.3, 500.2 (486.8)     | 2.00-2.13        |
+| PP4           | 239.3, 235.0, 236.1 (236.1) | **634.7, 656.6, 647.7 (647.7)** | 1.52-1.58        |
 
-PP is slower than one device in both shapes. There is no pipeline overlap yet: a sequence runs
-stage 0, then 1, then 2, then 3, with a stream synchronization and a host round-trip of the hidden
-row between each pair. For batch 8 the implementation loops the sequences through the stage chain
-rather than filling the pipeline with different micro-batches, so the aggregate is the
-single-stream rate with extra stage overhead, not a throughput win. The per-stage device time is
-3.9-4.0 ms/token at PP4 against 3.3-3.8 at one device; the host transfer and stage bubbles are the
-difference.
+Batch 8 is the shape PP is for: the four stages overlap different sequences and PP4 reaches
+**647.7 tok/s**, more than 2x the single-device batch rate and well above the 300 tok/s target.
+PP2 reaches 486.8. A single sequence still pays the stage bubbles (PP4 236 vs single 292), because
+there is no other sequence to fill the ring.
 
-CLI smoke on four free GPUs: `serve --gpu-devices 4,5,6,7 --parallel pp --gpu-fast --gpu-full
---max-active 8` started, answered four concurrent completions with 200, and shut down cleanly.
-The banner prints the stage range and fast-weight figure for each device.
+CLI smoke: `serve --gpu-devices 4,5,6,7 --parallel pp --gpu-fast --gpu-full --max-active 8`
+answered two rounds of eight concurrent completions with 16/16 HTTP 200 and shut down cleanly;
+the banner prints the stage range and fast-weight figure for each device.
 
-Limitations, stated plainly: CPU prefill is still whole-model; stages communicate through host
-memory, not P2P; there is no batch pipeline scheduler, so no bubble filling; each stage owns eight
-device KV slots; and the exact/CPU paths remain the default. The next step for PP is a real
-micro-batch scheduler (fill the ring with sequences) and then P2P staging, not more layer splitting.
+Limitations: the overlap is sequence-level (one goroutine per sequence), not a row-level
+micro-batch kernel; stages communicate through host memory, not P2P; each stage owns eight device
+KV slots; CPU prefill is whole-model; and the exact/CPU paths remain the default. A true P2P
+ring and a stage scheduler that can fill the last layer with partial micro-batches are the next
+steps, not more layer splitting.
 
 ## Tensor parallel
 

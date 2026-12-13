@@ -1527,3 +1527,110 @@ func TestTensorParallelBatchMatchesSingle(t *testing.T) {
 		}
 	}
 }
+
+// TestPipelineParallelBatch2And4MatchSingle covers the smaller pipeline batches; batch8 has its
+// own test because its pipeline is fuller.
+func TestPipelineParallelBatch2And4MatchSingle(t *testing.T) {
+	path := realModelPath(t)
+	spec := os.Getenv("ORBIX_PP_DEVICES")
+	if spec == "" {
+		spec = "4,5,6,7"
+	}
+	var devices []int
+	for _, f := range strings.Split(spec, ",") {
+		n, err := strconv.Atoi(strings.TrimSpace(f))
+		if err != nil || n < 0 {
+			t.Fatalf("ORBIX_PP_DEVICES %q: bad device %q", spec, f)
+		}
+		devices = append(devices, n)
+	}
+	if len(devices) < 4 {
+		t.Fatalf("ORBIX_PP_DEVICES needs four devices, got %v", devices)
+	}
+	for _, batch := range []int{2, 4} {
+		t.Run(fmt.Sprintf("batch=%d", batch), func(t *testing.T) {
+			refDev := devices[3]
+			ref, err := NewWithOptions(path, Options{Workers: 32, GPUDevice: &refDev, GPUFast: true, GPUFull: true})
+			if err != nil {
+				t.Fatalf("reference load: %v", err)
+			}
+			cfg := ref.Config()
+			prompts := make([][]int32, batch)
+			for j := range prompts {
+				prompts[j] = make([]int32, 8)
+				for i := range prompts[j] {
+					prompts[j][i] = int32((i*13 + j*5 + 1) % cfg.VocabSize)
+				}
+			}
+			mk := func() []Cache {
+				c := make([]Cache, batch)
+				for j := range c {
+					x, err := NewKVCache(cfg, 32)
+					if err != nil {
+						t.Fatal(err)
+					}
+					c[j] = x
+				}
+				return c
+			}
+			fc := mk()
+			for j := range fc {
+				if _, err := ref.Prefill(fc[j], prompts[j], 0); err != nil {
+					t.Fatalf("reference prefill %d: %v", j, err)
+				}
+			}
+			tokens := make([]int32, batch)
+			for j := range tokens {
+				tokens[j] = int32((j*11 + 3) % cfg.VocabSize)
+			}
+			var want [][]float32
+			for step := range 3 {
+				out, err := ref.DecodeStep(fc, tokens)
+				if err != nil {
+					t.Fatalf("reference step %d: %v", step, err)
+				}
+				if step == 0 {
+					want = make([][]float32, 3)
+				}
+				want[step] = append([]float32(nil), out...)
+				for j := range tokens {
+					tokens[j] = argmax(out[j*cfg.VocabSize : (j+1)*cfg.VocabSize])
+				}
+			}
+			if err := ref.Close(); err != nil {
+				t.Fatal(err)
+			}
+			pp, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true, GPUFull: true,
+				GPUDevices: devices, Parallel: "pp"})
+			if err != nil {
+				t.Fatalf("PP load: %v", err)
+			}
+			t.Cleanup(func() { _ = pp.Close() })
+			pc := mk()
+			for j := range pc {
+				if _, err := pp.Prefill(pc[j], prompts[j], 0); err != nil {
+					t.Fatalf("PP prefill %d: %v", j, err)
+				}
+			}
+			tokens = tokens[:0]
+			for j := range batch {
+				tokens = append(tokens, int32((j*11+3)%cfg.VocabSize))
+			}
+			for step := range 3 {
+				out, err := pp.DecodeStep(pc, tokens)
+				if err != nil {
+					t.Fatalf("PP step %d: %v", step, err)
+				}
+				for j := range batch {
+					w := want[step][j*cfg.VocabSize : (j+1)*cfg.VocabSize]
+					g := out[j*cfg.VocabSize : (j+1)*cfg.VocabSize]
+					compareLogits(t, fmt.Sprintf("PP4 batch%d step %d seq %d", batch, step, j), w, g)
+					if argmax(w) != argmax(g) {
+						t.Fatalf("PP4 batch%d step %d seq %d greedy differs", batch, step, j)
+					}
+					tokens[j] = argmax(w)
+				}
+			}
+		})
+	}
+}

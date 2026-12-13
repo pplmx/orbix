@@ -123,8 +123,9 @@ at `--workers 32`; [Performance](performance.md#whole-layer-device-forward) has 
 device each. Every stage uploads only its own projections and KV; the hidden row crosses stages
 through host memory, so a single stream pays the pipeline bubbles rather than gaining throughput.
 It still requires `--gpu-fast` and `--gpu-full`; the last stage owns the final norm and lm_head.
-See [Performance](performance.md#pipeline-parallel) for PP2/PP4 numbers and the per-card memory
-split.
+Batch decode overlaps one sequence per pipeline slot; see
+[Performance](performance.md#pipeline-parallel) for the PP2/PP4 batch numbers and the per-card
+memory split.
 
 `--parallel tp` shards q attention heads (7/7 for TP2, 4/4/3/3 for TP4) and the FFN: each rank
 projects and attends only its local heads, uses the o columns for those heads, and runs a local

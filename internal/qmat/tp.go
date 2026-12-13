@@ -594,3 +594,80 @@ func (g *GPU) DeviceTPFinishDevice() ([]float32, error) {
 	}
 	return out, nil
 }
+
+// DeviceDCPAttentionNCCL runs one rank's local KV-head attention and all-reduces the o partial
+// across the DCP ranks. The rank's q heads are all mapped to its one local KV head, so the local
+// attention group is the local q-head count.
+func (g *GPU) DeviceDCPAttentionNCCL(seq, layer, pos int, x, cos, sin []float32) error {
+	return g.dispatch(func(st *gpuState) error {
+		if st.attn == nil || st.nccl == nil {
+			return fmt.Errorf("qmat: device DCP attention/NCCL is not initialized")
+		}
+		cfg := st.attn.cfg
+		fast := st.fast
+		if x != nil {
+			if len(x) < cfg.Hidden {
+				return fmt.Errorf("qmat: DCP input has %d values, need %d", len(x), cfg.Hidden)
+			}
+			if err := fast.ensureX(st.ctx, cfg.Hidden); err != nil {
+				return err
+			}
+			copy(fast.xPin.Float32s()[:cfg.Hidden], x[:cfg.Hidden])
+			if err := st.ctx.CopyToAsync(fast.stream, st.attn.xDev, fast.xPin, cfg.Hidden*4); err != nil {
+				return err
+			}
+		}
+		if err := st.tpAttentionLocal(seq, layer, pos, cos, sin); err != nil {
+			return err
+		}
+		if err := st.nccl.AllReduce(uintptr(st.attn.oBuf.Ptr()), cfg.Hidden, fast.stream.Handle()); err != nil {
+			return err
+		}
+		if err := st.ctx.MakeCurrent(); err != nil {
+			return err
+		}
+		xPtr, oPtr := st.attn.xDev.Ptr(), st.attn.oBuf.Ptr()
+		hiddenArg := int32(cfg.Hidden)
+		if err := st.attn.residualK.LaunchOn(fast.stream,
+			cuda.Dim3{X: uint32((cfg.Hidden + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+			[]unsafe.Pointer{unsafe.Pointer(&xPtr), unsafe.Pointer(&oPtr), unsafe.Pointer(&hiddenArg)}); err != nil {
+			return err
+		}
+		if err := fast.stream.Sync(); err != nil {
+			return fmt.Errorf("qmat: sync DCP attention: %w", err)
+		}
+		g.calls.Add(1)
+		g.launches.Add(9)
+		g.rows.Add(uint64(cfg.Hidden))
+		return nil
+	})
+}
+
+// DeviceDCPFFN runs the replicated full FFN on the resident hidden and applies its residual. DCP
+// does not shard the FFN, so there is no collective here.
+func (g *GPU) DeviceDCPFFN(layer int) error {
+	return g.dispatch(func(st *gpuState) error {
+		if st.attn == nil {
+			return fmt.Errorf("qmat: device DCP FFN is not initialized")
+		}
+		cfg := st.attn.cfg
+		fast := st.fast
+		if err := st.tpFFN(layer); err != nil {
+			return err
+		}
+		xPtr, fPtr := st.attn.xDev.Ptr(), st.attn.ffnOutBuf.Ptr()
+		hiddenArg := int32(cfg.Hidden)
+		if err := st.attn.residualK.LaunchOn(fast.stream,
+			cuda.Dim3{X: uint32((cfg.Hidden + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+			[]unsafe.Pointer{unsafe.Pointer(&xPtr), unsafe.Pointer(&fPtr), unsafe.Pointer(&hiddenArg)}); err != nil {
+			return err
+		}
+		if err := fast.stream.Sync(); err != nil {
+			return fmt.Errorf("qmat: sync DCP FFN: %w", err)
+		}
+		g.calls.Add(1)
+		g.launches.Add(5)
+		g.rows.Add(uint64(cfg.Hidden))
+		return nil
+	})
+}

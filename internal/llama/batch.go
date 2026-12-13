@@ -233,7 +233,11 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 	}
 	cache.setLen(startPos + n)
 	if m.deviceAttention {
-		if len(m.tp) > 0 {
+		if len(m.dcp) > 0 {
+			if err := m.uploadDCPKV(cache); err != nil {
+				return nil, err
+			}
+		} else if len(m.tp) > 0 {
 			if err := m.uploadTPKV(cache); err != nil {
 				return nil, err
 			}
@@ -483,6 +487,51 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 			if err := b.embed(m, i, int(tok)); err != nil {
 				return nil, err
 			}
+		}
+		if len(m.dcp) > 0 {
+			cfg := m.W.Config
+			for i := range tokens {
+				cache := caches[i]
+				seq, err := m.deviceSlotFor(cache)
+				if err != nil {
+					return nil, err
+				}
+				pos := cache.Len()
+				hidden := b.x[i*cfg.Hidden : (i+1)*cfg.Hidden]
+				for l := range cfg.Layers {
+					rot := m.ropeFor(l)
+					if pos >= len(rot.cos) {
+						return nil, fmt.Errorf("llama: DCP position %d outside the rope table (%d)", pos, len(rot.cos))
+					}
+					first := l == 0
+					if err := m.tpRanksOn(m.dcp, func(_ int, g *qmat.GPU) error {
+						var x []float32
+						if first {
+							x = hidden
+						}
+						return g.DeviceDCPAttentionNCCL(seq, l, pos, x, rot.cos[pos], rot.sin[pos])
+					}); err != nil {
+						return nil, err
+					}
+					if err := m.tpRanksOn(m.dcp, func(_ int, g *qmat.GPU) error {
+						return g.DeviceDCPFFN(l)
+					}); err != nil {
+						return nil, err
+					}
+					// One o-partial collective per layer; each rank contributes Hidden*4 bytes.
+					m.tpAllReduceCalls++
+					m.tpAllReduceBytes += uint64(cfg.Hidden * 4)
+				}
+				logits, err := m.dcp[0].DeviceTPFinishDevice()
+				if err != nil {
+					return nil, err
+				}
+				copy(b.logits[i*cfg.VocabSize:(i+1)*cfg.VocabSize], logits)
+			}
+			for _, c := range caches {
+				c.setLen(c.Len() + 1)
+			}
+			return b.logits, nil
 		}
 		if len(m.tp) > 0 {
 			cfg := m.W.Config

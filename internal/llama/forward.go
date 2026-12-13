@@ -55,11 +55,15 @@ type Model struct {
 	// shard of the FFN; rank 0 owns the final norm/lm_head.
 	tp []*qmat.GPU
 	// ep holds one GPU per expert-parallel rank; each rank owns a contiguous expert slice.
-	ep       []*qmat.GPU
-	epStarts []int
-	epWidths []int
-	epOwner  []int
-	epLocal  []int
+	ep []*qmat.GPU
+	// dcp holds the two decode-context-parallel ranks, each with half the KV heads.
+	dcp        []*qmat.GPU
+	dcpQHeads  int
+	dcpKVHeads int
+	epStarts   []int
+	epWidths   []int
+	epOwner    []int
+	epLocal    []int
 	// tpWidths is each rank's local FFN width; the counters describe host all-reduce work.
 	tpWidths         []int
 	tpHeads          []int
@@ -253,14 +257,14 @@ func NewWithOptions(path string, opts Options) (*Model, error) {
 		if opts.GPUDevice != nil {
 			return nil, fmt.Errorf("llama: GPUDevices and GPUDevice are mutually exclusive")
 		}
-		if opts.Parallel != "pp" && opts.Parallel != "tp" && opts.Parallel != "ep" {
-			return nil, fmt.Errorf("llama: GPUDevices requires Parallel=pp, tp or ep, got %q", opts.Parallel)
+		if opts.Parallel != "pp" && opts.Parallel != "tp" && opts.Parallel != "ep" && opts.Parallel != "dcp" {
+			return nil, fmt.Errorf("llama: GPUDevices requires Parallel=pp, tp, ep or dcp, got %q", opts.Parallel)
 		}
 		if !opts.GPUFast {
 			return nil, fmt.Errorf("llama: GPUDevices requires GPUFast")
 		}
 		if opts.Parallel != "ep" && !opts.GPUFull {
-			return nil, fmt.Errorf("llama: PP/TP requires GPUFull")
+			return nil, fmt.Errorf("llama: PP/TP/DCP requires GPUFull")
 		}
 		if len(opts.GPUDevices) < 2 {
 			return nil, fmt.Errorf("llama: pipeline parallel needs at least two devices, got %d", len(opts.GPUDevices))
@@ -315,6 +319,10 @@ func NewWithOptions(path string, opts Options) (*Model, error) {
 			}
 		case "ep":
 			if err := m.enableEP(opts.GPUDevices); err != nil {
+				return nil, err
+			}
+		case "dcp":
+			if err := m.enableDCP(opts.GPUDevices); err != nil {
 				return nil, err
 			}
 		default:

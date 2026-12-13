@@ -1978,3 +1978,86 @@ func BenchmarkExpertParallel(b *testing.B) {
 		})
 	}
 }
+
+// TestDecodeContextParallelLongPrompt checks DCP2's KV-head split on Qwen2.5-0.5B at long prompt
+// lengths. The CPU prefill remains whole-model; the decode attention keeps one KV head per rank
+// and all-reduces the o partial over NCCL.
+func TestDecodeContextParallelLongPrompt(t *testing.T) {
+	path := realModelPath(t)
+	ref, err := NewWithOptions(path, Options{Workers: 32, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("CPU reference load: %v", err)
+	}
+	cfg := ref.Config()
+	if cfg.KVHeads != 2 || cfg.Heads != 14 {
+		t.Fatalf("DCP2 test expects 14 q / 2 KV heads, got %d/%d", cfg.Heads, cfg.KVHeads)
+	}
+	for _, promptLen := range []int{64, 4096, 8192} {
+		t.Run(fmt.Sprintf("prompt=%d", promptLen), func(t *testing.T) {
+			refCache, err := NewKVCache(cfg, promptLen+16)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prompt := make([]int32, promptLen)
+			for i := range prompt {
+				prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+			}
+			start := time.Now()
+			if _, err := ref.Prefill(refCache, prompt, 0); err != nil {
+				t.Fatalf("reference prefill: %v", err)
+			}
+			t.Logf("CPU prefill %d: %v", promptLen, time.Since(start))
+			const decodeSteps = 8
+			refLogits := make([][]float32, decodeSteps)
+			token := int32(5)
+			for step := range decodeSteps {
+				out, err := ref.DecodeStep([]Cache{refCache}, []int32{token})
+				if err != nil {
+					t.Fatalf("reference step %d: %v", step, err)
+				}
+				refLogits[step] = append([]float32(nil), out...)
+				token = argmax(out)
+			}
+			dcp, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true, GPUFull: true,
+				GPUDevices: []int{4, 5}, Parallel: "dcp"})
+			if err != nil {
+				t.Fatalf("DCP load: %v", err)
+			}
+			t.Cleanup(func() { _ = dcp.Close() })
+			q, kv := dcp.DCPHeads()
+			if q != 7 || kv != 1 {
+				t.Fatalf("DCP heads = %d q / %d kv, want 7/1", q, kv)
+			}
+			cache, err := NewKVCache(cfg, promptLen+16)
+			if err != nil {
+				t.Fatal(err)
+			}
+			start = time.Now()
+			if _, err := dcp.Prefill(cache, prompt, 0); err != nil {
+				t.Fatalf("DCP prefill: %v", err)
+			}
+			t.Logf("DCP prefill %d: %v", promptLen, time.Since(start))
+			token = 5
+			start = time.Now()
+			for step := range decodeSteps {
+				out, err := dcp.DecodeStep([]Cache{cache}, []int32{token})
+				if err != nil {
+					t.Fatalf("DCP step %d: %v", step, err)
+				}
+				compareLogits(t, fmt.Sprintf("DCP prompt %d step %d", promptLen, step), refLogits[step], out)
+				if argmax(out) != argmax(refLogits[step]) {
+					t.Fatalf("DCP prompt %d step %d greedy differs", promptLen, step)
+				}
+				token = argmax(out)
+			}
+			calls, bytes := dcp.TPAllReduce()
+			t.Logf("DCP decode 8 steps: %v (%v/step), all-reduce %d calls / %d bytes", time.Since(start), time.Since(start)/decodeSteps, calls, bytes)
+			if err := refCache.Reset(); err != nil {
+				t.Fatal(err)
+			}
+			if err := cache.Reset(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

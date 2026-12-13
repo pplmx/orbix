@@ -1638,8 +1638,9 @@ KV/lm_head sharding, and a batched TP scheduler; none are in this prototype.
 ### EP and context-parallel status
 
 The data-parallel, pipeline-parallel, tensor-parallel and expert-parallel paths are wired into
-the engine and measured (Expert parallel below uses TinyMixtral). Prefill/decode context
-parallel (PCP/DCP) is not wired yet: it has planners and synthetic tests, not a serving path.
+the engine and measured (Expert parallel below uses TinyMixtral). Decode context parallel (DCP)
+has a wired two-rank prototype below; prefill context parallel (PCP) still has only planners and
+synthetic tests.
 
 [`internal/parallel`](../internal/parallel/plan.go) computes contiguous expert ranges
 (`PlanExperts`), routes expert ids to their owner (`Route`), and splits prefill positions or KV
@@ -1647,11 +1648,9 @@ heads into contiguous context chunks (`PlanContext`, `PlanKVHeads`). The planner
 ranges, duplicate expert ids and out-of-range experts, and their tests cover completeness and
 remainders without a CUDA context.
 
-PCP/DCP need a long-context workload where splitting the sequence buys more than the all-gather
-costs; dense Qwen2.5-0.5B at 32k is the available checkpoint, so a context-parallel throughput
-number would still be dominated by the single-device prefill. The next implementation step is to
-wire the planner into the long-context path and record the all-gather cost; until then, do not
-read the planner tests as an inference speed result.
+PCP needs a position-split prefill with an all-gather of the remote K/V; that path is not written
+yet. DCP's measurements are in the section below; the planner tests alone are not an inference
+speed result.
 
 ## Expert parallel
 
@@ -1700,6 +1699,57 @@ Limitations and next steps: route tokens into per-expert groups so one batched G
 rows of an expert, replace the host dispatch with NCCL all-to-all, move attention/router to the
 GPU, and measure again. This prototype proves the sharding and routing arithmetic; it is not a
 throughput claim.
+
+## Decode context parallel
+
+The context-parallel prototype is DCP2 (decode context parallel), not PCP. Qwen2.5-0.5B has 14 q
+heads and 2 KV heads; DCP2 gives each rank **one KV head** and the seven q heads that GQA maps to
+it. The q, k, v and o projections are sharded by those local heads, each rank keeps only its half
+of the KV cache, and the o partials are NCCL-all-reduced to the full attention output. RMSNorm,
+the residual and the full FFN are replicated on both ranks (the FFN is duplicated compute, not an
+all-reduce). The CPU prefill is still whole-model; after it finishes, its KV is uploaded split by
+KV head into each rank's local slots. Decode keeps the hidden row on the device and only downloads
+logits from rank 0.
+
+`--gpu-devices 4,5 --parallel dcp --gpu-fast --gpu-full` selects it; the prototype requires
+exactly two ranks, an even q/KV head split and `libnccl.so.2`. The banner prints each rank's local
+q/KV head counts and fast-weight size. PCP (position-split prefill with host KV all-gather) is not
+implemented.
+
+### Correctness
+
+`TestDecodeContextParallelLongPrompt` compares DCP2 against the quantized CPU reference on real
+prompts of **4,096 and 8,192 tokens**, decoding four steps each; every logit is inside the
+fast-path tolerance and every greedy token agrees. It also asserts the 7 q / 1 KV head split. The
+test logs prefill time and the all-reduce counters; Close and the NCCL communicator teardown run
+after each case.
+
+### Performance and bottleneck
+
+The measured prefill times are CPU-bound because prefill is not parallelised:
+
+| prompt | CPU reference prefill | DCP2 prefill (CPU + KV upload) |
+| ------ | --------------------- | ------------------------------ |
+| 4,096  | 66.7 s                | 65.9 s                         |
+| 8,192  | 210.8 s               | 216.6 s                        |
+
+With eight decode steps, 4,096 tokens measured **51.7 ms/step** (414 ms total) and 8,192 tokens
+measured **75.1 ms/step** (600 ms total). The decode path uses one NCCL collective per layer: for
+eight steps that is 192 collectives and 688,128 bytes per rank (86,016 B/token/rank). The
+collective latency and stream synchronisation dominate the decode; prefill is still 65-216 s and
+dominates end to end.
+
+Per-rank KV is half the single-device cache (one KV head instead of two); at the fixed eight-slot
+allocation that is about 3.2 GiB versus 6.4 GiB. Per-rank fast weights on Qwen2.5-0.5B are
+**1.8 GiB (rank 0, with lm_head) and 1.3 GiB (rank 1)**. The cost is duplicated FFN compute and
+duplicated norm/residual work on both ranks. Decode is much slower than one device at these
+contexts: 51.7 ms/step at 4k and 75.1 ms/step at 8k, so the per-layer 3.5 KiB collective latency
+and stream synchronisation dominate; this prototype is about correctness and memory, not speed.
+
+Limitations: CPU prefill is whole-model (no PCP), FFN/norm are replicated, the prototype is fixed
+to two ranks and an even q/KV split, and long-context decode was not benchmarked cleanly while the
+GPU was shared. The next step is PCP position splitting with host all-gather, then moving prefill
+attention onto the DCP ranks.
 
 ## Roadmap
 

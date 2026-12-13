@@ -318,3 +318,19 @@ func (m *Model) tpRanks(fn func(rank int, g *qmat.GPU) error) error {
 
 // TPNCCL reports whether the TP path is using NCCL rather than the host all-reduce.
 func (m *Model) TPNCCL() bool { return m.tpNCCL }
+
+// tpRanksOn is tpRanks for an explicitly supplied rank set (TP or DCP).
+func (m *Model) tpRanksOn(gpus []*qmat.GPU, fn func(rank int, g *qmat.GPU) error) error {
+	errs := make(chan error, len(gpus))
+	var wg sync.WaitGroup
+	for r, g := range gpus {
+		wg.Go(func() {
+			if err := fn(r, g); err != nil {
+				errs <- fmt.Errorf("llama: rank %d: %w", r, err)
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	return <-errs
+}

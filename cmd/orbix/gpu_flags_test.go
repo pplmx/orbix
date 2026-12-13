@@ -231,3 +231,30 @@ func TestExpertParallelFlags(t *testing.T) {
 		})
 	}
 }
+
+// TestDecodeContextParallelFlags checks the dcp strategy's whole-layer requirements and that
+// validation happens before the checkpoint is opened.
+func TestDecodeContextParallelFlags(t *testing.T) {
+	for _, command := range []string{"serve", "bench"} {
+		t.Run(command+"/help", func(t *testing.T) {
+			out := captureStderr(t, func() {
+				if err := run([]string{command, "-h"}); err != nil && !errors.Is(err, flag.ErrHelp) {
+					t.Fatalf("%s -h: %v", command, err)
+				}
+			})
+			if !strings.Contains(out, "dcp") {
+				t.Errorf("%s help does not mention dcp:\n%s", command, out)
+			}
+		})
+		t.Run(command+"/no-fast-full", func(t *testing.T) {
+			err := run([]string{command, "--model", "/nonexistent/dcp-check.gguf",
+				"--gpu-devices", "4,5", "--parallel", "dcp"})
+			if err == nil || !strings.Contains(err.Error(), "--gpu-fast") {
+				t.Fatalf("error = %v, want the missing --gpu-fast/--gpu-full requirement", err)
+			}
+			if strings.Contains(err.Error(), "no such file") {
+				t.Fatalf("the checkpoint was opened before flags were validated: %v", err)
+			}
+		})
+	}
+}

@@ -136,6 +136,12 @@ It is a correctness/memory prototype, not a throughput win yet; [Performance](pe
 has the TP2/TP4 numbers, the per-layer all-reduce byte count, and the remaining attention-head
 work.
 
+`--parallel dcp` is the context-parallel prototype: exactly two ranks split the two KV heads of
+Qwen2.5-0.5B 1/1, each rank owns the seven q heads mapped to its KV head, the o partials are
+NCCL-all-reduced, and the FFN/norm are replicated. CPU prefill is still whole-model (PCP is not
+implemented); [Performance](performance.md#decode-context-parallel) has the 4k/8k correctness and
+prefill numbers.
+
 `--parallel ep` is the mixture-of-experts prototype: `--gpu-devices 4,5` gives each rank a
 contiguous half of the experts, while attention, the router and sampling stay on the CPU. It
 requires `--gpu-fast` but not `--gpu-full`; the host routes each selected expert's input to its

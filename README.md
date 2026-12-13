@@ -21,7 +21,8 @@ opt a single-stream decode into a CUDA row-dot path. `--gpu-fast` is the larger 
 cuBLAS on FP32 device weights and is explicitly not bit-exact; `--gpu-devices` with `--parallel pp` splits layers into pipeline stages, while `--parallel tp`
 splits q attention heads and the FFN across tensor-parallel ranks, using NCCL for the layer
 all-reduce when available. `--parallel ep` shards mixture-of-experts FFNs across GPUs while
-attention and routing stay on the CPU. `--gpu-full` additionally keeps the whole layer
+attention and routing stay on the CPU. `--parallel dcp` splits decode KV heads across two GPUs;
+prefill and the FFN remain replicated (PCP is not implemented). `--gpu-full` additionally keeps the whole layer
 (RMSNorm/residual, device KV/attention, FFN and final projection) on the GPU for up to eight live
 sequences. These opt-ins are non-bit-exact and off by default; the exact path is unchanged.
 

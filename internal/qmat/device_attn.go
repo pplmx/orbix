@@ -21,6 +21,9 @@ type DeviceAttentionConfig struct {
 	FFN       int
 	MaxPos    int
 	Epsilon   float32
+	// Final marks the stage that owns the final norm and lm_head. Non-final stages run only
+	// their layer range and return the hidden row.
+	Final bool
 	// OutputNorm is the final RMSNorm weight; LMHead must already be uploaded with UploadFast.
 	OutputNorm []float32
 	LMHead     *Matrix
@@ -48,6 +51,7 @@ type DeviceAttentionLayer struct {
 
 type deviceAttentionState struct {
 	cfg       DeviceAttentionConfig
+	final     bool
 	module    *cuda.Module
 	qkvBiasK  *cuda.Kernel
 	ropeK     *cuda.Kernel
@@ -99,9 +103,9 @@ type deviceAttentionLayerState struct {
 func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAttentionLayer) error {
 	if cfg.Layers <= 0 || cfg.Hidden <= 0 || cfg.Heads <= 0 || cfg.KVHeads <= 0 ||
 		cfg.HeadDim <= 0 || cfg.RopeDim <= 0 || cfg.FFN <= 0 || cfg.MaxPos <= 0 ||
-		cfg.MaxSeqs <= 0 || cfg.Scale <= 0 || cfg.Epsilon <= 0 || cfg.VocabSize <= 0 ||
-		cfg.LMHead == nil || len(cfg.OutputNorm) < cfg.Hidden {
-		return fmt.Errorf("qmat: device attention config has a non-positive dimension: %+v", cfg)
+		cfg.MaxSeqs <= 0 || cfg.Scale <= 0 || cfg.Epsilon <= 0 ||
+		(cfg.Final && (cfg.VocabSize <= 0 || cfg.LMHead == nil || len(cfg.OutputNorm) < cfg.Hidden)) {
+		return fmt.Errorf("qmat: device attention config is incomplete: %+v", cfg)
 	}
 	if cfg.HeadDim > 128 {
 		return fmt.Errorf("qmat: device attention head dim %d exceeds the kernel's 128-thread block", cfg.HeadDim)
@@ -176,19 +180,21 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 			_ = module.Close()
 			return err
 		}
-		if state.logitsDev, err = alloc(cfg.VocabSize*4, "whole-layer logits"); err != nil {
-			_ = module.Close()
-			return err
+		if cfg.Final {
+			if state.logitsDev, err = alloc(cfg.VocabSize*4, "whole-layer logits"); err != nil {
+				_ = module.Close()
+				return err
+			}
+			if state.logitsPin, err = st.ctx.AllocHost(cfg.VocabSize * 4); err != nil {
+				_ = module.Close()
+				return fmt.Errorf("qmat: alloc pinned logits: %w", err)
+			}
 		}
 		half := cfg.RopeDim / 2
 		ropeBytes := 2 * cfg.Layers * half * 4
 		if state.ropeDev, err = alloc(ropeBytes, "whole-layer rope tables"); err != nil {
 			_ = module.Close()
 			return err
-		}
-		if state.logitsPin, err = st.ctx.AllocHost(cfg.VocabSize * 4); err != nil {
-			_ = module.Close()
-			return fmt.Errorf("qmat: alloc pinned logits: %w", err)
 		}
 		if state.ropePin, err = st.ctx.AllocHost(ropeBytes); err != nil {
 			_ = module.Close()
@@ -286,14 +292,17 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 			}
 			state.layers[i] = ls
 		}
-		if state.outputNorm, err = st.ctx.Upload(float32Bytes(cfg.OutputNorm[:cfg.Hidden])); err != nil {
-			_ = module.Close()
-			return fmt.Errorf("qmat: upload output norm: %w", err)
+		if cfg.Final {
+			if state.outputNorm, err = st.ctx.Upload(float32Bytes(cfg.OutputNorm[:cfg.Hidden])); err != nil {
+				_ = module.Close()
+				return fmt.Errorf("qmat: upload output norm: %w", err)
+			}
+			if _, ok := st.fast.mats[cfg.LMHead]; !ok {
+				_ = module.Close()
+				return fmt.Errorf("qmat: whole-layer lm_head matrix was not uploaded")
+			}
 		}
-		if _, ok := st.fast.mats[cfg.LMHead]; !ok {
-			_ = module.Close()
-			return fmt.Errorf("qmat: whole-layer lm_head matrix was not uploaded")
-		}
+		state.final = cfg.Final
 		st.attn = state
 		return nil
 	})
@@ -524,9 +533,13 @@ func (g *GPU) DeviceForward(seq, pos int, x []float32, cos, sin [][]float32) ([]
 		if len(cos) != cfg.Layers || len(sin) != cfg.Layers {
 			return fmt.Errorf("qmat: device forward has %d/%d rope rows, need %d", len(cos), len(sin), cfg.Layers)
 		}
-		lmBuf, ok := st.fast.mats[cfg.LMHead]
-		if !ok {
-			return fmt.Errorf("qmat: whole-layer lm_head disappeared")
+		var lmBuf cuda.Buffer
+		if cfg.Final {
+			var ok bool
+			lmBuf, ok = st.fast.mats[cfg.LMHead]
+			if !ok {
+				return fmt.Errorf("qmat: whole-layer lm_head disappeared")
+			}
 		}
 		fast := st.fast
 		if err := fast.ensureX(st.ctx, cfg.Hidden); err != nil {
@@ -682,27 +695,39 @@ func (g *GPU) DeviceForward(seq, pos int, x []float32, cos, sin [][]float32) ([]
 				return err
 			}
 		}
-		// Final norm and lm_head, then one download of the logits.
-		in3, wt3, on3 := st.attn.xDev, st.attn.outputNorm, st.attn.xnDev
-		if err := st.attn.rmsK.LaunchOn(st.fast.stream, cuda.Dim3{X: 1, Y: 1, Z: 1}, cuda.Dim3{X: 256, Y: 1, Z: 1},
-			[]unsafe.Pointer{unsafe.Pointer(&in3), unsafe.Pointer(&wt3), unsafe.Pointer(&on3),
-				unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
-			return err
+		if st.attn.final {
+			// Final norm and lm_head, then one download of the logits.
+			in3, wt3, on3 := st.attn.xDev, st.attn.outputNorm, st.attn.xnDev
+			if err := st.attn.rmsK.LaunchOn(st.fast.stream, cuda.Dim3{X: 1, Y: 1, Z: 1}, cuda.Dim3{X: 256, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&in3), unsafe.Pointer(&wt3), unsafe.Pointer(&on3),
+					unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
+				return err
+			}
+			if err := st.fast.handle.SgemvRowMajor(uintptr(lmBuf.Ptr()), uintptr(st.attn.xnDev.Ptr()),
+				uintptr(st.attn.logitsDev.Ptr()), cfg.VocabSize, cfg.Hidden); err != nil {
+				return err
+			}
+			if err := st.ctx.CopyFromAsync(st.fast.stream, st.attn.logitsPin, st.attn.logitsDev, cfg.VocabSize*4); err != nil {
+				return fmt.Errorf("qmat: download logits: %w", err)
+			}
+			if err := st.fast.stream.Sync(); err != nil {
+				return fmt.Errorf("qmat: sync whole-layer stream: %w", err)
+			}
+			out = make([]float32, cfg.VocabSize)
+			copy(out, st.attn.logitsPin.Float32s()[:cfg.VocabSize])
+			g.launches.Add(uint64(13*cfg.Layers + 2))
+		} else {
+			if err := st.ctx.CopyFromAsync(st.fast.stream, fast.outPin, st.attn.xDev, cfg.Hidden*4); err != nil {
+				return fmt.Errorf("qmat: download stage hidden: %w", err)
+			}
+			if err := st.fast.stream.Sync(); err != nil {
+				return fmt.Errorf("qmat: sync stage stream: %w", err)
+			}
+			out = make([]float32, cfg.Hidden)
+			copy(out, fast.outPin.Float32s()[:cfg.Hidden])
+			g.launches.Add(uint64(13 * cfg.Layers))
 		}
-		if err := st.fast.handle.SgemvRowMajor(uintptr(lmBuf.Ptr()), uintptr(st.attn.xnDev.Ptr()),
-			uintptr(st.attn.logitsDev.Ptr()), cfg.VocabSize, cfg.Hidden); err != nil {
-			return err
-		}
-		if err := st.ctx.CopyFromAsync(st.fast.stream, st.attn.logitsPin, st.attn.logitsDev, cfg.VocabSize*4); err != nil {
-			return fmt.Errorf("qmat: download logits: %w", err)
-		}
-		if err := st.fast.stream.Sync(); err != nil {
-			return fmt.Errorf("qmat: sync whole-layer stream: %w", err)
-		}
-		out = make([]float32, cfg.VocabSize)
-		copy(out, st.attn.logitsPin.Float32s()[:cfg.VocabSize])
 		g.calls.Add(1)
-		g.launches.Add(uint64(13*cfg.Layers + 2))
 		g.rows.Add(uint64(cfg.Hidden))
 		return nil
 	})

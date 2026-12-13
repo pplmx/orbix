@@ -1513,6 +1513,63 @@ This is still a per-sequence device forward for a batch: eight sequences are loo
 stream, which is why the batch-8 aggregate is close to the single-stream rate rather than eight
 times it. The next step is one batched GEMM + batched attention launch per layer.
 
+## Pipeline parallel
+
+`--gpu-devices 4,5,6,7 --parallel pp` splits the transformer layers into contiguous stages, one
+CUDA context per stage. Each stage uploads only its layer range's fast projections and owns only
+that range's device KV slots; the last stage also owns the final norm and lm_head. The CPU prefill
+still runs the whole model, then copies each stage's KV into that stage's slots. Decode sends the
+hidden row through host memory between stages and downloads logits only at the last one.
+
+`Model.enablePP` builds the stages from `Options.GPUDevices`/`Parallel`; the per-stage qmat config
+has `Final=false` for non-final stages, so `DeviceForward` returns the hidden row instead of
+running the final norm/lm_head. The API is also behind `engine.Options.GPUDevices`/`Parallel` and
+the CLI flags above.
+
+### Correctness and memory
+
+`TestPipelineParallelMatchesSingle` (real Qwen2.5-0.5B, 8 decode steps) compares PP2 and PP4
+against a single-device whole-layer reference; both pass every sequence's logits within the
+fast-path tolerance and keep the same greedy tokens. The stage ranges were `[[0,12],[12,24]]` for
+PP2 and six-layer ranges for PP4, with no gap or overlap.
+
+`TestPipelineParallelBatchMatchesSingle` repeats the comparison for eight sequences through
+PP4 and also passes all per-sequence logits and greedy tokens.
+
+Fast-weight upload per stage for PP4: **341.2, 341.2, 341.2, 860.6 MiB** (the last stage carries
+the 151936-row lm_head). At `--max-active 8`, `nvidia-smi` while serving showed **2335, 2335,
+2335, 2855 MiB** per GPU, including the eight KV slots (about 1.6 GiB of KV per six-layer stage)
+and context. The total fast weight footprint is 1884 MiB versus roughly 2.5 GiB for the
+single-device whole-layer path, which also keeps the token embedding resident; PP does not upload
+the embedding because the CPU still embeds the token.
+
+### Performance
+
+Qwen2.5-0.5B Q4_0, `ORBIX_BENCH_WORKERS=32`, 2 s x 3:
+
+| path          | batch 1, tok/s (median)     | batch 8, tok/s (median)     | ms/token, batch 1 |
+| ------------- | --------------------------- | --------------------------- | ----------------- |
+| single device | 290.9, 280.3, 256.7 (280.3) | 296.3, 307.3, 306.1 (306.1) | 3.44-3.90         |
+| PP2           | 274.7, 260.9, 269.5 (269.5) | 298.3, 295.6, 312.1 (298.3) | 3.64-3.83         |
+| PP4           | 240.7, 240.3, 238.5 (240.3) | 261.8, 273.0, 267.2 (267.2) | 4.15-4.19         |
+
+PP is slower than one device in both shapes. There is no pipeline overlap yet: a sequence runs
+stage 0, then 1, then 2, then 3, with a stream synchronization and a host round-trip of the hidden
+row between each pair. For batch 8 the implementation loops the sequences through the stage chain
+rather than filling the pipeline with different micro-batches, so the aggregate is the
+single-stream rate with extra stage overhead, not a throughput win. The per-stage device time is
+3.9-4.0 ms/token at PP4 against 3.3-3.8 at one device; the host transfer and stage bubbles are the
+difference.
+
+CLI smoke on four free GPUs: `serve --gpu-devices 4,5,6,7 --parallel pp --gpu-fast --gpu-full
+--max-active 8` started, answered four concurrent completions with 200, and shut down cleanly.
+The banner prints the stage range and fast-weight figure for each device.
+
+Limitations, stated plainly: CPU prefill is still whole-model; stages communicate through host
+memory, not P2P; there is no batch pipeline scheduler, so no bubble filling; each stage owns eight
+device KV slots; and the exact/CPU paths remain the default. The next step for PP is a real
+micro-batch scheduler (fill the ring with sequences) and then P2P staging, not more layer splitting.
+
 ## Roadmap
 
 The roadmap is a learning path as much as a feature list. Each version adds one conceptual layer.

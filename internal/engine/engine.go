@@ -368,11 +368,17 @@ type Options struct {
 	// attention, normalization and sampling on the CPU. See llama.Options.GPUFast.
 	GPUFast bool
 
-	// GPUFull keeps device KV/attention and the FFN gate/up to SiLU to down segment on the
-	// device for one sequence. It requires GPUFast, is non-bit-exact, and refuses QK
-	// normalization, softcap, sliding windows and mixture-of-experts layers. See
-	// llama.Options.GPUFull.
+	// GPUFull keeps the whole decode layer on the device. It requires GPUFast, is
+	// non-bit-exact, and refuses QK normalization, softcap, sliding windows and
+	// mixture-of-experts layers. See llama.Options.GPUFull.
 	GPUFull bool
+
+	// GPUDevices selects pipeline-parallel stages, one device per stage. It requires
+	// Parallel == "pp", GPUFull and GPUFast; GPUDevice must stay nil. See
+	// llama.Options.GPUDevices.
+	GPUDevices []int
+	// Parallel is the multi-device strategy. "pp" is implemented; empty is single-device.
+	Parallel string
 }
 
 // New loads a model and returns an engine for it.
@@ -383,6 +389,8 @@ func New(path string, opts Options) (*Engine, error) {
 		GPUDevice:        opts.GPUDevice,
 		GPUFast:          opts.GPUFast,
 		GPUFull:          opts.GPUFull,
+		GPUDevices:       opts.GPUDevices,
+		Parallel:         opts.Parallel,
 	})
 	if err != nil {
 		return nil, err

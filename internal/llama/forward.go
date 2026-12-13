@@ -47,6 +47,10 @@ type Model struct {
 	// switch: the CPU prefill still runs, its KV is uploaded once, and decode then uses the
 	// device cache. Exact and CPU paths are unaffected.
 	deviceAttention bool
+	// pp holds one pipeline stage per entry; ppRanges are the global [start,end) layer ranges
+	// and the last stage owns the final norm/lm_head.
+	pp       []*qmat.GPU
+	ppRanges [][2]int
 	// deviceSlots and deviceSlotFree map a cache to one of the fixed device KV slots. A Model is
 	// not safe for concurrent use, but ReleaseDeviceKV is called from the engine's finish path,
 	// so the map has its own lock.
@@ -200,6 +204,14 @@ type Options struct {
 	// still use the CPU path. The exact row-dot path is unaffected and remains the default.
 	GPUFast bool
 
+	// GPUDevices selects pipeline parallel stages, one CUDA device per stage. It requires
+	// Parallel "pp", GPUFull and GPUFast; GPUDevice must stay nil. The exact/CPU paths do not
+	// see it.
+	GPUDevices []int
+	// Parallel selects the multi-device strategy. "pp" is implemented; empty means the
+	// single-device GPUDevice/GPUFull path.
+	Parallel string
+
 	// GPUFull keeps the whole layer on the device for up to eight live sequences: RMSNorm,
 	// qkv/o, RoPE/KV/attention, the FFN gate/up to SiLU to down segment, the residual adds and
 	// the final norm/lm_head, after a CPU prefill whose KV cache is uploaded once. It requires GPUFast (and therefore
@@ -216,13 +228,27 @@ func New(path string) (*Model, error) {
 
 // NewWithOptions is New with explicit run options.
 func NewWithOptions(path string, opts Options) (*Model, error) {
-	if opts.GPUFast && opts.GPUDevice == nil {
-		return nil, fmt.Errorf("llama: GPUFast requires GPUDevice")
+	if opts.GPUFast && opts.GPUDevice == nil && len(opts.GPUDevices) == 0 {
+		return nil, fmt.Errorf("llama: GPUFast requires GPUDevice or GPUDevices")
 	}
 	if opts.GPUFull && !opts.GPUFast {
 		return nil, fmt.Errorf("llama: GPUFull requires GPUFast")
 	}
-	quantized := opts.QuantizedWeights || opts.GPUDevice != nil
+	if len(opts.GPUDevices) > 0 {
+		if opts.GPUDevice != nil {
+			return nil, fmt.Errorf("llama: GPUDevices and GPUDevice are mutually exclusive")
+		}
+		if opts.Parallel != "pp" {
+			return nil, fmt.Errorf("llama: GPUDevices requires Parallel=pp, got %q", opts.Parallel)
+		}
+		if !opts.GPUFast || !opts.GPUFull {
+			return nil, fmt.Errorf("llama: pipeline parallel requires GPUFull and GPUFast")
+		}
+		if len(opts.GPUDevices) < 2 {
+			return nil, fmt.Errorf("llama: pipeline parallel needs at least two devices, got %d", len(opts.GPUDevices))
+		}
+	}
+	quantized := opts.QuantizedWeights || opts.GPUDevice != nil || len(opts.GPUDevices) > 0
 	w, err := loadWeights(path, quantized)
 	if err != nil {
 		return nil, err
@@ -258,6 +284,12 @@ func NewWithOptions(path string, opts Options) (*Model, error) {
 		expertOut:    make([]float32, cfg.Hidden),
 		scores:       make([]float32, cfg.ContextLen),
 		logits:       make([]float32, cfg.VocabSize),
+	}
+	if len(opts.GPUDevices) > 0 {
+		if err := m.enablePP(opts.GPUDevices); err != nil {
+			return nil, err
+		}
+		return m, nil
 	}
 	if opts.GPUDevice != nil {
 		if err := m.enableGPU(*opts.GPUDevice, opts.gpuAll); err != nil {

@@ -120,6 +120,8 @@ func cmdServe(args []string) error {
 	gpuDevice := gpuDeviceFlag(fs)
 	gpuFast := gpuFastFlag(fs)
 	gpuFull := gpuFullFlag(fs)
+	gpuDevicesSpec := gpuDevicesFlag(fs)
+	parallel := parallelFlag(fs)
 	otlpEndpoint := fs.String("otlp-endpoint", "", "OTLP/HTTP collector for traces, e.g. http://localhost:4318; empty disables tracing")
 	logFormat := fs.String("log-format", defaultLogFormat, "access log format: "+logFormatChoices)
 	shutdownGraceFlag := fs.Duration("shutdown-grace", shutdownGrace,
@@ -169,6 +171,8 @@ func cmdServe(args []string) error {
 		gpuDevice:      *gpuDevice,
 		gpuFast:        *gpuFast,
 		gpuFull:        *gpuFull,
+		gpuDevices:     *gpuDevicesSpec,
+		parallel:       *parallel,
 	}); err != nil {
 		return err
 	}
@@ -233,6 +237,8 @@ func cmdServe(args []string) error {
 		GPUDevice:        gpuDeviceOption(*gpuDevice),
 		GPUFast:          *gpuFast,
 		GPUFull:          *gpuFull,
+		GPUDevices:       gpuDeviceList(*gpuDevicesSpec),
+		Parallel:         *parallel,
 	})
 	if err != nil {
 		return err
@@ -358,7 +364,14 @@ func cmdServe(args []string) error {
 	}
 	fmt.Printf("weights:    %s resident (%s)\n",
 		humanBytes(weightsResidentBytes(eng.Model().W)), weightForm)
-	if st, ok := eng.Model().GPUStats(); ok {
+	if pp := eng.Model().PPGPUStats(); len(pp) > 0 {
+		ranges := eng.Model().PPRanges()
+		for i, st := range pp {
+			fmt.Printf("gpu-pp:     stage %d device %d layers [%d,%d), %s fast weights\n",
+				i, st.Device, ranges[i][0], ranges[i][1], humanBytes(st.FastWeightBytes))
+		}
+		fmt.Printf("gpu-full:   whole-layer device forward, %d PP stages (non-bit-exact; CPU prefill and sampling)\n", len(pp))
+	} else if st, ok := eng.Model().GPUStats(); ok {
 		fmt.Printf("gpu:        device %d, %s, %s encoded on the device "+
 			"(single-row Q4_0/Q8_0 projections; prefill and batches stay on the CPU)\n",
 			st.Device, matrixCount(st.Matrices), humanBytes(st.WeightBytes))
@@ -771,6 +784,8 @@ type serveFlags struct {
 	gpuDevice      int
 	gpuFast        bool
 	gpuFull        bool
+	gpuDevices     string
+	parallel       string
 }
 
 // validateServeFlags checks every flag that can be wrong before anything is loaded.
@@ -794,14 +809,36 @@ func validateServeFlags(v serveFlags) error {
 	if v.gpuDevice < -1 {
 		return fmt.Errorf("serve: --gpu-device must be -1 (CPU) or a non-negative device index, got %d", v.gpuDevice)
 	}
+	devices, err := parseGPUDevices(v.gpuDevices)
+	if err != nil {
+		return fmt.Errorf("serve: %w", err)
+	}
+	if v.parallel != "" && v.parallel != "pp" {
+		return fmt.Errorf("serve: --parallel %q is not supported; only pp is implemented", v.parallel)
+	}
+	if len(devices) > 0 {
+		if v.parallel != "pp" {
+			return fmt.Errorf("serve: --gpu-devices requires --parallel pp")
+		}
+		if !v.gpuFast || !v.gpuFull {
+			return fmt.Errorf("serve: --gpu-devices requires --gpu-fast and --gpu-full")
+		}
+		if v.gpuDevice >= 0 {
+			return fmt.Errorf("serve: --gpu-devices is exclusive with --gpu-device")
+		}
+	} else if v.parallel != "" {
+		return fmt.Errorf("serve: --parallel requires --gpu-devices")
+	}
 	if v.gpuFull && !v.gpuFast {
 		return fmt.Errorf("serve: --gpu-full requires --gpu-fast (the whole-layer device path needs the fast backend)")
 	}
-	if v.gpuFull && v.gpuDevice < 0 {
-		return fmt.Errorf("serve: --gpu-full requires --gpu-device (device KV/attention runs on a CUDA device)")
-	}
-	if v.gpuFast && v.gpuDevice < 0 {
-		return fmt.Errorf("serve: --gpu-fast requires --gpu-device (the fast path runs on a CUDA device)")
+	if len(devices) == 0 {
+		if v.gpuFull && v.gpuDevice < 0 {
+			return fmt.Errorf("serve: --gpu-full requires --gpu-device (device KV/attention runs on a CUDA device)")
+		}
+		if v.gpuFast && v.gpuDevice < 0 {
+			return fmt.Errorf("serve: --gpu-fast requires --gpu-device (the fast path runs on a CUDA device)")
+		}
 	}
 	if v.maxActive < 1 {
 		return fmt.Errorf("serve: --max-active must be at least 1")

@@ -119,6 +119,13 @@ sliding windows and mixture-of-experts models; CPU prefill and sampling remain. 
 Qwen2.5-0.5B Q4_0 it reaches a median 285.9 tok/s single-stream and 309.8 tok/s for batch 8
 at `--workers 32`; [Performance](performance.md#whole-layer-device-forward) has the table.
 
+`--gpu-devices 4,5,6,7 --parallel pp` splits the layers into contiguous pipeline stages, one
+device each. Every stage uploads only its own projections and KV; the hidden row crosses stages
+through host memory, so a single stream pays the pipeline bubbles rather than gaining throughput.
+It still requires `--gpu-fast` and `--gpu-full`; the last stage owns the final norm and lm_head.
+See [Performance](performance.md#pipeline-parallel) for PP2/PP4 numbers and the per-card memory
+split.
+
 A one-off `bench` prints `first token:` -- the same latency the suite's FIRST column reports --
 and, when `--gpu-device` is on, a closing `gpu:` line with the device's dispatch, kernel and row
 counts and the time it spent in jobs. Those are the counters a reader uses to confirm the

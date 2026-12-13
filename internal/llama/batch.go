@@ -232,7 +232,11 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 	}
 	cache.setLen(startPos + n)
 	if m.deviceAttention {
-		if err := m.uploadDeviceKV(cache); err != nil {
+		if m.pp != nil {
+			if err := m.uploadPPKV(cache); err != nil {
+				return nil, err
+			}
+		} else if err := m.uploadDeviceKV(cache); err != nil {
 			return nil, err
 		}
 	}
@@ -474,6 +478,42 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 			if err := b.embed(m, i, int(tok)); err != nil {
 				return nil, err
 			}
+		}
+		if m.pp != nil {
+			for i := range tokens {
+				cache := caches[i]
+				seq, err := m.deviceSlotFor(cache)
+				if err != nil {
+					return nil, err
+				}
+				pos := cache.Len()
+				hidden := b.x[i*cfg.Hidden : (i+1)*cfg.Hidden]
+				for s, g := range m.pp {
+					start, end := m.ppRanges[s][0], m.ppRanges[s][1]
+					cos := make([][]float32, end-start)
+					sin := make([][]float32, end-start)
+					for l := start; l < end; l++ {
+						rot := m.ropeFor(l)
+						if pos >= len(rot.cos) {
+							return nil, fmt.Errorf("llama: pipeline position %d outside the rope table (%d)", pos, len(rot.cos))
+						}
+						cos[l-start], sin[l-start] = rot.cos[pos], rot.sin[pos]
+					}
+					out, err := g.DeviceForward(seq, pos, hidden, cos, sin)
+					if err != nil {
+						return nil, err
+					}
+					if s == len(m.pp)-1 {
+						copy(b.logits[i*cfg.VocabSize:(i+1)*cfg.VocabSize], out)
+					} else {
+						hidden = out
+					}
+				}
+			}
+			for _, c := range caches {
+				c.setLen(c.Len() + 1)
+			}
+			return b.logits, nil
 		}
 		for i := range tokens {
 			cache := caches[i]

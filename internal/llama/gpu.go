@@ -61,6 +61,18 @@ func (m *Model) enableGPU(device int, all bool) error {
 // forward pass; a caller stops its inference loop before closing, which is what the engine's
 // Close documents.
 func (m *Model) Close() error {
+	if len(m.pp) > 0 {
+		var errs []error
+		for _, g := range m.pp {
+			if err := g.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		m.pp = nil
+		m.ppRanges = nil
+		m.deviceAttention = false
+		return errors.Join(errs...)
+	}
 	if m.gpu == nil {
 		return nil
 	}
@@ -149,6 +161,24 @@ func (m *Model) gpuHas(q *qmat.Matrix) bool {
 // It is the reading a banner or a benchmark uses to prove the device path ran: a call count
 // alone would not distinguish a loaded backend from one that fell back on every projection.
 func (m *Model) GPUStats() (qmat.GPUStats, bool) {
+	if len(m.pp) > 0 {
+		var total qmat.GPUStats
+		for i, g := range m.pp {
+			st := g.Stats()
+			if i == 0 {
+				total.Device = st.Device
+			}
+			total.Matrices += st.Matrices
+			total.WeightBytes += st.WeightBytes
+			total.FastMatrices += st.FastMatrices
+			total.FastWeightBytes += st.FastWeightBytes
+			total.Calls += st.Calls
+			total.Launches += st.Launches
+			total.Rows += st.Rows
+			total.DeviceNanos += st.DeviceNanos
+		}
+		return total, true
+	}
 	if m.gpu == nil {
 		return qmat.GPUStats{}, false
 	}
@@ -317,6 +347,7 @@ func (m *Model) enableDeviceAttention() error {
 		FFN:        cfg.FFN,
 		MaxPos:     cfg.ContextLen,
 		MaxSeqs:    deviceMaxSeqs,
+		Final:      true,
 		Scale:      float32(1 / math.Sqrt(float64(cfg.HeadDim))),
 		NeoX:       neoX,
 	}, layers); err != nil {
@@ -405,4 +436,186 @@ func (m *Model) uploadDeviceKV(cache Cache) error {
 		}
 	}
 	return nil
+}
+
+// enablePP opens one qmat GPU per pipeline stage, uploads only that stage's layers, and gives
+// each stage its own device-KV slots. The CPU weights stay loaded for prefill.
+func (m *Model) enablePP(devices []int) error {
+	cfg := m.W.Config
+	if len(devices) < 2 {
+		return fmt.Errorf("llama: pipeline parallel needs at least two devices")
+	}
+	if len(devices) > cfg.Layers {
+		return fmt.Errorf("llama: pipeline parallel has %d stages for %d layers", len(devices), cfg.Layers)
+	}
+	seen := make(map[int]bool, len(devices))
+	for _, d := range devices {
+		if d < 0 {
+			return fmt.Errorf("llama: pipeline device %d must be non-negative", d)
+		}
+		if seen[d] {
+			return fmt.Errorf("llama: pipeline device %d is repeated", d)
+		}
+		seen[d] = true
+	}
+	stages := make([]*qmat.GPU, 0, len(devices))
+	ranges := make([][2]int, 0, len(devices))
+	fail := func(err error) error {
+		for _, g := range stages {
+			_ = g.Close()
+		}
+		return err
+	}
+	base, rem := cfg.Layers/len(devices), cfg.Layers%len(devices)
+	start := 0
+	for s, dev := range devices {
+		count := base
+		if s < rem {
+			count++
+		}
+		end := start + count
+		g, err := qmat.OpenGPU(dev)
+		if err != nil {
+			return fail(fmt.Errorf("llama: pipeline stage %d: %w", s, err))
+		}
+		stages = append(stages, g)
+		ranges = append(ranges, [2]int{start, end})
+		layers := make([]qmat.DeviceAttentionLayer, 0, count)
+		for global := start; global < end; global++ {
+			layer := &m.W.Layers[global]
+			if layer.qwq == nil || layer.qwk == nil || layer.qwv == nil ||
+				layer.qGate == nil || layer.qUp == nil || layer.qDown == nil || layer.qwo == nil {
+				return fail(fmt.Errorf("llama: pipeline layer %d is missing an encoded projection", global))
+			}
+			qkv, err := g.UploadFastGroup([]*qmat.Matrix{layer.qwq, layer.qwk, layer.qwv})
+			if err != nil {
+				return fail(fmt.Errorf("llama: pipeline stage %d layer %d qkv: %w", s, global, err))
+			}
+			gateUp, err := g.UploadFastGroup([]*qmat.Matrix{layer.qGate, layer.qUp})
+			if err != nil {
+				return fail(fmt.Errorf("llama: pipeline stage %d layer %d gate/up: %w", s, global, err))
+			}
+			if err := g.UploadFast([]*qmat.Matrix{layer.qwo, layer.qDown}); err != nil {
+				return fail(fmt.Errorf("llama: pipeline stage %d layer %d o/down: %w", s, global, err))
+			}
+			layers = append(layers, qmat.DeviceAttentionLayer{
+				QKV:      qkv,
+				O:        layer.qwo,
+				GateUp:   gateUp,
+				Down:     layer.qDown,
+				AttnNorm: layer.attnNorm,
+				FFNNorm:  layer.ffnNorm,
+				QBias:    layer.qBias,
+				KBias:    layer.kBias,
+				VBias:    layer.vBias,
+			})
+		}
+		final := s == len(devices)-1
+		stageCfg := qmat.DeviceAttentionConfig{
+			Layers:  count,
+			Hidden:  cfg.Hidden,
+			Heads:   cfg.Heads,
+			KVHeads: cfg.KVHeads,
+			HeadDim: cfg.HeadDim,
+			RopeDim: cfg.RopeDim,
+			FFN:     cfg.FFN,
+			MaxPos:  cfg.ContextLen,
+			MaxSeqs: deviceMaxSeqs,
+			Final:   final,
+			Scale:   float32(1 / math.Sqrt(float64(cfg.HeadDim))),
+			Epsilon: cfg.RMSNormEps,
+			NeoX:    m.rope.layout == RopeNeox,
+		}
+		if final {
+			lmHead := m.outputQuant()
+			if lmHead == nil {
+				return fail(fmt.Errorf("llama: pipeline final stage has no encoded output projection"))
+			}
+			if err := g.UploadFast([]*qmat.Matrix{lmHead}); err != nil {
+				return fail(fmt.Errorf("llama: pipeline lm_head: %w", err))
+			}
+			stageCfg.VocabSize = cfg.VocabSize
+			stageCfg.OutputNorm = m.W.OutputNorm
+			stageCfg.LMHead = lmHead
+		}
+		if err := g.InitDeviceAttention(stageCfg, layers); err != nil {
+			return fail(fmt.Errorf("llama: pipeline stage %d init: %w", s, err))
+		}
+		start = end
+	}
+	m.pp = stages
+	m.ppRanges = ranges
+	m.deviceAttention = true
+	m.deviceSlots = make(map[Cache]int, deviceMaxSeqs)
+	m.deviceSlotFree = make([]bool, deviceMaxSeqs)
+	return nil
+}
+
+// PPGPUStats returns per-stage counters for the banner and benchmarks.
+func (m *Model) PPGPUStats() []qmat.GPUStats {
+	if m.pp == nil {
+		return nil
+	}
+	out := make([]qmat.GPUStats, len(m.pp))
+	for i, g := range m.pp {
+		out[i] = g.Stats()
+	}
+	return out
+}
+
+// PPRanges returns the global layer range of each stage.
+func (m *Model) PPRanges() [][2]int { return m.ppRanges }
+
+// uploadPPKV copies a prefilled cache into each pipeline stage's own local layers and KV slots.
+func (m *Model) uploadPPKV(cache Cache) error {
+	cfg := m.W.Config
+	n := cache.Len()
+	if n == 0 {
+		return nil
+	}
+	seq, err := m.deviceSlotFor(cache)
+	if err != nil {
+		return err
+	}
+	for s, g := range m.pp {
+		start, end := m.ppRanges[s][0], m.ppRanges[s][1]
+		for global := start; global < end; global++ {
+			for kv := 0; kv < cfg.KVHeads; kv++ {
+				kHost, vHost, err := gatherHeadKV(cache, global, kv, n, cfg.HeadDim)
+				if err != nil {
+					return err
+				}
+				if err := g.UploadDeviceKV(seq, global-start, kv, kHost, vHost, n); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// gatherHeadKV copies one layer/kv-head's rows out of the CPU cache into contiguous host
+// buffers for a stage upload.
+func gatherHeadKV(cache Cache, layer, kv, n, headDim int) (kHost, vHost []float32, err error) {
+	keys, values, err := cache.spans(layer, kv, n)
+	if err != nil {
+		return nil, nil, fmt.Errorf("llama: device KV layer %d head %d: %w", layer, kv, err)
+	}
+	kHost = make([]float32, n*headDim)
+	vHost = make([]float32, n*headDim)
+	off := 0
+	for _, sp := range keys {
+		for i := range sp.rows {
+			copy(kHost[off:off+headDim], sp.row(i))
+			off += headDim
+		}
+	}
+	off = 0
+	for _, sp := range values {
+		for i := range sp.rows {
+			copy(vHost[off:off+headDim], sp.row(i))
+			off += headDim
+		}
+	}
+	return kHost, vHost, nil
 }

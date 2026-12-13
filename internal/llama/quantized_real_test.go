@@ -588,6 +588,104 @@ func TestGPUFullBatchMatchesFast(t *testing.T) {
 	}
 }
 
+// TestPipelineParallelMatchesSingle compares PP2 and PP4 with the single-device whole-layer
+// reference on real weights. The PP stages keep only their local layers; the hidden row crosses
+// stages through host memory, and every stage appends its own local KV. The reference is closed
+// before the PP model is opened so the test measures code, not competing residency.
+func TestPipelineParallelMatchesSingle(t *testing.T) {
+	path := realModelPath(t)
+	spec := os.Getenv("ORBIX_PP_DEVICES")
+	if spec == "" {
+		spec = "4,5,6,7"
+	}
+	fields := strings.Split(spec, ",")
+	all := make([]int, 0, len(fields))
+	for _, f := range fields {
+		n, err := strconv.Atoi(strings.TrimSpace(f))
+		if err != nil || n < 0 {
+			t.Fatalf("ORBIX_PP_DEVICES %q: bad device %q", spec, f)
+		}
+		all = append(all, n)
+	}
+	if len(all) < 4 {
+		t.Fatalf("ORBIX_PP_DEVICES needs four devices, got %v", all)
+	}
+	cfgDevice := all[3]
+	cfg := Config{}
+	_ = cfg
+
+	ref, err := NewWithOptions(path, Options{Workers: 32, GPUDevice: &cfgDevice, GPUFast: true, GPUFull: true})
+	if err != nil {
+		t.Fatalf("single reference load: %v", err)
+	}
+	cfg = ref.Config()
+	prompt := make([]int32, 16)
+	for i := range prompt {
+		prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+	refCache, err := NewKVCache(cfg, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refLogits := make([][]float32, 8)
+	if _, err := ref.Prefill(refCache, prompt, 0); err != nil {
+		t.Fatalf("reference prefill: %v", err)
+	}
+	token := int32(5)
+	for step := range 8 {
+		out, err := ref.DecodeStep([]Cache{refCache}, []int32{token})
+		if err != nil {
+			t.Fatalf("reference step %d: %v", step, err)
+		}
+		refLogits[step] = append([]float32(nil), out...)
+		token = argmax(out)
+	}
+	if err := ref.Close(); err != nil {
+		t.Fatalf("reference Close: %v", err)
+	}
+
+	for _, stages := range []int{2, 4} {
+		t.Run(fmt.Sprintf("pp%d", stages), func(t *testing.T) {
+			devices := all[:stages]
+			pp, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true, GPUFull: true,
+				GPUDevices: devices, Parallel: "pp"})
+			if err != nil {
+				t.Fatalf("PP load: %v", err)
+			}
+			t.Cleanup(func() { _ = pp.Close() })
+			if got := pp.PPRanges(); len(got) != stages {
+				t.Fatalf("%d PP ranges for %d stages: %v", len(got), stages, got)
+			} else if got[0][0] != 0 || got[len(got)-1][1] != cfg.Layers {
+				t.Fatalf("PP ranges do not cover the layers: %v", got)
+			}
+			stats := pp.PPGPUStats()
+			if len(stats) != stages {
+				t.Fatalf("%d PP stats for %d stages", len(stats), stages)
+			}
+			t.Logf("PP%d stages: %v, weights %v", stages, pp.PPRanges(), stats)
+			cache, err := NewKVCache(cfg, 32)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pp.Prefill(cache, prompt, 0); err != nil {
+				t.Fatalf("PP prefill: %v", err)
+			}
+			token := int32(5)
+			for step := range 8 {
+				out, err := pp.DecodeStep([]Cache{cache}, []int32{token})
+				if err != nil {
+					t.Fatalf("PP step %d: %v", step, err)
+				}
+				compareLogits(t, fmt.Sprintf("PP%d step %d", stages, step), refLogits[step], out)
+				if argmax(out) != argmax(refLogits[step]) {
+					t.Fatalf("PP%d step %d greedy differs", stages, step)
+				}
+				token = argmax(out)
+			}
+		})
+	}
+}
+
 // BenchmarkDecodeQuantized measures the shape a single streaming request runs: a 72-token prompt
 // and 128 decode steps, reported as tokens per second of the decode loop. The prefill is outside
 // the measurement because the two paths share it in shape and the question is the per-token cost.
@@ -921,4 +1019,206 @@ func readRSS(t *testing.T) int64 {
 		return kb * 1024
 	}
 	return 0
+}
+
+// BenchmarkPipelineParallel measures PP2/PP4 against the single-device whole-layer reference
+// using the same real checkpoint. ORBIX_PP_DEVICES selects the four free devices; the batch
+// comes from ORBIX_BENCH_BATCH like the other decode benchmarks.
+func BenchmarkPipelineParallel(b *testing.B) {
+	path := realModelPath(b)
+	spec := os.Getenv("ORBIX_PP_DEVICES")
+	if spec == "" {
+		spec = "4,5,6,7"
+	}
+	var all []int
+	for _, f := range strings.Split(spec, ",") {
+		n, err := strconv.Atoi(strings.TrimSpace(f))
+		if err != nil || n < 0 {
+			b.Fatalf("ORBIX_PP_DEVICES %q: bad device %q", spec, f)
+		}
+		all = append(all, n)
+	}
+	if len(all) < 4 {
+		b.Fatalf("ORBIX_PP_DEVICES needs four devices, got %v", all)
+	}
+	batch := decodeBatchSize(b)
+	for _, stages := range []int{1, 2, 4} {
+		name := "pp1"
+		devices := []int{all[3]}
+		optimal := &Options{Workers: 32, GPUDevice: &devices[0], GPUFast: true, GPUFull: true}
+		if stages > 1 {
+			name = fmt.Sprintf("pp%d", stages)
+			devices = all[:stages]
+			optimal = &Options{Workers: 32, GPUFast: true, GPUFull: true, GPUDevices: devices, Parallel: "pp"}
+		}
+		b.Run(fmt.Sprintf("%s/batch=%d", name, batch), func(b *testing.B) {
+			m, err := NewWithOptions(path, *optimal)
+			if err != nil {
+				b.Fatalf("load: %v", err)
+			}
+			b.Cleanup(func() { _ = m.Close() })
+			cfg := m.Config()
+			promptLen := 72
+			if batch > 1 {
+				promptLen = 8
+			}
+			prompts := make([][]int32, batch)
+			for j := range prompts {
+				prompts[j] = make([]int32, promptLen)
+				for i := range prompts[j] {
+					prompts[j][i] = int32((i*7 + j + 1) % cfg.VocabSize)
+				}
+			}
+			caches := make([]Cache, batch)
+			for j := range caches {
+				c, err := NewKVCache(cfg, promptLen+128)
+				if err != nil {
+					b.Fatal(err)
+				}
+				caches[j] = c
+			}
+			stepTokens := make([]int32, batch)
+			base, _ := m.GPUStats()
+			b.ResetTimer()
+			var decodeNanos int64
+			for range b.N {
+				for j := range caches {
+					if err := caches[j].Reset(); err != nil {
+						b.Fatal(err)
+					}
+					if _, err := m.Prefill(caches[j], prompts[j], 0); err != nil {
+						b.Fatal(err)
+					}
+				}
+				start := time.Now()
+				for step := range 128 {
+					for j := range batch {
+						stepTokens[j] = prompts[j][step%promptLen]
+					}
+					if _, err := m.DecodeStep(caches, stepTokens); err != nil {
+						b.Fatal(err)
+					}
+				}
+				decodeNanos += time.Since(start).Nanoseconds()
+			}
+			b.StopTimer()
+			tokens := float64(128 * batch * b.N)
+			b.ReportMetric(tokens/(float64(decodeNanos)/1e9), "tok/s")
+			b.ReportMetric(float64(decodeNanos)/tokens/1e6, "ms/token")
+			stats, _ := m.GPUStats()
+			b.ReportMetric(float64(stats.DeviceNanos-base.DeviceNanos)/tokens/1e6, "gpu-ms/token")
+			if pp := m.PPGPUStats(); len(pp) > 0 {
+				var weights int64
+				for _, st := range pp {
+					weights += st.FastWeightBytes
+				}
+				b.ReportMetric(float64(weights)/(1<<20), "weights-MiB")
+			}
+		})
+	}
+}
+
+// TestPipelineParallelBatchMatchesSingle checks PP4's batched host-staged path against a
+// single-device whole-layer reference for eight sequences. This is slower than single-stream but
+// the correctness contract is the same.
+func TestPipelineParallelBatchMatchesSingle(t *testing.T) {
+	path := realModelPath(t)
+	spec := os.Getenv("ORBIX_PP_DEVICES")
+	if spec == "" {
+		spec = "4,5,6,7"
+	}
+	var devices []int
+	for _, f := range strings.Split(spec, ",") {
+		n, err := strconv.Atoi(strings.TrimSpace(f))
+		if err != nil || n < 0 {
+			t.Fatalf("ORBIX_PP_DEVICES %q: bad device %q", spec, f)
+		}
+		devices = append(devices, n)
+	}
+	if len(devices) < 4 {
+		t.Fatalf("ORBIX_PP_DEVICES needs four devices, got %v", devices)
+	}
+	const batch, steps = 8, 4
+	ref, err := NewWithOptions(path, Options{Workers: 32, GPUDevice: &devices[3], GPUFast: true, GPUFull: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	cfg := ref.Config()
+	prompts := make([][]int32, batch)
+	for j := range prompts {
+		prompts[j] = make([]int32, 8)
+		for i := range prompts[j] {
+			prompts[j][i] = int32((i*11 + j*7 + 1) % cfg.VocabSize)
+		}
+	}
+	mkCaches := func() []Cache {
+		caches := make([]Cache, batch)
+		for j := range caches {
+			c, err := NewKVCache(cfg, 32)
+			if err != nil {
+				t.Fatal(err)
+			}
+			caches[j] = c
+		}
+		return caches
+	}
+	fc := mkCaches()
+	for j := range fc {
+		if _, err := ref.Prefill(fc[j], prompts[j], 0); err != nil {
+			t.Fatalf("reference prefill %d: %v", j, err)
+		}
+	}
+	tokens := make([]int32, batch)
+	for j := range tokens {
+		tokens[j] = int32((j*7 + 3) % cfg.VocabSize)
+	}
+	var refLogits [][]float32
+	for step := range steps {
+		out, err := ref.DecodeStep(fc, tokens)
+		if err != nil {
+			t.Fatalf("reference step %d: %v", step, err)
+		}
+		if step == 0 {
+			refLogits = make([][]float32, steps)
+		}
+		refLogits[step] = append([]float32(nil), out...)
+		for j := range tokens {
+			tokens[j] = argmax(out[j*cfg.VocabSize : (j+1)*cfg.VocabSize])
+		}
+	}
+	if err := ref.Close(); err != nil {
+		t.Fatalf("reference Close: %v", err)
+	}
+
+	pp, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true, GPUFull: true,
+		GPUDevices: devices, Parallel: "pp"})
+	if err != nil {
+		t.Fatalf("PP load: %v", err)
+	}
+	t.Cleanup(func() { _ = pp.Close() })
+	pc := mkCaches()
+	for j := range pc {
+		if _, err := pp.Prefill(pc[j], prompts[j], 0); err != nil {
+			t.Fatalf("PP prefill %d: %v", j, err)
+		}
+	}
+	tokens = tokens[:0]
+	for j := range batch {
+		tokens = append(tokens, int32((j*7+3)%cfg.VocabSize))
+	}
+	for step := range steps {
+		out, err := pp.DecodeStep(pc, tokens)
+		if err != nil {
+			t.Fatalf("PP step %d: %v", step, err)
+		}
+		for j := range batch {
+			want := refLogits[step][j*cfg.VocabSize : (j+1)*cfg.VocabSize]
+			got := out[j*cfg.VocabSize : (j+1)*cfg.VocabSize]
+			compareLogits(t, fmt.Sprintf("PP4 batch8 step %d seq %d", step, j), want, got)
+			if argmax(want) != argmax(got) {
+				t.Fatalf("PP4 batch8 step %d seq %d greedy differs", step, j)
+			}
+			tokens[j] = argmax(want)
+		}
+	}
 }

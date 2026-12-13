@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strconv"
+	"strings"
 )
 
 // The subcommands share a small set of flags, and before this file each one spelled
@@ -120,6 +122,51 @@ func gpuFastFlag(fs *flag.FlagSet) *bool {
 			"Attention, prefill and batches stay on the CPU; measure the checkpoint before choosing it")
 }
 
+// gpuDevicesFlag registers the pipeline-parallel device list. The empty default is the
+// single-device path; a comma-separated list requires --parallel pp and the whole-layer flags.
+func gpuDevicesFlag(fs *flag.FlagSet) *string {
+	return fs.String("gpu-devices", "",
+		"comma-separated CUDA devices for pipeline parallelism, e.g. 4,5,6,7; requires "+
+			"--parallel pp, --gpu-fast and --gpu-full, and is exclusive with --gpu-device")
+}
+
+// parallelFlag registers the multi-device strategy name. Only pp is implemented today.
+func parallelFlag(fs *flag.FlagSet) *string {
+	return fs.String("parallel", "",
+		"multi-device strategy: pp (pipeline, one stage per --gpu-devices entry); empty means "+
+			"the single-device --gpu-device and --gpu-full path")
+}
+
+// parseGPUDevices turns "4,5,6,7" into a slice, refusing negatives, duplicates and empty
+// fields before any model is loaded.
+func parseGPUDevices(spec string) ([]int, error) {
+	if spec == "" {
+		return nil, nil
+	}
+	fields := strings.Split(spec, ",")
+	out := make([]int, 0, len(fields))
+	seen := make(map[int]bool, len(fields))
+	for _, field := range fields {
+		field = strings.TrimSpace(field)
+		if field == "" {
+			return nil, fmt.Errorf("--gpu-devices %q has an empty entry", spec)
+		}
+		n, err := strconv.Atoi(field)
+		if err != nil || n < 0 {
+			return nil, fmt.Errorf("--gpu-devices %q: %q is not a non-negative device index", spec, field)
+		}
+		if seen[n] {
+			return nil, fmt.Errorf("--gpu-devices %q repeats device %d", spec, n)
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	if len(out) < 2 {
+		return nil, fmt.Errorf("--gpu-devices %q needs at least two stages", spec)
+	}
+	return out, nil
+}
+
 // gpuFullFlag registers --gpu-full, the experimental single-sequence path that keeps device
 // KV/attention and the FFN gate/up to SiLU to down segment on the GPU. It is a separate opt-in
 // from --gpu-fast because it refuses models with QK norm, softcap, sliding windows or MoE, and
@@ -229,4 +276,11 @@ func (c cacheFlags) validate(prefix string, autoBlocks bool) error {
 		return fmt.Errorf("%s: --workers must not be negative", prefix)
 	}
 	return nil
+}
+
+// gpuDeviceList parses the already-validated --gpu-devices string. Commands validate it first so
+// this helper can stay total.
+func gpuDeviceList(spec string) []int {
+	devices, _ := parseGPUDevices(spec)
+	return devices
 }

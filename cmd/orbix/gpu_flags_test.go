@@ -132,3 +132,48 @@ func TestGPUFullRequiresFastAndDevice(t *testing.T) {
 		})
 	}
 }
+
+// TestPipelineFlags checks the pipeline flag pairing and the pre-load validation order. The
+// list parser and the command validators both run before a checkpoint is read.
+func TestPipelineFlags(t *testing.T) {
+	for _, command := range []string{"serve", "bench"} {
+		t.Run(command+"/help", func(t *testing.T) {
+			out := captureStderr(t, func() {
+				if err := run([]string{command, "-h"}); err != nil && !errors.Is(err, flag.ErrHelp) {
+					t.Fatalf("%s -h: %v", command, err)
+				}
+			})
+			for _, want := range []string{"-gpu-devices", "-parallel"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("%s help does not list %s:\n%s", command, want, out)
+				}
+			}
+		})
+		t.Run(command+"/no-fast-full", func(t *testing.T) {
+			err := run([]string{command, "--model", "/nonexistent/pp-check.gguf",
+				"--gpu-devices", "4,5", "--parallel", "pp"})
+			if err == nil || !strings.Contains(err.Error(), "--gpu-fast") {
+				t.Fatalf("error = %v, want the missing --gpu-fast/--gpu-full requirement", err)
+			}
+			if strings.Contains(err.Error(), "no such file") {
+				t.Fatalf("the model was opened before the flags were validated: %v", err)
+			}
+		})
+		t.Run(command+"/no-parallel", func(t *testing.T) {
+			err := run([]string{command, "--model", "/nonexistent/pp-check.gguf",
+				"--gpu-devices", "4,5", "--gpu-fast", "--gpu-full"})
+			if err == nil || !strings.Contains(err.Error(), "--parallel") {
+				t.Fatalf("error = %v, want the missing --parallel pp requirement", err)
+			}
+		})
+	}
+	if _, err := parseGPUDevices("4,4"); err == nil {
+		t.Fatal("parseGPUDevices accepted a duplicate device")
+	}
+	if _, err := parseGPUDevices("4"); err == nil {
+		t.Fatal("parseGPUDevices accepted a single stage")
+	}
+	if got, err := parseGPUDevices("4, 5,6"); err != nil || len(got) != 3 || got[1] != 5 {
+		t.Fatalf("parseGPUDevices(4, 5,6) = %v, %v", got, err)
+	}
+}

@@ -38,6 +38,8 @@ func cmdBench(args []string) error {
 	gpuDevice := gpuDeviceFlag(fs)
 	gpuFast := gpuFastFlag(fs)
 	gpuFull := gpuFullFlag(fs)
+	gpuDevicesSpec := gpuDevicesFlag(fs)
+	parallel := parallelFlag(fs)
 	policy := fs.String("policy", "fifo", "admission policy when more requests are ready than --concurrency: fifo, shortest, or fair")
 	requests := fs.Int("requests", 0, "total requests; 0 means one per concurrency slot")
 	prompt := fs.String("prompt", "Once upon a time", "prompt for each request")
@@ -61,6 +63,8 @@ func cmdBench(args []string) error {
 		gpuDevice:   *gpuDevice,
 		gpuFast:     *gpuFast,
 		gpuFull:     *gpuFull,
+		gpuDevices:  *gpuDevicesSpec,
+		parallel:    *parallel,
 		visit:       fs.Visit,
 	}); err != nil {
 		return err
@@ -119,6 +123,8 @@ func cmdBench(args []string) error {
 		GPUDevice:        gpuDeviceOption(*gpuDevice),
 		GPUFast:          *gpuFast,
 		GPUFull:          *gpuFull,
+		GPUDevices:       gpuDeviceList(*gpuDevicesSpec),
+		Parallel:         *parallel,
 	})
 	if err != nil {
 		return err
@@ -139,7 +145,14 @@ func cmdBench(args []string) error {
 	fmt.Printf("prompt:      %d tokens\n", len(promptTokens))
 	fmt.Printf("generating:  %d tokens x %d requests, concurrency %d, %s policy, workers %d\n",
 		*maxTokens, total, *concurrency, schedPolicy, eng.Model().Runner().Workers())
-	if st, ok := eng.Model().GPUStats(); ok {
+	if pp := eng.Model().PPGPUStats(); len(pp) > 0 {
+		ranges := eng.Model().PPRanges()
+		for i, st := range pp {
+			fmt.Printf("gpu-pp:      stage %d device %d layers [%d,%d), %s fast weights\n",
+				i, st.Device, ranges[i][0], ranges[i][1], humanBytes(st.FastWeightBytes))
+		}
+		fmt.Printf("gpu-full:    whole-layer device forward, %d PP stages (non-bit-exact)\n", len(pp))
+	} else if st, ok := eng.Model().GPUStats(); ok {
 		fmt.Printf("gpu:         device %d, %s, %s encoded on the device "+
 			"(single-row Q4_0/Q8_0 projections only)\n",
 			st.Device, matrixCount(st.Matrices), humanBytes(st.WeightBytes))
@@ -328,6 +341,8 @@ type benchFlags struct {
 	gpuDevice   int
 	gpuFast     bool
 	gpuFull     bool
+	gpuDevices  string
+	parallel    string
 	// visit reports the flags that were set explicitly, which the suite check needs: a
 	// default is indistinguishable from an explicit equal value, and the point there is to
 	// tell the operator their flag did nothing.
@@ -346,14 +361,36 @@ func validateBenchFlags(v benchFlags) error {
 	if v.gpuDevice < -1 {
 		return fmt.Errorf("bench: --gpu-device must be -1 (CPU) or a non-negative device index, got %d", v.gpuDevice)
 	}
+	devices, err := parseGPUDevices(v.gpuDevices)
+	if err != nil {
+		return fmt.Errorf("bench: %w", err)
+	}
+	if v.parallel != "" && v.parallel != "pp" {
+		return fmt.Errorf("bench: --parallel %q is not supported; only pp is implemented", v.parallel)
+	}
+	if len(devices) > 0 {
+		if v.parallel != "pp" {
+			return fmt.Errorf("bench: --gpu-devices requires --parallel pp")
+		}
+		if !v.gpuFast || !v.gpuFull {
+			return fmt.Errorf("bench: --gpu-devices requires --gpu-fast and --gpu-full")
+		}
+		if v.gpuDevice >= 0 {
+			return fmt.Errorf("bench: --gpu-devices is exclusive with --gpu-device")
+		}
+	} else if v.parallel != "" {
+		return fmt.Errorf("bench: --parallel requires --gpu-devices")
+	}
 	if v.gpuFull && !v.gpuFast {
 		return fmt.Errorf("bench: --gpu-full requires --gpu-fast (the whole-layer device path needs the fast backend)")
 	}
-	if v.gpuFull && v.gpuDevice < 0 {
-		return fmt.Errorf("bench: --gpu-full requires --gpu-device (device KV/attention runs on a CUDA device)")
-	}
-	if v.gpuFast && v.gpuDevice < 0 {
-		return fmt.Errorf("bench: --gpu-fast requires --gpu-device (the fast path runs on a CUDA device)")
+	if len(devices) == 0 {
+		if v.gpuFull && v.gpuDevice < 0 {
+			return fmt.Errorf("bench: --gpu-full requires --gpu-device (device KV/attention runs on a CUDA device)")
+		}
+		if v.gpuFast && v.gpuDevice < 0 {
+			return fmt.Errorf("bench: --gpu-fast requires --gpu-device (the fast path runs on a CUDA device)")
+		}
 	}
 	if v.concurrency < 1 {
 		return fmt.Errorf("bench: --concurrency must be at least 1")

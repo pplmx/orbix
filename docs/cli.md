@@ -139,8 +139,8 @@ work.
 
 `--parallel dcp` is the context-parallel prototype: exactly two ranks split the two KV heads of
 Qwen2.5-0.5B 1/1, each rank owns the seven q heads mapped to its KV head, the o partials are
-NCCL-all-reduced, and the FFN/norm are replicated. CPU prefill is still whole-model (PCP is not
-implemented); [Performance](performance.md#decode-context-parallel) has the 4k/8k correctness and
+NCCL-all-reduced, and the FFN/norm are replicated. DCP prefill also runs on the device with the
+same Q16/K32 FlashAttention kernel and a per-layer o all-reduce; [Performance](performance.md#decode-context-parallel) has the 4k/8k correctness and
 prefill numbers.
 
 PCP (`PrefillContextParallel2`) is an internal CPU prototype: it splits the prompt positions in

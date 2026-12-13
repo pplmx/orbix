@@ -226,6 +226,47 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 	// The single-device whole-layer path can run the prompt itself: one batched GEMM stack and
 	// a causal prefill attention kernel keep the hidden rows and KV on the device. The CPU
 	// prefill below remains the fallback and the reference for every other mode.
+	if m.deviceAttention && len(m.dcp) > 0 {
+		seq, err := m.deviceSlotFor(cache)
+		if err != nil {
+			return nil, err
+		}
+		half := cfg.RopeDim / 2
+		cos := make([][]float32, cfg.Layers)
+		sin := make([][]float32, cfg.Layers)
+		for l := range cfg.Layers {
+			rot := m.ropeFor(l)
+			cos[l] = make([]float32, n*half)
+			sin[l] = make([]float32, n*half)
+			for i := range n {
+				pos := startPos + i
+				if pos >= len(rot.cos) {
+					return nil, fmt.Errorf("llama: DCP prefill position %d outside the rope table (%d)", pos, len(rot.cos))
+				}
+				copy(cos[l][i*half:(i+1)*half], rot.cos[pos])
+				copy(sin[l][i*half:(i+1)*half], rot.sin[pos])
+			}
+		}
+		var logits []float32
+		x := b.x[:n*cfg.Hidden]
+		if err := m.tpRanksOn(m.dcp, func(rank int, g *qmat.GPU) error {
+			out, err := g.DevicePrefillDCP(seq, startPos, x, cos, sin)
+			if err != nil {
+				return fmt.Errorf("DCP prefill rank %d: %w", rank, err)
+			}
+			if rank == 0 {
+				logits = out
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		if len(logits) == 0 {
+			return nil, fmt.Errorf("llama: DCP prefill returned no logits")
+		}
+		cache.setLen(startPos + n)
+		return logits, nil
+	}
 	if m.deviceAttention && len(m.pp) > 0 {
 		seq, err := m.deviceSlotFor(cache)
 		if err != nil {

@@ -26,17 +26,34 @@ type prefillState struct {
 // arrive row-major [rows,hidden]; every layer's activation and KV stay on the device, and only
 // the final token's logits are downloaded. cos/sin are per layer, each flattened [rows,half].
 func (g *GPU) DevicePrefill(seq, start int, x []float32, cos, sin [][]float32) ([]float32, error) {
-	return g.devicePrefill(seq, start, x, cos, sin, true)
+	return g.devicePrefill(seq, start, x, cos, sin, true, false, false)
+}
+
+// DevicePrefillDCP is the DCP2 rank prefill: local q/KV heads, an NCCL all-reduce of each
+// layer's o partial, replicated FFN. Only the final rank returns logits; other ranks return nil.
+func (g *GPU) DevicePrefillDCP(seq, start int, x []float32, cos, sin [][]float32) ([]float32, error) {
+	return g.devicePrefill(seq, start, x, cos, sin, g.StateFinal(), true, false)
 }
 
 // DevicePrefillHidden is the non-final PP stage: it runs only this stage's local layers and
 // returns the full hidden rows to the host for the next stage. The local KV stays in this rank's
 // cache; the final stage uses DevicePrefill for logits.
 func (g *GPU) DevicePrefillHidden(seq, start int, x []float32, cos, sin [][]float32) ([]float32, error) {
-	return g.devicePrefill(seq, start, x, cos, sin, false)
+	return g.devicePrefill(seq, start, x, cos, sin, false, false, true)
 }
 
-func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, final bool) ([]float32, error) {
+// StateFinal reports whether this rank owns the final norm/lm_head. It is used by the DCP
+// prefill entry point to decide whether a rank produces logits.
+func (g *GPU) StateFinal() bool {
+	final := false
+	_ = g.dispatch(func(st *gpuState) error {
+		final = st.attn != nil && st.attn.cfg.Final
+		return nil
+	})
+	return final
+}
+
+func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, final, allreduceO, downloadHidden bool) ([]float32, error) {
 	var out []float32
 	err := g.dispatch(func(st *gpuState) error {
 		if st.attn == nil {
@@ -206,6 +223,17 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 				return err
 			}
 			mark(l, 5, 1)
+			if allreduceO {
+				if st.nccl == nil {
+					return fmt.Errorf("qmat: DCP prefill needs NCCL")
+				}
+				if err := st.nccl.AllReduce(uintptr(pf.o.Ptr()), rows*cfg.Hidden, fast.stream.Handle()); err != nil {
+					return err
+				}
+				if err := st.ctx.MakeCurrent(); err != nil {
+					return err
+				}
+			}
 			mark(l, 6, 0)
 			if err := residualRows(st, fast, pf.x.Ptr(), pf.o.Ptr(), rows*cfg.Hidden); err != nil {
 				return err
@@ -282,7 +310,7 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 			}
 			markFinal(1)
 			out = append([]float32(nil), pf.logitsPin.Float32s()[:cfg.VocabSize]...)
-		} else {
+		} else if downloadHidden {
 			if err := st.ctx.CopyFromAsync(fast.stream, pf.xPin, pf.x, rows*cfg.Hidden*4); err != nil {
 				return fmt.Errorf("qmat: download stage hidden: %w", err)
 			}

@@ -1862,6 +1862,30 @@ supported by the helper), two replicated full models, no CLI wiring. A real PCP 
 layer's QKV across ranks, all-gather K/V per layer, and run the two causal attention halves
 concurrently; that is the next step, along with 8k/16k verification.
 
+## DCP prefill with FlashAttention
+
+DCP2 now prefills on the device too. `qmat.DevicePrefillDCP` reuses the Q16/K32 causal prefill
+kernel on each rank's local q heads (7) and local KV head (1); the o GEMM produces a partial
+hidden, an NCCL in-place all-reduce (F32, `rows*hidden`) combines it, and the residual/FFN are
+replicated on both ranks. Only rank 0 runs the final norm/lm_head. The decode path is unchanged
+and continues from the same per-rank local KV.
+
+`TestDecodeContextParallelPrefill` compares 512/1k/4k prompt logits with the CPU reference and
+then runs eight decode steps on both; all pass the 1e-3 fast-path tolerance and greedy tokens
+agree. Prefill times on Qwen2.5-0.5B Q4_0:
+
+| prompt | CPU    | DCP2 prefill |
+| ------ | ------ | ------------ |
+| 512    | 3.86 s | 329 ms       |
+| 1,024  | 9.51 s | 365 ms       |
+| 4,096  | 66.7 s | **594 ms**   |
+
+The 4k target (<5 s) is met with a wide margin. The remaining DCP cost is the two-rank o
+collective (one per layer) and the replicated FFN; attention is local and split by q/KV head.
+TP2 prefill is **not implemented** in this pass: its attention needs the full KV on each rank with
+a local q range, and its FFN shard needs a second NCCL all-reduce per layer; the DCP path was
+chosen as the one complete prototype. TP2 decode remains the validated path.
+
 ## Roadmap
 
 The roadmap is a learning path as much as a feature list. Each version adds one conceptual layer.

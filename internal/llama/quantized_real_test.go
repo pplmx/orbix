@@ -2404,3 +2404,64 @@ func TestPipelineParallelPrefill(t *testing.T) {
 		})
 	}
 }
+
+// TestDecodeContextParallelPrefill compares DCP2's GPU prefill with the CPU reference and then
+// checks eight device decode steps; the DCP prefill uses local q/KV heads and an NCCL o
+// all-reduce per layer.
+func TestDecodeContextParallelPrefill(t *testing.T) {
+	path := realModelPath(t)
+	cpu, err := NewWithOptions(path, Options{Workers: 32, QuantizedWeights: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cpu.Close() })
+	dcp, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true, GPUFull: true,
+		GPUDevices: []int{4, 5}, Parallel: "dcp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = dcp.Close() })
+	cfg := cpu.Config()
+	for _, n := range []int{32, 512, 1024, 4096} {
+		t.Run(fmt.Sprintf("prompt=%d", n), func(t *testing.T) {
+			prompt := make([]int32, n)
+			for i := range prompt {
+				prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+			}
+			cc, _ := NewKVCache(cfg, n+32)
+			dc, _ := NewKVCache(cfg, n+32)
+			c0 := time.Now()
+			want, err := cpu.Prefill(cc, prompt, 0)
+			if err != nil {
+				t.Fatalf("CPU prefill: %v", err)
+			}
+			cpuTime := time.Since(c0)
+			d0 := time.Now()
+			got, err := dcp.Prefill(dc, prompt, 0)
+			if err != nil {
+				t.Fatalf("DCP prefill: %v", err)
+			}
+			dcpTime := time.Since(d0)
+			compareLogits(t, fmt.Sprintf("DCP prefill %d", n), want, got)
+			token := argmax(want)
+			for step := range 8 {
+				w, err := cpu.DecodeStep([]Cache{cc}, []int32{token})
+				if err != nil {
+					t.Fatalf("CPU step %d: %v", step, err)
+				}
+				g, err := dcp.DecodeStep([]Cache{dc}, []int32{token})
+				if err != nil {
+					t.Fatalf("DCP step %d: %v", step, err)
+				}
+				compareLogits(t, fmt.Sprintf("DCP decode %d step %d", n, step), w, g)
+				if argmax(w) != argmax(g) {
+					t.Fatalf("DCP decode %d step %d greedy differs", n, step)
+				}
+				token = argmax(w)
+			}
+			t.Logf("prompt %d: CPU prefill %v, DCP2 prefill %v (%.1fx)", n, cpuTime, dcpTime, cpuTime.Seconds()/dcpTime.Seconds())
+			_ = cc.Reset()
+			_ = dc.Reset()
+		})
+	}
+}

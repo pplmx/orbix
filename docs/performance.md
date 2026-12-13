@@ -1539,26 +1539,31 @@ prefill attention kernel plus the cuBLAS projections, not host transfers. No per
 breakdown was recorded; the total is the reported number. Blackwell/tensor-core paths are not
 used.
 
-### Profiling and attention bottleneck
+### Profiling and attention optimization
 
 `ORBIX_PREFILL_PROFILE=1` wraps `qmat.DevicePrefill` in CUDA events and prints per-stage totals.
-At 4,096 tokens on one A100 the profile total was **2,150 ms**:
+After the FlashAttention-style rewrite, a 4,096-token run profiled at **820 ms**:
 
-| stage        | ms    | share     |
-| ------------ | ----- | --------- |
-| attention    | 1,934 | **90.0%** |
-| gate/up GEMM | 93    | 4.3%      |
-| qkv GEMM     | 54    | 2.5%      |
-| down GEMM    | 49    | 2.3%      |
-| other stages | ~20   | ~0.9%     |
+| stage        | ms  | share     |
+| ------------ | --- | --------- |
+| attention    | 577 | **70.4%** |
+| gate/up GEMM | 109 | 13.2%     |
+| down GEMM    | 56  | 6.8%      |
+| qkv GEMM     | 54  | 6.6%      |
+| other stages | ~22 | ~2.7%     |
 
-The attention schedule is one block per (query row, head), with 32-key K/V tiles. Larger tiles
-(64 and 128 keys) and a key-only shared-memory reuse variant were measured and were slower; a
-four-query-per-block warp variant was tried and did not pass the logit check, so it was not kept.
-The current TILE=32 schedule is the stable one. The 4k target below 1.5 s was **not** reached:
-flops are not the issue, the per-query/head block count and the repeated K/V tile loads are. The
-next useful direction is a real flash-attention tile with several query rows per block and a
-correctness test; TF32 remains off because it exceeded the 1e-3 tolerance in the earlier trial.
+The new kernel is `attention_prefill`: one block per 16-query tile and head, 32-key K/V tiles
+staged once for the whole query tile, online softmax per query in shared memory, and float4
+score/accumulator loads (Qwen's 64-wide head gives exactly 256 accumulator groups for 256
+threads). The previous per-query/head block spent 1.93 s in attention; the Q16 tile brought that
+to 0.47-0.58 s and the total from 2.15 s to 0.82-0.92 s. Larger Q tiles (32), larger K tiles
+(64/128), a 128-thread block, and a scalar 4-query warp variant were measured and either were
+slower or failed the logit check; the Q16 x 32 x float4 configuration is the retained one. FP32
+throughout; TF32 remains off because the earlier trial exceeded the 1e-3 tolerance.
+
+The 4k target below 1.5 s is met (0.86 s wall). Attention is still the largest single stage, but
+the remaining time is split across four GEMMs and the attention kernel rather than one
+pathological block.
 
 ### PP4 prefill
 
@@ -1576,13 +1581,13 @@ hidden rows cross the host between every pair.
 | 8,192  | 205.6 s | 8.50 s      | 24x   |
 
 PP4 is correct (logits and eight decode steps against CPU in `TestPipelineParallelPrefill`) but
-is slightly slower than single-device GPU prefill at 4k/8k (2.42 vs 2.40, 8.50 vs 8.15): each
+is slightly slower than single-device GPU prefill at 4k/8k (1.11 vs 0.86, 2.46 vs 2.19): each
 stage's local KV is filled, but the hidden rows travel through host memory between four serially
 executed stages, and the last stage carries the lm_head. There is no pipeline overlap for a
 single sequence. TP and DCP prefill remain on the CPU (their per-rank KV upload path is unchanged).
 
-Limitations: single sequence, head dimension <=64, causal prefill only, no overlap for PP4, and
-the attention kernel remains the dominant cost. The batched GEMM and prefill attention are
+Limitations: single sequence, head dimension <=64 and divisible by four, causal prefill only,
+no overlap for PP4, and the attention kernel remains the dominant single stage. The batched GEMM and prefill attention are
 additive to the existing exact/CPU paths; a device failure returns an error rather than silently
 changing numerics.
 

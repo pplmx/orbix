@@ -56,8 +56,8 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 		if rows <= 0 || start < 0 || start+rows > cfg.MaxPos {
 			return fmt.Errorf("qmat: prefill [%d,%d) outside the context %d", start, start+rows, cfg.MaxPos)
 		}
-		if cfg.HeadDim > 64 {
-			return fmt.Errorf("qmat: device prefill attention supports head dim <= 64, got %d", cfg.HeadDim)
+		if cfg.HeadDim > 64 || cfg.HeadDim%4 != 0 {
+			return fmt.Errorf("qmat: device prefill attention supports head dim <= 64 and divisible by 4, got %d", cfg.HeadDim)
 		}
 		if len(cos) != cfg.Layers || len(sin) != cfg.Layers {
 			return fmt.Errorf("qmat: prefill has %d/%d rope layers, want %d", len(cos), len(sin), cfg.Layers)
@@ -189,7 +189,7 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 			groupArg := int32(group)
 			nArg := int32(rows)
 			if err := pf.attnPrefill.LaunchOn(fast.stream,
-				cuda.Dim3{X: uint32(rows), Y: uint32(cfg.Heads), Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+				cuda.Dim3{X: uint32((rows + 15) / 16), Y: uint32(cfg.Heads), Z: 1}, cuda.Dim3{X: 256, Y: 1, Z: 1},
 				[]unsafe.Pointer{unsafe.Pointer(&qkvPtr), unsafe.Pointer(&kCache), unsafe.Pointer(&vCache),
 					unsafe.Pointer(&attnOut), unsafe.Pointer(&headsArg), unsafe.Pointer(&kvHeadsArg),
 					unsafe.Pointer(&headDimArg), unsafe.Pointer(&maxPosArg), unsafe.Pointer(&nArg),

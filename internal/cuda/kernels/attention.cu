@@ -265,99 +265,129 @@ extern "C" __global__ void silu_mul_rows(const float* gateUp, float* gateOut, in
     gateOut[idx] = (g / (1.0f + __expf(-g))) * u;
 }
 
-// attention_prefill computes causal attention for one sequence. One block per (query row, head);
-// a 64-key K/V tile is staged in shared memory, the scores are reduced with a block-wide max/sum
-// and the output dimensions are accumulated thread-per-dimension. This is the same arithmetic as
-// attention_decode, with a causal length and a larger key tile.
+// attention_prefill computes causal attention for one sequence. One block handles Q_TILE=16
+// query rows for one head. A 32-key K/V tile is staged once for all 16 queries; the online
+// softmax and the 16x64 accumulator live in shared memory. Scores and the weighted-V pass use
+// float4 loads (the Qwen head is 64 dims, divisible by four). The block is 256 threads; each
+// thread owns one 4-float accumulator group, so headDim=64 maps exactly 16 queries x 16 groups.
 extern "C" __global__ void attention_prefill(const float* q, const float* kcache,
                                              const float* vcache, float* out,
                                              int heads, int kvHeads, int headDim, int maxPos,
                                              int nQueries, int startPos, int group, float scale,
                                              int qStride) {
+    const int Q_TILE = 16;
     const int TILE = 32;
     __shared__ float kTile[TILE * 64];
     __shared__ float vTile[TILE * 64];
-    __shared__ float sTile[TILE];
-    __shared__ float red[128];
-    if (headDim > 64) {
+    __shared__ float scores[Q_TILE * TILE];
+    __shared__ float4 acc4[Q_TILE * 16];
+    __shared__ float rowMax[Q_TILE];
+    __shared__ float rowSum[Q_TILE];
+    __shared__ float rowAlpha[Q_TILE];
+    if (headDim > 64 || headDim % 4 != 0 || blockDim.x < 256) {
         return;
     }
-    int qRow = blockIdx.x;
-    int h = blockIdx.y;
-    if (qRow >= nQueries || h >= heads) {
-        return;
-    }
+    const int vecs = headDim / 4;
     int tid = threadIdx.x;
-    int nthreads = blockDim.x;
+    int h = blockIdx.y;
+    int baseRow = blockIdx.x * Q_TILE;
+    if (h >= heads || baseRow >= nQueries) {
+        return;
+    }
+    int lastRow = min(baseRow + Q_TILE - 1, nQueries - 1);
+    int maxNpos = startPos + lastRow + 1;
     int kv = h / group;
-    int npos = startPos + qRow + 1;
-    const float* qh = q + (long long)qRow * qStride + (long long)h * headDim;
     const float* kh = kcache + (long long)kv * maxPos * headDim;
     const float* vh = vcache + (long long)kv * maxPos * headDim;
-    float* outRow = out + ((long long)qRow * heads + h) * headDim;
-    float runningMax = -INFINITY;
-    float runningSum = 0.0f;
-    float acc = 0.0f;
-    for (int base = 0; base < npos; base += TILE) {
-        int count = min(TILE, npos - base);
-        for (int i = tid; i < count * headDim; i += nthreads) {
+    if (tid < Q_TILE) {
+        rowMax[tid] = -INFINITY;
+        rowSum[tid] = 0.0f;
+        rowAlpha[tid] = 0.0f;
+    }
+    for (int i = tid; i < Q_TILE * 16; i += blockDim.x) {
+        acc4[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    __syncthreads();
+    for (int base = 0; base < maxNpos; base += TILE) {
+        int count = min(TILE, maxNpos - base);
+        for (int i = tid; i < count * headDim; i += blockDim.x) {
             int r = i / headDim, d = i % headDim;
             kTile[i] = kh[(long long)(base + r) * headDim + d];
             vTile[i] = vh[(long long)(base + r) * headDim + d];
         }
         __syncthreads();
-        float localMax = -INFINITY;
-        for (int r = tid; r < count; r += nthreads) {
-            const float* kp = kTile + r * headDim;
-            float dot = 0.0f;
-            for (int d = 0; d < headDim; ++d) {
-                dot += qh[d] * kp[d];
-            }
-            dot *= scale;
-            sTile[r] = dot;
-            if (dot > localMax) {
-                localMax = dot;
+        // float4 score dots
+        for (int i = tid; i < Q_TILE * TILE; i += blockDim.x) {
+            int qi = i / TILE, r = i % TILE;
+            int qRow = min(baseRow + qi, nQueries - 1);
+            int qPos = startPos + qRow + 1;
+            float4 dot4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (r < count && base + r < qPos) {
+                const float* qRowPtr = q + (long long)qRow * qStride + (long long)h * headDim;
+                const float4* q4 = (const float4*)qRowPtr;
+                const float4* k4 = (const float4*)(kTile + r * headDim);
+                for (int j = 0; j < vecs; ++j) {
+                    float4 a = q4[j], b = k4[j];
+                    dot4.x += a.x * b.x;
+                    dot4.y += a.y * b.y;
+                    dot4.z += a.z * b.z;
+                    dot4.w += a.w * b.w;
+                }
+                scores[i] = (dot4.x + dot4.y + dot4.z + dot4.w) * scale;
+            } else {
+                scores[i] = -INFINITY;
             }
         }
-        red[tid] = localMax;
         __syncthreads();
-        for (int stride = nthreads / 2; stride > 0; stride >>= 1) {
-            if (tid < stride && red[tid + stride] > red[tid]) {
-                red[tid] = red[tid + stride];
+        if (tid < Q_TILE) {
+            int qi = tid;
+            float tileMax = -INFINITY;
+            for (int r = 0; r < TILE; ++r) {
+                tileMax = fmaxf(tileMax, scores[qi * TILE + r]);
             }
-            __syncthreads();
-        }
-        float newMax = fmaxf(runningMax, red[0]);
-        float alpha = runningMax == -INFINITY ? 0.0f : __expf(runningMax - newMax);
-        runningSum *= alpha;
-        acc *= alpha;
-        __syncthreads();
-        float localSum = 0.0f;
-        for (int r = tid; r < count; r += nthreads) {
-            float e = __expf(sTile[r] - newMax);
-            sTile[r] = e;
-            localSum += e;
-        }
-        red[tid] = localSum;
-        __syncthreads();
-        for (int stride = nthreads / 2; stride > 0; stride >>= 1) {
-            if (tid < stride) {
-                red[tid] += red[tid + stride];
-            }
-            __syncthreads();
-        }
-        runningSum += red[0];
-        if (tid < headDim) {
+            float newMax = fmaxf(rowMax[qi], tileMax);
+            float alpha = rowMax[qi] == -INFINITY ? 0.0f : __expf(rowMax[qi] - newMax);
+            rowAlpha[qi] = alpha;
+            rowMax[qi] = newMax;
+            rowSum[qi] *= alpha;
             float sum = 0.0f;
-            for (int r = 0; r < count; ++r) {
-                sum += sTile[r] * vTile[r * headDim + tid];
+            for (int r = 0; r < TILE; ++r) {
+                float e = __expf(scores[qi * TILE + r] - newMax);
+                scores[qi * TILE + r] = e;
+                sum += e;
             }
-            acc += sum;
+            rowSum[qi] += sum;
         }
-        runningMax = newMax;
+        __syncthreads();
+        if (tid < Q_TILE * vecs) {
+            int qi = tid / vecs, g = tid % vecs;
+            float4 a = acc4[qi * 16 + g];
+            float alpha = rowAlpha[qi];
+            a.x *= alpha;
+            a.y *= alpha;
+            a.z *= alpha;
+            a.w *= alpha;
+            for (int r = 0; r < count; ++r) {
+                float w = scores[qi * TILE + r];
+                float4 v = ((const float4*)vTile)[r * vecs + g];
+                a.x += w * v.x;
+                a.y += w * v.y;
+                a.z += w * v.z;
+                a.w += w * v.w;
+            }
+            acc4[qi * 16 + g] = a;
+        }
         __syncthreads();
     }
-    if (tid < headDim) {
-        outRow[tid] = acc / runningSum;
+    if (tid < Q_TILE * vecs) {
+        int qi = tid / vecs, g = tid % vecs;
+        int qRow = baseRow + qi;
+        if (qRow < nQueries) {
+            float4 a = acc4[qi * 16 + g];
+            float inv = 1.0f / rowSum[qi];
+            float4 o = make_float4(a.x * inv, a.y * inv, a.z * inv, a.w * inv);
+            float* dst = out + ((long long)qRow * heads + h) * headDim + (long long)g * 4;
+            *(float4*)dst = o;
+        }
     }
 }

@@ -1669,7 +1669,6 @@ $L__BB11_36:
 	setp.ge.s32 	%p29, %r3, %r64;
 	ld.shared.f32 	%f93, [_ZZ17attention_prefillE3red];
 	add.rn.f32 	%f141, %f22, %f93;
-	bar.sync 	0;
 	@%p29 bra 	$L__BB11_46;
 
 	setp.lt.s32 	%p30, %r20, 1;

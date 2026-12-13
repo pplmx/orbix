@@ -138,3 +138,18 @@ func RowDotPTX() []byte { return nil }
 
 // AttentionPTX is empty on this platform: there is no driver to load it into.
 func AttentionPTX() []byte { return nil }
+
+// Event has no driver representation on this platform.
+type Event struct{}
+
+// NewEvent reports ErrUnsupported.
+func (c *Context) NewEvent() (*Event, error) { return nil, ErrUnsupported }
+
+// Record reports ErrUnsupported.
+func (e *Event) Record(*Stream) error { return ErrUnsupported }
+
+// Elapsed reports ErrUnsupported.
+func (e *Event) Elapsed(*Event) (float32, error) { return 0, ErrUnsupported }
+
+// Close reports ErrUnsupported.
+func (e *Event) Close() error { return ErrUnsupported }

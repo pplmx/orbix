@@ -2,6 +2,7 @@ package qmat
 
 import (
 	"fmt"
+	"os"
 	"unsafe"
 
 	"github.com/pplmx/orbix/internal/cublas"
@@ -25,13 +26,24 @@ type prefillState struct {
 // arrive row-major [rows,hidden]; every layer's activation and KV stay on the device, and only
 // the final token's logits are downloaded. cos/sin are per layer, each flattened [rows,half].
 func (g *GPU) DevicePrefill(seq, start int, x []float32, cos, sin [][]float32) ([]float32, error) {
+	return g.devicePrefill(seq, start, x, cos, sin, true)
+}
+
+// DevicePrefillHidden is the non-final PP stage: it runs only this stage's local layers and
+// returns the full hidden rows to the host for the next stage. The local KV stays in this rank's
+// cache; the final stage uses DevicePrefill for logits.
+func (g *GPU) DevicePrefillHidden(seq, start int, x []float32, cos, sin [][]float32) ([]float32, error) {
+	return g.devicePrefill(seq, start, x, cos, sin, false)
+}
+
+func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, final bool) ([]float32, error) {
 	var out []float32
 	err := g.dispatch(func(st *gpuState) error {
 		if st.attn == nil {
 			return fmt.Errorf("qmat: device prefill is not initialized")
 		}
 		cfg := st.attn.cfg
-		if !cfg.Final {
+		if final && !cfg.Final {
 			return fmt.Errorf("qmat: device prefill needs the final rank")
 		}
 		if seq < 0 || seq >= cfg.MaxSeqs {
@@ -65,6 +77,37 @@ func (g *GPU) DevicePrefill(seq, start int, x []float32, cos, sin [][]float32) (
 		if err != nil {
 			return err
 		}
+		profile := os.Getenv("ORBIX_PREFILL_PROFILE") != ""
+		const stages = 13
+		var events []*cuda.Event
+		if profile {
+			events = make([]*cuda.Event, (cfg.Layers*stages+1)*2)
+			for i := range events {
+				ev, err := st.ctx.NewEvent()
+				if err != nil {
+					return err
+				}
+				events[i] = ev
+			}
+			defer func() {
+				for _, ev := range events {
+					_ = ev.Close()
+				}
+			}()
+		}
+		mark := func(layer, stage, phase int) {
+			if !profile {
+				return
+			}
+			idx := ((layer*stages)+stage)*2 + phase
+			_ = events[idx].Record(fast.stream)
+		}
+		markFinal := func(phase int) {
+			if !profile {
+				return
+			}
+			_ = events[cfg.Layers*stages*2+phase].Record(fast.stream)
+		}
 		copy(pf.xPin.Float32s()[:rows*cfg.Hidden], x)
 		if err := st.ctx.CopyToAsync(fast.stream, pf.x, pf.xPin, rows*cfg.Hidden*4); err != nil {
 			return err
@@ -76,6 +119,7 @@ func (g *GPU) DevicePrefill(seq, start int, x []float32, cos, sin [][]float32) (
 		for l := range cfg.Layers {
 			ls := &st.attn.layers[l]
 			// attention norm and qkv projection
+			mark(l, 0, 0)
 			in, wt, on := pf.x.Ptr(), ls.attnNorm.Ptr(), pf.xn.Ptr()
 			if err := st.attn.rmsK.LaunchOn(fast.stream, cuda.Dim3{X: uint32(rows), Y: 1, Z: 1},
 				cuda.Dim3{X: 256, Y: 1, Z: 1},
@@ -83,6 +127,8 @@ func (g *GPU) DevicePrefill(seq, start int, x []float32, cos, sin [][]float32) (
 					unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
 				return err
 			}
+			mark(l, 0, 1)
+			mark(l, 1, 0)
 			qkvW, ok := fast.groups[ls.qkv]
 			if !ok {
 				return fmt.Errorf("qmat: prefill layer %d qkv group disappeared", l)
@@ -90,6 +136,8 @@ func (g *GPU) DevicePrefill(seq, start int, x []float32, cos, sin [][]float32) (
 			if err := gemmRows(fast.handle, qkvW.Ptr(), pf.xn.Ptr(), pf.qkv.Ptr(), rows, qkvStride, cfg.Hidden); err != nil {
 				return err
 			}
+			mark(l, 1, 1)
+			mark(l, 2, 0)
 			qkvPtr := pf.qkv.Ptr()
 			qb, kb, vb := ls.qb.Ptr(), ls.kb.Ptr(), ls.vb.Ptr()
 			qdimArg, kvdimArg, rowsArg := int32(qdim), int32(kvdim), int32(rows)
@@ -120,6 +168,8 @@ func (g *GPU) DevicePrefill(seq, start int, x []float32, cos, sin [][]float32) (
 					unsafe.Pointer(&headDimArg), unsafe.Pointer(&ropeDimArg), unsafe.Pointer(&neoxArg), unsafe.Pointer(&strideArg)}); err != nil {
 				return err
 			}
+			mark(l, 2, 1)
+			mark(l, 3, 0)
 			seqOff := seq * cfg.KVHeads * cfg.MaxPos * cfg.HeadDim * 4
 			kCache := devOff(ls.kKV.Ptr(), seqOff)
 			vCache := devOff(ls.vKV.Ptr(), seqOff)
@@ -132,6 +182,8 @@ func (g *GPU) DevicePrefill(seq, start int, x []float32, cos, sin [][]float32) (
 					unsafe.Pointer(&maxPosArg), unsafe.Pointer(&startArg), unsafe.Pointer(&strideArg), unsafe.Pointer(&qdimArg)}); err != nil {
 				return err
 			}
+			mark(l, 3, 1)
+			mark(l, 4, 0)
 			attnOut := pf.attn.Ptr()
 			scaleArg := cfg.Scale
 			groupArg := int32(group)
@@ -144,6 +196,8 @@ func (g *GPU) DevicePrefill(seq, start int, x []float32, cos, sin [][]float32) (
 					unsafe.Pointer(&startArg), unsafe.Pointer(&groupArg), unsafe.Pointer(&scaleArg), unsafe.Pointer(&strideArg)}); err != nil {
 				return err
 			}
+			mark(l, 4, 1)
+			mark(l, 5, 0)
 			oW, ok := fast.mats[ls.o]
 			if !ok {
 				return fmt.Errorf("qmat: prefill layer %d o matrix disappeared", l)
@@ -151,10 +205,14 @@ func (g *GPU) DevicePrefill(seq, start int, x []float32, cos, sin [][]float32) (
 			if err := gemmRows(fast.handle, oW.Ptr(), pf.attn.Ptr(), pf.o.Ptr(), rows, cfg.Hidden, qdim); err != nil {
 				return err
 			}
+			mark(l, 5, 1)
+			mark(l, 6, 0)
 			if err := residualRows(st, fast, pf.x.Ptr(), pf.o.Ptr(), rows*cfg.Hidden); err != nil {
 				return err
 			}
+			mark(l, 6, 1)
 			// FFN
+			mark(l, 7, 0)
 			in, wt, on = pf.x.Ptr(), ls.ffnNorm.Ptr(), pf.xn.Ptr()
 			if err := st.attn.rmsK.LaunchOn(fast.stream, cuda.Dim3{X: uint32(rows), Y: 1, Z: 1},
 				cuda.Dim3{X: 256, Y: 1, Z: 1},
@@ -162,6 +220,8 @@ func (g *GPU) DevicePrefill(seq, start int, x []float32, cos, sin [][]float32) (
 					unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
 				return err
 			}
+			mark(l, 7, 1)
+			mark(l, 8, 0)
 			gateW, ok := fast.groups[ls.gateUp]
 			if !ok {
 				return fmt.Errorf("qmat: prefill layer %d gate/up group disappeared", l)
@@ -169,6 +229,8 @@ func (g *GPU) DevicePrefill(seq, start int, x []float32, cos, sin [][]float32) (
 			if err := gemmRows(fast.handle, gateW.Ptr(), pf.xn.Ptr(), pf.gateUp.Ptr(), rows, 2*cfg.FFN, cfg.Hidden); err != nil {
 				return err
 			}
+			mark(l, 8, 1)
+			mark(l, 9, 0)
 			gateUpPtr, gatePtr := pf.gateUp.Ptr(), pf.gate.Ptr()
 			ffnArg := int32(cfg.FFN)
 			if err := pf.siluRows.LaunchOn(fast.stream,
@@ -177,6 +239,8 @@ func (g *GPU) DevicePrefill(seq, start int, x []float32, cos, sin [][]float32) (
 					unsafe.Pointer(&rowsArg), unsafe.Pointer(&ffnArg)}); err != nil {
 				return err
 			}
+			mark(l, 9, 1)
+			mark(l, 10, 0)
 			downW, ok := fast.mats[ls.down]
 			if !ok {
 				return fmt.Errorf("qmat: prefill layer %d down matrix disappeared", l)
@@ -184,34 +248,85 @@ func (g *GPU) DevicePrefill(seq, start int, x []float32, cos, sin [][]float32) (
 			if err := gemmRows(fast.handle, downW.Ptr(), pf.gate.Ptr(), pf.o.Ptr(), rows, cfg.Hidden, cfg.FFN); err != nil {
 				return err
 			}
+			mark(l, 10, 1)
+			mark(l, 11, 0)
 			if err := residualRows(st, fast, pf.x.Ptr(), pf.o.Ptr(), rows*cfg.Hidden); err != nil {
 				return err
 			}
+			mark(l, 11, 1)
 		}
-		// final norm on the last row, then lm_head
-		last := devOff(pf.x.Ptr(), (rows-1)*cfg.Hidden*4)
-		on := pf.xn.Ptr()
-		outNorm := st.attn.outputNorm.Ptr()
-		if err := st.attn.rmsK.LaunchOn(fast.stream, cuda.Dim3{X: 1, Y: 1, Z: 1}, cuda.Dim3{X: 256, Y: 1, Z: 1},
-			[]unsafe.Pointer{unsafe.Pointer(&last), unsafe.Pointer(&outNorm), unsafe.Pointer(&on),
-				unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
-			return err
+		if final {
+			markFinal(0)
+			// final norm on the last row, then lm_head
+			last := devOff(pf.x.Ptr(), (rows-1)*cfg.Hidden*4)
+			on := pf.xn.Ptr()
+			outNorm := st.attn.outputNorm.Ptr()
+			if err := st.attn.rmsK.LaunchOn(fast.stream, cuda.Dim3{X: 1, Y: 1, Z: 1}, cuda.Dim3{X: 256, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&last), unsafe.Pointer(&outNorm), unsafe.Pointer(&on),
+					unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
+				return err
+			}
+			lmBuf, ok := fast.mats[cfg.LMHead]
+			if !ok {
+				return fmt.Errorf("qmat: prefill lm_head disappeared")
+			}
+			if err := fast.handle.SgemvRowMajor(uintptr(lmBuf.Ptr()), uintptr(pf.xn.Ptr()),
+				uintptr(pf.logits.Ptr()), cfg.VocabSize, cfg.Hidden); err != nil {
+				return err
+			}
+			if err := st.ctx.CopyFromAsync(fast.stream, pf.logitsPin, pf.logits, cfg.VocabSize*4); err != nil {
+				return err
+			}
+			if err := fast.stream.Sync(); err != nil {
+				return fmt.Errorf("qmat: sync prefill: %w", err)
+			}
+			markFinal(1)
+			out = append([]float32(nil), pf.logitsPin.Float32s()[:cfg.VocabSize]...)
+		} else {
+			if err := st.ctx.CopyFromAsync(fast.stream, pf.xPin, pf.x, rows*cfg.Hidden*4); err != nil {
+				return fmt.Errorf("qmat: download stage hidden: %w", err)
+			}
+			if err := fast.stream.Sync(); err != nil {
+				return fmt.Errorf("qmat: sync stage prefill: %w", err)
+			}
+			out = append([]float32(nil), pf.xPin.Float32s()[:rows*cfg.Hidden]...)
 		}
-		lmBuf, ok := fast.mats[cfg.LMHead]
-		if !ok {
-			return fmt.Errorf("qmat: prefill lm_head disappeared")
+		if profile {
+			// The event elapsed path needs one final synchronization after the hidden download.
+			if err := fast.stream.Sync(); err != nil {
+				return err
+			}
+			sums := make([]float64, stages)
+			for l := range cfg.Layers {
+				for stage := range stages {
+					idx := ((l * stages) + stage) * 2
+					ms, err := events[idx].Elapsed(events[idx+1])
+					if err == nil {
+						sums[stage] += float64(ms)
+					}
+				}
+			}
+			if final {
+				idx := cfg.Layers * stages * 2
+				ms, _ := events[idx].Elapsed(events[idx+1])
+				sums[12] += float64(ms)
+			}
+			names := []string{"attn_norm", "qkv_gemm", "bias_rope", "kv_append", "attention",
+				"o_gemm", "attn_residual", "ffn_norm", "gateup_gemm", "silu", "down_gemm",
+				"ffn_residual", "final"}
+			var total float64
+			for _, v := range sums {
+				total += v
+			}
+			fmt.Fprintf(os.Stderr, "qmat prefill profile rows=%d total=%.1fms\n", rows, total)
+			for i, v := range sums {
+				pct := 0.0
+				if total > 0 {
+					pct = 100 * v / total
+				}
+				fmt.Fprintf(os.Stderr, "  %-14s %8.2fms %5.1f%%\n", names[i], v, pct)
+			}
 		}
-		if err := fast.handle.SgemvRowMajor(uintptr(lmBuf.Ptr()), uintptr(pf.xn.Ptr()),
-			uintptr(pf.logits.Ptr()), cfg.VocabSize, cfg.Hidden); err != nil {
-			return err
-		}
-		if err := st.ctx.CopyFromAsync(fast.stream, pf.logitsPin, pf.logits, cfg.VocabSize*4); err != nil {
-			return err
-		}
-		if err := fast.stream.Sync(); err != nil {
-			return fmt.Errorf("qmat: sync prefill: %w", err)
-		}
-		out = append([]float32(nil), pf.logitsPin.Float32s()[:cfg.VocabSize]...)
 		g.calls.Add(1)
 		g.launches.Add(uint64(cfg.Layers*11 + 4))
 		g.rows.Add(uint64(rows * cfg.Layers))
@@ -258,11 +373,13 @@ func (st *gpuState) ensurePrefill(ctx *cuda.Context, cfg DeviceAttentionConfig, 
 			}
 			*dst = k
 		}
-		if pf.logits, err = ctx.Alloc(cfg.VocabSize * 4); err != nil {
-			return nil, err
-		}
-		if pf.logitsPin, err = ctx.AllocHost(cfg.VocabSize * 4); err != nil {
-			return nil, err
+		if cfg.Final {
+			if pf.logits, err = ctx.Alloc(cfg.VocabSize * 4); err != nil {
+				return nil, err
+			}
+			if pf.logitsPin, err = ctx.AllocHost(cfg.VocabSize * 4); err != nil {
+				return nil, err
+			}
 		}
 		st.prefill = pf
 	}
@@ -298,16 +415,18 @@ func (st *gpuState) ensurePrefill(ctx *cuda.Context, cfg DeviceAttentionConfig, 
 		pf.free(ctx)
 		return nil, fmt.Errorf("qmat: prefill rope pin: %w", err)
 	}
-	if pf.logits.Size() == 0 {
-		if pf.logits, err = ctx.Alloc(cfg.VocabSize * 4); err != nil {
-			pf.free(ctx)
-			return nil, err
+	if cfg.Final {
+		if pf.logits.Size() == 0 {
+			if pf.logits, err = ctx.Alloc(cfg.VocabSize * 4); err != nil {
+				pf.free(ctx)
+				return nil, err
+			}
 		}
-	}
-	if pf.logitsPin.Size() == 0 {
-		if pf.logitsPin, err = ctx.AllocHost(cfg.VocabSize * 4); err != nil {
-			pf.free(ctx)
-			return nil, err
+		if pf.logitsPin.Size() == 0 {
+			if pf.logitsPin, err = ctx.AllocHost(cfg.VocabSize * 4); err != nil {
+				pf.free(ctx)
+				return nil, err
+			}
 		}
 	}
 	pf.rows = rows

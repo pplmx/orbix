@@ -2343,3 +2343,64 @@ func TestGPUFullPrefillLongPrompt(t *testing.T) {
 		})
 	}
 }
+
+// TestPipelineParallelPrefill exercises PP4's single-sequence GPU prefill: each stage runs its
+// local layers, hands the hidden rows to the next stage through host memory, and the last stage
+// produces logits. It compares prefill and eight decode steps with the CPU reference.
+func TestPipelineParallelPrefill(t *testing.T) {
+	path := realModelPath(t)
+	cpu, err := NewWithOptions(path, Options{Workers: 32, QuantizedWeights: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cpu.Close() })
+	pp, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true, GPUFull: true,
+		GPUDevices: []int{4, 5, 6, 7}, Parallel: "pp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pp.Close() })
+	cfg := cpu.Config()
+	for _, n := range []int{32, 512, 1024, 4096, 8192} {
+		t.Run(fmt.Sprintf("prompt=%d", n), func(t *testing.T) {
+			prompt := make([]int32, n)
+			for i := range prompt {
+				prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+			}
+			cc, _ := NewKVCache(cfg, n+32)
+			pc, _ := NewKVCache(cfg, n+32)
+			c0 := time.Now()
+			want, err := cpu.Prefill(cc, prompt, 0)
+			if err != nil {
+				t.Fatalf("CPU prefill: %v", err)
+			}
+			cpuTime := time.Since(c0)
+			p0 := time.Now()
+			got, err := pp.Prefill(pc, prompt, 0)
+			if err != nil {
+				t.Fatalf("PP prefill: %v", err)
+			}
+			ppTime := time.Since(p0)
+			compareLogits(t, fmt.Sprintf("PP prefill %d", n), want, got)
+			token := argmax(want)
+			for step := range 8 {
+				w, err := cpu.DecodeStep([]Cache{cc}, []int32{token})
+				if err != nil {
+					t.Fatalf("CPU step %d: %v", step, err)
+				}
+				g, err := pp.DecodeStep([]Cache{pc}, []int32{token})
+				if err != nil {
+					t.Fatalf("PP step %d: %v", step, err)
+				}
+				compareLogits(t, fmt.Sprintf("PP decode %d step %d", n, step), w, g)
+				if argmax(w) != argmax(g) {
+					t.Fatalf("PP decode %d step %d greedy differs", n, step)
+				}
+				token = argmax(w)
+			}
+			t.Logf("prompt %d: CPU prefill %v, PP4 prefill %v (%.2fx)", n, cpuTime, ppTime, cpuTime.Seconds()/ppTime.Seconds())
+			_ = cc.Reset()
+			_ = pc.Reset()
+		})
+	}
+}

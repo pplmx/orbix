@@ -265,24 +265,23 @@ extern "C" __global__ void silu_mul_rows(const float* gateUp, float* gateOut, in
     gateOut[idx] = (g / (1.0f + __expf(-g))) * u;
 }
 
-// attention_prefill computes causal attention for one sequence. One block per (query row, head).
-// Each key tile is staged in shared memory; the block computes the tile's scores, the online
-// softmax max/sum, and each output dimension's weighted sum. Tiles are 128 keys; the dynamic
-// shared memory is static: TILE keys x HEAD_DIM_MAX (the Qwen head is 64 wide).
+// attention_prefill computes causal attention for one sequence. One block per (query row, head);
+// a 64-key K/V tile is staged in shared memory, the scores are reduced with a block-wide max/sum
+// and the output dimensions are accumulated thread-per-dimension. This is the same arithmetic as
+// attention_decode, with a causal length and a larger key tile.
 extern "C" __global__ void attention_prefill(const float* q, const float* kcache,
                                              const float* vcache, float* out,
                                              int heads, int kvHeads, int headDim, int maxPos,
                                              int nQueries, int startPos, int group, float scale,
                                              int qStride) {
     const int TILE = 32;
-    const int HEAD_DIM_MAX = 64;
-    __shared__ float kTile[TILE * HEAD_DIM_MAX];
-    __shared__ float vTile[TILE * HEAD_DIM_MAX];
+    __shared__ float kTile[TILE * 64];
+    __shared__ float vTile[TILE * 64];
     __shared__ float sTile[TILE];
-    if (headDim > HEAD_DIM_MAX) {
+    __shared__ float red[128];
+    if (headDim > 64) {
         return;
     }
-
     int qRow = blockIdx.x;
     int h = blockIdx.y;
     if (qRow >= nQueries || h >= heads) {
@@ -296,22 +295,19 @@ extern "C" __global__ void attention_prefill(const float* q, const float* kcache
     const float* kh = kcache + (long long)kv * maxPos * headDim;
     const float* vh = vcache + (long long)kv * maxPos * headDim;
     float* outRow = out + ((long long)qRow * heads + h) * headDim;
-
-    __shared__ float red[128];
     float runningMax = -INFINITY;
     float runningSum = 0.0f;
-    float acc = 0.0f; // thread tid accumulates output dimension tid.
-
+    float acc = 0.0f;
     for (int base = 0; base < npos; base += TILE) {
-        int tile = min(TILE, npos - base);
-        for (int i = tid; i < tile * headDim; i += nthreads) {
+        int count = min(TILE, npos - base);
+        for (int i = tid; i < count * headDim; i += nthreads) {
             int r = i / headDim, d = i % headDim;
             kTile[i] = kh[(long long)(base + r) * headDim + d];
             vTile[i] = vh[(long long)(base + r) * headDim + d];
         }
         __syncthreads();
         float localMax = -INFINITY;
-        for (int r = tid; r < tile; r += nthreads) {
+        for (int r = tid; r < count; r += nthreads) {
             const float* kp = kTile + r * headDim;
             float dot = 0.0f;
             for (int d = 0; d < headDim; ++d) {
@@ -331,14 +327,13 @@ extern "C" __global__ void attention_prefill(const float* q, const float* kcache
             }
             __syncthreads();
         }
-        float tileMax = red[0];
-        float newMax = fmaxf(runningMax, tileMax);
+        float newMax = fmaxf(runningMax, red[0]);
         float alpha = runningMax == -INFINITY ? 0.0f : __expf(runningMax - newMax);
         runningSum *= alpha;
         acc *= alpha;
         __syncthreads();
         float localSum = 0.0f;
-        for (int r = tid; r < tile; r += nthreads) {
+        for (int r = tid; r < count; r += nthreads) {
             float e = __expf(sTile[r] - newMax);
             sTile[r] = e;
             localSum += e;
@@ -352,16 +347,15 @@ extern "C" __global__ void attention_prefill(const float* q, const float* kcache
             __syncthreads();
         }
         runningSum += red[0];
-        __syncthreads();
         if (tid < headDim) {
             float sum = 0.0f;
-            for (int r = 0; r < tile; ++r) {
+            for (int r = 0; r < count; ++r) {
                 sum += sTile[r] * vTile[r * headDim + tid];
             }
             acc += sum;
         }
-        __syncthreads();
         runningMax = newMax;
+        __syncthreads();
     }
     if (tid < headDim) {
         outRow[tid] = acc / runningSum;

@@ -1539,10 +1539,52 @@ prefill attention kernel plus the cuBLAS projections, not host transfers. No per
 breakdown was recorded; the total is the reported number. Blackwell/tensor-core paths are not
 used.
 
-Limitations: single sequence, head dimension <=64 (the Qwen head is 64), causal prefill only,
-and PP/TP/DCP still use the CPU prefill. The batched GEMM and prefill attention are additive to
-the existing exact/CPU paths; a device failure returns an error rather than silently changing
-numerics.
+### Profiling and attention bottleneck
+
+`ORBIX_PREFILL_PROFILE=1` wraps `qmat.DevicePrefill` in CUDA events and prints per-stage totals.
+At 4,096 tokens on one A100 the profile total was **2,150 ms**:
+
+| stage        | ms    | share     |
+| ------------ | ----- | --------- |
+| attention    | 1,934 | **90.0%** |
+| gate/up GEMM | 93    | 4.3%      |
+| qkv GEMM     | 54    | 2.5%      |
+| down GEMM    | 49    | 2.3%      |
+| other stages | ~20   | ~0.9%     |
+
+The attention schedule is one block per (query row, head), with 32-key K/V tiles. Larger tiles
+(64 and 128 keys) and a key-only shared-memory reuse variant were measured and were slower; a
+four-query-per-block warp variant was tried and did not pass the logit check, so it was not kept.
+The current TILE=32 schedule is the stable one. The 4k target below 1.5 s was **not** reached:
+flops are not the issue, the per-query/head block count and the repeated K/V tile loads are. The
+next useful direction is a real flash-attention tile with several query rows per block and a
+correctness test; TF32 remains off because it exceeded the 1e-3 tolerance in the earlier trial.
+
+### PP4 prefill
+
+`DevicePrefillHidden` gives a non-final PP stage the same batched prefill path while returning the
+full hidden rows to the host. PP4 uses it stage by stage; the last stage uses the normal
+DevicePrefill for logits. This is a single-sequence pipeline, so the stages run serially and the
+hidden rows cross the host between every pair.
+
+| prompt | CPU     | PP4 prefill | ratio |
+| ------ | ------- | ----------- | ----- |
+| 32     | 0.30 s  | 66 ms       | 4.5x  |
+| 512    | 3.84 s  | 100 ms      | 38x   |
+| 1,024  | 8.65 s  | 338 ms      | 26x   |
+| 4,096  | 63.8 s  | 2.42 s      | 26x   |
+| 8,192  | 205.6 s | 8.50 s      | 24x   |
+
+PP4 is correct (logits and eight decode steps against CPU in `TestPipelineParallelPrefill`) but
+is slightly slower than single-device GPU prefill at 4k/8k (2.42 vs 2.40, 8.50 vs 8.15): each
+stage's local KV is filled, but the hidden rows travel through host memory between four serially
+executed stages, and the last stage carries the lm_head. There is no pipeline overlap for a
+single sequence. TP and DCP prefill remain on the CPU (their per-rank KV upload path is unchanged).
+
+Limitations: single sequence, head dimension <=64, causal prefill only, no overlap for PP4, and
+the attention kernel remains the dominant cost. The batched GEMM and prefill attention are
+additive to the existing exact/CPU paths; a device failure returns an error rather than silently
+changing numerics.
 
 ## Pipeline parallel
 

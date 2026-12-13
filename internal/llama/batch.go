@@ -226,6 +226,45 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 	// The single-device whole-layer path can run the prompt itself: one batched GEMM stack and
 	// a causal prefill attention kernel keep the hidden rows and KV on the device. The CPU
 	// prefill below remains the fallback and the reference for every other mode.
+	if m.deviceAttention && len(m.pp) > 0 {
+		seq, err := m.deviceSlotFor(cache)
+		if err != nil {
+			return nil, err
+		}
+		hidden := b.x[:n*cfg.Hidden]
+		half := cfg.RopeDim / 2
+		for s, g := range m.pp {
+			start, end := m.ppRanges[s][0], m.ppRanges[s][1]
+			cos := make([][]float32, end-start)
+			sin := make([][]float32, end-start)
+			for l := start; l < end; l++ {
+				rot := m.ropeFor(l)
+				cos[l-start] = make([]float32, n*half)
+				sin[l-start] = make([]float32, n*half)
+				for i := range n {
+					pos := startPos + i
+					if pos >= len(rot.cos) {
+						return nil, fmt.Errorf("llama: PP prefill position %d outside the rope table (%d)", pos, len(rot.cos))
+					}
+					copy(cos[l-start][i*half:(i+1)*half], rot.cos[pos])
+					copy(sin[l-start][i*half:(i+1)*half], rot.sin[pos])
+				}
+			}
+			if s < len(m.pp)-1 {
+				hidden, err = g.DevicePrefillHidden(seq, startPos, hidden, cos, sin)
+				if err != nil {
+					return nil, fmt.Errorf("llama: PP prefill stage %d (local %d hidden): %w", s, len(hidden), err)
+				}
+			} else {
+				logits, err := g.DevicePrefill(seq, startPos, hidden, cos, sin)
+				if err != nil {
+					return nil, fmt.Errorf("llama: PP prefill final stage %d (local %d hidden): %w", s, len(hidden), err)
+				}
+				cache.setLen(startPos + n)
+				return logits, nil
+			}
+		}
+	}
 	if m.deviceAttention && m.gpu != nil && len(m.pp) == 0 && len(m.tp) == 0 && len(m.dcp) == 0 {
 		seq, err := m.deviceSlotFor(cache)
 		if err != nil {

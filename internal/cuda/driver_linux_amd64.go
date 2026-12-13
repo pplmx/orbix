@@ -53,6 +53,11 @@ var (
 	cuStreamCreate            func(*uintptr, uint32) CUresult
 	cuStreamDestroy           func(uintptr) CUresult
 	cuStreamSynchronize       func(uintptr) CUresult
+	cuEventCreate             func(*uintptr, uint32) CUresult
+	cuEventRecord             func(uintptr, uintptr) CUresult
+	cuEventSynchronize        func(uintptr) CUresult
+	cuEventElapsedTime        func(*float32, uintptr, uintptr) CUresult
+	cuEventDestroy            func(uintptr) CUresult
 	cuStreamBeginCapture      func(uintptr, int32) CUresult
 	cuStreamEndCapture        func(uintptr, *uintptr) CUresult
 	cuGraphInstantiate        func(*uintptr, uintptr, uint64) CUresult
@@ -108,6 +113,11 @@ func load() error {
 			{"cuStreamCreate", &cuStreamCreate},
 			{"cuStreamDestroy_v2", &cuStreamDestroy},
 			{"cuStreamSynchronize", &cuStreamSynchronize},
+			{"cuEventCreate", &cuEventCreate},
+			{"cuEventRecord", &cuEventRecord},
+			{"cuEventSynchronize", &cuEventSynchronize},
+			{"cuEventElapsedTime", &cuEventElapsedTime},
+			{"cuEventDestroy_v2", &cuEventDestroy},
 			{"cuStreamBeginCapture", &cuStreamBeginCapture},
 			{"cuStreamEndCapture", &cuStreamEndCapture},
 			{"cuGraphInstantiateWithFlags", &cuGraphInstantiate},
@@ -666,5 +676,67 @@ func (k *Kernel) launchOn(stream uintptr, grid, block Dim3, args []unsafe.Pointe
 		return fmt.Errorf("cuda: launch %q: %w", k.name, &DriverError{Op: "cuLaunchKernel", Code: r})
 	}
 	runtime.KeepAlive(args)
+	return nil
+}
+
+// Event is a CUDA event used by the opt-in prefill profiler. It belongs to the context that
+// created it and must be recorded and read on that context's worker.
+type Event struct {
+	ctx    *Context
+	handle uintptr
+}
+
+// NewEvent creates a timing event (the default, non-blocking flags).
+func (c *Context) NewEvent() (*Event, error) {
+	if c.handle == 0 {
+		return nil, fmt.Errorf("cuda: new event: context is closed")
+	}
+	var h uintptr
+	if r := cuEventCreate(&h, 0); r != 0 {
+		return nil, fmt.Errorf("cuda: new event: %w", &DriverError{Op: "cuEventCreate", Code: r})
+	}
+	return &Event{ctx: c, handle: h}, nil
+}
+
+// Record enqueues the event on stream (nil means the default stream).
+func (e *Event) Record(stream *Stream) error {
+	if e.handle == 0 {
+		return fmt.Errorf("cuda: record event: event is closed")
+	}
+	if stream != nil && stream.ctx != e.ctx {
+		return fmt.Errorf("cuda: record event: stream belongs to another context")
+	}
+	var h uintptr
+	if stream != nil {
+		h = stream.handle
+	}
+	if r := cuEventRecord(e.handle, h); r != 0 {
+		return fmt.Errorf("cuda: record event: %w", &DriverError{Op: "cuEventRecord", Code: r})
+	}
+	return nil
+}
+
+// Elapsed returns milliseconds from e to end. Both events must have completed.
+func (e *Event) Elapsed(end *Event) (float32, error) {
+	if e.handle == 0 || end == nil || end.handle == 0 {
+		return 0, fmt.Errorf("cuda: event elapsed: event is closed")
+	}
+	var ms float32
+	if r := cuEventElapsedTime(&ms, e.handle, end.handle); r != 0 {
+		return 0, fmt.Errorf("cuda: event elapsed: %w", &DriverError{Op: "cuEventElapsedTime", Code: r})
+	}
+	return ms, nil
+}
+
+// Close destroys the event. It is idempotent.
+func (e *Event) Close() error {
+	if e.handle == 0 {
+		return nil
+	}
+	h := e.handle
+	e.handle = 0
+	if r := cuEventDestroy(h); r != 0 {
+		return fmt.Errorf("cuda: close event: %w", &DriverError{Op: "cuEventDestroy", Code: r})
+	}
 	return nil
 }

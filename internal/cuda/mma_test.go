@@ -29,7 +29,7 @@ func TestInt4MMATile(t *testing.T) {
 		t.Fatalf("Kernel(orbix_int4_mma_tile): %v", err)
 	}
 
-	const rows, cols, n = 16, 64, 8
+	const rows, cols, n = 16, 128, 8
 	a := make([]int8, rows*cols)
 	for i := range a {
 		a[i] = int8((i*37)%16 - 8)
@@ -66,8 +66,10 @@ func TestInt4MMATile(t *testing.T) {
 	t.Cleanup(func() { freeBuffer(t, ctx, dBuf) })
 
 	aPtr, bPtr, dPtr := aBuf.Ptr(), bBuf.Ptr(), dBuf.Ptr()
+	kcols := int32(cols)
 	if err := kernel.Launch(cuda.Dim3{X: 1, Y: 1, Z: 1}, cuda.Dim3{X: 32, Y: 1, Z: 1},
-		[]unsafe.Pointer{unsafe.Pointer(&aPtr), unsafe.Pointer(&bPtr), unsafe.Pointer(&dPtr)}); err != nil {
+		[]unsafe.Pointer{unsafe.Pointer(&aPtr), unsafe.Pointer(&bPtr), unsafe.Pointer(&dPtr),
+			unsafe.Pointer(&kcols)}); err != nil {
 		t.Fatalf("launch: %v", err)
 	}
 	if err := ctx.Sync(); err != nil {

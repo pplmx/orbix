@@ -284,7 +284,7 @@ ORBIX_PP_DEVICES=4,5,6,7 ORBIX_CUDA_DEVICE=4 just gpu-test
 ## 10. 下一步优先级
 
 1. **TP 通信优化（已完成三步）**：整 token 单 dispatch + rope 预上传、batch 级 collective、batch 级 final norm/lm_head 已完成，batch-8 约为单卡 1.34–1.37×；batch-1 仍受每 step 48 次 collective 限制。下一步：跨序列 overlap、P2P、KV/lm_head 分片。
-2. **自定义 int4 MMA + 残差补偿**：A100 没有库路径；CUDA-core Q4_0 GEMV 原型已在 2026-12-15 被数据否掉（慢 2.8–3.0×）。`mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32` 的 fragment 公式、b32 内 nibble 顺序与 `row.col` 映射已由 `TestInt4MMATile`（16×8×64 对 CPU int32 参考）实测确认；下一步是多 warp/多 tile GEMM 分块与边界，再测精度/延迟。见 `docs/engineering-notes.md`。
+2. **自定义 int4 MMA + 残差补偿**：A100 没有库路径；CUDA-core Q4_0 GEMV 原型已在 2026-12-15 被数据否掉（慢 2.8–3.0×）。`mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32` 的 fragment 公式、b32 内 nibble 顺序、`row.col` 映射与 K 方向累加已由 `TestInt4MMATile`（16×8×K，K=128）实测确认；下一步是多行 warp 网格 + packed 4-bit 权重 + 真实 GEMM 形状的精度/延迟。见 `docs/engineering-notes.md`。
 3. **生产启用安全 profile**：`Caddyfile.secure`、每后端 `--api-key-file`/`--rate-limit` 已就绪并在 CPU 副本上端到端验证；缺生产证书与 GPU 池的实际启用。
 4. **K8s 实战**：push/pin 镜像、device plugin、RuntimeClass、overlay 实际 apply。
 5. **真多卡服务**：TP2/PP4/DCP2 的 serve 容量已测（并发 8）；单机 DP 池 kill 副本已实测（Caddy retry 后 300/300 200）；PP4/DCP2 单进程无冗余，跨主机编排未做。

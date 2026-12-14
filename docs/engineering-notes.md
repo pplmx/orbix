@@ -372,5 +372,27 @@ mma K tile）：每个 k-tile 用 C=0 单独算 partial，再在 FP32 里
 `acc += scale[row][tile] * partial`。测试 64×128×8 与 CPU float32 参考（同一 q*scale
 反量化）在 1e-4 相对容差内一致，验证了 per-row/per-tile scale 索引与累加路径。代价是
 mma 数量翻倍加每组标量乘加。plain int4 的模型误差仍远大于 1e-3，必须按 handover 的
-“残差补偿”设计（高精度通道、per-group correction 等）才能谈接入；真实 GEMM 形状的
-延迟也还没测，当前探针的耗时不是收益结论。
+“残差补偿”设计（高精度通道、per-group correction 等）才能谈接入。真实形状的延迟基线见
+下一节，但它不是收益结论。
+
+### 探针基线（不是收益结论）
+
+2026-12-15，A100（device 4），`-benchtime=1s -count=3`，synthetic packed int4 + per-tile
+scale，N=8，一个 warp 处理 16 行、一个 mma 处理 64 宽 K，每次调用一次同步：
+
+```sh
+ORBIX_CUDA_DEVICE=4 go test -run '^$' -bench 'BenchmarkInt4MMATileShapes' \
+  -benchtime=1s -count=3 ./internal/cuda
+```
+
+| shape（rows×K，N=8）  | 三次 ns/op             |
+| --------------------- | ---------------------- |
+| 151936×896（lm_head） | 210171, 201162, 201041 |
+| 4864×896（FFN）       | 44506, 44360, 44365    |
+| 896×4864（down）      | 194155, 194326, 194320 |
+| 896×896（hidden）     | 43316, 43292, 43456    |
+
+只能当调优基线：N=8 和 cuBLAS 的 n=1 GEMV 不是同一负载，不能拿 201µs 对 333µs 说“更快”。
+形状差异已经指出下一步：down 的 K=4864 让每个 warp 串行跑 76 个 mma，需要 K 方向多
+warp/多 stage 切分；FFN/hidden 需要更多输出列或 warp 级 tiling。等这些做完，再补同形状的
+cuBLAS batch GEMM 基线，才能谈收益。

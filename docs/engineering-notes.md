@@ -339,3 +339,22 @@ asm volatile(
 32-bit 寄存器（每寄存器 8 个 s4），B 是 2 个，C/D 是 4 个 s32。这只证明指令存在与寄存器
 数量，fragment 内元素排布、`row.col` 的 B 转置约定与 packed 权重的对应关系仍需单独验证；
 下一步是单个 GEMM 的数值原型，不是直接接入模型。
+
+### Fragment 布局（m16n8k64，s4）
+
+PTX ISA 的 m16n8k64 页面给出了每个 lane 的元素公式，可直接作为打包器的规格。设
+`groupID = laneid >> 2`、`tid = laneid % 4`：
+
+- **A（16×64，row-major）**：每 lane 32 个 s4，装在 4 个 b32；元素 `ai`（i=0..31）的
+  `row = groupID`（`i<8` 或 `16<=i<24`），否则 `groupID+8`；
+  `col = tid*8 + (i&7)`（`i<16`），否则再加 32。
+- **B（64×8，col-major）**：每 lane 16 个 s4，装在 2 个 b32；`bi`（i=0..15）的
+  `row = tid*8 + (i&7)`（`i<8`），否则再加 32；`col = groupID`。
+- **C/D（16×8）**：每 lane 4 个 s32；`ci` 的 `row = groupID`（`i<2`），否则
+  `groupID+8`；`col = tid*2 + (i&1)`。
+
+来源：PTX ISA「Matrix Fragments for mma.m16n8k64」，
+<https://ptx.poole.ai/docs/09-instruction-set/16-warp-level-mma/mma/mma-fragments/m16n8k64>。
+尚未验证的是每个 b32 内 8 个 nibble 的低→高顺序是否对应 `a0..a7`（文档只说“contains
+eight elements”，图里按低到高排列），以及 `row.col` 下 B 的列主序打包；用一个 16×8×64
+单 tile 与 CPU int32 参考对拍即可确认，然后再谈多 tile/多 warp 的 GEMM 映射。

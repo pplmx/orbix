@@ -884,6 +884,31 @@ reload answers "config is unchanged" and keeps serving the old certificate. The 
 that reload needs stays on `localhost:2019`, so do not expose it. The key file needs only a
 SIGHUP (or the 30-second poll) on each backend.
 
+#### Replica failure
+
+Both Caddyfiles retry a failed upstream on another replica for two seconds
+(`lb_try_duration 2s`, `lb_try_interval 100ms`) and eject it for 30 seconds after a connection
+failure (`fail_duration 30s`), while the active probe runs every two seconds. This is not
+cosmetic. `least_conn` sees a dead replica as the least loaded one -- it has zero in-flight
+connections -- so without retries a kill produces a burst of 502s until the next health check
+removes it. Measured with 300 completions at concurrency 8 and one of four replicas killed three
+seconds in:
+
+| profile                                   | 200 | 502 |
+| ----------------------------------------- | --- | --- |
+| health check only, 5 s interval, no retry | 76  | 224 |
+| retry + 2 s check (the committed profile) | 300 | 0   |
+
+The four-replica baseline for the same workload was 1058-1096 tok/s at p50 345 ms; with one
+replica down the remaining three kept answering 200, and after a restart Caddy logged
+`host is up` and the resumed replica took its share again. Two limits are worth stating: the
+retry replays the request on another replica, so it is only safe while a failed attempt cannot
+have been processed (a connect failure is; a backend that dies after accepting may still
+truncate the client's stream), and the probe checks the HTTP process, not the GPU -- a hung
+engine that still answers `/healthz` is not ejected. Verify that a restarted replica owns its
+port: a duplicate start fails with `bind: address already in use` and the old process keeps
+serving.
+
 In Kubernetes the same shape is
 [`overlays/gpu-dp`](../deploy/kubernetes/overlays/gpu-dp): one GPU per pod, four replicas, the
 Service balancing connections, and `maxSurge: 0` with `maxUnavailable: 1` so a four-GPU pool can

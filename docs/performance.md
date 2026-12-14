@@ -1808,6 +1808,12 @@ integration check against live servers, not a capacity claim for a production po
 session measured 374 tok/s against a 282 tok/s single-device control, so read the HTTP ratio as
 1.28-1.33x depending on host load.
 
+The four-replica data-parallel pool on one host measured 1058-1096 tok/s at p50 345 ms for the
+same workload (80 requests, concurrency 8), about 3.8x one device. [`deployment.md`](deployment.md)
+documents the failure test: with the pool's retry profile, killing one of four replicas under
+load left 300 of 300 requests at 200, and the restarted replica was re-admitted by the health
+check.
+
 ### Prefill
 
 TP prefill is device-resident too. `qmat.DevicePrefillTP` reuses the Q16/K32 causal kernel on each

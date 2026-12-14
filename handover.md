@@ -194,6 +194,13 @@ caddy run --config deploy/gpu-parallel/Caddyfile &
 最快，PP4 因单序列串过 4 个 stage 反而慢于单卡。`/metrics` 的 `orbix_gpu_*` 按 rank/stage
 分组；服务退出后 GPU 均释放。
 
+单机 DP 池故障切换（Caddy）：4 副本、300 个请求、并发 8，运行 3s 后 kill 一个副本。旧
+profile（只有 5s 健康检查）得到 76×200 / 224×502：`least_conn` 把刚死的副本当成最空闲的
+后端，直到下一轮探测才摘除。现在两个 Caddyfile 都加了 `lb_try_duration 2s` /
+`lb_try_interval 100ms` / `fail_duration 30s` 与 2s 健康检查，同一实验 300×200、0 错误；
+剩余 3 副本继续服务，重启的副本会以 `host is up` 重新加入。注意 retry 会重放请求（只在
+连接失败时安全），健康探测只看 HTTP 进程、不看 GPU，且这是单机代理。
+
 ### 7.4 观测
 
 - `/metrics` 有 per-rank：
@@ -256,6 +263,7 @@ go test -run '^$' -bench '^BenchmarkTensorParallel$' -benchtime=1x -count=3 -v \
 8. **默认 Caddyfile 无 API key/TLS**；生产用 `Caddyfile.secure` + 每个后端 `--api-key-file`。已在 4 个 CPU 副本上端到端验证，GPU 池未实测。
 9. **GPU 镜像未 push**；K8s overlay 未实际 apply；Podman 只读根+GPU 未端到端验证。
 10. **性能数字是快照**：机器共享，load 会漂；不要当阈值。
+11. **DP 池故障切换只验证了单机**：Caddy retry 已实测；跨主机/多副本编排、GPU 挂死检测未做；失败重试对非幂等请求可能重放。
 
 ---
 
@@ -265,7 +273,7 @@ go test -run '^$' -bench '^BenchmarkTensorParallel$' -benchtime=1x -count=3 -v \
 2. **自定义 int4 MMA + 残差补偿**：A100 没有库路径；需要 PTX/MMA kernel 和权重布局。
 3. **生产启用安全 profile**：`Caddyfile.secure`、每后端 `--api-key-file`/`--rate-limit` 已就绪并在 CPU 副本上端到端验证；缺生产证书与 GPU 池的实际启用。
 4. **K8s 实战**：push/pin 镜像、device plugin、RuntimeClass、overlay 实际 apply。
-5. **真多卡服务**：TP2/PP4/DCP2 的 serve 容量已测（并发 8）；故障切换与多副本编排未做。
+5. **真多卡服务**：TP2/PP4/DCP2 的 serve 容量已测（并发 8）；单机 DP 池 kill 副本已实测（Caddy retry 后 300/300 200）；PP4/DCP2 单进程无冗余，跨主机编排未做。
 
 ---
 

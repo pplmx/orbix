@@ -396,3 +396,16 @@ ORBIX_CUDA_DEVICE=4 go test -run '^$' -bench 'BenchmarkInt4MMATileShapes' \
 形状差异已经指出下一步：down 的 K=4864 让每个 warp 串行跑 76 个 mma，需要 K 方向多
 warp/多 stage 切分；FFN/hidden 需要更多输出列或 warp 级 tiling。等这些做完，再补同形状的
 cuBLAS batch GEMM 基线，才能谈收益。
+
+**split-K 的第一版**：`orbix_int4_mma_tile_splitk` 用 `blockIdx.y` 把 K tile 分给多个
+block，partial 用 FP32 `atomicAdd` 累加（D 必须先清零；原子顺序使末位不可复现）。32×128×8、
+ksplit=2 与 CPU 参考在 1e-4 相对容差内一致。down 形状（896×4864，N=8）三次两次均值：
+
+| 版本          | ns/op          |
+| ------------- | -------------- |
+| 单 block 串行 | 194332, 198669 |
+| ksplit=2      | 117403, 116941 |
+| ksplit=4      | 68158, 72120   |
+
+split4 约 2.8× 于串行版本，但计时包含了每次迭代的 28 KB D 清零 H2D。下一步是把这个版本
+接到 FFN/down 的 baseline、确认没有 atomic 热点，再补同形状 cuBLAS 基线；残差补偿仍未做。

@@ -287,6 +287,7 @@ ORBIX_PP_DEVICES=4,5,6,7 ORBIX_CUDA_DEVICE=4 just gpu-test
 2. **自定义 int4 MMA + 残差补偿**：A100 没有库路径；CUDA-core Q4_0 GEMV 原型已在 2026-12-15 被数据否掉（慢 2.8–3.0×）。`mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32` 的 fragment 公式、b32 内 nibble 顺序、`row.col` 映射、K 累加、每 16 行一个 warp 的 grid 与 packed 4-bit A 读取均已由 `TestInt4MMATile`（64×128×8 对 CPU 参考）实测确认。下一步不是直接测延迟：Q4_0 每 32 权重一个 f16 scale，mma 的 K 求和会把 scale 混掉，
    已把量化组改成 64（一个 mma K tile）、每 tile 以 C=0 算 partial 再在 FP32 累加 scale，测试与 CPU 参考在 1e-4 相对容差内一致；plain int4 的模型误差仍远大于 1e-3，必须同时做残差补偿。见 `docs/engineering-notes.md`。
    探针基线（N=8、synthetic、单 warp/16 行）：lm_head ~201µs、FFN ~44µs、down ~194µs；down 的 K=4864 串行 76 个 mma，需先做 K 切分，且不能与 cuBLAS n=1 GEMV 直接比。见 `docs/engineering-notes.md`。
+   split-K 原型已把 down 从 ~194µs 降到 split4 ~68-72µs（含每次 28 KB 清零），正确性对 CPU 参考通过；下一步补同形状 cuBLAS 基线与残差补偿。见 `docs/engineering-notes.md`。
 3. **生产启用安全 profile**：`Caddyfile.secure`、每后端 `--api-key-file`/`--rate-limit` 已就绪并在 CPU 副本上端到端验证；缺生产证书与 GPU 池的实际启用。
 4. **K8s 实战**：push/pin 镜像、device plugin、RuntimeClass、overlay 实际 apply。
 5. **真多卡服务**：TP2/PP4/DCP2 的 serve 容量已测（并发 8）；单机 DP 池 kill 副本已实测（Caddy retry 后 300/300 200）；PP4/DCP2 单进程无冗余，跨主机编排未做。

@@ -474,6 +474,10 @@ beyond the global bucket. If the ingress is not an option, use `--tls-cert`/`--t
 the Service protocol and the probes' scheme together, then test the pair on a staging cluster; a
 probe that speaks HTTP to a TLS port fails closed and a restart loop follows.
 
+For the single-host four-replica pool, terminate TLS at Caddy instead of at each backend and give
+every backend `--api-key-file`; [Secure pool](#secure-pool) has the profile and the verification
+commands.
+
 When a stream has already sent its 200 and headers, `--request-timeout` cannot answer 504. The
 engine request is cancelled and the stream ends with an in-band chunk carrying
 `finish_reason: "error"` and no `[DONE]`; non-streaming completions and embeddings answer 504.
@@ -821,6 +825,64 @@ That smoke predates device prefill, so the gap it attributes to CPU prefill is n
 re-run the soak before using 3.36x as a current figure. All four backends must return their device
 KV slot on a finished or cancelled request; the embedding path had to be fixed to do so before
 the pool stopped returning 500s.
+
+#### Secure pool
+
+The Caddyfile above is the loopback development profile: it terminates no TLS and the backends
+require no key. For a pool that clients reach over a network, use
+[`Caddyfile.secure`](../deploy/gpu-parallel/Caddyfile.secure) and give every backend the same key
+file, so a key rotation reaches all four through the existing file reload:
+
+```bash
+install -m 600 /dev/null /etc/orbix/api-keys
+printf '%s\n' "$ORBIX_API_KEY" > /etc/orbix/api-keys
+for spec in "4 18110" "5 18111" "6 18112" "7 18113"; do
+  set -- $spec
+  ./bin/orbix serve --model /models/model.gguf --addr 127.0.0.1:$2 \
+    --workers 32 --max-active 8 --max-queued 16 \
+    --api-key-file /etc/orbix/api-keys --rate-limit 20 --rate-burst 40 \
+    --gpu-device $1 --gpu-fast --gpu-full &
+done
+ORBIX_TLS_CERT=/etc/orbix/tls/fullchain.pem \
+ORBIX_TLS_KEY=/etc/orbix/tls/privkey.pem \
+  caddy run --config deploy/gpu-parallel/Caddyfile.secure
+```
+
+The proxy terminates TLS and forwards `Authorization` unchanged; authentication, the key file's
+30-second reload, `/metrics` auth and the per-key rate buckets stay in orbix. `/healthz` and
+`/readyz` are exempt from both auth and the rate limit, so Caddy's health check needs no key.
+Keep the backends on `127.0.0.1` and do not expose ports 18110-18113: they speak plain HTTP and
+only the proxy holds the certificate.
+
+Two consequences of putting a proxy in front are worth knowing before choosing the rate limit:
+
+- The bucket is keyed by the authenticated key when auth is on, else by the peer address
+  (`internal/server/guard.go`). Behind Caddy every unauthenticated request appears to come from
+  `127.0.0.1`, so a proxied pool must require keys if it wants per-client limits; otherwise all
+  clients share one bucket per replica.
+- The limit is per process. Four replicas with `--rate-limit 20` admit up to 80 requests/s
+  across the pool, and least-connections can move one client between replicas between requests,
+  so treat the aggregate as the bound and keep the per-replica number generous enough for one
+  client's burst.
+
+Check the front end before pointing clients at it (use `--cacert` with a real certificate
+instead of `-k`, which is for a self-signed test pair):
+
+```bash
+curl -sk -o /dev/null -w '%{http_code}\n' https://127.0.0.1:8443/healthz     # 200
+curl -sk -o /dev/null -w '%{http_code}\n' https://127.0.0.1:8443/v1/models   # 401
+curl -sk -o /dev/null -w '%{http_code}\n' \
+  -H "Authorization: Bearer $ORBIX_API_KEY" https://127.0.0.1:8443/v1/models  # 200
+```
+
+`caddy validate` checks the profile without binding a listener:
+`ORBIX_TLS_CERT=... ORBIX_TLS_KEY=... caddy validate --config deploy/gpu-parallel/Caddyfile.secure`.
+Replace the certificate files and run
+`caddy reload --force --config deploy/gpu-parallel/Caddyfile.secure` to rotate TLS. `--force` is
+not optional: the adapted configuration is identical when only the files change, and a plain
+reload answers "config is unchanged" and keeps serving the old certificate. The admin endpoint
+that reload needs stays on `localhost:2019`, so do not expose it. The key file needs only a
+SIGHUP (or the 30-second poll) on each backend.
 
 In Kubernetes the same shape is
 [`overlays/gpu-dp`](../deploy/kubernetes/overlays/gpu-dp): one GPU per pod, four replicas, the

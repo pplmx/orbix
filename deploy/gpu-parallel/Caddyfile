@@ -9,7 +9,13 @@
 # removes a replica that stops answering /healthz. flush_interval -1 keeps
 # SSE chunks from being buffered by the proxy. This is data parallelism:
 # every replica holds the whole checkpoint, so four GPUs cost four copies
-# of the weights. Tensor parallelism is not implemented.
+# of the weights. (Tensor parallelism is one process over several cards;
+# see docs/performance.md, "Tensor parallel".)
+#
+# This is the loopback development profile: no TLS and no API key. For a
+# pool that clients reach over a network, use Caddyfile.secure and start
+# every backend with --api-key-file; docs/deployment.md, "Secure pool",
+# has the full recipe.
 {
 	admin off
 	auto_https off

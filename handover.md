@@ -171,6 +171,13 @@ caddy run --config deploy/gpu-parallel/Caddyfile &
 
 入口：`http://10.112.9.49:8080`。**当前已停止**。
 
+生产形态（本次未在 GPU 池实测）：改用 `deploy/gpu-parallel/Caddyfile.secure`，每个后端加
+`--api-key-file` 与 `--rate-limit`；Caddy 终止 TLS，证书轮换用
+`caddy reload --force --config deploy/gpu-parallel/Caddyfile.secure`。完整命令与验证在
+`docs/deployment.md`「Secure pool」。本轮用 4 个 CPU 副本 + Caddy TLS 端到端验证了
+401/200、`/metrics` 鉴权、per-key 限流（20 req/s、burst 40 下 100 并发请求 43×200 /
+57×429）、key 文件 SIGHUP 轮换和证书 reload。
+
 最近一次 30s 混合 soak（FlashAttention 版本，并发 16）：
 
 - 3072 请求，全部 2xx
@@ -228,7 +235,7 @@ go test -count=1 -run 'TestTensorParallelPrefillLongPrompt' -v ./internal/llama
 5. **PCP 未 wired**：顺序原型，不是真并行。
 6. **prefill 只覆盖单序列**；单卡、PP4、TP2/TP4、DCP2 已 GPU 化，EP 仍 CPU。开 `--prefix-cache` 时 prefill 会退回 CPU 并在 decode 前 upload，因为 prefix index 共享的是 host KV block。
 7. **低精度全部不达标**：见 §6；不要保留未验证开关。
-8. **8080 无 API key/TLS**；生产前必须加。
+8. **默认 Caddyfile 无 API key/TLS**；生产用 `Caddyfile.secure` + 每个后端 `--api-key-file`。已在 4 个 CPU 副本上端到端验证，GPU 池未实测。
 9. **GPU 镜像未 push**；K8s overlay 未实际 apply；Podman 只读根+GPU 未端到端验证。
 10. **性能数字是快照**：机器共享，load 会漂；不要当阈值。
 
@@ -238,7 +245,7 @@ go test -count=1 -run 'TestTensorParallelPrefillLongPrompt' -v ./internal/llama
 
 1. **TP 通信优化**：grouped NCCL、async overlap、KV/lm_head 分片；decode 每 token 96/192 次 host 发起 collective 是 TP 超过单卡的主要障碍，也是短 prompt prefill 的瓶颈。
 2. **自定义 int4 MMA + 残差补偿**：A100 没有库路径；需要 PTX/MMA kernel 和权重布局。
-3. **安全加固**：API key/TLS、限流；当前生产池裸奔。
+3. **生产启用安全 profile**：`Caddyfile.secure`、每后端 `--api-key-file`/`--rate-limit` 已就绪并在 CPU 副本上端到端验证；缺生产证书与 GPU 池的实际启用。
 4. **K8s 实战**：push/pin 镜像、device plugin、RuntimeClass、overlay 实际 apply。
 5. **真多卡服务**：PP4/DCP2 的容量/故障切换验证。
 
@@ -246,18 +253,18 @@ go test -count=1 -run 'TestTensorParallelPrefillLongPrompt' -v ./internal/llama
 
 ## 11. 文件地图
 
-| 关注点             | 文件                                                                             |
-| ------------------ | -------------------------------------------------------------------------------- |
-| CUDA 驱动绑定      | `internal/cuda/`                                                                 |
-| cuBLAS / NCCL 绑定 | `internal/cublas/`、`internal/nccl/`                                             |
-| 权重与 GEMV        | `internal/qmat/fast.go`、`gpu.go`                                                |
-| whole-layer decode | `internal/qmat/device_attn.go`                                                   |
-| GPU prefill        | `internal/qmat/prefill.go`                                                       |
-| PTX kernel         | `internal/cuda/kernels/attention.cu`、`attention.ptx`                            |
-| 并行策略           | `internal/llama/{tp,ep,dcp,pcp,gpu}.go`                                          |
-| 部署               | `Dockerfile.gpu`、`deploy/kubernetes/overlays/`、`deploy/gpu-parallel/Caddyfile` |
-| 外部经验           | `docs/external-lessons.md`                                                       |
-| 性能记录           | `docs/performance.md`                                                            |
+| 关注点             | 文件                                                                                                 |
+| ------------------ | ---------------------------------------------------------------------------------------------------- |
+| CUDA 驱动绑定      | `internal/cuda/`                                                                                     |
+| cuBLAS / NCCL 绑定 | `internal/cublas/`、`internal/nccl/`                                                                 |
+| 权重与 GEMV        | `internal/qmat/fast.go`、`gpu.go`                                                                    |
+| whole-layer decode | `internal/qmat/device_attn.go`                                                                       |
+| GPU prefill        | `internal/qmat/prefill.go`                                                                           |
+| PTX kernel         | `internal/cuda/kernels/attention.cu`、`attention.ptx`                                                |
+| 并行策略           | `internal/llama/{tp,ep,dcp,pcp,gpu}.go`                                                              |
+| 部署               | `Dockerfile.gpu`、`deploy/kubernetes/overlays/`、`deploy/gpu-parallel/Caddyfile`、`Caddyfile.secure` |
+| 外部经验           | `docs/external-lessons.md`                                                                           |
+| 性能记录           | `docs/performance.md`                                                                                |
 
 ---
 

@@ -1323,8 +1323,9 @@ bit-exactness contract.
 
 The merged-GEMV fast path still sent qkv to the host, ran RoPE and attention on the CPU, and sent
 the attention output back for o. Task-35 keeps that segment on the device: a single sequence's KV cache lives in device memory, qkv and o stay device-resident, and four PTX kernels do
-the bias, RoPE, KV append and decode attention. The CPU prefill is unchanged; its cache is
-uploaded once after `Prefill`.
+the bias, RoPE, KV append and decode attention. A CPU prefill still uploads its cache once after
+`Prefill`; the GPUFull path prefills on the device instead, and only a prefix-indexed cache keeps
+the CPU fallback.
 
 Layouts and kernels:
 
@@ -1424,8 +1425,9 @@ needed to reach 150 tok/s and is a larger change to the numeric and buffer owner
 ## GPU batch decode
 
 `--gpu-full` now supports more than one live sequence. Each cache is assigned one of eight device
-KV slots (`Model.deviceSlotFor`), the CPU prefill uploads that cache's K/V into its slot once, and
-the engine returns the slot from `finish` so the next request can use it. The decode path loops
+KV slots (`Model.deviceSlotFor`); a CPU prefill uploads that cache's K/V into its slot once, while
+the GPU prefill writes it directly, and the engine returns the slot from `finish` so the next
+request can use it. The decode path loops
 the batch rows through the existing device attention and FFN segments; the CPU cache is kept
 complete by appending the rotated K/V that the device attention returns, so a later CPU-path
 fallback sees the same positions. Slot exhaustion past eight live sequences is an explicit error
@@ -1603,9 +1605,11 @@ changing numerics.
 
 `--gpu-devices 4,5,6,7 --parallel pp` splits the transformer layers into contiguous stages, one
 CUDA context per stage. Each stage uploads only its layer range's fast projections and owns only
-that range's device KV slots; the last stage also owns the final norm and lm_head. The CPU prefill
-still runs the whole model, then copies each stage's KV into that stage's slots. Decode sends the
-hidden row through host memory between stages and downloads logits only at the last one.
+that range's device KV slots; the last stage also owns the final norm and lm_head. Prefill runs on
+the device too: `DevicePrefillHidden` executes each stage's local layers and returns the hidden
+rows, and every stage writes its own local KV. A prefix-indexed cache keeps the CPU prefill and
+copies each stage's KV into its slots. Decode sends the hidden row through host memory between
+stages and downloads logits only at the last one.
 
 Each sequence is one micro-batch. Batch decode now runs **one goroutine per sequence**, so while
 stage 0 works on sequence i+1, stage 1 can process sequence i. Stages still serialize their own
@@ -1651,9 +1655,9 @@ the banner prints the stage range and fast-weight figure for each device.
 
 Limitations: the overlap is sequence-level (one goroutine per sequence), not a row-level
 micro-batch kernel; stages communicate through host memory, not P2P; each stage owns eight device
-KV slots; CPU prefill is whole-model; and the exact/CPU paths remain the default. A true P2P
-ring and a stage scheduler that can fill the last layer with partial micro-batches are the next
-steps, not more layer splitting.
+KV slots; a prefix-indexed cache keeps the CPU prefill whole-model and uploads; and the exact/CPU
+paths remain the default. A true P2P ring and a stage scheduler that can fill the last layer with
+partial micro-batches are the next steps, not more layer splitting.
 
 ## Tensor parallel
 
@@ -1830,9 +1834,9 @@ heads and 2 KV heads; DCP2 gives each rank **one KV head** and the seven q heads
 it. The q, k, v and o projections are sharded by those local heads, each rank keeps only its half
 of the KV cache, and the o partials are NCCL-all-reduced to the full attention output. RMSNorm,
 the residual and the full FFN are replicated on both ranks (the FFN is duplicated compute, not an
-all-reduce). The CPU prefill is still whole-model; after it finishes, its KV is uploaded split by
-KV head into each rank's local slots. Decode keeps the hidden row on the device and only downloads
-logits from rank 0.
+all-reduce). Prefill runs on the device with the same o all-reduce (`DevicePrefillDCP`); a
+prefix-indexed cache keeps the CPU prefill and uploads its KV split by KV head into each rank's
+local slots. Decode keeps the hidden row on the device and only downloads logits from rank 0.
 
 `--gpu-devices 4,5 --parallel dcp --gpu-fast --gpu-full` selects it; the prototype requires
 exactly two ranks, an even q/KV head split and `libnccl.so.2`. The banner prints each rank's local

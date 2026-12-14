@@ -29,8 +29,9 @@ kernel list:
 - **Fast prefill is a separate kernel family.** goinfer's fused attention (`attn_fused.cu`) and
   tensor-core int4 GEMM (`gemm_w4a8_mma.cu`) are not bit-identical to its decode path; it gates
   them on prompt length, documents the numeric divergence and has tests for start-offset and
-  reused-KV provenance. Orbix still prefills on the CPU, which is now the dominant cost for long
-  prompts in every GPU measurement.
+  reused-KV provenance. Orbix's device prefill uses the same FP32 fast path as decode and shares
+  its 1e-3 tolerance; a prefix-indexed cache keeps the CPU prefill, where reused-KV provenance is
+  tested. The expert-parallel path still prefills on the CPU.
 - **Parity gates are per family and counted honestly.** goinfer runs each model family through a
   logit-parity gate and reports ran/skipped/failed counts; a missing fixture skips. Orbix has
   real-checkpoint tests for Qwen and TinyMixtral but no family-wide matrix.

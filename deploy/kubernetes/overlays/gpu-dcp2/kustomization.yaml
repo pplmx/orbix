@@ -1,8 +1,8 @@
 # Decode-context-parallel GPU overlay: one pod owns two GPUs and splits the KV heads (one of
-# Qwen2.5's two per rank), with the q heads GQA maps to them. The o partials are NCCL-all-reduced,
-# the FFN and norms are replicated, and the CPU prefill stays whole-model. This is a
-# correctness/memory prototype for long contexts, not a throughput win (docs/performance.md,
-# "Decode context parallel").
+# Qwen2.5's two per rank), with the q heads GQA maps to them. The o partials are NCCL-all-reduced
+# and the FFN and norms are replicated. Prefill runs on the device with the same o all-reduce; a
+# prefix-indexed cache falls back to the CPU prefill. This is a correctness/memory prototype for
+# long contexts, not a throughput win (docs/performance.md, "Decode context parallel").
 #
 # It inherits the runtime class, selector, toleration, securityContext and probes from
 # ../gpu-common and patches the GPU count, the CPU quota, the args, the rollout strategy, the PDB

@@ -312,3 +312,162 @@ func f32Bytes(v []float32) []byte {
 	}
 	return out
 }
+
+// TestInt4MMATileN checks the 64-column N-tile kernel: one A fragment load drives eight 8-column
+// mma tiles, which is the prefill-side shape.
+func TestInt4MMATileN(t *testing.T) {
+	ctx := openTestContext(t)
+	module, err := ctx.LoadPTX(int4MMAPTX)
+	if err != nil {
+		t.Fatalf("LoadPTX(mma.ptx): %v", err)
+	}
+	t.Cleanup(func() { _ = module.Close() })
+	kernel, err := module.Kernel("orbix_int4_mma_tile_n")
+	if err != nil {
+		t.Fatalf("Kernel(orbix_int4_mma_tile_n): %v", err)
+	}
+
+	const rows, cols, n = 16, 128, 64
+	tiles := cols / 64
+	q := make([]int8, rows*cols)
+	for i := range q {
+		q[i] = int8((i*37)%16 - 8)
+	}
+	aPacked := packInt4(q, rows, cols)
+	scales := make([]float32, rows*tiles)
+	for r := range rows {
+		for tile := range tiles {
+			scales[r*tiles+tile] = 0.25 + 0.01*float32((r+tile)%7)
+		}
+	}
+	b := make([]int8, cols*n)
+	for i := range b {
+		b[i] = int8((i*53)%16 - 8)
+	}
+	want := make([]float32, rows*n)
+	for r := range rows {
+		for c := range n {
+			var sum float32
+			for k := range cols {
+				sum += float32(q[r*cols+k]) * scales[r*tiles+k/64] * float32(b[k*n+c])
+			}
+			want[r*n+c] = sum
+		}
+	}
+	aBuf, err := ctx.Upload(aPacked)
+	if err != nil {
+		t.Fatalf("upload A: %v", err)
+	}
+	t.Cleanup(func() { freeBuffer(t, ctx, aBuf) })
+	bBuf, err := ctx.Upload(signedBytes(b))
+	if err != nil {
+		t.Fatalf("upload B: %v", err)
+	}
+	t.Cleanup(func() { freeBuffer(t, ctx, bBuf) })
+	sBuf, err := ctx.Upload(f32Bytes(scales))
+	if err != nil {
+		t.Fatalf("upload scales: %v", err)
+	}
+	t.Cleanup(func() { freeBuffer(t, ctx, sBuf) })
+	dBuf, err := ctx.Alloc(rows * n * 4)
+	if err != nil {
+		t.Fatalf("alloc D: %v", err)
+	}
+	t.Cleanup(func() { freeBuffer(t, ctx, dBuf) })
+	aPtr, bPtr, sPtr, dPtr := aBuf.Ptr(), bBuf.Ptr(), sBuf.Ptr(), dBuf.Ptr()
+	kcols, ncols, nrows := int32(cols), int32(n), int32(rows)
+	if err := kernel.Launch(cuda.Dim3{X: uint32((rows + 15) / 16), Y: 1, Z: 1}, cuda.Dim3{X: 32, Y: 1, Z: 1},
+		[]unsafe.Pointer{unsafe.Pointer(&aPtr), unsafe.Pointer(&bPtr), unsafe.Pointer(&sPtr),
+			unsafe.Pointer(&dPtr), unsafe.Pointer(&kcols), unsafe.Pointer(&ncols),
+			unsafe.Pointer(&nrows)}); err != nil {
+		t.Fatalf("launch: %v", err)
+	}
+	if err := ctx.Sync(); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	raw := make([]byte, rows*n*4)
+	if err := ctx.CopyFrom(dBuf, raw); err != nil {
+		t.Fatalf("copy D: %v", err)
+	}
+	for i, w := range want {
+		got := math.Float32frombits(binary.LittleEndian.Uint32(raw[i*4:]))
+		tol := 1e-4 * max(1, float32(math.Abs(float64(w))))
+		if diff := float32(math.Abs(float64(got - w))); diff > tol {
+			t.Fatalf("D[%d,%d] = %v, want %v (diff %v > %v)", i/n, i%n, got, w, diff, tol)
+		}
+	}
+}
+
+// BenchmarkInt4MMATileN prices the 64-column N-tile kernel on the prefill-side shapes.
+func BenchmarkInt4MMATileN(b *testing.B) {
+	for _, shape := range []struct {
+		name       string
+		rows, cols int
+	}{
+		{"ffn", 4864, 896},
+		{"down", 896, 4864},
+	} {
+		b.Run(shape.name, func(b *testing.B) {
+			ctx := openTestContext(b)
+			module, err := ctx.LoadPTX(int4MMAPTX)
+			if err != nil {
+				b.Fatalf("LoadPTX(mma.ptx): %v", err)
+			}
+			b.Cleanup(func() { _ = module.Close() })
+			kernel, err := module.Kernel("orbix_int4_mma_tile_n")
+			if err != nil {
+				b.Fatalf("Kernel(orbix_int4_mma_tile_n): %v", err)
+			}
+			const n = 64
+			q := make([]int8, shape.rows*shape.cols)
+			for i := range q {
+				q[i] = int8((i*37)%16 - 8)
+			}
+			packed := packInt4(q, shape.rows, shape.cols)
+			scales := make([]float32, shape.rows*(shape.cols/64))
+			for i := range scales {
+				scales[i] = 0.25 + 0.01*float32(i%7)
+			}
+			act := make([]int8, shape.cols*n)
+			for i := range act {
+				act[i] = int8((i*53)%16 - 8)
+			}
+			aBuf, err := ctx.Upload(packed)
+			if err != nil {
+				b.Fatalf("upload A: %v", err)
+			}
+			b.Cleanup(func() { freeBuffer(b, ctx, aBuf) })
+			sBuf, err := ctx.Upload(f32Bytes(scales))
+			if err != nil {
+				b.Fatalf("upload scales: %v", err)
+			}
+			b.Cleanup(func() { freeBuffer(b, ctx, sBuf) })
+			bBuf, err := ctx.Upload(signedBytes(act))
+			if err != nil {
+				b.Fatalf("upload B: %v", err)
+			}
+			b.Cleanup(func() { freeBuffer(b, ctx, bBuf) })
+			dBuf, err := ctx.Alloc(shape.rows * n * 4)
+			if err != nil {
+				b.Fatalf("alloc D: %v", err)
+			}
+			b.Cleanup(func() { freeBuffer(b, ctx, dBuf) })
+			aPtr, bPtr, sPtr, dPtr := aBuf.Ptr(), bBuf.Ptr(), sBuf.Ptr(), dBuf.Ptr()
+			kcols, ncols, nrows := int32(shape.cols), int32(n), int32(shape.rows)
+			b.SetBytes(int64(len(packed)))
+			b.ResetTimer()
+			for b.Loop() {
+				if err := kernel.Launch(cuda.Dim3{X: uint32((shape.rows + 15) / 16), Y: 1, Z: 1},
+					cuda.Dim3{X: 32, Y: 1, Z: 1},
+					[]unsafe.Pointer{unsafe.Pointer(&aPtr), unsafe.Pointer(&bPtr), unsafe.Pointer(&sPtr),
+						unsafe.Pointer(&dPtr), unsafe.Pointer(&kcols), unsafe.Pointer(&ncols),
+						unsafe.Pointer(&nrows)}); err != nil {
+					b.Fatalf("launch: %v", err)
+				}
+				if err := ctx.Sync(); err != nil {
+					b.Fatalf("sync: %v", err)
+				}
+			}
+		})
+	}
+}

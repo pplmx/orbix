@@ -435,6 +435,18 @@ scale/atomic 开销，或换一种输出 tile（更多 N 列复用一次 mma）�
 
 **暂缓决定（2026-12-15）。** 现有证据：int4 探针在 N=8 下 lm_head 与 cuBLAS FP16 持平、
 FFN/down 慢 2-2.5×；提高占用率没有稳定收益；残差补偿尚未开始，而它的额外代价只会让差距
-更大。因此不再投入这个 GEMV 形状的 kernel 调优。只有先做出 prefill 大 N（权重读取被多个
-activation 列复用）的收益证据，才值得重新评估 int4；否则维持 FP32 fast path。这个结论
-不否定 tensor-core 原型本身——fragment、packed、scale 都已验证，代码留在测试里供复用。
+更大。因此不再投入这个 GEMV 形状的 kernel 调优；prefill 大 N 的验证见下一节，也不成立，
+所以这条线关闭，维持 FP32 fast path。这个结论不否定 tensor-core 原型本身——fragment、
+packed、scale 都已验证，代码留在测试里供复用。
+
+**N=64 也没救回来（2026-12-15）。** 新增 `orbix_int4_mma_tile_n`：一个 warp 的一次 A
+fragment 读取服务八个 8 列 tile（N=64），16×128×64 与 CPU 参考一致。基准（device 4，
+`BenchmarkInt4MMATileN` / `BenchmarkGemmBatch`，1s×3）：
+
+| shape（N=64） | int4 三次 ns/op          | cuBLAS FP16 batch=64 三次 ns/op |
+| ------------- | ------------------------ | ------------------------------- |
+| FFN 4864×896  | 127860, 123115, 122717   | 30876, 28720, 28711             |
+| down 896×4864 | 614604, 612791, 613548   | 30586, 30348, 29804             |
+
+大 N 的 A 复用不足以抵消单 warp 串行 mma、标量打包与 scale 累加：FFN 仍慢约 4×，down 约
+20×。暂缓结论不变；N-tile kernel 与测试保留，作为“大 N 也不成立”的实测证据。

@@ -242,7 +242,7 @@ func BenchmarkTokenDeviceTime(b *testing.B) {
 // multiplied against one weight read. The buffers are column-major because that is cuBLAS's
 // layout; the real fast path would transpose the row-major activation before this call.
 func BenchmarkGemmBatch(b *testing.B) {
-	batch := []int{8, 32}
+	batch := []int{8, 32, 64}
 	for _, n := range batch {
 		for _, shape := range []gemvShape{
 			{"lm_head", 151936, 896},

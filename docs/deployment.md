@@ -889,6 +889,11 @@ A GPU-pool check (2026-12-15): two TP2 backends with `--api-key-file` behind thi
 killed all returned 200; the restarted backend was re-admitted by the health check. Rate limiting
 and certificate rotation were exercised on the CPU replicas earlier, not on this GPU run.
 
+Rate limits are per backend process, not per pool. One TP2 backend with `--rate-limit 1
+--rate-burst 1` answered 200/429/429/429 to four immediate requests, while two replicas behind
+Caddy gave one 200 each before their buckets tripped. For a pool-wide rate R, set
+`--rate-limit R/N` on each of the N replicas, or enforce the limit at the proxy.
+
 #### Replica failure
 
 Both Caddyfiles retry a failed upstream on another replica for two seconds

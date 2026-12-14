@@ -1802,11 +1802,13 @@ halving the KV heads for long contexts is its point, so it pays a per-layer coll
 measures 0.53x, while a 2,201-token prompt still answers in the same range as one device. At
 concurrency 1 TP2 gave 270 against 281 tok/s (4% behind), matching the batch-1 parity above.
 
-Every request returned 200, streaming completions produced the usual SSE events, both ranks'
-`orbix_gpu_*` counters advanced, and `orbix_requests_active`/`queued` returned to zero. This is an
-integration check against live servers, not a capacity claim for a production pool. A second TP2
-session measured 374 tok/s against a 282 tok/s single-device control, so read the HTTP ratio as
-1.28-1.33x depending on host load.
+Every request returned 200, both ranks' `orbix_gpu_*` counters advanced, and
+`orbix_requests_active`/`queued` returned to zero. SSE streaming was checked separately on TP2
+and PP4: each produced 18 `data:` events plus `[DONE]` for a 16-token completion; the
+non-streaming matrix above covers all four paths. This is an integration check against live
+servers, not a capacity claim for a production pool. A second TP2 session measured 374 tok/s
+against a 282 tok/s single-device control, so read the HTTP ratio as 1.28-1.33x depending on host
+load.
 
 The four-replica data-parallel pool on one host measured 1058-1096 tok/s at p50 345 ms for the
 same workload (80 requests, concurrency 8), about 3.8x one device. [`deployment.md`](deployment.md)

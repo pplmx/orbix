@@ -16,10 +16,12 @@ extern "C" __global__ void orbix_int4_mma_tile(
     const signed char* __restrict__ a,
     const signed char* __restrict__ b,
     int* __restrict__ d,
-    int kcols) {
+    int kcols,
+    int rows) {
     const int lane = threadIdx.x;
     const int group = lane >> 2;
     const int tid = lane & 3;
+    const int rowBase = blockIdx.x * 16;
 
     int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
     for (int k0 = 0; k0 < kcols; k0 += 64) {
@@ -28,12 +30,15 @@ extern "C" __global__ void orbix_int4_mma_tile(
             unsigned packed = 0;
             for (int j = 0; j < 8; ++j) {
                 const int i = r * 8 + j;
-                const int row = (i < 8 || (i >= 16 && i < 24)) ? group : group + 8;
+                int row = (i < 8 || (i >= 16 && i < 24)) ? group : group + 8;
+                row += rowBase;
                 int col = k0 + tid * 8 + (i & 7);
                 if (i >= 16) {
                     col += 32;
                 }
-                packed |= (unsigned)(a[row * kcols + col] & 0x0f) << (4 * j);
+                if (row < rows) {
+                    packed |= (unsigned)(a[row * kcols + col] & 0x0f) << (4 * j);
+                }
             }
             pa[r] = packed;
         }
@@ -59,8 +64,10 @@ extern "C" __global__ void orbix_int4_mma_tile(
 
     const int acc[4] = {d0, d1, d2, d3};
     for (int i = 0; i < 4; ++i) {
-        const int row = group + (i >= 2 ? 8 : 0);
+        const int row = rowBase + group + (i >= 2 ? 8 : 0);
         const int col = tid * 2 + (i & 1);
-        d[row * 8 + col] = acc[i];
+        if (row < rows) {
+            d[row * 8 + col] = acc[i];
+        }
     }
 }

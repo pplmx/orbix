@@ -356,9 +356,10 @@ PTX ISA 的 m16n8k64 页面给出了每个 lane 的元素公式，可直接作�
 来源：PTX ISA「Matrix Fragments for mma.m16n8k64」，
 <https://ptx.poole.ai/docs/09-instruction-set/16-warp-level-mma/mma/mma-fragments/m16n8k64>。
 
-上述假设已用 `internal/cuda/mma_test.go` 的 `TestInt4MMATile` 实测确认：16×8×K
-（K 为 64 的倍数，测试用 128）与 CPU int32 参考逐元素相等（A/B 取 [-8,7]），即 fragment
-公式、每个 b32 内低→高的 nibble 顺序、`row.col` 的元素映射、K 方向累加全部正确。
+上述假设已用 `internal/cuda/mma_test.go` 的 `TestInt4MMATile` 实测确认：grid 每 16 行一个
+warp，A 为 M×K、B 为 K×8，测试用 64×128×8（K 为 64 的倍数，越界行有 guard），与 CPU
+int32 参考逐元素相等（A/B 取 [-8,7]），即 fragment 公式、每个 b32 内低→高的 nibble
+顺序、`row.col` 的元素映射、K 方向累加与多行 tiling 全部正确。
 `kernels/mma.cu` 由 `just cuda-ptx` 编成 `mma.ptx`，只在该测试里 embed，不进服务二进制。
-下一步是把 A 扩成多行（grid 上每 16 行一个 warp）、权重以 4-bit packed 存放，并测一个真实
-GEMM 形状的精度与延迟，再谈接入。
+下一步是把权重以 4-bit packed 存放（现在是每元素 1 字节，测不出省带宽的收益），并测一个
+真实 GEMM 形状的精度与延迟，再谈接入。

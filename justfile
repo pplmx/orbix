@@ -414,13 +414,13 @@ cuda-ptx:
     perl -0pi -e 's/\n+\z/\n/' internal/cuda/kernels/rowdot.ptx
     perl -0pi -e 's/\n+\z/\n/' internal/cuda/kernels/attention.ptx
 
-# Run the real-model GPU suite across every parallel mode: single device, PP, TP, DCP and EP.
-#
-# MODEL selects the Qwen checkpoint; ORBIX_EP_MODEL selects the TinyMixtral one and those tests
-# skip without it. ORBIX_PP_DEVICES selects four free cards (the tests default to 4,5,6,7).
-# -timeout 25m is required in practice: the default 10m fires on the 4k/8k CPU reference prefills,
-# which is a test-runner timeout, not a failure. ORBIX_CUDA_DEVICE picks the single-device card.
+# run the full real-model GPU suite (single, PP, TP, DCP, EP)
 gpu-test:
+    @# MODEL selects the Qwen checkpoint; ORBIX_EP_MODEL selects the TinyMixtral one and those
+    @# tests skip without it. ORBIX_PP_DEVICES selects four free cards (default 4,5,6,7 in the
+    @# tests); ORBIX_CUDA_DEVICE picks the single-device card.
+    @# -timeout 25m is required in practice: the default 10m fires on the 4k/8k CPU reference
+    @# prefills, which is a test-runner timeout, not a failure.
     go test -count=1 -timeout 25m -v \
         -run 'Test(PipelineParallel|DecodeContextParallel|ExpertParallel|TensorParallel|DevicePrefixCache|GPUFull|GPUDevice|GPUFast)' \
         ./internal/llama

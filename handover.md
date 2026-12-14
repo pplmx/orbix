@@ -17,6 +17,7 @@
 - prefill：4k **0.86s**、8k **2.19s**（CPU 分别约 66s / 215s）
 - TP prefill：4k TP2 **448ms**、TP4 **334ms**（单卡 GPUFull 约 699ms；3 次中位数）
 - TP decode：batch-1 TP2 **266 tok/s**、TP4 **254**（单卡 284）；batch-8 **414/424**（单卡 310），约 1.34–1.37×
+- TP2 serve：8 并发、48 token 输出 **374 tok/s** vs 单卡 282；p50 1.02s vs 1.35s（2201-token prompt 0.24–0.32s vs 0.34–0.45s）
 - PP4 batch-8：**647.7 tok/s**
 - DCP2 prefill 4k：**594ms**
 - EP2 TinyMixtral：单流 **113 tok/s**，batch-8 **115–121**，CPU 约 45
@@ -185,6 +186,10 @@ caddy run --config deploy/gpu-parallel/Caddyfile &
 - p50 0.18s，p95 0.31s，max 0.43s
 
 这是短 prompt + 混合负载，不代表长上下文。
+
+TP2 单机服务形态：把单卡命令的 `--gpu-device N` 换成 `--gpu-devices N,N+1 --parallel tp`，
+其余 flag 不变。80 请求 × 48 token、并发 8 实测 374 tok/s（单卡 282），p50 1.02s（单卡
+1.35s）；并发 1 时 270 tok/s（单卡 281）。`/metrics` 的 `orbix_gpu_*` 每个 rank 一组。
 
 ### 7.4 观测
 

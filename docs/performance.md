@@ -1781,6 +1781,28 @@ NCCL_PROTO=LL` moved TP4 batch-1 from 253-255 to 265-270 tok/s in an ABBA test, 
 TP2, and cost about 3.5% at batch 8 (408 to 393). It is an environment knob for a batch-1
 deployment, not a default.
 
+### Serving
+
+The engine numbers carry through to HTTP. With `serve --max-active 8 --max-queued 64` on one
+device and on TP2 (`--gpu-devices 5,6 --parallel tp`), both with `--gpu-fast --gpu-full`, 80
+non-streaming completions of 48 tokens from a 41-token prompt at concurrency 8, medians of two
+interleaved runs:
+
+| path   | tok/s | p50    | p95    |
+| ------ | ----- | ------ | ------ |
+| single | 282   | 1.35 s | 1.43 s |
+| TP2    | 374   | 1.02 s | 1.11 s |
+
+TP2 measured 1.33x the throughput and about 22-24% lower latency, close to the engine's 1.34x at
+batch 8. At concurrency 1 the same workload gave 281 against 270 tok/s (TP2 4% behind), matching
+the batch-1 parity above. A 2,201-token prompt with eight output tokens answered in 0.34-0.45 s
+on one device and 0.24-0.32 s on TP2.
+
+All requests returned 200, streaming completions produced the usual SSE events, both ranks'
+`orbix_gpu_*` counters advanced, and `orbix_requests_active`/`queued` returned to zero after
+each run. This is an integration check of the decode path against live servers, not a capacity
+claim for a production pool.
+
 ### Prefill
 
 TP prefill is device-resident too. `qmat.DevicePrefillTP` reuses the Q16/K32 causal kernel on each

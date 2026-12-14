@@ -116,7 +116,8 @@ workers and 92.3 at 32 against a 55 tok/s CPU session, meeting the 2x-old-CPU ta
 `--gpu-full` is the opt-in that removes the CPU attention segment: it requires `--gpu-fast` and
 `--gpu-device`, keeps the whole layer (RMSNorm/residual, device KV/attention, qkv/o, FFN and final norm/lm_head) on the GPU for up to eight live sequences, and is explicitly **not bit-exact**. It refuses QK normalization, attention softcap,
 sliding windows and mixture-of-experts models; sampling remains on the host. The single-device
-GPUFull path also prefills on the GPU; PP/TP/DCP still prefill on the CPU. On the measured
+GPUFull path also prefills on the GPU, as do PP, TP and DCP; only a prefix-indexed cache keeps
+the CPU prefill because its shared blocks are host KV. On the measured
 Qwen2.5-0.5B Q4_0 it reaches a median 285.9 tok/s single-stream and 309.8 tok/s for batch 8
 at `--workers 32`; [Performance](performance.md#whole-layer-device-forward) has the table.
 

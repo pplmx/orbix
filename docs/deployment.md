@@ -1058,7 +1058,8 @@ None of this is created by the repository:
   replicates KV on each rank, DCP halves it per rank, PP splits it by layer, and EP has none on
   the device; those differences, not `--blocks`, drive the per-card figures in
   [Performance](performance.md#tensor-parallel).
-- **Host memory.** CPU prefill and the attention/router live in host memory on every path.
+- **Host memory.** The widened CPU weights (the fallback and reference) and, on EP, the
+  attention/router live in host memory on every path; device prefill does not remove them.
   `gpu-pp4` and `gpu-tp2` inherit the 0.5B base's 4-6 GiB; `gpu-ep2` raises it to 8-12 GiB
   because the expert stacks are widened to float32 before upload. Measure inside the pod the
   way [Baseline before a rollout](#baseline-before-a-rollout) says, not on the build host.

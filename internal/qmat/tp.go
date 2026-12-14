@@ -429,7 +429,7 @@ func (g *GPU) DeviceTPTokenNCCL(seq, pos int, x []float32, cos, sin [][]float32)
 		}
 		launches := 13 * cfg.Layers
 		rows := 2 * cfg.Layers
-		if cfg.Final {
+		if cfg.Final || cfg.VocabShard {
 			var err error
 			out, err = st.tpFinishDevice()
 			if err != nil {
@@ -714,10 +714,11 @@ func (st *gpuState) tpFinishDevice() ([]float32, error) {
 	return st.tpFinishRow(st.attn.xDev.Ptr())
 }
 
-// tpFinishRow runs the final norm and lm_head over the given hidden row and downloads its logits.
+// tpFinishRow runs the final norm and lm_head over the given hidden row and downloads its
+// logits. With VocabShard every rank computes its slice and all-gathers; only Final downloads.
 func (st *gpuState) tpFinishRow(x cuda.DevicePtr) ([]float32, error) {
-	if st.attn == nil || !st.attn.cfg.Final {
-		return nil, fmt.Errorf("qmat: device TP finish is not initialized on a final rank")
+	if st.attn == nil || (!st.attn.cfg.Final && !st.attn.cfg.VocabShard) {
+		return nil, fmt.Errorf("qmat: device TP finish is not initialized on a final or sharded rank")
 	}
 	cfg := st.attn.cfg
 	lmBuf, ok := st.fast.mats[cfg.LMHead]
@@ -732,11 +733,38 @@ func (st *gpuState) tpFinishRow(x cuda.DevicePtr) ([]float32, error) {
 			unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
 		return nil, err
 	}
+	rows := cfg.VocabSize
+	dst := st.attn.logitsDev
+	if cfg.VocabShard {
+		rows, dst = cfg.VocabCount, st.attn.localLogits
+	}
 	if err := st.fast.handle.SgemvRowMajor(uintptr(lmBuf.Ptr()), uintptr(on),
-		uintptr(st.attn.logitsDev.Ptr()), cfg.VocabSize, cfg.Hidden); err != nil {
+		uintptr(dst.Ptr()), rows, cfg.Hidden); err != nil {
 		return nil, err
 	}
-	if err := st.ctx.CopyFromAsync(st.fast.stream, st.attn.logitsPin, st.attn.logitsDev, cfg.VocabSize*4); err != nil {
+	if cfg.VocabShard {
+		if st.nccl == nil {
+			return nil, fmt.Errorf("qmat: sharded lm_head needs NCCL")
+		}
+		full := st.attn.logitsGather
+		if cfg.Final {
+			full = st.attn.logitsDev
+		}
+		if err := st.nccl.AllGather(uintptr(dst.Ptr()), uintptr(full.Ptr()), cfg.VocabCount, st.fast.stream.Handle()); err != nil {
+			return nil, err
+		}
+		if err := st.ctx.MakeCurrent(); err != nil {
+			return nil, err
+		}
+		if !cfg.Final {
+			if err := st.fast.stream.Sync(); err != nil {
+				return nil, fmt.Errorf("qmat: sync sharded TP finish: %w", err)
+			}
+			return nil, nil
+		}
+		dst = full
+	}
+	if err := st.ctx.CopyFromAsync(st.fast.stream, st.attn.logitsPin, dst, cfg.VocabSize*4); err != nil {
 		return nil, fmt.Errorf("qmat: download TP logits: %w", err)
 	}
 	if err := st.fast.stream.Sync(); err != nil {

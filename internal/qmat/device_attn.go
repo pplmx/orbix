@@ -27,6 +27,13 @@ type DeviceAttentionConfig struct {
 	// OutputNorm is the final RMSNorm weight; LMHead must already be uploaded with UploadFast.
 	OutputNorm []float32
 	LMHead     *Matrix
+	// VocabStart and VocabCount describe this rank's contiguous vocabulary slice when
+	// VocabShard is set. The final rank still returns the full VocabSize after the gather.
+	VocabStart int
+	VocabCount int
+	// VocabShard makes every rank run the final norm and its local lm_head slice, then
+	// all-gather the logits; Final still names the rank that downloads them.
+	VocabShard bool
 	// MaxSeqs is how many single-sequence KV slots the device cache owns.
 	MaxSeqs int
 	// Scale multiplies every q·k score, normally 1/sqrt(HeadDim).
@@ -77,6 +84,8 @@ type deviceAttentionState struct {
 	xDev         cuda.Buffer
 	xnDev        cuda.Buffer
 	logitsDev    cuda.Buffer
+	localLogits  cuda.Buffer
+	logitsGather cuda.Buffer
 	ropeDev      cuda.Buffer
 	logitsPin    cuda.HostBuffer
 	ropePin      cuda.HostBuffer
@@ -116,7 +125,8 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 	if cfg.Layers <= 0 || cfg.Hidden <= 0 || cfg.Heads <= 0 || cfg.KVHeads <= 0 ||
 		cfg.HeadDim <= 0 || cfg.RopeDim <= 0 || cfg.FFN <= 0 || cfg.MaxPos <= 0 ||
 		cfg.MaxSeqs <= 0 || cfg.Scale <= 0 || cfg.Epsilon <= 0 ||
-		(cfg.Final && (cfg.VocabSize <= 0 || cfg.LMHead == nil || len(cfg.OutputNorm) < cfg.Hidden)) {
+		((cfg.Final || cfg.VocabShard) && (cfg.VocabSize <= 0 || cfg.LMHead == nil || len(cfg.OutputNorm) < cfg.Hidden)) ||
+		(cfg.VocabShard && (cfg.VocabCount <= 0 || cfg.VocabStart < 0 || cfg.VocabStart+cfg.VocabCount > cfg.VocabSize)) {
 		return fmt.Errorf("qmat: device attention config is incomplete: %+v", cfg)
 	}
 	if cfg.HeadDim > 128 {
@@ -208,6 +218,18 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 			if state.logitsPin, err = st.ctx.AllocHost(cfg.VocabSize * 4); err != nil {
 				_ = module.Close()
 				return fmt.Errorf("qmat: alloc pinned logits: %w", err)
+			}
+		}
+		if cfg.VocabShard {
+			if state.localLogits, err = alloc(cfg.VocabCount*4, "local vocabulary logits"); err != nil {
+				_ = module.Close()
+				return err
+			}
+			if !cfg.Final {
+				if state.logitsGather, err = alloc(cfg.VocabSize*4, "gathered logits"); err != nil {
+					_ = module.Close()
+					return err
+				}
 			}
 		}
 		if state.tpMidPin, err = st.ctx.AllocHost(cfg.Hidden * 4); err != nil {
@@ -336,7 +358,7 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 			}
 			state.layers[i] = ls
 		}
-		if cfg.Final {
+		if cfg.Final || cfg.VocabShard {
 			if state.outputNorm, err = st.ctx.Upload(float32Bytes(cfg.OutputNorm[:cfg.Hidden])); err != nil {
 				_ = module.Close()
 				return fmt.Errorf("qmat: upload output norm: %w", err)
@@ -947,7 +969,8 @@ func (st *deviceAttentionState) close(ctx *cuda.Context) error {
 		}
 	}
 	for _, buf := range []cuda.Buffer{st.qkvBuf, st.attnBuf, st.oBuf, st.ffnBuf, st.ffnOutBuf,
-		st.xDev, st.xnDev, st.logitsDev, st.ropeDev, st.outputNorm, st.scoresBuf, st.cosBuf, st.sinBuf} {
+		st.xDev, st.xnDev, st.logitsDev, st.localLogits, st.logitsGather, st.ropeDev, st.outputNorm,
+		st.scoresBuf, st.cosBuf, st.sinBuf} {
 		if buf.Size() > 0 {
 			if err := ctx.Free(buf); err != nil {
 				errs = append(errs, err)

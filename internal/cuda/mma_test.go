@@ -34,6 +34,18 @@ func TestInt4MMATile(t *testing.T) {
 	for i := range a {
 		a[i] = int8((i*37)%16 - 8)
 	}
+	aPacked := make([]byte, rows*(cols/2))
+	for r := range rows {
+		for c := range cols {
+			nib := byte(a[r*cols+c]) & 0x0f
+			room := r*(cols/2) + c/2
+			if c&1 == 0 {
+				aPacked[room] |= nib
+			} else {
+				aPacked[room] |= nib << 4
+			}
+		}
+	}
 	b := make([]int8, cols*n)
 	for i := range b {
 		b[i] = int8((i*53)%16 - 8)
@@ -49,7 +61,7 @@ func TestInt4MMATile(t *testing.T) {
 		}
 	}
 
-	aBuf, err := ctx.Upload(signedBytes(a))
+	aBuf, err := ctx.Upload(aPacked)
 	if err != nil {
 		t.Fatalf("upload A: %v", err)
 	}

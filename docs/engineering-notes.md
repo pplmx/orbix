@@ -361,5 +361,7 @@ warp，A 为 M×K、B 为 K×8，测试用 64×128×8（K 为 64 的倍数，越
 int32 参考逐元素相等（A/B 取 [-8,7]），即 fragment 公式、每个 b32 内低→高的 nibble
 顺序、`row.col` 的元素映射、K 方向累加与多行 tiling 全部正确。
 `kernels/mma.cu` 由 `just cuda-ptx` 编成 `mma.ptx`，只在该测试里 embed，不进服务二进制。
-下一步是把权重以 4-bit packed 存放（现在是每元素 1 字节，测不出省带宽的收益），并测一个
-真实 GEMM 形状的精度与延迟，再谈接入。
+权重的 packed 4-bit 读取也已验证：A 按行主序每字节两个 s4（偶数列在低 nibble），测试
+64×128×8 仍与 CPU 参考逐元素相等。下一步是在真实 GEMM 形状（lm_head/FFN）上测延迟与
+FP32 的相对 logits 误差，再谈接入；单个输出 tile 目前固定 16×8 且一个 warp，warp 内/间
+的 K 切分与更多输出列还没做。

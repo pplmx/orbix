@@ -1,9 +1,9 @@
 // Single-warp int4 tensor-core numeric probe: one warp computes a 16x8xK GEMM with
-// mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32. A and B arrive as signed 8-bit values in
-// [-8,7]; the kernel packs each lane's fragments from the PTX ISA row/column formulas, assuming
-// the eight nibbles of a b32 are filled low-to-high from the first element. The test compares the
-// result with a CPU int32 reference; it exists to pin that packing assumption and the K loop, not
-// as a fast path. K must be a multiple of 64.
+// mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32. A arrives packed two s4 per byte (low nibble
+// first) row-major, B as one signed byte per element; the kernel packs each lane's fragments from
+// the PTX ISA row/column formulas, assuming the eight nibbles of a b32 are filled low-to-high from
+// the first element. The test compares the result with a CPU int32 reference; it exists to pin
+// those packing assumptions, not as a fast path. K must be a multiple of 64.
 //
 // Build: the `cuda-ptx` just recipe compiles this to mma.ptx next to the file. Only
 // internal/cuda's tests embed it; the server binary does not.
@@ -13,7 +13,7 @@ namespace {
 }  // namespace
 
 extern "C" __global__ void orbix_int4_mma_tile(
-    const signed char* __restrict__ a,
+    const unsigned char* __restrict__ a,
     const signed char* __restrict__ b,
     int* __restrict__ d,
     int kcols,
@@ -37,7 +37,9 @@ extern "C" __global__ void orbix_int4_mma_tile(
                     col += 32;
                 }
                 if (row < rows) {
-                    packed |= (unsigned)(a[row * kcols + col] & 0x0f) << (4 * j);
+                    const unsigned char byte = a[row * (kcols / 2) + (col >> 1)];
+                    const unsigned nib = (col & 1) ? (byte >> 4) : (byte & 0x0f);
+                    packed |= (unsigned)nib << (4 * j);
                 }
             }
             pa[r] = packed;

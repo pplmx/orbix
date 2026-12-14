@@ -415,24 +415,6 @@ func cmdServe(args []string) error {
 			fmt.Printf("gpu-full:   whole-layer device forward (RMSNorm/residual + KV/attention + FFN + " +
 				"final norm/lm_head; up to 8 live sequences; non-bit-exact; device prefill, sampling on the host)\n")
 		}
-	} else if st, ok := eng.Model().GPUStats(); ok {
-		fmt.Printf("gpu:        device %d, %s, %s encoded on the device "+
-			"(single-row Q4_0/Q8_0 projections; prefill and batches stay on the CPU)\n",
-			st.Device, matrixCount(st.Matrices), humanBytes(st.WeightBytes))
-		if st.FastMatrices > 0 {
-			if *gpuFull {
-				fmt.Printf("gpu fast:   %s, %s dequantized to FP32 for cuBLAS (non-bit-exact)\n",
-					matrixCount(st.FastMatrices), humanBytes(st.FastWeightBytes))
-			} else {
-				fmt.Printf("gpu fast:   %s, %s dequantized to FP32 for cuBLAS "+
-					"(non-bit-exact; attention, prefill and batches stay on the CPU)\n",
-					matrixCount(st.FastMatrices), humanBytes(st.FastWeightBytes))
-			}
-		}
-		if *gpuFull {
-			fmt.Printf("gpu-full:   whole-layer device forward (RMSNorm/residual + KV/attention + FFN + " +
-				"final norm/lm_head; up to 8 live sequences; non-bit-exact; device prefill, sampling on the host)\n")
-		}
 	}
 	// Beside the weights because the two answer one question together: what this process costs,
 	// and how long it took to cost it. Printed after the listener is up, since the engine is

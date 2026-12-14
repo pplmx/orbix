@@ -915,7 +915,12 @@ The same pattern was checked with multi-GPU replicas: two TP2 processes
 under 300 requests left 300/300 at 200 with no errors, the survivor kept serving, and the killed
 process released both of its cards. After restarting it, Caddy logged `host is up` and the pool
 returned to 663.5 tok/s at p50 557 ms. Replica redundancy therefore does not require single-GPU
-servers; PP4/DCP2 replicas were not tested.
+servers. PP4 replicas were then checked for correctness with both four-stage processes running on
+cards 0-3 and 4-7: the two-replica baseline was 842.9 tok/s at p50 437.8 ms, killing one under
+300 requests left 300/300 at 200 and the survivor kept serving, and after restart Caddy logged
+`host is up` with 80 requests back at 843.2 tok/s and p50 437.9 ms. The post-kill throughput
+sample (153 tok/s) is not interpreted because the survivor sat on cards 0-3, which another
+tenant was using. DCP2 replicas were not tested.
 
 SSE is not buffered by this profile: `flush_interval -1` is what keeps chunks moving, and a
 64-token stream through Caddy produced 66 `data:` events plus `[DONE]` with time-to-first-byte

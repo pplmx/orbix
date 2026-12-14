@@ -1683,14 +1683,21 @@ calls this replaced paid a dispatch and a stream synchronization per phase, 48 o
 on this model; the measurements below show that host-side cost was the dominant single-stream
 penalty, not the collective payload.
 
+For a batch, `qmat.DeviceTPTokensNCCL` moves the collectives outside the sequence loop: each layer
+computes every sequence's local attention partial into one `[n,hidden]` buffer, all-reduces that
+buffer once, applies the residuals, then runs every sequence's local FFN into the same buffer and
+all-reduces once. A batch step pays two collectives per layer instead of two per sequence, and
+the payload grows from `hidden` to `n*hidden` floats.
+
 NCCL uses the CUDA primary context, so the TP qmat workers open the primary context
 (`OpenGPUPrimary`) while the single-device and PP paths keep their explicit contexts. If
 `libnccl.so.2` is unavailable the TP path falls back to the host all-reduce and the banner says
 so; the fallback is also what CI without NCCL uses.
 
 `--gpu-devices 4,5,6,7 --parallel tp` (or TP2) selects it; it requires `--gpu-fast` and
-`--gpu-full`, and is exclusive with `--gpu-device`. `qmat.DeviceTPTokenNCCL` runs the token;
-`attention_decode` takes a q-head start so a rank's local heads map to the correct GQA KV head.
+`--gpu-full`, and is exclusive with `--gpu-device`. `qmat.DeviceTPTokensNCCL` runs a step (one
+sequence or a batch); `attention_decode` takes a q-head start so a rank's local heads map to the
+correct GQA KV head.
 
 ### Correctness
 
@@ -1698,6 +1705,9 @@ so; the fallback is also what CI without NCCL uses.
 for eight decode steps; all logits are within the fast-path tolerance and every greedy token
 agrees. `TestTensorParallelBatchMatchesSingle` repeats the comparison for eight sequences through
 TP4, and `TestTensorParallelBatch2MatchesSingle` covers both TP2 and TP4 with a batch of two.
+`TestTensorParallelBatchPositions` decodes a 3-token and a 5-token sequence together, so the
+per-sequence position and rope-row selectors are exercised rather than every row entering a step
+at the same position.
 `TestTensorParallelPrefillLongPrompt` covers prefill at 64/512/4,096 tokens (below). The tests
 also assert the head splits are 7/7 and 4/4/3/3. The `-race` sampling and the Close/release paths
 pass, including repeated model construction on the primary context.
@@ -1719,36 +1729,42 @@ not translate into a large per-card memory win.
 
 Qwen2.5-0.5B Q4_0, one host and session, `go test -run '^$' -bench '^BenchmarkTensorParallel$'
 -benchtime=1x -count=3` with `ORBIX_PP_DEVICES=4,5,6,7` and `ORBIX_BENCH_BATCH` 1 or 8. Each cell
-is the median of three runs; the single-device row was re-measured in both halves. "Before" is
-the per-layer dispatch/synchronize path (`0032ccf`), "after" is `DeviceTPTokenNCCL`; load
-average stayed between 5 and 25 during the runs.
+is the median of three runs; the single-device row was re-measured at every stage. The stages are
+the per-layer dispatch/synchronize path (`0032ccf`), the fused token (`5f18dff`), and the batch
+collectives; load average ranged from 5 to 44 across the runs.
 
-| path   | batch 1 before | batch 1 after | batch 8 before | batch 8 after | all-reduce/token      |
-| ------ | -------------- | ------------- | -------------- | ------------- | --------------------- |
-| single | 282.9          | 279.4         | 315.7          | 320.5         | –                     |
-| TP2    | 142.2          | 269.3         | 157.7          | 301.7         | 96 calls / 344,064 B  |
-| TP4    | 116.1          | 259.9         | 129.7          | 296.9         | 192 calls / 688,128 B |
+| stage          | batch | single | TP2   | TP4   |
+| -------------- | ----- | ------ | ----- | ----- |
+| per-layer      | 1     | 282.9  | 142.2 | 116.1 |
+| fused token    | 1     | 279.4  | 269.3 | 259.9 |
+| batch collect  | 1     | 283.8  | 266.3 | 254.0 |
+| per-layer      | 8     | 315.7  | 157.7 | 129.7 |
+| fused token    | 8     | 320.5  | 301.7 | 296.9 |
+| batch collect  | 8     | 315.9  | 397.5 | 408.1 |
 
-The collectives themselves are unchanged: TP2 and TP4 still issue 96 and 192 host-side
-all-reduces per token. What changed is where they are issued from and how often the host waits.
-Fusing the token removed 48 dispatches and 48 stream synchronizations per token, and preloading
-the rope rows removed two small pinned copies per layer. Single-stream TP rose 1.9x (TP2) and
-2.2x (TP4); batch 8 rose 1.9x and 2.3x. Both are now within 3.6-7% of one device instead of
-2-2.5x slower, and TP4 trails TP2 by 1.6% at batch 8.
+The fused-token stage removed 48 dispatches and 48 stream synchronizations per token and
+preloaded the rope rows, lifting single-stream TP by 1.9x (TP2) and 2.2x (TP4) to within 3.6-7%
+of one device. The batch stage then moved the collectives out of the sequence loop: at batch 8 a
+step issues 48 all-reduces (two per layer) instead of 384, with each payload eight times larger.
+TP2 rose from 301.7 to 397.5 tok/s and TP4 from 296.9 to 408.1, which is 1.26x and 1.29x faster
+than the 315.9 tok/s single device — the first configuration in which TP beats one card. Batch 1
+is unchanged within noise (266.3 and 254.0 against 283.8).
 
-The remaining gap is the critical-path collective: each layer's two all-reduces are serialized
-with the local compute and with each other, and nothing overlaps another sequence's work. Making
-TP faster than one card needs batch-level collectives (one all-reduce for B sequences per layer)
-or overlap across sequences, not a wider shard.
+The amortized call count is 96 per batch step for TP2 and 192 for TP4, which is 12 and 24 per
+token at batch 8; bytes per token are unchanged at 344,064 and 688,128 because the payload grows
+with the batch. A single-stream step still pays 48 collectives on the critical path, the batch
+loop does not overlap a collective with another rank's compute, and attention/KV are replicated,
+so TP's GPU time per token (4.5-8.5 ms) is higher than one device's 3.1 ms; the wall-time win
+comes from the ranks running in parallel and the barrier count dropping.
 
 CLI smoke: TP4 serve with `--max-active 8` answered four concurrent completions with 200 and shut
 down cleanly; the banner labels the all-reduce backend (`NCCL` or `host all-reduce`).
 
-Limitations: 96/192 host-issued NCCL collectives per token remain on the critical path, one
-rank's collective does not overlap the other's compute, KV/KV heads and norms are replicated, and
-only rank 0 holds lm_head. NCCL buffers and the primary context add some memory. The next steps
-are batch-level collectives, overlap across sequences, and KV/lm_head sharding; none are in this
-prototype.
+Limitations: a single-stream step still issues 96/192 host-side collectives per batch step (48
+per rank), one rank's collective does not overlap the other's compute, attention and KV are
+replicated, and only rank 0 holds lm_head. NCCL buffers and the primary context add some memory.
+The next steps are overlap across sequences, P2P communication, and KV/lm_head sharding; none are
+in this prototype.
 
 ### Prefill
 

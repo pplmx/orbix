@@ -705,45 +705,69 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 			cfg := m.W.Config
 			if m.tpNCCL {
 				// Every rank enters the same collectives in the same order. DeviceTPTokenNCCL
-				// queues the whole token in one dispatch, so the host does not wait for each
-				// layer's collective before launching the next; rank 0 finishes with the logits.
+				// queues the whole token in one dispatch; DeviceTPTokensNCCL groups each layer's
+				// all-reduce across the batch, so a step pays two collectives per layer instead
+				// of two per sequence. Rank 0 finishes with the logits.
+				seqs := make([]int, len(tokens))
+				poses := make([]int, len(tokens))
+				cos := make([][][]float32, len(tokens))
+				sin := make([][][]float32, len(tokens))
 				for i := range tokens {
-					cache := caches[i]
-					seq, err := m.deviceSlotFor(cache)
+					seq, err := m.deviceSlotFor(caches[i])
 					if err != nil {
 						return nil, err
 					}
-					pos := cache.Len()
-					hidden := b.x[i*cfg.Hidden : (i+1)*cfg.Hidden]
-					cos := make([][]float32, cfg.Layers)
-					sin := make([][]float32, cfg.Layers)
+					seqs[i], poses[i] = seq, caches[i].Len()
+					cos[i] = make([][]float32, cfg.Layers)
+					sin[i] = make([][]float32, cfg.Layers)
 					for l := range cfg.Layers {
 						rot := m.ropeFor(l)
-						if pos >= len(rot.cos) {
-							return nil, fmt.Errorf("llama: TP position %d outside the rope table (%d)", pos, len(rot.cos))
+						if poses[i] >= len(rot.cos) {
+							return nil, fmt.Errorf("llama: TP position %d outside the rope table (%d)", poses[i], len(rot.cos))
 						}
-						cos[l], sin[l] = rot.cos[pos], rot.sin[pos]
+						cos[i][l], sin[i][l] = rot.cos[poses[i]], rot.sin[poses[i]]
 					}
-					var logits []float32
+				}
+				var logits [][]float32
+				if len(tokens) == 1 {
 					if err := m.tpRanks(func(rank int, g *qmat.GPU) error {
-						out, err := g.DeviceTPTokenNCCL(seq, pos, hidden, cos, sin)
+						out, err := g.DeviceTPTokenNCCL(seqs[0], poses[0],
+							b.x[:cfg.Hidden], cos[0], sin[0])
 						if err != nil {
 							return err
 						}
 						if rank == 0 {
-							logits = out
+							logits = [][]float32{out}
 						}
 						return nil
 					}); err != nil {
 						return nil, err
 					}
-					if len(logits) == 0 {
-						return nil, fmt.Errorf("llama: TP decode returned no logits")
+				} else if err := m.tpRanks(func(rank int, g *qmat.GPU) error {
+					out, err := g.DeviceTPTokensNCCL(seqs, poses, b.x[:len(tokens)*cfg.Hidden], cos, sin)
+					if err != nil {
+						return err
 					}
-					copy(b.logits[i*cfg.VocabSize:(i+1)*cfg.VocabSize], logits)
-					m.tpAllReduceCalls += uint64(2 * len(m.tp) * cfg.Layers)
-					m.tpAllReduceBytes += uint64(2 * len(m.tp) * cfg.Layers * cfg.Hidden * 4)
+					if rank == 0 {
+						logits = out
+					}
+					return nil
+				}); err != nil {
+					return nil, err
 				}
+				if len(logits) != len(tokens) {
+					return nil, fmt.Errorf("llama: TP batch decode returned %d logit rows, want %d",
+						len(logits), len(tokens))
+				}
+				for i := range tokens {
+					if len(logits[i]) != cfg.VocabSize {
+						return nil, fmt.Errorf("llama: TP batch row %d has %d logits, want %d",
+							i, len(logits[i]), cfg.VocabSize)
+					}
+					copy(b.logits[i*cfg.VocabSize:(i+1)*cfg.VocabSize], logits[i])
+				}
+				m.tpAllReduceCalls += uint64(2 * len(m.tp) * cfg.Layers)
+				m.tpAllReduceBytes += uint64(2 * len(m.tp) * cfg.Layers * len(tokens) * cfg.Hidden * 4)
 				for _, c := range caches {
 					c.setLen(c.Len() + 1)
 				}

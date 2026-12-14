@@ -1530,7 +1530,9 @@ func TestDevicePrefixCacheUploadsKV(t *testing.T) {
 }
 
 // BenchmarkTensorParallel measures TP1/TP2/TP4 decode throughput. The decode path shards q heads
-// and the FFN and reduces both partials; the TP ranks replicate the KV cache.
+// and the FFN and reduces both partials; a batch step groups each layer's partial across the
+// sequences into one all-reduce, so its amortized call count falls with the batch. The TP ranks
+// replicate the KV cache.
 func BenchmarkTensorParallel(b *testing.B) {
 	path := realModelPath(b)
 	all := gpuParallelDevices(b, 4)

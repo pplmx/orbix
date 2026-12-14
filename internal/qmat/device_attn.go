@@ -89,6 +89,7 @@ type deviceAttentionState struct {
 	cosPin       cuda.HostBuffer
 	sinPin       cuda.HostBuffer
 	kvPin        cuda.HostBuffer
+	tpBatch      *tpBatchBuffers
 }
 
 type deviceAttentionLayerState struct {
@@ -903,6 +904,12 @@ func (st *deviceAttentionState) close(ctx *cuda.Context) error {
 		if err := st.module.Close(); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if st.tpBatch != nil {
+		if err := st.tpBatch.free(ctx); err != nil {
+			errs = append(errs, err)
+		}
+		st.tpBatch = nil
 	}
 	if st.cosPin.Size() > 0 {
 		if err := ctx.FreeHost(st.cosPin); err != nil {

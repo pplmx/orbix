@@ -1,6 +1,7 @@
 package qmat
 
 import (
+	"errors"
 	"fmt"
 	"unsafe"
 
@@ -225,6 +226,12 @@ func (st *gpuState) tpAttention(seq, layer, pos int, cos, sin []float32) error {
 // tpFFN runs the local FFN shard: ffnNorm, local gate/up, local SiLU/mul and local down. The
 // result stays in ffnOutBuf; the caller downloads it and all-reduces across ranks.
 func (st *gpuState) tpFFN(layer int) error {
+	return st.tpFFNRow(layer, st.attn.xDev.Ptr(), st.attn.xnDev.Ptr(), st.attn.ffnOutBuf.Ptr())
+}
+
+// tpFFNRow is tpFFN with caller-supplied hidden, norm-scratch and output rows. The gate/up
+// partial stays in the shared ffnBuf; only the result needs one row per sequence.
+func (st *gpuState) tpFFNRow(layer int, x, xn, out cuda.DevicePtr) error {
 	cfg := st.attn.cfg
 	fast := st.fast
 	ls := &st.attn.layers[layer]
@@ -238,13 +245,13 @@ func (st *gpuState) tpFFN(layer int) error {
 	}
 	hiddenArg := int32(cfg.Hidden)
 	epsArg := cfg.Epsilon
-	in, wt, on := st.attn.xDev, ls.ffnNorm, st.attn.xnDev
+	in, wt, on := x, ls.ffnNorm.Ptr(), xn
 	if err := st.attn.rmsK.LaunchOn(fast.stream, cuda.Dim3{X: 1, Y: 1, Z: 1}, cuda.Dim3{X: 256, Y: 1, Z: 1},
 		[]unsafe.Pointer{unsafe.Pointer(&in), unsafe.Pointer(&wt), unsafe.Pointer(&on),
 			unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
 		return err
 	}
-	if err := fast.handle.SgemvRowMajor(uintptr(gateBuf.Ptr()), uintptr(st.attn.xnDev.Ptr()),
+	if err := fast.handle.SgemvRowMajor(uintptr(gateBuf.Ptr()), uintptr(xn),
 		uintptr(st.attn.ffnBuf.Ptr()), 2*ls.ffn, cfg.Hidden); err != nil {
 		return err
 	}
@@ -255,7 +262,7 @@ func (st *gpuState) tpFFN(layer int) error {
 		return err
 	}
 	if err := fast.handle.SgemvRowMajor(uintptr(downBuf.Ptr()), uintptr(st.attn.ffnBuf.Ptr()),
-		uintptr(st.attn.ffnOutBuf.Ptr()), cfg.Hidden, ls.ffn); err != nil {
+		uintptr(out), cfg.Hidden, ls.ffn); err != nil {
 		return err
 	}
 	return nil
@@ -379,6 +386,14 @@ func (st *gpuState) tpAttentionLocal(seq, layer, pos int, cos, sin []float32) er
 // device; cosPtr and sinPtr each address half floats. The fused token loop uploads every layer's
 // row once before its layer loop, which is why this form exists.
 func (st *gpuState) tpAttentionLocalDev(seq, layer, pos int, cosPtr, sinPtr cuda.DevicePtr) error {
+	return st.tpAttentionRow(seq, layer, pos, st.attn.xDev.Ptr(), st.attn.xnDev.Ptr(),
+		st.attn.oBuf.Ptr(), cosPtr, sinPtr)
+}
+
+// tpAttentionRow is tpAttentionLocalDev with caller-supplied hidden, norm-scratch and output
+// rows. The qkv/attention scratch is shared because a batch runs one sequence at a time; only
+// the hidden, its normed form and the o partial need one row per sequence.
+func (st *gpuState) tpAttentionRow(seq, layer, pos int, x, xn, out, cosPtr, sinPtr cuda.DevicePtr) error {
 	cfg := st.attn.cfg
 	fast := st.fast
 	ls := &st.attn.layers[layer]
@@ -394,13 +409,13 @@ func (st *gpuState) tpAttentionLocalDev(seq, layer, pos int, cosPtr, sinPtr cuda
 	kvdim := cfg.KVHeads * cfg.HeadDim
 	hiddenArg := int32(cfg.Hidden)
 	epsArg := cfg.Epsilon
-	in, wt, on := st.attn.xDev, ls.attnNorm, st.attn.xnDev
+	in, wt, on := x, ls.attnNorm.Ptr(), xn
 	if err := st.attn.rmsK.LaunchOn(fast.stream, cuda.Dim3{X: 1, Y: 1, Z: 1}, cuda.Dim3{X: 256, Y: 1, Z: 1},
 		[]unsafe.Pointer{unsafe.Pointer(&in), unsafe.Pointer(&wt), unsafe.Pointer(&on),
 			unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
 		return err
 	}
-	if err := fast.handle.SgemvRowMajor(uintptr(groupBuf.Ptr()), uintptr(st.attn.xnDev.Ptr()),
+	if err := fast.handle.SgemvRowMajor(uintptr(groupBuf.Ptr()), uintptr(xn),
 		uintptr(st.attn.qkvBuf.Ptr()), qdim+2*kvdim, cfg.Hidden); err != nil {
 		return err
 	}
@@ -455,7 +470,7 @@ func (st *gpuState) tpAttentionLocalDev(seq, layer, pos int, cosPtr, sinPtr cuda
 		return err
 	}
 	if err := fast.handle.SgemvRowMajor(uintptr(oBuf.Ptr()), uintptr(st.attn.attnBuf.Ptr()),
-		uintptr(st.attn.oBuf.Ptr()), cfg.Hidden, qdim); err != nil {
+		uintptr(out), cfg.Hidden, qdim); err != nil {
 		return err
 	}
 	return nil
@@ -597,8 +612,233 @@ func (g *GPU) DeviceTPTokenNCCL(seq, pos int, x []float32, cos, sin [][]float32)
 	return out, nil
 }
 
+// tpBatchBuffers are the multi-row buffers a batched TP decode step needs: one hidden row and
+// one all-reduce partial per sequence, plus that step's whole rope table. They are allocated on
+// first use and grown to the largest batch seen; the single-token path never allocates them.
+type tpBatchBuffers struct {
+	rows    int
+	x       cuda.Buffer
+	partial cuda.Buffer
+	rope    cuda.Buffer
+	xPin    cuda.HostBuffer
+	ropePin cuda.HostBuffer
+}
+
+// ensure grows the buffers to rows sequences. A failed allocation leaves the state empty rather
+// than half-sized, so the next call retries from scratch.
+func (b *tpBatchBuffers) ensure(ctx *cuda.Context, cfg DeviceAttentionConfig, rows int) error {
+	if b.rows >= rows {
+		return nil
+	}
+	if err := b.free(ctx); err != nil {
+		return err
+	}
+	half := cfg.RopeDim / 2
+	for _, a := range []struct {
+		dst *cuda.Buffer
+		n   int
+	}{
+		{&b.x, rows * cfg.Hidden},
+		{&b.partial, rows * cfg.Hidden},
+		{&b.rope, rows * 2 * cfg.Layers * half},
+	} {
+		buf, err := ctx.Alloc(a.n * 4)
+		if err != nil {
+			_ = b.free(ctx)
+			return fmt.Errorf("qmat: alloc TP batch buffer %d floats: %w", a.n, err)
+		}
+		*a.dst = buf
+	}
+	pin, err := ctx.AllocHost(rows * cfg.Hidden * 4)
+	if err != nil {
+		_ = b.free(ctx)
+		return fmt.Errorf("qmat: alloc pinned TP batch hidden: %w", err)
+	}
+	b.xPin = pin
+	if pin, err = ctx.AllocHost(rows * 2 * cfg.Layers * half * 4); err != nil {
+		_ = b.free(ctx)
+		return fmt.Errorf("qmat: alloc pinned TP batch rope: %w", err)
+	}
+	b.ropePin = pin
+	b.rows = rows
+	return nil
+}
+
+// free releases the batch buffers; the zero value is reusable.
+func (b *tpBatchBuffers) free(ctx *cuda.Context) error {
+	var errs []error
+	for _, buf := range []*cuda.Buffer{&b.x, &b.partial, &b.rope} {
+		if buf.Size() > 0 {
+			if err := ctx.Free(*buf); err != nil {
+				errs = append(errs, err)
+			}
+			*buf = cuda.Buffer{}
+		}
+	}
+	for _, pin := range []*cuda.HostBuffer{&b.xPin, &b.ropePin} {
+		if pin.Size() > 0 {
+			if err := ctx.FreeHost(*pin); err != nil {
+				errs = append(errs, err)
+			}
+			*pin = cuda.HostBuffer{}
+		}
+	}
+	b.rows = 0
+	return errors.Join(errs...)
+}
+
+// DeviceTPTokensNCCL runs a whole batch step of n independent sequences through the TP layer
+// stack. It differs from n calls to DeviceTPTokenNCCL in where the collectives sit: each layer
+// computes every sequence's local attention partial into one [n,hidden] buffer, all-reduces that
+// buffer once, applies the residuals, then runs every sequence's local FFN into the same buffer
+// and all-reduces once. The batch therefore pays two collectives per layer instead of two per
+// sequence, while the single-collective payload grows from hidden to n*hidden floats.
+//
+// seqs and poses are the device KV slot and current position of each sequence; x is n*hidden
+// row-major host data; cos and sin are [sequence][layer][]float32 rope rows. Only the final rank
+// returns logits, one row per sequence; other ranks return nil.
+func (g *GPU) DeviceTPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][]float32) ([][]float32, error) {
+	var out [][]float32
+	err := g.dispatch(func(st *gpuState) error {
+		if st.attn == nil || st.nccl == nil {
+			return fmt.Errorf("qmat: device TP batch/NCCL is not initialized")
+		}
+		cfg := st.attn.cfg
+		fast := st.fast
+		n := len(seqs)
+		if n == 0 || len(poses) != n || len(cos) != n || len(sin) != n {
+			return fmt.Errorf("qmat: TP batch has %d sequences, %d positions, %d/%d rope rows",
+				n, len(poses), len(cos), len(sin))
+		}
+		if n > cfg.MaxSeqs {
+			return fmt.Errorf("qmat: TP batch of %d exceeds %d device slots", n, cfg.MaxSeqs)
+		}
+		if len(x) < n*cfg.Hidden {
+			return fmt.Errorf("qmat: TP batch input has %d values, need %d", len(x), n*cfg.Hidden)
+		}
+		half := cfg.RopeDim / 2
+		for i := range n {
+			if seqs[i] < 0 || seqs[i] >= cfg.MaxSeqs {
+				return fmt.Errorf("qmat: TP batch sequence %d outside [0,%d)", seqs[i], cfg.MaxSeqs)
+			}
+			if poses[i] < 0 || poses[i] >= cfg.MaxPos {
+				return fmt.Errorf("qmat: TP batch position %d outside [0,%d)", poses[i], cfg.MaxPos)
+			}
+			if len(cos[i]) != cfg.Layers || len(sin[i]) != cfg.Layers {
+				return fmt.Errorf("qmat: TP batch row %d has %d/%d rope layers, want %d",
+					i, len(cos[i]), len(sin[i]), cfg.Layers)
+			}
+			for l := range cfg.Layers {
+				if len(cos[i][l]) < half || len(sin[i][l]) < half {
+					return fmt.Errorf("qmat: TP batch row %d layer %d rope has %d/%d values, need %d",
+						i, l, len(cos[i][l]), len(sin[i][l]), half)
+				}
+			}
+		}
+		b := st.attn.tpBatch
+		if b == nil {
+			b = &tpBatchBuffers{}
+			st.attn.tpBatch = b
+		}
+		if err := b.ensure(st.ctx, cfg, n); err != nil {
+			return err
+		}
+		copy(b.xPin.Float32s()[:n*cfg.Hidden], x[:n*cfg.Hidden])
+		if err := st.ctx.CopyToAsync(fast.stream, b.x, b.xPin, n*cfg.Hidden*4); err != nil {
+			return fmt.Errorf("qmat: upload TP batch hidden: %w", err)
+		}
+		perSeq := 2 * cfg.Layers * half
+		rope := b.ropePin.Float32s()
+		for i := range n {
+			base := i * perSeq
+			for l := range cfg.Layers {
+				copy(rope[base+l*half:base+(l+1)*half], cos[i][l][:half])
+				copy(rope[base+(cfg.Layers+l)*half:base+(cfg.Layers+l+1)*half], sin[i][l][:half])
+			}
+		}
+		if err := st.ctx.CopyToAsync(fast.stream, b.rope, b.ropePin, n*perSeq*4); err != nil {
+			return fmt.Errorf("qmat: upload TP batch rope: %w", err)
+		}
+		hiddenBytes := cfg.Hidden * 4
+		row := func(i int) cuda.DevicePtr { return devOff(b.x.Ptr(), i*hiddenBytes) }
+		partial := func(i int) cuda.DevicePtr { return devOff(b.partial.Ptr(), i*hiddenBytes) }
+		ropeAt := func(i, l int) (cuda.DevicePtr, cuda.DevicePtr) {
+			base := i * perSeq * 4
+			return devOff(b.rope.Ptr(), base+l*half*4),
+				devOff(b.rope.Ptr(), base+(cfg.Layers+l)*half*4)
+		}
+		reduce := func() error {
+			if err := st.nccl.AllReduce(uintptr(b.partial.Ptr()), n*cfg.Hidden, fast.stream.Handle()); err != nil {
+				return err
+			}
+			return st.ctx.MakeCurrent()
+		}
+		for l := range cfg.Layers {
+			for i := range n {
+				c, s := ropeAt(i, l)
+				if err := st.tpAttentionRow(seqs[i], l, poses[i], row(i), st.attn.xnDev.Ptr(),
+					partial(i), c, s); err != nil {
+					return err
+				}
+			}
+			if err := reduce(); err != nil {
+				return err
+			}
+			for i := range n {
+				if err := residualRows(st, fast, row(i), partial(i), cfg.Hidden); err != nil {
+					return err
+				}
+			}
+			for i := range n {
+				if err := st.tpFFNRow(l, row(i), st.attn.xnDev.Ptr(), partial(i)); err != nil {
+					return err
+				}
+			}
+			if err := reduce(); err != nil {
+				return err
+			}
+			for i := range n {
+				if err := residualRows(st, fast, row(i), partial(i), cfg.Hidden); err != nil {
+					return err
+				}
+			}
+		}
+		launches := 13 * n * cfg.Layers
+		outRows := 2 * n * cfg.Layers
+		if cfg.Final {
+			out = make([][]float32, n)
+			for i := range n {
+				logits, err := st.tpFinishRow(row(i))
+				if err != nil {
+					return err
+				}
+				out[i] = logits
+			}
+			launches += 2 * n
+			outRows += n
+		} else if err := fast.stream.Sync(); err != nil {
+			// The next batch step overwrites the pinned upload buffers; this sync makes the
+			// copies' use of them complete rather than a timing assumption.
+			return fmt.Errorf("qmat: sync TP batch: %w", err)
+		}
+		g.calls.Add(1)
+		g.launches.Add(uint64(launches))
+		g.rows.Add(uint64(cfg.Hidden * outRows))
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // tpFinishDevice runs the final norm and lm_head over the resident hidden and downloads logits.
 func (st *gpuState) tpFinishDevice() ([]float32, error) {
+	return st.tpFinishRow(st.attn.xDev.Ptr())
+}
+
+// tpFinishRow runs the final norm and lm_head over the given hidden row and downloads its logits.
+func (st *gpuState) tpFinishRow(x cuda.DevicePtr) ([]float32, error) {
 	if st.attn == nil || !st.attn.cfg.Final {
 		return nil, fmt.Errorf("qmat: device TP finish is not initialized on a final rank")
 	}
@@ -609,13 +849,13 @@ func (st *gpuState) tpFinishDevice() ([]float32, error) {
 	}
 	hiddenArg := int32(cfg.Hidden)
 	epsArg := cfg.Epsilon
-	in, wt, on := st.attn.xDev, st.attn.outputNorm, st.attn.xnDev
+	in, wt, on := x, st.attn.outputNorm.Ptr(), st.attn.xnDev.Ptr()
 	if err := st.attn.rmsK.LaunchOn(st.fast.stream, cuda.Dim3{X: 1, Y: 1, Z: 1}, cuda.Dim3{X: 256, Y: 1, Z: 1},
 		[]unsafe.Pointer{unsafe.Pointer(&in), unsafe.Pointer(&wt), unsafe.Pointer(&on),
 			unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
 		return nil, err
 	}
-	if err := st.fast.handle.SgemvRowMajor(uintptr(lmBuf.Ptr()), uintptr(st.attn.xnDev.Ptr()),
+	if err := st.fast.handle.SgemvRowMajor(uintptr(lmBuf.Ptr()), uintptr(on),
 		uintptr(st.attn.logitsDev.Ptr()), cfg.VocabSize, cfg.Hidden); err != nil {
 		return nil, err
 	}

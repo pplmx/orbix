@@ -135,10 +135,10 @@ per layer sum the attention and FFN partials, with host all-reduce as the fallba
 `libnccl.so.2` is unavailable.
 Prefill also runs on the device: each rank keeps the full KV, computes its q-head slice and local
 FFN shard, and all-reduces both partials per layer; rank 0 writes the logits. Decode queues a
-whole token in one dispatch: measured TP2 269 tok/s and TP4 260 against 279 on one device
-(batch 1, medians), up from 142/116 before the fused dispatch. The per-layer collectives still
-keep TP from being faster than one card. Prefill gains from the shard: at 4k, TP2 measured 448 ms
-and TP4 334 ms against 699 ms on one device.
+whole step in one dispatch and, for a batch, groups each layer's all-reduce across the sequences:
+batch-1 measured TP2 266 tok/s and TP4 254 against 284 on one device (medians), and batch-8
+measured 398 and 408 against 316, so TP is faster than one card at batch 8. Prefill gains from
+the shard: at 4k, TP2 measured 448 ms and TP4 334 ms against 699 ms on one device.
 [Performance](performance.md#tensor-parallel) has the numbers, the per-token all-reduce byte
 count, and the remaining work.
 

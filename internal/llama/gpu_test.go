@@ -135,3 +135,89 @@ func TestTensorParallelFixture(t *testing.T) {
 		})
 	}
 }
+
+// TestTensorParallelBatchPositions checks the batch collective path with sequences at different
+// positions. The regular batch tests prefill equal-length prompts, so every sequence enters a
+// step at the same position; this one prefills a 3-token and a 5-token prompt and then decodes
+// both, which makes the per-sequence position and rope row selectors load-bearing.
+func TestTensorParallelBatchPositions(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64}
+	path := writeQuantizedTiny(t, c, denseProjections(c.layers))
+	all := gpuParallelDevices(t, 4)
+	refDev := all[3]
+	ref, err := NewWithOptions(path, Options{Workers: 4, GPUDevice: &refDev, GPUFast: true, GPUFull: true,
+		gpuAll: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	cfg := ref.Config()
+	prompts := [][]int32{
+		{1, 2, 3},
+		{4, 5, 6, 7, 8},
+	}
+	refCaches := make([]Cache, len(prompts))
+	tokens := make([]int32, len(prompts))
+	for j := range prompts {
+		refCaches[j], err = NewKVCache(cfg, c.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := ref.Prefill(refCaches[j], prompts[j], 0)
+		if err != nil {
+			t.Fatalf("reference prefill %d: %v", j, err)
+		}
+		tokens[j] = argmax(out)
+	}
+	const steps = 3
+	want := make([][][]float32, steps)
+	for s := range steps {
+		out, err := ref.DecodeStep(refCaches, tokens)
+		if err != nil {
+			t.Fatalf("reference step %d: %v", s, err)
+		}
+		row := make([][]float32, len(prompts))
+		for j := range prompts {
+			row[j] = append([]float32(nil), out[j*cfg.VocabSize:(j+1)*cfg.VocabSize]...)
+			tokens[j] = argmax(row[j])
+		}
+		want[s] = row
+	}
+	for _, ranks := range []int{2, 4} {
+		t.Run(fmt.Sprintf("tp%d", ranks), func(t *testing.T) {
+			m, err := NewWithOptions(path, Options{Workers: 4, GPUFast: true, GPUFull: true,
+				GPUDevices: all[:ranks], Parallel: "tp"})
+			if err != nil {
+				t.Fatalf("TP load: %v", err)
+			}
+			t.Cleanup(func() { _ = m.Close() })
+			caches := make([]Cache, len(prompts))
+			stepTokens := make([]int32, len(prompts))
+			for j := range prompts {
+				caches[j], err = NewKVCache(cfg, c.ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				out, err := m.Prefill(caches[j], prompts[j], 0)
+				if err != nil {
+					t.Fatalf("TP prefill %d: %v", j, err)
+				}
+				stepTokens[j] = argmax(out)
+			}
+			for s := range steps {
+				out, err := m.DecodeStep(caches, stepTokens)
+				if err != nil {
+					t.Fatalf("TP step %d: %v", s, err)
+				}
+				for j := range prompts {
+					compareLogits(t, fmt.Sprintf("TP%d step %d seq %d", ranks, s, j), want[s][j],
+						out[j*cfg.VocabSize:(j+1)*cfg.VocabSize])
+					stepTokens[j] = argmax(want[s][j])
+				}
+			}
+		})
+	}
+}

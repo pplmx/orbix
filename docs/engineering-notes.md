@@ -366,10 +366,11 @@ int32 参考逐元素相等（A/B 取 [-8,7]），即 fragment 公式、每个 b
 FP32 的相对 logits 误差，再谈接入；单个输出 tile 目前固定 16×8 且一个 warp，warp 内/间
 的 K 切分与更多输出列还没做。
 
-**scale 与精度不能省。** 当前探针直接把 s4 值累加，而 Q4_0 每 32 个权重有一个 f16
-scale；mma 的 K 维求和把 scale 混掉了。可实现的形状是把量化组改为 64 个权重（正好一个
+**scale 已按每 64 权重一个组实现。** 最初探针直接把 s4 值累加，而 Q4_0 每 32 个权重有
+一个 f16 scale；mma 的 K 维求和会把 scale 混掉。现在把量化组改成 64 个权重（正好一个
 mma K tile）：每个 k-tile 用 C=0 单独算 partial，再在 FP32 里
-`acc += scale[group] * partial`，代价是 mma 数量翻倍加每组的标量乘加，换来正确的
-dequant。即使如此，plain int4 的量化误差也远大于 1e-3，必须按 handover 的“残差补偿”
-设计（高精度通道、per-group correction 等）才能谈接入；当前无 scale 的内核只用于验证
-指令/fragment/packed 布局，它的延迟不能当作真实 GEMM 的收益。
+`acc += scale[row][tile] * partial`。测试 64×128×8 与 CPU float32 参考（同一 q*scale
+反量化）在 1e-4 相对容差内一致，验证了 per-row/per-tile scale 索引与累加路径。代价是
+mma 数量翻倍加每组标量乘加。plain int4 的模型误差仍远大于 1e-3，必须按 handover 的
+“残差补偿”设计（高精度通道、per-group correction 等）才能谈接入；真实 GEMM 形状的
+延迟也还没测，当前探针的耗时不是收益结论。

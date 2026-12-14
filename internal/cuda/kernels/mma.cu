@@ -1,30 +1,33 @@
 // Single-warp int4 tensor-core numeric probe: one warp computes a 16x8xK GEMM with
-// mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32. A arrives packed two s4 per byte (low nibble
-// first) row-major, B as one signed byte per element; the kernel packs each lane's fragments from
-// the PTX ISA row/column formulas, assuming the eight nibbles of a b32 are filled low-to-high from
-// the first element. The test compares the result with a CPU int32 reference; it exists to pin
-// those packing assumptions, not as a fast path. K must be a multiple of 64.
+// mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32, one mma per 64-wide K tile, and applies a
+// per-row per-tile FP32 scale after each tile. A is packed two s4 per byte (low nibble first)
+// row-major; B is one signed byte per s4; scale is [rows][K/64]; D is FP32 [rows][8].
 //
-// Build: the `cuda-ptx` just recipe compiles this to mma.ptx next to the file. Only
-// internal/cuda's tests embed it; the server binary does not.
-
-namespace {
-
-}  // namespace
+// The scale step is what a Q4_0-style group scale needs: the mma's K reduction would otherwise
+// mix differently-scaled groups. It costs a second accumulation path (FP32) on top of the mma.
+//
+// This is a layout/numerics probe, not a fast path. K must be a multiple of 64. The test compares
+// the result with a CPU float32 reference over the same dequantized weights.
 
 extern "C" __global__ void orbix_int4_mma_tile(
     const unsigned char* __restrict__ a,
     const signed char* __restrict__ b,
-    int* __restrict__ d,
+    const float* __restrict__ scale,
+    float* __restrict__ d,
     int kcols,
     int rows) {
     const int lane = threadIdx.x;
     const int group = lane >> 2;
     const int tid = lane & 3;
     const int rowBase = blockIdx.x * 16;
+    const int tiles = kcols / 64;
+    const int row0 = rowBase + group;
+    const int row1 = row0 + 8;
 
-    int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-    for (int k0 = 0; k0 < kcols; k0 += 64) {
+    float out0 = 0.0f, out1 = 0.0f, out2 = 0.0f, out3 = 0.0f;
+    for (int tile = 0; tile < tiles; ++tile) {
+        const int k0 = tile * 64;
+
         unsigned pa[4];
         for (int r = 0; r < 4; ++r) {
             unsigned packed = 0;
@@ -57,19 +60,27 @@ extern "C" __global__ void orbix_int4_mma_tile(
             pb[r] = packed;
         }
 
+        int t0 = 0, t1 = 0, t2 = 0, t3 = 0;
         asm volatile(
             "mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32 "
             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-            : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+            : "+r"(t0), "+r"(t1), "+r"(t2), "+r"(t3)
             : "r"(pa[0]), "r"(pa[1]), "r"(pa[2]), "r"(pa[3]), "r"(pb[0]), "r"(pb[1]));
+
+        const float s0 = row0 < rows ? scale[row0 * tiles + tile] : 0.0f;
+        const float s1 = row1 < rows ? scale[row1 * tiles + tile] : 0.0f;
+        out0 += s0 * (float)t0;
+        out1 += s0 * (float)t1;
+        out2 += s1 * (float)t2;
+        out3 += s1 * (float)t3;
     }
 
-    const int acc[4] = {d0, d1, d2, d3};
-    for (int i = 0; i < 4; ++i) {
-        const int row = rowBase + group + (i >= 2 ? 8 : 0);
-        const int col = tid * 2 + (i & 1);
-        if (row < rows) {
-            d[row * 8 + col] = acc[i];
-        }
+    if (row0 < rows) {
+        d[row0 * 8 + tid * 2] = out0;
+        d[row0 * 8 + tid * 2 + 1] = out1;
+    }
+    if (row1 < rows) {
+        d[row1 * 8 + tid * 2] = out2;
+        d[row1 * 8 + tid * 2 + 1] = out3;
     }
 }

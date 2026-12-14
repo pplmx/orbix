@@ -313,12 +313,14 @@ ORBIX_PP_DEVICES=4,5,6,7 ORBIX_CUDA_DEVICE=4 just gpu-test
 **停止**：
 
 ```bash
-pkill -TERM -f 'bin/orbix serve'
-pkill -TERM -f 'caddy run --config deploy/gpu-parallel/Caddyfile'
+pkill -TERM -f '[b]in/orbix serve'
+pkill -TERM -f '[c]addy run --config deploy/gpu-parallel/Caddyfile'
 sleep 5
 pgrep -af 'bin/orbix serve|caddy run' || true
 nvidia-smi --query-gpu=index,memory.used --format=csv,noheader
 ```
+
+方括号让 `pkill` 不匹配到执行它的 shell 本身（直接写 `bin/orbix serve` 会把外层命令也一起杀掉）。
 
 **恢复（单机 4 副本）**：按 §7.3。
 
@@ -329,4 +331,5 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/healthz
 curl -s http://127.0.0.1:18110/metrics | grep '^orbix_gpu_'
 ```
 
-**当前状态**：服务停止；GPU0–7 空闲；工作区与远端状态以 `git status --short --branch` 为准。
+**当前状态**：服务停止；GPU 占用以 `nvidia-smi` 为准（共享机器，0–3 常被其他任务占用）；
+工作区与远端状态以 `git status --short --branch` 为准。

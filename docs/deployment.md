@@ -932,7 +932,9 @@ A kill during an active stream behaves differently: the process drains the reque
 still gets HTTP 200 and the final `finish_reason` chunk, but in two runs the `[DONE]` sentinel
 never arrived (an unkilled request on the same pool does send it). Treat a closed stream without
 `[DONE]` as a possible truncation and retry the request; Caddy cannot retry once the response has
-started.
+started. The omission is deliberate, not an accident: the completion handler withholds `[DONE]`
+when the stream was cancelled, so the sentinel is exactly what tells a client whether it may keep
+the reply.
 
 In Kubernetes the same shape is
 [`overlays/gpu-dp`](../deploy/kubernetes/overlays/gpu-dp): one GPU per pod, four replicas, the

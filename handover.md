@@ -255,14 +255,11 @@ go test -run '^$' -bench '^BenchmarkTensorParallel$' -benchtime=1x -count=3 -v \
 ```bash
 MODEL=/tmp/orbix-models/qwen2.5-0.5b-instruct-q4_0.gguf \
 ORBIX_EP_MODEL=/tmp/orbix-models/tiny-mixtral-q8.gguf \
-ORBIX_PP_DEVICES=4,5,6,7 ORBIX_CUDA_DEVICE=4 CGO_ENABLED=0 \
-go test -count=1 -timeout 25m \
-  -run 'Test(PipelineParallel|DecodeContextParallel|ExpertParallel|TensorParallel|DevicePrefixCache|GPUFull|GPUDevice|GPUFast)' \
-  -v ./internal/llama
+ORBIX_PP_DEVICES=4,5,6,7 ORBIX_CUDA_DEVICE=4 just gpu-test
 ```
 
-注意 `-timeout 25m`：`go test` 默认 10m 会在 4k/8k CPU 参考 prefill 上先超时（不是测试失败）；
-第一次跑就撞到过这个默认值。同轮的 `just check`、`just hooks`、pinned rumdl、`just cross`、
+`gpu-test` 配方已带 `-timeout 25m`：`go test` 默认 10m 会在 4k/8k CPU 参考 prefill 上先超时
+（不是测试失败），第一次跑就撞到过这个默认值。同轮的 `just check`、`just hooks`、pinned rumdl、`just cross`、
 `just deploy-check` 与两个 Caddyfile 的 `caddy validate` 也全部通过。
 
 ---

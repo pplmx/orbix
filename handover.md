@@ -21,8 +21,10 @@
 - PP4 batch-8：**647.7 tok/s**
 - DCP2 prefill 4k：**594ms**
 - EP2 TinyMixtral：单流 **113 tok/s**，batch-8 **115–121**，CPU 约 45
+- 多卡副本：2×TP2 / 2×PP4 / 2×DCP2 经 Caddy kill 一个进程再重启，均 **300/300 200**；2×TP2 在并发 16 饱和约 **750 tok/s**（2.07× 单 TP2）
+- 安全与代理：`Caddyfile.secure` 在 2×TP2 GPU 池验证 TLS+API key（401/200、key SIGHUP、证书 reload）；SSE 不被缓冲（TTFB 13–15ms）；限流按后端进程计
 
-低精度 tensor-core（FP16/TF32/BF16x9/int8/FP8/int4）在 A100 上没有同时满足 1e-3 精度和 ≥10% 收益的路径，已停止。默认 FP32 不是当前的主要瓶颈。
+低精度 tensor-core（FP16/TF32/BF16x9/int8/FP8）在 A100 上没有同时满足 1e-3 精度和 ≥10% 收益的路径；int4 MMA 原型验证后关闭（N=8 比 cuBLAS FP16 慢 2–2.5×、N=64 慢 4×/20×）。默认 FP32 不是当前的主要瓶颈。
 
 ---
 

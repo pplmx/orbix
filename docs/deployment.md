@@ -884,6 +884,11 @@ reload answers "config is unchanged" and keeps serving the old certificate. The 
 that reload needs stays on `localhost:2019`, so do not expose it. The key file needs only a
 SIGHUP (or the 30-second poll) on each backend.
 
+A GPU-pool check (2026-12-15): two TP2 backends with `--api-key-file` behind this profile on
+:8443: no key got 401, the configured key got 200, and 160 authorized completions with one backend
+killed all returned 200; the restarted backend was re-admitted by the health check. Rate limiting
+and certificate rotation were exercised on the CPU replicas earlier, not on this GPU run.
+
 #### Replica failure
 
 Both Caddyfiles retry a failed upstream on another replica for two seconds

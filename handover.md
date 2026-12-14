@@ -281,7 +281,7 @@ ORBIX_PP_DEVICES=4,5,6,7 ORBIX_CUDA_DEVICE=4 just gpu-test
 5. **PCP 未 wired**：顺序原型，不是真并行。
 6. **prefill 只覆盖单序列**；单卡、PP4、TP2/TP4、DCP2 已 GPU 化，EP 仍 CPU。开 `--prefix-cache` 时 prefill 会退回 CPU 并在 decode 前 upload，因为 prefix index 共享的是 host KV block。
 7. **低精度全部不达标**：见 §6；不要保留未验证开关。
-8. **默认 Caddyfile 无 API key/TLS**；生产用 `Caddyfile.secure` + 每个后端 `--api-key-file`。已在 4 个 CPU 副本上端到端验证，GPU 池未实测。
+8. **默认 Caddyfile 无 API key/TLS**；生产用 `Caddyfile.secure` + 每个后端 `--api-key-file`。CPU 副本上验证过 401/200/限流/轮换；2026-12-15 又在 2×TP2 GPU 池上验证了 TLS + key + kill 故障切换（160/160 200），限流/轮换仍未在 GPU 池单独测。
 9. **GPU 镜像未 push**；K8s overlay 未实际 apply；Podman 只读根+GPU 未端到端验证。
 10. **性能数字是快照**：机器共享，load 会漂；不要当阈值。
 11. **DP 池故障切换只验证了单机**：Caddy retry 已实测；跨主机/多副本编排、GPU 挂死检测未做；失败重试对非幂等请求可能重放。
@@ -298,7 +298,7 @@ ORBIX_PP_DEVICES=4,5,6,7 ORBIX_CUDA_DEVICE=4 just gpu-test
    split-K 原型已把 down 从 ~194µs 降到 split4 ~68-72µs（含每次 28 KB 清零），正确性对 CPU 参考通过；下一步补同形状 cuBLAS 基线与残差补偿。见 `docs/engineering-notes.md`。
    同形状 cuBLAS FP16 batch=8：lm_head 194-202µs、FFN 22.5-22.7µs、down 27.0-27.4µs；int4 探针只在 lm_head 持平，FFN/down 仍慢 2-2.5×。**当前探针不具竞争力**，接入前必须先调优到稳定打赢这个基线，再叠加残差补偿的代价。见 `docs/engineering-notes.md`。
    **结论：这条线关闭。** N=8 下比 cuBLAS FP16 慢 2–2.5×，8 warps/block 无稳定收益（已回退）；N=64 的 A 复用实验仍差约 4×/20×（FFN 123–128µs vs 28.7–30.9µs、down 613–615µs vs 29.8–30.6µs）；残差补偿未做。不再投入，N-tile 代码作为证据保留。见 `docs/engineering-notes.md`。
-3. **生产启用安全 profile**：`Caddyfile.secure`、每后端 `--api-key-file`/`--rate-limit` 已就绪并在 CPU 副本上端到端验证；缺生产证书与 GPU 池的实际启用。
+3. **生产启用安全 profile**：`Caddyfile.secure`、每后端 `--api-key-file`/`--rate-limit` 已就绪；CPU 副本上验证过认证/限流/轮换，2×TP2 GPU 池上验证过 TLS + key + 故障切换；缺生产证书。
 4. **K8s 实战**：push/pin 镜像、device plugin、RuntimeClass、overlay 实际 apply。
 5. **真多卡服务**：TP2/PP4/DCP2 的 serve 容量已测（并发 8）；单机 DP 池、2×TP2、2×PP4 与 2×DCP2 副本都做过 kill/重启故障切换（均 300/300 200）；只剩跨主机编排未做。
 

@@ -920,7 +920,8 @@ cards 0-3 and 4-7: the two-replica baseline was 842.9 tok/s at p50 437.8 ms, kil
 300 requests left 300/300 at 200 and the survivor kept serving, and after restart Caddy logged
 `host is up` with 80 requests back at 843.2 tok/s and p50 437.9 ms. The post-kill throughput
 sample (153 tok/s) is not interpreted because the survivor sat on cards 0-3, which another
-tenant was using. DCP2 replicas were not tested.
+tenant was using. DCP2 replicas were checked the same way: two-replica baseline 243.3 tok/s at
+p50 1384 ms, 300/300 after killing one, and 288.1 tok/s at p50 1250 ms after its restart.
 
 SSE is not buffered by this profile: `flush_interval -1` is what keeps chunks moving, and a
 64-token stream through Caddy produced 66 `data:` events plus `[DONE]` with time-to-first-byte

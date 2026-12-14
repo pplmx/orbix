@@ -55,5 +55,10 @@ func (c *Comm) AllReduce(uintptr, int, uintptr) error {
 	return fmt.Errorf("nccl: bindings are linux/amd64 only")
 }
 
+// AllGather reports the platform is unsupported.
+func (c *Comm) AllGather(uintptr, uintptr, int, uintptr) error {
+	return fmt.Errorf("nccl: bindings are linux/amd64 only")
+}
+
 // Close reports the platform is unsupported.
 func (c *Comm) Close() error { return fmt.Errorf("nccl: bindings are linux/amd64 only") }

@@ -70,6 +70,7 @@ var (
 	ncclGetUniqueID          func(*UniqueID) Status
 	ncclCommInitRankScalable func(*uintptr, int32, int32, int32, *UniqueID, unsafe.Pointer) Status
 	ncclAllReduce            func(uintptr, uintptr, uintptr, int32, int32, uintptr, uintptr) Status
+	ncclAllGather            func(uintptr, uintptr, uintptr, int32, uintptr, uintptr) Status
 	ncclGroupStart           func() Status
 	ncclGroupEnd             func() Status
 	ncclCommDestroy          func(uintptr) Status
@@ -90,6 +91,7 @@ func load() error {
 			{"ncclGetUniqueId", &ncclGetUniqueID},
 			{"ncclCommInitRankScalable", &ncclCommInitRankScalable},
 			{"ncclAllReduce", &ncclAllReduce},
+			{"ncclAllGather", &ncclAllGather},
 			{"ncclGroupStart", &ncclGroupStart},
 			{"ncclGroupEnd", &ncclGroupEnd},
 			{"ncclCommDestroy", &ncclCommDestroy},
@@ -192,6 +194,21 @@ func (c *Comm) AllReduce(buf uintptr, count int, stream uintptr) error {
 	}
 	if st := ncclAllReduce(buf, buf, uintptr(count), Float32, Sum, c.handle, stream); st != StatusSuccess {
 		return &Error{Op: "ncclAllReduce", Code: st}
+	}
+	return nil
+}
+
+// AllGather collects every rank's send buffer into recv, rank-major, on the rank's stream.
+// send and recv must not overlap; count is the number of float32 values per rank.
+func (c *Comm) AllGather(send, recv uintptr, count int, stream uintptr) error {
+	if c.handle == 0 {
+		return fmt.Errorf("nccl: allgather: communicator is closed")
+	}
+	if count < 0 {
+		return fmt.Errorf("nccl: allgather: negative count %d", count)
+	}
+	if st := ncclAllGather(send, recv, uintptr(count), Float32, c.handle, stream); st != StatusSuccess {
+		return &Error{Op: "ncclAllGather", Code: st}
 	}
 	return nil
 }

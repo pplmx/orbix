@@ -22,24 +22,40 @@ type prefillState struct {
 	xPin, logitsPin, ropePin                  cuda.HostBuffer
 }
 
+// prefillShards selects the per-rank shard widths and the partial sums a device prefill must
+// reduce. A single-GPU rank runs whole layers and needs neither collective; DCP shards q/KV heads
+// and all-reduces o; TP shards q heads and the FFN and all-reduces both partials.
+type prefillShards struct {
+	allreduceO   bool
+	allreduceFFN bool
+}
+
 // DevicePrefill runs a single-sequence prompt through the whole device layer stack. Embeddings
 // arrive row-major [rows,hidden]; every layer's activation and KV stay on the device, and only
 // the final token's logits are downloaded. cos/sin are per layer, each flattened [rows,half].
 func (g *GPU) DevicePrefill(seq, start int, x []float32, cos, sin [][]float32) ([]float32, error) {
-	return g.devicePrefill(seq, start, x, cos, sin, true, false, false)
+	return g.devicePrefill(seq, start, x, cos, sin, true, prefillShards{}, false)
 }
 
 // DevicePrefillDCP is the DCP2 rank prefill: local q/KV heads, an NCCL all-reduce of each
 // layer's o partial, replicated FFN. Only the final rank returns logits; other ranks return nil.
 func (g *GPU) DevicePrefillDCP(seq, start int, x []float32, cos, sin [][]float32) ([]float32, error) {
-	return g.devicePrefill(seq, start, x, cos, sin, g.StateFinal(), true, false)
+	return g.devicePrefill(seq, start, x, cos, sin, g.StateFinal(), prefillShards{allreduceO: true}, false)
+}
+
+// DevicePrefillTP is the tensor-parallel rank prefill: a contiguous local q-head slice, the full
+// replicated KV, and the local FFN row/column shard. Each layer all-reduces its o and FFN partials
+// over NCCL before both residual adds. Only the final rank returns logits.
+func (g *GPU) DevicePrefillTP(seq, start int, x []float32, cos, sin [][]float32) ([]float32, error) {
+	return g.devicePrefill(seq, start, x, cos, sin, g.StateFinal(),
+		prefillShards{allreduceO: true, allreduceFFN: true}, false)
 }
 
 // DevicePrefillHidden is the non-final PP stage: it runs only this stage's local layers and
 // returns the full hidden rows to the host for the next stage. The local KV stays in this rank's
 // cache; the final stage uses DevicePrefill for logits.
 func (g *GPU) DevicePrefillHidden(seq, start int, x []float32, cos, sin [][]float32) ([]float32, error) {
-	return g.devicePrefill(seq, start, x, cos, sin, false, false, true)
+	return g.devicePrefill(seq, start, x, cos, sin, false, prefillShards{}, true)
 }
 
 // StateFinal reports whether this rank owns the final norm/lm_head. It is used by the DCP
@@ -53,7 +69,7 @@ func (g *GPU) StateFinal() bool {
 	return final
 }
 
-func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, final, allreduceO, downloadHidden bool) ([]float32, error) {
+func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, final bool, shards prefillShards, downloadHidden bool) ([]float32, error) {
 	var out []float32
 	err := g.dispatch(func(st *gpuState) error {
 		if st.attn == nil {
@@ -130,11 +146,22 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 			return err
 		}
 		hiddenArg, epsArg := int32(cfg.Hidden), cfg.Epsilon
-		qdim, kvdim := cfg.Heads*cfg.HeadDim, cfg.KVHeads*cfg.HeadDim
-		qkvStride := qdim + 2*kvdim
+		kvdim := cfg.KVHeads * cfg.HeadDim
 		group := cfg.Heads / cfg.KVHeads
 		for l := range cfg.Layers {
 			ls := &st.attn.layers[l]
+			// A TP rank holds a contiguous q-head slice and the whole replicated KV; DCP holds a
+			// whole local q/KV-head set. Both read the split resolved at init.
+			qHeads := ls.qHeads
+			if qHeads <= 0 {
+				qHeads = cfg.Heads
+			}
+			qdim := qHeads * cfg.HeadDim
+			qkvStride := qdim + 2*kvdim
+			ffn := ls.ffn
+			if ffn <= 0 {
+				ffn = cfg.FFN
+			}
 			// attention norm and qkv projection
 			mark(l, 0, 0)
 			in, wt, on := pf.x.Ptr(), ls.attnNorm.Ptr(), pf.xn.Ptr()
@@ -171,14 +198,14 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 			}
 			cosPtr := pf.rope.Ptr()
 			sinPtr := devOff(cosPtr, rows*half*4)
-			headsArg, kvHeadsArg := int32(cfg.Heads), int32(cfg.KVHeads)
+			headsArg, kvHeadsArg := int32(qHeads), int32(cfg.KVHeads)
 			headDimArg, ropeDimArg, strideArg := int32(cfg.HeadDim), int32(cfg.RopeDim), int32(qkvStride)
 			neoxArg := int32(0)
 			if cfg.NeoX {
 				neoxArg = 1
 			}
 			if err := pf.ropeRows.LaunchOn(fast.stream,
-				cuda.Dim3{X: uint32((rows*(cfg.Heads+cfg.KVHeads)*half + 127) / 128), Y: 1, Z: 1},
+				cuda.Dim3{X: uint32((rows*(qHeads+cfg.KVHeads)*half + 127) / 128), Y: 1, Z: 1},
 				cuda.Dim3{X: 128, Y: 1, Z: 1},
 				[]unsafe.Pointer{unsafe.Pointer(&qkvPtr), unsafe.Pointer(&cosPtr), unsafe.Pointer(&sinPtr),
 					unsafe.Pointer(&rowsArg), unsafe.Pointer(&headsArg), unsafe.Pointer(&kvHeadsArg),
@@ -204,13 +231,15 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 			attnOut := pf.attn.Ptr()
 			scaleArg := cfg.Scale
 			groupArg := int32(group)
+			qStartArg := int32(ls.qStart)
 			nArg := int32(rows)
 			if err := pf.attnPrefill.LaunchOn(fast.stream,
-				cuda.Dim3{X: uint32((rows + 15) / 16), Y: uint32(cfg.Heads), Z: 1}, cuda.Dim3{X: 256, Y: 1, Z: 1},
+				cuda.Dim3{X: uint32((rows + 15) / 16), Y: uint32(qHeads), Z: 1}, cuda.Dim3{X: 256, Y: 1, Z: 1},
 				[]unsafe.Pointer{unsafe.Pointer(&qkvPtr), unsafe.Pointer(&kCache), unsafe.Pointer(&vCache),
 					unsafe.Pointer(&attnOut), unsafe.Pointer(&headsArg), unsafe.Pointer(&kvHeadsArg),
 					unsafe.Pointer(&headDimArg), unsafe.Pointer(&maxPosArg), unsafe.Pointer(&nArg),
-					unsafe.Pointer(&startArg), unsafe.Pointer(&groupArg), unsafe.Pointer(&scaleArg), unsafe.Pointer(&strideArg)}); err != nil {
+					unsafe.Pointer(&startArg), unsafe.Pointer(&groupArg), unsafe.Pointer(&scaleArg),
+					unsafe.Pointer(&strideArg), unsafe.Pointer(&qStartArg)}); err != nil {
 				return err
 			}
 			mark(l, 4, 1)
@@ -223,9 +252,9 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 				return err
 			}
 			mark(l, 5, 1)
-			if allreduceO {
+			if shards.allreduceO {
 				if st.nccl == nil {
-					return fmt.Errorf("qmat: DCP prefill needs NCCL")
+					return fmt.Errorf("qmat: device prefill o all-reduce needs NCCL")
 				}
 				if err := st.nccl.AllReduce(uintptr(pf.o.Ptr()), rows*cfg.Hidden, fast.stream.Handle()); err != nil {
 					return err
@@ -254,15 +283,15 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 			if !ok {
 				return fmt.Errorf("qmat: prefill layer %d gate/up group disappeared", l)
 			}
-			if err := gemmRows(fast.handle, gateW.Ptr(), pf.xn.Ptr(), pf.gateUp.Ptr(), rows, 2*cfg.FFN, cfg.Hidden); err != nil {
+			if err := gemmRows(fast.handle, gateW.Ptr(), pf.xn.Ptr(), pf.gateUp.Ptr(), rows, 2*ffn, cfg.Hidden); err != nil {
 				return err
 			}
 			mark(l, 8, 1)
 			mark(l, 9, 0)
 			gateUpPtr, gatePtr := pf.gateUp.Ptr(), pf.gate.Ptr()
-			ffnArg := int32(cfg.FFN)
+			ffnArg := int32(ffn)
 			if err := pf.siluRows.LaunchOn(fast.stream,
-				cuda.Dim3{X: uint32((rows*cfg.FFN + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+				cuda.Dim3{X: uint32((rows*ffn + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
 				[]unsafe.Pointer{unsafe.Pointer(&gateUpPtr), unsafe.Pointer(&gatePtr),
 					unsafe.Pointer(&rowsArg), unsafe.Pointer(&ffnArg)}); err != nil {
 				return err
@@ -273,10 +302,21 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 			if !ok {
 				return fmt.Errorf("qmat: prefill layer %d down matrix disappeared", l)
 			}
-			if err := gemmRows(fast.handle, downW.Ptr(), pf.gate.Ptr(), pf.o.Ptr(), rows, cfg.Hidden, cfg.FFN); err != nil {
+			if err := gemmRows(fast.handle, downW.Ptr(), pf.gate.Ptr(), pf.o.Ptr(), rows, cfg.Hidden, ffn); err != nil {
 				return err
 			}
 			mark(l, 10, 1)
+			if shards.allreduceFFN {
+				if st.nccl == nil {
+					return fmt.Errorf("qmat: device prefill FFN all-reduce needs NCCL")
+				}
+				if err := st.nccl.AllReduce(uintptr(pf.o.Ptr()), rows*cfg.Hidden, fast.stream.Handle()); err != nil {
+					return err
+				}
+				if err := st.ctx.MakeCurrent(); err != nil {
+					return err
+				}
+			}
 			mark(l, 11, 0)
 			if err := residualRows(st, fast, pf.x.Ptr(), pf.o.Ptr(), rows*cfg.Hidden); err != nil {
 				return err
@@ -416,15 +456,25 @@ func (st *gpuState) ensurePrefill(ctx *cuda.Context, cfg DeviceAttentionConfig, 
 	}
 	pf.free(ctx)
 	half := cfg.RopeDim / 2
-	qdim, kvdim := cfg.Heads*cfg.HeadDim, cfg.KVHeads*cfg.HeadDim
+	kvdim := cfg.KVHeads * cfg.HeadDim
+	qdim, ffn := 0, 0
+	for i := range st.attn.layers {
+		ls := &st.attn.layers[i]
+		if d := ls.qHeads * cfg.HeadDim; d > qdim {
+			qdim = d
+		}
+		if ls.ffn > ffn {
+			ffn = ls.ffn
+		}
+	}
 	allocs := []struct {
 		dst *cuda.Buffer
 		n   int
 	}{
 		{&pf.x, rows * cfg.Hidden}, {&pf.xn, rows * cfg.Hidden},
 		{&pf.qkv, rows * (qdim + 2*kvdim)}, {&pf.attn, rows * qdim},
-		{&pf.o, rows * cfg.Hidden}, {&pf.gateUp, rows * 2 * cfg.FFN},
-		{&pf.gate, rows * cfg.FFN}, {&pf.rope, 2 * rows * half},
+		{&pf.o, rows * cfg.Hidden}, {&pf.gateUp, rows * 2 * ffn},
+		{&pf.gate, rows * ffn}, {&pf.rope, 2 * rows * half},
 	}
 	for _, a := range allocs {
 		buf, err := ctx.Alloc(a.n * 4)

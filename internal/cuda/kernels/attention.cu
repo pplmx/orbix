@@ -270,11 +270,14 @@ extern "C" __global__ void silu_mul_rows(const float* gateUp, float* gateOut, in
 // softmax and the 16x64 accumulator live in shared memory. Scores and the weighted-V pass use
 // float4 loads (the Qwen head is 64 dims, divisible by four). The block is 256 threads; each
 // thread owns one 4-float accumulator group, so headDim=64 maps exactly 16 queries x 16 groups.
+// qHeadStart is the global index of this block's first q head. A tensor-parallel rank holds a
+// contiguous q-head slice but every KV head, so head h of the slice reads KV head
+// (qHeadStart+h)/group.
 extern "C" __global__ void attention_prefill(const float* q, const float* kcache,
                                              const float* vcache, float* out,
                                              int heads, int kvHeads, int headDim, int maxPos,
                                              int nQueries, int startPos, int group, float scale,
-                                             int qStride) {
+                                             int qStride, int qHeadStart) {
     const int Q_TILE = 16;
     const int TILE = 32;
     __shared__ float kTile[TILE * 64];
@@ -296,7 +299,7 @@ extern "C" __global__ void attention_prefill(const float* q, const float* kcache
     }
     int lastRow = min(baseRow + Q_TILE - 1, nQueries - 1);
     int maxNpos = startPos + lastRow + 1;
-    int kv = h / group;
+    int kv = (qHeadStart + h) / group;
     const float* kh = kcache + (long long)kv * maxPos * headDim;
     const float* vh = vcache + (long long)kv * maxPos * headDim;
     if (tid < Q_TILE) {

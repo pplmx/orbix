@@ -172,6 +172,29 @@ func (m *Model) logitsForCached(cache *PagedKVCache, tokens []int32, n int) ([]f
 	return m.logits, nil
 }
 
+// prefillRope flattens the rope tables for positions [startPos, startPos+n) into one n*half row
+// per layer in [lo,hi). Device prefill takes the rows this way because every rank of a parallel
+// prefill rotates with the same table, and the kernels index it by query row rather than by token.
+func (m *Model) prefillRope(startPos, n, lo, hi int) (cos, sin [][]float32, err error) {
+	half := m.W.Config.RopeDim / 2
+	cos = make([][]float32, hi-lo)
+	sin = make([][]float32, hi-lo)
+	for i := lo; i < hi; i++ {
+		rot := m.ropeFor(i)
+		cos[i-lo] = make([]float32, n*half)
+		sin[i-lo] = make([]float32, n*half)
+		for p := range n {
+			pos := startPos + p
+			if pos >= len(rot.cos) {
+				return nil, nil, fmt.Errorf("llama: prefill position %d outside the rope table (%d)", pos, len(rot.cos))
+			}
+			copy(cos[i-lo][p*half:(p+1)*half], rot.cos[pos])
+			copy(sin[i-lo][p*half:(p+1)*half], rot.sin[pos])
+		}
+	}
+	return cos, sin, nil
+}
+
 // Prefill appends tokens to cache starting at startPos in one batched pass and
 // returns the logits of the last position.
 //
@@ -231,21 +254,9 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 		if err != nil {
 			return nil, err
 		}
-		half := cfg.RopeDim / 2
-		cos := make([][]float32, cfg.Layers)
-		sin := make([][]float32, cfg.Layers)
-		for l := range cfg.Layers {
-			rot := m.ropeFor(l)
-			cos[l] = make([]float32, n*half)
-			sin[l] = make([]float32, n*half)
-			for i := range n {
-				pos := startPos + i
-				if pos >= len(rot.cos) {
-					return nil, fmt.Errorf("llama: DCP prefill position %d outside the rope table (%d)", pos, len(rot.cos))
-				}
-				copy(cos[l][i*half:(i+1)*half], rot.cos[pos])
-				copy(sin[l][i*half:(i+1)*half], rot.sin[pos])
-			}
+		cos, sin, err := m.prefillRope(startPos, n, 0, cfg.Layers)
+		if err != nil {
+			return nil, err
 		}
 		var logits []float32
 		x := b.x[:n*cfg.Hidden]
@@ -267,29 +278,46 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 		cache.setLen(startPos + n)
 		return logits, nil
 	}
+	if m.deviceAttention && len(m.tp) > 0 && m.tpNCCL {
+		seq, err := m.deviceSlotFor(cache)
+		if err != nil {
+			return nil, err
+		}
+		cos, sin, err := m.prefillRope(startPos, n, 0, cfg.Layers)
+		if err != nil {
+			return nil, err
+		}
+		var logits []float32
+		x := b.x[:n*cfg.Hidden]
+		if err := m.tpRanks(func(rank int, g *qmat.GPU) error {
+			out, err := g.DevicePrefillTP(seq, startPos, x, cos, sin)
+			if err != nil {
+				return fmt.Errorf("TP prefill rank %d: %w", rank, err)
+			}
+			if rank == 0 {
+				logits = out
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		if len(logits) == 0 {
+			return nil, fmt.Errorf("llama: TP prefill returned no logits")
+		}
+		cache.setLen(startPos + n)
+		return logits, nil
+	}
 	if m.deviceAttention && len(m.pp) > 0 {
 		seq, err := m.deviceSlotFor(cache)
 		if err != nil {
 			return nil, err
 		}
 		hidden := b.x[:n*cfg.Hidden]
-		half := cfg.RopeDim / 2
 		for s, g := range m.pp {
 			start, end := m.ppRanges[s][0], m.ppRanges[s][1]
-			cos := make([][]float32, end-start)
-			sin := make([][]float32, end-start)
-			for l := start; l < end; l++ {
-				rot := m.ropeFor(l)
-				cos[l-start] = make([]float32, n*half)
-				sin[l-start] = make([]float32, n*half)
-				for i := range n {
-					pos := startPos + i
-					if pos >= len(rot.cos) {
-						return nil, fmt.Errorf("llama: PP prefill position %d outside the rope table (%d)", pos, len(rot.cos))
-					}
-					copy(cos[l-start][i*half:(i+1)*half], rot.cos[pos])
-					copy(sin[l-start][i*half:(i+1)*half], rot.sin[pos])
-				}
+			cos, sin, err := m.prefillRope(startPos, n, start, end)
+			if err != nil {
+				return nil, err
 			}
 			if s < len(m.pp)-1 {
 				hidden, err = g.DevicePrefillHidden(seq, startPos, hidden, cos, sin)
@@ -311,21 +339,9 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 		if err != nil {
 			return nil, err
 		}
-		half := cfg.RopeDim / 2
-		cos := make([][]float32, cfg.Layers)
-		sin := make([][]float32, cfg.Layers)
-		for l := range cfg.Layers {
-			rot := m.ropeFor(l)
-			cos[l] = make([]float32, n*half)
-			sin[l] = make([]float32, n*half)
-			for i := range n {
-				pos := startPos + i
-				if pos >= len(rot.cos) {
-					return nil, fmt.Errorf("llama: GPU prefill position %d outside the rope table (%d)", pos, len(rot.cos))
-				}
-				copy(cos[l][i*half:(i+1)*half], rot.cos[pos])
-				copy(sin[l][i*half:(i+1)*half], rot.sin[pos])
-			}
+		cos, sin, err := m.prefillRope(startPos, n, 0, cfg.Layers)
+		if err != nil {
+			return nil, err
 		}
 		out, err := m.gpu.DevicePrefill(seq, startPos, b.x[:n*cfg.Hidden], cos, sin)
 		if err != nil {

@@ -1522,22 +1522,24 @@ and lm_head. The projection weights stay resident; the hidden rows and KV never 
 host, and only the final token's logits are downloaded. The rows>1 projections use cuBLAS
 `GemmEx`; the causal attention is the new PTX `attention_prefill` kernel (one block per query head,
 static 32-key tiles, online softmax). The CPU prefill is still the fallback and the reference for
-the exact/CPU path and for PP/TP/DCP, whose KV is uploaded after their CPU prefill.
+the exact/CPU path; PP, TP and DCP have their own device prefill entry points, described in their
+sections below and in [Tensor parallel](#tensor-parallel).
 
-| prompt | CPU prefill             | GPU prefill | ratio |
-| ------ | ----------------------- | ----------- | ----- |
-| 512    | 3.82 s                  | 125 ms      | 30.6x |
-| 1,024  | 9.54 s                  | 227 ms      | 42.0x |
-| 4,096  | 66.3 s                  | **2.40 s**  | 27.6x |
-| 8,192  | 215 s (earlier CPU run) | **8.15 s**  | 26.4x |
+| prompt | CPU prefill             | GPU prefill              | ratio |
+| ------ | ----------------------- | ------------------------ | ----- |
+| 512    | 3.76 s                  | 72 ms                    | 52.3x |
+| 1,024  | 9.66 s                  | 191 ms                   | 50.5x |
+| 4,096  | 69.4 s                  | **774 ms**               | 89.7x |
+| 8,192  | 215 s (earlier CPU run) | 8.15 s (earlier kernel)  | 26.4x |
 
-The 4k target (<10 s) is met with margin. These timings are the prefill call alone on one A100,
-with the CPU reference built from the same Qwen2.5-0.5B Q4_0 checkpoint; the test is
-`TestGPUFullPrefillLongPrompt` for 512/1k/4k, while 8k is a timing-only run. The implementation
-keeps one GEMM per projection and one attention pass per layer; at 4k the remaining cost is the
-prefill attention kernel plus the cuBLAS projections, not host transfers. No per-kernel event
-breakdown was recorded; the total is the reported number. Blackwell/tensor-core paths are not
-used.
+The 4k target of 1.5 s is met with margin. These are the prefill call alone on one A100
+(2026-12-14, load average 21), with the CPU reference built from the same Qwen2.5-0.5B Q4_0
+checkpoint; `MODEL=... go test -count=1 -run TestGPUFullPrefillLongPrompt -v ./internal/llama`
+produced the 512/1k/4k rows. The 8,192 row predates the FlashAttention kernel rewrite and was not
+re-measured. The implementation keeps one GEMM per projection and one attention pass per layer;
+at 4k the remaining cost is the prefill attention kernel plus the cuBLAS projections, not host
+transfers. No per-kernel event breakdown was recorded; the total is the reported number.
+Blackwell/tensor-core paths are not used.
 
 ### Profiling and attention optimization
 
@@ -1584,7 +1586,10 @@ PP4 is correct (logits and eight decode steps against CPU in `TestPipelineParall
 is slightly slower than single-device GPU prefill at 4k/8k (1.11 vs 0.86, 2.46 vs 2.19): each
 stage's local KV is filled, but the hidden rows travel through host memory between four serially
 executed stages, and the last stage carries the lm_head. There is no pipeline overlap for a
-single sequence. TP and DCP prefill remain on the CPU (their per-rank KV upload path is unchanged).
+single sequence. TP and DCP also prefill on the device now; see
+[Tensor parallel](#tensor-parallel) and
+[DCP prefill with FlashAttention](#dcp-prefill-with-flashattention). Their per-rank KV is written
+during prefill, so the KV upload path is only reached by the CPU fallback.
 
 Limitations: single sequence, head dimension <=64 and divisible by four, causal prefill only,
 no overlap for PP4, and the attention kernel remains the dominant single stage. The batched GEMM and prefill attention are
@@ -1678,8 +1683,10 @@ rank's local heads map to the correct GQA KV head.
 `TestTensorParallelMatchesSingle` checks TP2/TP4 against the single-device whole-layer reference
 for eight decode steps; all logits are within the fast-path tolerance and every greedy token
 agrees. `TestTensorParallelBatchMatchesSingle` repeats the comparison for eight sequences through
-TP4, and `TestTensorParallelBatch2MatchesSingle` covers both TP2 and TP4 with a batch of two. The tests also assert the head splits are 7/7 and 4/4/3/3. The `-race` sampling and the
-Close/release paths pass, including repeated model construction on the primary context.
+TP4, and `TestTensorParallelBatch2MatchesSingle` covers both TP2 and TP4 with a batch of two.
+`TestTensorParallelPrefillLongPrompt` covers prefill at 64/512/4,096 tokens (below). The tests
+also assert the head splits are 7/7 and 4/4/3/3. The `-race` sampling and the Close/release paths
+pass, including repeated model construction on the primary context.
 
 ### Memory
 
@@ -1712,6 +1719,41 @@ Limitations: host-issued NCCL collectives, no overlap between ranks, replicated 
 replicated norms/residuals/intermediate hidden, rank-0 lm_head. NCCL buffers and the primary
 context add some memory. The next steps are P2P communication that removes the host barrier,
 KV/lm_head sharding, and a batched TP scheduler; none are in this prototype.
+
+### Prefill
+
+TP prefill is device-resident too. `qmat.DevicePrefillTP` reuses the Q16/K32 causal kernel on each
+rank's contiguous q-head slice against the full replicated KV and runs the local
+gate/up→SiLU→down shard; each layer all-reduces the o partial and then the FFN partial in place
+(two host-issued collectives per layer, `rows*hidden` F32 each, 14.7 MB at 4k). Only rank 0 runs
+the final norm/lm_head, and every rank writes its own device KV during the pass, so decode starts
+from that cache without an upload. `attention_prefill` gained a q-head start argument for this:
+head `h` of a slice maps to KV head `(qHeadStart+h)/group`. That matters for TP4's 4/4/3/3 split,
+where rank 1's slice crosses a GQA group boundary; TP2's 7/7 split could have used a constant
+offset, TP4's cannot.
+
+`TestTensorParallelPrefillLongPrompt` compares TP2/TP4 with the single-device whole-layer path at
+64, 512 and 4,096 tokens, then runs eight decode steps on each. All logits pass the 1e-3
+fast-path tolerance and every greedy token agrees; the test also asserts each rank's device
+counters advanced during the prefill, so a silent fallback to CPU prefill cannot pass it.
+
+Measured with `MODEL=... go test -count=3 -run TestTensorParallelPrefillLongPrompt -v
+./internal/llama` on Qwen2.5-0.5B Q4_0 at load average 21. Each cell lists its samples in run
+order (milliseconds); 64 tokens is the first prefill of each fresh model, so its first warm-up
+sample is dropped and two remain:
+
+| prompt | single device       | TP2                 | TP4                 |
+| ------ | ------------------- | ------------------- | ------------------- |
+| 64     | 21.6, 22.5          | 45.2, 41.5          | 71.1, 73.4          |
+| 512    | 64.8, 56.1, 57.9    | 46.5, 48.0, 48.9    | 48.3, 51.3, 70.7    |
+| 4,096  | 723.7, 684.1, 699.2 | 447.8, 419.2, 463.0 | 337.7, 334.0, 333.0 |
+
+Medians: 4k single device 699 ms, TP2 448 ms (1.56x), TP4 334 ms (2.09x); 512 single device
+58 ms, TP2 48 ms, TP4 51 ms. At 64 tokens both TP configurations are slower than one device
+(median 43 ms against 22 ms for TP2): the 48 collectives (two per layer over 24 layers) are paid
+over only 64 rows of work. The CPU prefill of the same 4k prompt is about 66 s, so the device
+path is what makes long prompts usable; TP gains most where the rows make the sharded GEMMs
+dominate the barrier cost.
 
 ### EP and context-parallel status
 
@@ -1882,9 +1924,8 @@ agree. Prefill times on Qwen2.5-0.5B Q4_0:
 
 The 4k target (<5 s) is met with a wide margin. The remaining DCP cost is the two-rank o
 collective (one per layer) and the replicated FFN; attention is local and split by q/KV head.
-TP2 prefill is **not implemented** in this pass: its attention needs the full KV on each rank with
-a local q range, and its FFN shard needs a second NCCL all-reduce per layer; the DCP path was
-chosen as the one complete prototype. TP2 decode remains the validated path.
+TP prefill is implemented separately in [Tensor parallel](#tensor-parallel): it needs the full
+KV on each rank with a local q range and a second all-reduce for the FFN shard.
 
 ## Roadmap
 

@@ -816,10 +816,11 @@ The Caddyfile sends each request to the replica with the fewest in-flight connec
 checks `/healthz` every five seconds, and sets `flush_interval -1` so SSE chunks are not
 buffered. The four-GPU smoke measured 594 requests in 60 s at concurrency 32, all 200, against
 177 requests for one GPU at concurrency 8; p95 was 5.91 s against 4.90 s. That is **3.36x**, not
-4x: Caddy's snapshot of in-flight work can be uneven, prefill is still CPU-bound, and the mixed
-load includes embeddings. All four backends must return their device KV slot on a finished or
-cancelled request; the embedding path had to be fixed to do so before the pool stopped returning
-500s.
+4x: Caddy's snapshot of in-flight work can be uneven, and the mixed load includes embeddings.
+That smoke predates device prefill, so the gap it attributes to CPU prefill is no longer measured;
+re-run the soak before using 3.36x as a current figure. All four backends must return their device
+KV slot on a finished or cancelled request; the embedding path had to be fixed to do so before
+the pool stopped returning 500s.
 
 In Kubernetes the same shape is
 [`overlays/gpu-dp`](../deploy/kubernetes/overlays/gpu-dp): one GPU per pod, four replicas, the
@@ -963,10 +964,10 @@ None of this is created by the repository:
 - **Paged versus contiguous.** The base passes `--blocks 2048 --block-size 16`, a paged cache:
   blocks are shared across sequences, the pool bounds memory instead of every request
   reserving a context, and `--prefix-cache` can reuse blocks. Both layouts fill the device
-  slots, because CPU prefill writes the cache first and the device copy is taken once before
-  decode. Removing `--blocks` switches to the contiguous arena, where every sequence reserves
-  the whole context at Submit: at `--max-active 8` a 32k checkpoint reserves eight 32k arenas
-  (24 KiB per position on the example), which is why the manifests keep paging on. TP
+  slots: device prefill writes each rank's KV directly, and the CPU-prefill fallback copies the
+  cache once before decode. Removing `--blocks` switches to the contiguous arena, where every
+  sequence reserves the whole context at Submit: at `--max-active 8` a 32k checkpoint reserves
+  eight 32k arenas (24 KiB per position on the example), which is why the manifests keep paging on. TP
   replicates KV on each rank, DCP halves it per rank, PP splits it by layer, and EP has none on
   the device; those differences, not `--blocks`, drive the per-card figures in
   [Performance](performance.md#tensor-parallel).

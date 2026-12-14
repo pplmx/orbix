@@ -147,6 +147,28 @@ func gpuTestDevice(tb testing.TB) int {
 	return n
 }
 
+// gpuParallelDevices returns at least n device indices for the TP/PP tests. ORBIX_PP_DEVICES keeps
+// its historical name so existing invocations still select the cards.
+func gpuParallelDevices(tb testing.TB, n int) []int {
+	tb.Helper()
+	spec := os.Getenv("ORBIX_PP_DEVICES")
+	if spec == "" {
+		spec = "4,5,6,7"
+	}
+	var all []int
+	for _, f := range strings.Split(spec, ",") {
+		v, err := strconv.Atoi(strings.TrimSpace(f))
+		if err != nil || v < 0 {
+			tb.Fatalf("ORBIX_PP_DEVICES %q: bad device %q", spec, f)
+		}
+		all = append(all, v)
+	}
+	if len(all) < n {
+		tb.Fatalf("ORBIX_PP_DEVICES needs %d devices, got %v", n, all)
+	}
+	return all
+}
+
 // TestGPUQuantizedMatchesCPUOnRealModel is the differential check for the opt-in device path on
 // trained weights: the same checkpoint, the same prompt, one model with Options.GPUDevice set
 // and one without, and every logit compared by bit.
@@ -1223,26 +1245,11 @@ func TestPipelineParallelBatchMatchesSingle(t *testing.T) {
 	}
 }
 
-// TestTensorParallelMatchesSingle compares TP2/TP4 (FFN row/column shards plus host all-reduce)
-// with the single-device whole-layer reference on real weights. Attention and its KV are
-// replicated; only the FFN is sharded in this phase.
+// TestTensorParallelMatchesSingle compares TP2/TP4 (q-head and FFN shards) with the single-device
+// whole-layer reference on real weights. KV is replicated; the o and FFN partials are reduced.
 func TestTensorParallelMatchesSingle(t *testing.T) {
 	path := realModelPath(t)
-	spec := os.Getenv("ORBIX_PP_DEVICES")
-	if spec == "" {
-		spec = "4,5,6,7"
-	}
-	var all []int
-	for _, f := range strings.Split(spec, ",") {
-		n, err := strconv.Atoi(strings.TrimSpace(f))
-		if err != nil || n < 0 {
-			t.Fatalf("ORBIX_PP_DEVICES %q: bad device %q", spec, f)
-		}
-		all = append(all, n)
-	}
-	if len(all) < 4 {
-		t.Fatalf("ORBIX_PP_DEVICES needs four devices, got %v", all)
-	}
+	all := gpuParallelDevices(t, 4)
 	refDev := all[3]
 	ref, err := NewWithOptions(path, Options{Workers: 32, GPUDevice: &refDev, GPUFast: true, GPUFull: true})
 	if err != nil {
@@ -1324,25 +1331,121 @@ func TestTensorParallelMatchesSingle(t *testing.T) {
 	}
 }
 
-// BenchmarkTensorParallel measures TP1/TP2/TP4 with FFN sharding and host all-reduce. The TP
-// ranks duplicate attention/KV, so this is the phase-A comparison, not a full TP implementation.
+// TestTensorParallelPrefillLongPrompt checks the TP prefill path against the single-device
+// whole-layer prefill at prompts from one attention tile to the full 4k context. Each TP rank
+// shards the q heads and the FFN and all-reduces the o and FFN partials per layer. The device
+// counters distinguish this path from the old CPU prefill plus KV upload, which leaves them
+// untouched.
+func TestTensorParallelPrefillLongPrompt(t *testing.T) {
+	path := realModelPath(t)
+	all := gpuParallelDevices(t, 4)
+	refDev := all[3]
+	ref, err := NewWithOptions(path, Options{Workers: 32, GPUDevice: &refDev, GPUFast: true, GPUFull: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	cfg := ref.Config()
+	type reference struct {
+		prefill []float32
+		steps   [][]float32
+	}
+	want := make(map[int]reference)
+	refTime := make(map[int]time.Duration)
+	const decodeSteps = 8
+	prompts := make(map[int][]int32)
+	for _, n := range []int{64, 512, 4096} {
+		prompts[n] = make([]int32, n)
+		for i := range prompts[n] {
+			prompts[n][i] = int32((i*7 + 3) % cfg.VocabSize)
+		}
+		cache, err := NewKVCache(cfg, n+decodeSteps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		out, err := ref.Prefill(cache, prompts[n], 0)
+		if err != nil {
+			t.Fatalf("reference prefill %d: %v", n, err)
+		}
+		refTime[n] = time.Since(start)
+		r := reference{prefill: append([]float32(nil), out...)}
+		token := argmax(out)
+		for step := range decodeSteps {
+			out, err := ref.DecodeStep([]Cache{cache}, []int32{token})
+			if err != nil {
+				t.Fatalf("reference %d step %d: %v", n, step, err)
+			}
+			r.steps = append(r.steps, append([]float32(nil), out...))
+			token = argmax(out)
+		}
+		want[n] = r
+		if err := cache.Reset(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ref.Close(); err != nil {
+		t.Fatalf("reference Close: %v", err)
+	}
+
+	for _, ranks := range []int{2, 4} {
+		t.Run(fmt.Sprintf("tp%d", ranks), func(t *testing.T) {
+			m, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true, GPUFull: true,
+				GPUDevices: all[:ranks], Parallel: "tp"})
+			if err != nil {
+				t.Fatalf("TP load: %v", err)
+			}
+			t.Cleanup(func() { _ = m.Close() })
+			if got := m.TPHeads(); len(got) != ranks {
+				t.Fatalf("%d head counts for %d ranks", len(got), ranks)
+			}
+			for _, n := range []int{64, 512, 4096} {
+				cache, err := NewKVCache(cfg, n+decodeSteps)
+				if err != nil {
+					t.Fatal(err)
+				}
+				before := m.TPGPUStats()
+				start := time.Now()
+				got, err := m.Prefill(cache, prompts[n], 0)
+				took := time.Since(start)
+				if err != nil {
+					t.Fatalf("TP%d prefill %d: %v", ranks, n, err)
+				}
+				after := m.TPGPUStats()
+				for r := range after {
+					calls := after[r].Calls - before[r].Calls
+					rows := after[r].Rows - before[r].Rows
+					if calls == 0 || rows < uint64(n*cfg.Layers) {
+						t.Fatalf("TP%d prefill %d: rank %d counters calls+%d rows+%d, want a device prefill of %d rows",
+							ranks, n, r, calls, rows, n*cfg.Layers)
+					}
+				}
+				compareLogits(t, fmt.Sprintf("TP%d prefill %d", ranks, n), want[n].prefill, got)
+				t.Logf("TP%d prompt %d: prefill %v, single GPU %v", ranks, n, took, refTime[n])
+				token := argmax(got)
+				for step := range decodeSteps {
+					out, err := m.DecodeStep([]Cache{cache}, []int32{token})
+					if err != nil {
+						t.Fatalf("TP%d prefill %d step %d: %v", ranks, n, step, err)
+					}
+					compareLogits(t, fmt.Sprintf("TP%d prefill %d step %d", ranks, n, step), want[n].steps[step], out)
+					if argmax(out) != argmax(want[n].steps[step]) {
+						t.Fatalf("TP%d prefill %d step %d greedy differs", ranks, n, step)
+					}
+					token = argmax(out)
+				}
+				if err := cache.Reset(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkTensorParallel measures TP1/TP2/TP4 decode throughput. The decode path shards q heads
+// and the FFN and reduces both partials; the TP ranks replicate the KV cache.
 func BenchmarkTensorParallel(b *testing.B) {
 	path := realModelPath(b)
-	spec := os.Getenv("ORBIX_PP_DEVICES")
-	if spec == "" {
-		spec = "4,5,6,7"
-	}
-	var all []int
-	for _, f := range strings.Split(spec, ",") {
-		n, err := strconv.Atoi(strings.TrimSpace(f))
-		if err != nil || n < 0 {
-			b.Fatalf("ORBIX_PP_DEVICES %q: bad device %q", spec, f)
-		}
-		all = append(all, n)
-	}
-	if len(all) < 4 {
-		b.Fatalf("ORBIX_PP_DEVICES needs four devices, got %v", all)
-	}
+	all := gpuParallelDevices(b, 4)
 	batch := decodeBatchSize(b)
 	for _, ranks := range []int{1, 2, 4} {
 		name := fmt.Sprintf("tp%d", ranks)

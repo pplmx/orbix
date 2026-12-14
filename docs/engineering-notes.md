@@ -365,3 +365,11 @@ int32 参考逐元素相等（A/B 取 [-8,7]），即 fragment 公式、每个 b
 64×128×8 仍与 CPU 参考逐元素相等。下一步是在真实 GEMM 形状（lm_head/FFN）上测延迟与
 FP32 的相对 logits 误差，再谈接入；单个输出 tile 目前固定 16×8 且一个 warp，warp 内/间
 的 K 切分与更多输出列还没做。
+
+**scale 与精度不能省。** 当前探针直接把 s4 值累加，而 Q4_0 每 32 个权重有一个 f16
+scale；mma 的 K 维求和把 scale 混掉了。可实现的形状是把量化组改为 64 个权重（正好一个
+mma K tile）：每个 k-tile 用 C=0 单独算 partial，再在 FP32 里
+`acc += scale[group] * partial`，代价是 mma 数量翻倍加每组的标量乘加，换来正确的
+dequant。即使如此，plain int4 的量化误差也远大于 1e-3，必须按 handover 的“残差补偿”
+设计（高精度通道、per-group correction 等）才能谈接入；当前无 scale 的内核只用于验证
+指令/fragment/packed 布局，它的延迟不能当作真实 GEMM 的收益。

@@ -1730,8 +1730,8 @@ not translate into a large per-card memory win.
 Qwen2.5-0.5B Q4_0, one host and session, `go test -run '^$' -bench '^BenchmarkTensorParallel$'
 -benchtime=1x -count=3` with `ORBIX_PP_DEVICES=4,5,6,7` and `ORBIX_BENCH_BATCH` 1 or 8. Each cell
 is the median of three runs; the single-device row was re-measured at every stage. The stages are
-the per-layer dispatch/synchronize path (`0032ccf`), the fused token (`5f18dff`), and the batch
-collectives; load average ranged from 5 to 44 across the runs.
+the per-layer dispatch/synchronize path (`0032ccf`), the fused token (`5f18dff`), the batch
+collectives, and the batched final norm/lm_head; load average ranged from 5 to 44 across the runs.
 
 | stage          | batch | single | TP2   | TP4   |
 | -------------- | ----- | ------ | ----- | ----- |
@@ -1741,6 +1741,7 @@ collectives; load average ranged from 5 to 44 across the runs.
 | per-layer      | 8     | 315.7  | 157.7 | 129.7 |
 | fused token    | 8     | 320.5  | 301.7 | 296.9 |
 | batch collect  | 8     | 315.9  | 397.5 | 408.1 |
+| batched final  | 8     | 309.6  | 414.2 | 423.7 |
 
 The fused-token stage removed 48 dispatches and 48 stream synchronizations per token and
 preloaded the rope rows, lifting single-stream TP by 1.9x (TP2) and 2.2x (TP4) to within 3.6-7%
@@ -1749,6 +1750,14 @@ step issues 48 all-reduces (two per layer) instead of 384, with each payload eig
 TP2 rose from 301.7 to 397.5 tok/s and TP4 from 296.9 to 408.1, which is 1.26x and 1.29x faster
 than the 315.9 tok/s single device — the first configuration in which TP beats one card. Batch 1
 is unchanged within noise (266.3 and 254.0 against 283.8).
+
+The batched-final stage then removed the per-sequence tail: rank 0 previously ran one
+norm/lm_head/download/sync per sequence, so *n* row-wise GEMVs read the 544 MiB lm_head eight
+times and synchronized eight times. It now normalizes all rows in one launch and projects them
+with one GEMM, reading the weights once and synchronizing once. TP2 rose from 397.5 to 414.2
+tok/s and TP4 from 408.1 to 423.7, 1.34x and 1.37x the 309.6 tok/s single device measured in the
+adjacent control run. No other stage was re-measured for that row because the single-token path
+and the layer loop are untouched.
 
 The amortized call count is 96 per batch step for TP2 and 192 for TP4, which is 12 and 24 per
 token at batch 8; bytes per token are unchanged at 344,064 and 688,128 because the payload grows
@@ -1765,6 +1774,12 @@ per rank), one rank's collective does not overlap the other's compute, attention
 replicated, and only rank 0 holds lm_head. NCCL buffers and the primary context add some memory.
 The next steps are overlap across sequences, P2P communication, and KV/lm_head sharding; none are
 in this prototype.
+
+NCCL's protocol and algorithm are left at its defaults. A sweep on this host found one
+workload-dependent setting worth knowing about rather than baking in: `NCCL_ALGO=Tree
+NCCL_PROTO=LL` moved TP4 batch-1 from 253-255 to 265-270 tok/s in an ABBA test, did nothing for
+TP2, and cost about 3.5% at batch 8 (408 to 393). It is an environment knob for a batch-1
+deployment, not a default.
 
 ### Prefill
 

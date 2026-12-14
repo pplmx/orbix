@@ -616,12 +616,14 @@ func (g *GPU) DeviceTPTokenNCCL(seq, pos int, x []float32, cos, sin [][]float32)
 // one all-reduce partial per sequence, plus that step's whole rope table. They are allocated on
 // first use and grown to the largest batch seen; the single-token path never allocates them.
 type tpBatchBuffers struct {
-	rows    int
-	x       cuda.Buffer
-	partial cuda.Buffer
-	rope    cuda.Buffer
-	xPin    cuda.HostBuffer
-	ropePin cuda.HostBuffer
+	rows      int
+	x         cuda.Buffer
+	partial   cuda.Buffer
+	rope      cuda.Buffer
+	logits    cuda.Buffer
+	xPin      cuda.HostBuffer
+	ropePin   cuda.HostBuffer
+	logitsPin cuda.HostBuffer
 }
 
 // ensure grows the buffers to rows sequences. A failed allocation leaves the state empty rather
@@ -660,6 +662,16 @@ func (b *tpBatchBuffers) ensure(ctx *cuda.Context, cfg DeviceAttentionConfig, ro
 		return fmt.Errorf("qmat: alloc pinned TP batch rope: %w", err)
 	}
 	b.ropePin = pin
+	if cfg.Final {
+		if b.logits, err = ctx.Alloc(rows * cfg.VocabSize * 4); err != nil {
+			_ = b.free(ctx)
+			return fmt.Errorf("qmat: alloc TP batch logits: %w", err)
+		}
+		if b.logitsPin, err = ctx.AllocHost(rows * cfg.VocabSize * 4); err != nil {
+			_ = b.free(ctx)
+			return fmt.Errorf("qmat: alloc pinned TP batch logits: %w", err)
+		}
+	}
 	b.rows = rows
 	return nil
 }
@@ -667,7 +679,7 @@ func (b *tpBatchBuffers) ensure(ctx *cuda.Context, cfg DeviceAttentionConfig, ro
 // free releases the batch buffers; the zero value is reusable.
 func (b *tpBatchBuffers) free(ctx *cuda.Context) error {
 	var errs []error
-	for _, buf := range []*cuda.Buffer{&b.x, &b.partial, &b.rope} {
+	for _, buf := range []*cuda.Buffer{&b.x, &b.partial, &b.rope, &b.logits} {
 		if buf.Size() > 0 {
 			if err := ctx.Free(*buf); err != nil {
 				errs = append(errs, err)
@@ -675,7 +687,7 @@ func (b *tpBatchBuffers) free(ctx *cuda.Context) error {
 			*buf = cuda.Buffer{}
 		}
 	}
-	for _, pin := range []*cuda.HostBuffer{&b.xPin, &b.ropePin} {
+	for _, pin := range []*cuda.HostBuffer{&b.xPin, &b.ropePin, &b.logitsPin} {
 		if pin.Size() > 0 {
 			if err := ctx.FreeHost(*pin); err != nil {
 				errs = append(errs, err)
@@ -806,15 +818,39 @@ func (g *GPU) DeviceTPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][]
 		launches := 13 * n * cfg.Layers
 		outRows := 2 * n * cfg.Layers
 		if cfg.Final {
+			// One norm launch for every row, then one GEMM for every row: n row-wise GEMVs
+			// would read the lm_head weights -- the largest matrix on this rank -- n times,
+			// and the download would synchronize n times.
+			in, wt, on := b.x.Ptr(), st.attn.outputNorm.Ptr(), b.partial.Ptr()
+			hiddenArg := int32(cfg.Hidden)
+			epsArg := cfg.Epsilon
+			if err := st.attn.rmsK.LaunchOn(fast.stream, cuda.Dim3{X: uint32(n), Y: 1, Z: 1},
+				cuda.Dim3{X: 256, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&in), unsafe.Pointer(&wt), unsafe.Pointer(&on),
+					unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
+				return err
+			}
+			lmBuf, ok := fast.mats[cfg.LMHead]
+			if !ok {
+				return fmt.Errorf("qmat: TP lm_head disappeared")
+			}
+			if err := gemmRows(fast.handle, lmBuf.Ptr(), b.partial.Ptr(), b.logits.Ptr(),
+				n, cfg.VocabSize, cfg.Hidden); err != nil {
+				return err
+			}
+			if err := st.ctx.CopyFromAsync(fast.stream, b.logitsPin, b.logits,
+				n*cfg.VocabSize*4); err != nil {
+				return fmt.Errorf("qmat: download TP batch logits: %w", err)
+			}
+			if err := fast.stream.Sync(); err != nil {
+				return fmt.Errorf("qmat: sync TP batch logits: %w", err)
+			}
+			host := b.logitsPin.Float32s()
 			out = make([][]float32, n)
 			for i := range n {
-				logits, err := st.tpFinishRow(row(i))
-				if err != nil {
-					return err
-				}
-				out[i] = logits
+				out[i] = append([]float32(nil), host[i*cfg.VocabSize:(i+1)*cfg.VocabSize]...)
 			}
-			launches += 2 * n
+			launches += 2
 			outRows += n
 		} else if err := fast.stream.Sync(); err != nil {
 			// The next batch step overwrites the pinned upload buffers; this sync makes the

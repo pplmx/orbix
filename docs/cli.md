@@ -137,7 +137,7 @@ Prefill also runs on the device: each rank keeps the full KV, computes its q-hea
 FFN shard, and all-reduces both partials per layer; rank 0 writes the logits. Decode queues a
 whole step in one dispatch and, for a batch, groups each layer's all-reduce across the sequences:
 batch-1 measured TP2 266 tok/s and TP4 254 against 284 on one device (medians), and batch-8
-measured 398 and 408 against 316, so TP is faster than one card at batch 8. Prefill gains from
+measured 414 and 424 against 310, so TP is faster than one card at batch 8. Prefill gains from
 the shard: at 4k, TP2 measured 448 ms and TP4 334 ms against 699 ms on one device.
 [Performance](performance.md#tensor-parallel) has the numbers, the per-token all-reduce byte
 count, and the remaining work.

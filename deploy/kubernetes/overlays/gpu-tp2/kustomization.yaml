@@ -2,7 +2,7 @@
 # across them. Attention heads and the FFN are split; the KV cache and the norms are replicated,
 # so memory does not halve. Prefill gains from the split (4k TP2 448 ms against 699 ms on one
 # card), and decode is at parity single-stream (266 against 284 tok/s) and ahead of one card at
-# batch 8 (398 against 316); docs/performance.md, "Tensor parallel" has the numbers.
+# batch 8 (414 against 310); docs/performance.md, "Tensor parallel" has the numbers.
 #
 # It inherits the runtime class, selector, toleration, securityContext and probes from
 # ../gpu-common and patches the GPU count, the CPU quota, the args, the rollout strategy, the PDB

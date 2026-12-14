@@ -16,7 +16,7 @@
 - decode：约 **275–299 tok/s**（batch-8 约 310–321）
 - prefill：4k **0.86s**、8k **2.19s**（CPU 分别约 66s / 215s）
 - TP prefill：4k TP2 **448ms**、TP4 **334ms**（单卡 GPUFull 约 699ms；3 次中位数）
-- TP decode：batch-1 TP2 **266 tok/s**、TP4 **254**（单卡 284）；batch-8 **398/408**（单卡 316），首次超过单卡约 1.26–1.29×
+- TP decode：batch-1 TP2 **266 tok/s**、TP4 **254**（单卡 284）；batch-8 **414/424**（单卡 310），约 1.34–1.37×
 - PP4 batch-8：**647.7 tok/s**
 - DCP2 prefill 4k：**594ms**
 - EP2 TinyMixtral：单流 **113 tok/s**，batch-8 **115–121**，CPU 约 45
@@ -61,7 +61,7 @@
 | GPU fast              | `--gpu-device N --gpu-fast`                                   | Qwen            | 非逐位，1e-3                     | 87–92 tok/s                                                                                                               |
 | GPU full 单卡         | `--gpu-device N --gpu-fast --gpu-full`                        | Qwen            | decode + prefill 全 GPU          | 287–300 tok/s；4k prefill 0.86s                                                                                           |
 | PP4                   | `--gpu-devices 4,5,6,7 --parallel pp --gpu-fast --gpu-full`   | Qwen            | 正确；batch 有收益               | batch8 647.7；单流 236（气泡）                                                                                            |
-| TP2/TP4               | `--gpu-devices 4,5[,...] --parallel tp --gpu-fast --gpu-full` | Qwen            | 正确；prefill/decode 都已 GPU 化 | prefill 4k TP2 448ms / TP4 334ms；decode batch-1 266/254、batch-8 398/408（single 284/316）；每 batch step 96/192 次 NCCL |
+| TP2/TP4               | `--gpu-devices 4,5[,...] --parallel tp --gpu-fast --gpu-full` | Qwen            | 正确；prefill/decode 都已 GPU 化 | prefill 4k TP2 448ms / TP4 334ms；decode batch-1 266/254、batch-8 414/424（single 284/310）；每 batch step 96/192 次 NCCL |
 | EP2                   | `--gpu-devices 4,5 --parallel ep --gpu-fast`                  | TinyMixtral MoE | 正确                             | 113/115–121 vs CPU 45                                                                                                     |
 | DCP2                  | `--gpu-devices 4,5 --parallel dcp --gpu-fast --gpu-full`      | Qwen            | 正确；prefill 已 GPU 化          | 4k prefill 594ms；decode 51.7ms/step(4k)                                                                                  |
 | PCP2                  | 仅内部函数                                                    | Qwen            | 顺序原型，未 wired               | 4k 51.0s vs CPU 64.9s；**不是并行 rank**                                                                                  |
@@ -238,7 +238,7 @@ go test -run '^$' -bench '^BenchmarkTensorParallel$' -benchtime=1x -count=3 -v \
 
 ## 9. 已知限制/风险
 
-1. **TP batch-1 仍略慢于单卡**：batch-8 已做到 398/408 tok/s（单卡 316），但 batch-1 的每 step 48 次 collective 仍在关键路径上（266/254 vs 284）；KV 复制、rank 间无 overlap。下一步是跨序列 overlap、P2P 与 KV/lm_head 分片。
+1. **TP batch-1 仍略慢于单卡**：batch-8 已做到 414/424 tok/s（单卡 310），但 batch-1 的每 step 48 次 collective 仍在关键路径上（266/254 vs 284）；KV 复制、rank 间无 overlap。下一步是跨序列 overlap、P2P 与 KV/lm_head 分片。
 2. **PP 单流慢**：流水气泡；batch-8 才有收益；stage 间 hidden 走 host。
 3. **EP attention/router 在 CPU**：per-expert host dispatch，无 grouped expert GEMM。
 4. **DCP 固定 2 rank**：FFN/norm 复制；decode 仍需每层 o collective。
@@ -253,7 +253,7 @@ go test -run '^$' -bench '^BenchmarkTensorParallel$' -benchtime=1x -count=3 -v \
 
 ## 10. 下一步优先级
 
-1. **TP 通信优化（已做前两步）**：整 token 单 dispatch + rope 预上传、以及 batch 级 collective 已完成，batch-8 已超过单卡；batch-1 仍受每 step 48 次 collective 限制。下一步：跨序列 overlap、P2P、KV/lm_head 分片。
+1. **TP 通信优化（已完成三步）**：整 token 单 dispatch + rope 预上传、batch 级 collective、batch 级 final norm/lm_head 已完成，batch-8 约为单卡 1.34–1.37×；batch-1 仍受每 step 48 次 collective 限制。下一步：跨序列 overlap、P2P、KV/lm_head 分片。
 2. **自定义 int4 MMA + 残差补偿**：A100 没有库路径；需要 PTX/MMA kernel 和权重布局。
 3. **生产启用安全 profile**：`Caddyfile.secure`、每后端 `--api-key-file`/`--rate-limit` 已就绪并在 CPU 副本上端到端验证；缺生产证书与 GPU 池的实际启用。
 4. **K8s 实战**：push/pin 镜像、device plugin、RuntimeClass、overlay 实际 apply。

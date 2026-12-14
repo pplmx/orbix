@@ -285,6 +285,7 @@ ORBIX_PP_DEVICES=4,5,6,7 ORBIX_CUDA_DEVICE=4 just gpu-test
 9. **GPU 镜像未 push**；K8s overlay 未实际 apply；Podman 只读根+GPU 未端到端验证。
 10. **性能数字是快照**：机器共享，load 会漂；不要当阈值。
 11. **DP 池故障切换只验证了单机**：Caddy retry 已实测；跨主机/多副本编排、GPU 挂死检测未做；失败重试对非幂等请求可能重放。
+12. **流式请求遇到副本 drain 可能收不到 `[DONE]`**：实测两次 HTTP 200 + 最终 finish_reason chunk 但无 `[DONE]`；客户端应把“流关闭但无 `[DONE]`”当失败重试，代理无法重试已开始的响应。
 
 ---
 

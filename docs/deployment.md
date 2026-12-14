@@ -928,6 +928,12 @@ SSE is not buffered by this profile: `flush_interval -1` is what keeps chunks mo
 13-15 ms (146 ms cold) against 238-410 ms totals. A buffering proxy would show the first byte
 only at the end.
 
+A kill during an active stream behaves differently: the process drains the request, so the client
+still gets HTTP 200 and the final `finish_reason` chunk, but in two runs the `[DONE]` sentinel
+never arrived (an unkilled request on the same pool does send it). Treat a closed stream without
+`[DONE]` as a possible truncation and retry the request; Caddy cannot retry once the response has
+started.
+
 In Kubernetes the same shape is
 [`overlays/gpu-dp`](../deploy/kubernetes/overlays/gpu-dp): one GPU per pod, four replicas, the
 Service balancing connections, and `maxSurge: 0` with `maxUnavailable: 1` so a four-GPU pool can

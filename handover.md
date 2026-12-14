@@ -289,7 +289,7 @@ ORBIX_PP_DEVICES=4,5,6,7 ORBIX_CUDA_DEVICE=4 just gpu-test
    探针基线（N=8、synthetic、单 warp/16 行）：lm_head ~201µs、FFN ~44µs、down ~194µs；down 的 K=4864 串行 76 个 mma，需先做 K 切分，且不能与 cuBLAS n=1 GEMV 直接比。见 `docs/engineering-notes.md`。
    split-K 原型已把 down 从 ~194µs 降到 split4 ~68-72µs（含每次 28 KB 清零），正确性对 CPU 参考通过；下一步补同形状 cuBLAS 基线与残差补偿。见 `docs/engineering-notes.md`。
    同形状 cuBLAS FP16 batch=8：lm_head 194-202µs、FFN 22.5-22.7µs、down 27.0-27.4µs；int4 探针只在 lm_head 持平，FFN/down 仍慢 2-2.5×。**当前探针不具竞争力**，接入前必须先调优到稳定打赢这个基线，再叠加残差补偿的代价。见 `docs/engineering-notes.md`。
-   试过 8 warps/block，仅 FFN/down/hidden 改善 5-6%、lm_head 退 5%，已回退；N=8 GEMV 形状上继续微调收益有限，若继续应先验证 prefill 大 N 能否摊薄 scale/atomic 开销。见 `docs/engineering-notes.md`。
+   **结论：这条线暂缓。** N=8 下比 cuBLAS FP16 慢 2–2.5×，8 warps/block 无稳定收益（已回退），残差补偿尚未开始；除非先做出 prefill 大 N 的收益证据，否则不再投入 N=8 形状的调优。见 `docs/engineering-notes.md`。
 3. **生产启用安全 profile**：`Caddyfile.secure`、每后端 `--api-key-file`/`--rate-limit` 已就绪并在 CPU 副本上端到端验证；缺生产证书与 GPU 池的实际启用。
 4. **K8s 实战**：push/pin 镜像、device plugin、RuntimeClass、overlay 实际 apply。
 5. **真多卡服务**：TP2/PP4/DCP2 的 serve 容量已测（并发 8）；单机 DP 池 kill 副本已实测（Caddy retry 后 300/300 200）；PP4/DCP2 单进程无冗余，跨主机编排未做。

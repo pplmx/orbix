@@ -432,3 +432,9 @@ block 数、提高占用率：FFN 44.4→42.1-42.8µs、down 194→185µs、hidd
 的 22.5/27.0/194-202µs 仍差 2-2.5×。占用率不是主因，这版没有稳定收益，已回退不保留。
 继续在 N=8 GEMV 形状上微调收益有限；若要继续 int4，应先看 prefill 的大 N 是否能摊薄
 scale/atomic 开销，或换一种输出 tile（更多 N 列复用一次 mma）。
+
+**暂缓决定（2026-12-15）。** 现有证据：int4 探针在 N=8 下 lm_head 与 cuBLAS FP16 持平、
+FFN/down 慢 2-2.5×；提高占用率没有稳定收益；残差补偿尚未开始，而它的额外代价只会让差距
+更大。因此不再投入这个 GEMV 形状的 kernel 调优。只有先做出 prefill 大 N（权重读取被多个
+activation 列复用）的收益证据，才值得重新评估 int4；否则维持 FP32 fast path。这个结论
+不否定 tensor-core 原型本身——fragment、packed、scale 都已验证，代码留在测试里供复用。

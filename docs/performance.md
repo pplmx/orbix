@@ -1831,6 +1831,11 @@ The pool saturates around 750 tok/s, about 2.07x one TP2 replica (361 at concurr
 p50 doubles from 8 to 16 because the eight-slot admission limit queues the extra streams. This is
 still a two-replica integration check, not a capacity guarantee.
 
+EP2 on the TinyMixtral Q8 checkpoint (`--gpu-devices 4,5 --parallel ep --gpu-fast`; EP does not
+need `--gpu-full`) also served end to end: a 16-token completion returned 200 in 0.35 s, and the
+streaming form produced 18 `data:` events plus `[DONE]`. The checkpoint advertises the model name
+`TinyMistral 248M SFT v4`, which is what a client has to send.
+
 The four-replica data-parallel pool on one host measured 1058-1096 tok/s at p50 345 ms for the
 same workload (80 requests, concurrency 8), about 3.8x one device. [`deployment.md`](deployment.md)
 documents the failure test: with the pool's retry profile, killing one of four replicas under

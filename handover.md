@@ -20,7 +20,7 @@
 - serve（并发 8、48 token 输出）：单卡 **281**、TP2 **361**、PP4 **511**、DCP2 **149** tok/s；2201-token prompt 分别 0.35–0.38 / 0.24–0.29 / 0.40–0.46 / 0.31–0.35s
 - PP4 batch-8：**647.7 tok/s**
 - DCP2 prefill 4k：**594ms**
-- EP2 TinyMixtral：单流 **113 tok/s**，batch-8 **115–121**，CPU 约 45
+- EP2 TinyMixtral：单流 **113 tok/s**，batch-8 **115–121**，CPU 约 45；serve 已端到端验证（16 token 非流式 0.35s、SSE 18 事件 + `[DONE]`）
 - 多卡副本：2×TP2 / 2×PP4 / 2×DCP2 经 Caddy kill 一个进程再重启，均 **300/300 200**；2×TP2 在并发 16 饱和约 **750 tok/s**（2.07× 单 TP2）
 - 安全与代理：`Caddyfile.secure` 在 2×TP2 GPU 池验证 TLS+API key（401/200、key SIGHUP、证书 reload）；SSE 不被缓冲（TTFB 13–15ms）；限流按后端进程计
 

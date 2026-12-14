@@ -416,6 +416,12 @@ and read the second.
   when a measurement does not match an expectation -- a reuse figure of 0 says the prompt did not
   share a prefix, whatever the throughput says.
 
+  On the TP2 GPU path the prefix is still prefilled on the CPU (the shared KV is host-resident)
+  and uploaded before decode, but the upload is cheap at moderate prompts: a 400-token prompt
+  took 3.28 s cold and 0.14-0.16 s on the next two requests, with
+  `orbix_prefix_positions_reused_total` at 800 (two hits). Long prompts still pay the CPU prefill
+  once, which is the known limit.
+
   This paragraph used to give "101.0 tok/s against 139.5 ... with the 96 reused positions
   reported", without saying which model, prompt or token counts produced it. Those figures could
   not be reproduced here: on gemma-3-270m the same shape of test shows a 1.08x gain, and no

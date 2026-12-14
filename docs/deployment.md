@@ -909,6 +909,14 @@ engine that still answers `/healthz` is not ejected. Verify that a restarted rep
 port: a duplicate start fails with `bind: address already in use` and the old process keeps
 serving.
 
+The same pattern was checked with multi-GPU replicas: two TP2 processes
+(`--gpu-devices 4,5` and `6,7`) behind one Caddy instance. The two-replica baseline was
+628.6 tok/s at p50 560 ms (80 completions of 48 tokens, concurrency 8); killing one TP2 process
+under 300 requests left 300/300 at 200 with no errors, the survivor kept serving, and the killed
+process released both of its cards. After restarting it, Caddy logged `host is up` and the pool
+returned to 663.5 tok/s at p50 557 ms. Replica redundancy therefore does not require single-GPU
+servers; PP4/DCP2 replicas were not tested.
+
 In Kubernetes the same shape is
 [`overlays/gpu-dp`](../deploy/kubernetes/overlays/gpu-dp): one GPU per pod, four replicas, the
 Service balancing connections, and `maxSurge: 0` with `maxUnavailable: 1` so a four-GPU pool can

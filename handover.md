@@ -201,6 +201,8 @@ profile（只有 5s 健康检查）得到 76×200 / 224×502：`least_conn` 把�
 `lb_try_interval 100ms` / `fail_duration 30s` 与 2s 健康检查，同一实验 300×200、0 错误；
 剩余 3 副本继续服务，重启的副本会以 `host is up` 重新加入。注意 retry 会重放请求（只在
 连接失败时安全），健康探测只看 HTTP 进程、不看 GPU，且这是单机代理。
+多卡副本同样可用：2×TP2（GPU4,5 与 6,7）在 kill 一个 TP2 进程时 300 请求全部 200，重启后
+Caddy 记录 `host is up`，池吞吐回到 ~664 tok/s（基线 ~629）。
 
 ### 7.4 观测
 
@@ -292,7 +294,7 @@ ORBIX_PP_DEVICES=4,5,6,7 ORBIX_CUDA_DEVICE=4 just gpu-test
    **结论：这条线关闭。** N=8 下比 cuBLAS FP16 慢 2–2.5×，8 warps/block 无稳定收益（已回退）；N=64 的 A 复用实验仍差约 4×/20×（FFN 123–128µs vs 28.7–30.9µs、down 613–615µs vs 29.8–30.6µs）；残差补偿未做。不再投入，N-tile 代码作为证据保留。见 `docs/engineering-notes.md`。
 3. **生产启用安全 profile**：`Caddyfile.secure`、每后端 `--api-key-file`/`--rate-limit` 已就绪并在 CPU 副本上端到端验证；缺生产证书与 GPU 池的实际启用。
 4. **K8s 实战**：push/pin 镜像、device plugin、RuntimeClass、overlay 实际 apply。
-5. **真多卡服务**：TP2/PP4/DCP2 的 serve 容量已测（并发 8）；单机 DP 池 kill 副本已实测（Caddy retry 后 300/300 200）；PP4/DCP2 单进程无冗余，跨主机编排未做。
+5. **真多卡服务**：TP2/PP4/DCP2 的 serve 容量已测（并发 8）；单机 DP 池与 **2×TP2 副本**都做过 kill/重启故障切换（300/300 200，重启后 Caddy `host is up` 并恢复吞吐）；PP4/DCP2 副本未测，跨主机编排未做。
 
 ---
 

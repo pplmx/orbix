@@ -1675,15 +1675,22 @@ start of a token and the final logits download cross PCIe. There are two NCCL co
 layer, one for attention and one for FFN. Norms, residuals, KV and the intermediate hidden are
 replicated; q/o and the FFN are sharded.
 
+`qmat.DeviceTPTokenNCCL` queues a whole token -- every layer's attention, o all-reduce, residual,
+FFN, FFN all-reduce and residual -- in one dispatch, after uploading that token's rope rows once
+into the whole-layer device table. Rank 0 finishes with the norm/lm_head and one synchronization;
+the other ranks synchronize once so their pinned upload buffers are reusable. The layer-by-layer
+calls this replaced paid a dispatch and a stream synchronization per phase, 48 of each per token
+on this model; the measurements below show that host-side cost was the dominant single-stream
+penalty, not the collective payload.
+
 NCCL uses the CUDA primary context, so the TP qmat workers open the primary context
 (`OpenGPUPrimary`) while the single-device and PP paths keep their explicit contexts. If
 `libnccl.so.2` is unavailable the TP path falls back to the host all-reduce and the banner says
 so; the fallback is also what CI without NCCL uses.
 
 `--gpu-devices 4,5,6,7 --parallel tp` (or TP2) selects it; it requires `--gpu-fast` and
-`--gpu-full`, and is exclusive with `--gpu-device`. `qmat.DeviceTPAttentionNCCL` and
-`qmat.DeviceTPFFNNCCL` run the two device phases; `attention_decode` takes a q-head start so a
-rank's local heads map to the correct GQA KV head.
+`--gpu-full`, and is exclusive with `--gpu-device`. `qmat.DeviceTPTokenNCCL` runs the token;
+`attention_decode` takes a q-head start so a rank's local heads map to the correct GQA KV head.
 
 ### Correctness
 
@@ -1695,6 +1702,11 @@ TP4, and `TestTensorParallelBatch2MatchesSingle` covers both TP2 and TP4 with a 
 also assert the head splits are 7/7 and 4/4/3/3. The `-race` sampling and the Close/release paths
 pass, including repeated model construction on the primary context.
 
+`TestTensorParallelFixture` runs TP2/TP4 against the single-device path on a synthetic Q8_0
+fixture (96 hidden, 6 q heads, 2 KV heads, 128-wide FFN), so the parallel paths stay testable
+without a real checkpoint. Its 6/2 head split makes rank 1 of TP4 cover both KV heads, which is
+the qHeadStart case a 7/7 TP2 split cannot reach.
+
 ### Memory
 
 Fast weights per rank for TP4: **881.6, 362.2, 351.8, 351.8 MiB** (rank 0 carries lm_head); total
@@ -1705,27 +1717,38 @@ not translate into a large per-card memory win.
 
 ### Performance
 
-Qwen2.5-0.5B Q4_0, `ORBIX_BENCH_WORKERS=32`, 2 s x 3:
+Qwen2.5-0.5B Q4_0, one host and session, `go test -run '^$' -bench '^BenchmarkTensorParallel$'
+-benchtime=1x -count=3` with `ORBIX_PP_DEVICES=4,5,6,7` and `ORBIX_BENCH_BATCH` 1 or 8. Each cell
+is the median of three runs; the single-device row was re-measured in both halves. "Before" is
+the per-layer dispatch/synchronize path (`0032ccf`), "after" is `DeviceTPTokenNCCL`; load
+average stayed between 5 and 25 during the runs.
 
-| path   | batch 1, tok/s (median)     | batch 8, tok/s (median)     | all-reduce/token      |
-| ------ | --------------------------- | --------------------------- | --------------------- |
-| single | 286.8, 288.2, 283.8 (286.8) | 316.7, 291.3, 316.1 (316.1) | –                     |
-| TP2    | 144.3, 142.2, 141.5 (142.2) | 151.0, 136.9, 137.2 (137.2) | 96 calls / 344,064 B  |
-| TP4    | 106.9, 114.2, 123.0 (114.2) | 134.4, 131.3, 124.8 (131.3) | 192 calls / 688,128 B |
+| path   | batch 1 before | batch 1 after | batch 8 before | batch 8 after | all-reduce/token      |
+| ------ | -------------- | ------------- | -------------- | ------------- | --------------------- |
+| single | 282.9          | 279.4         | 315.7          | 320.5         | –                     |
+| TP2    | 142.2          | 269.3         | 157.7          | 301.7         | 96 calls / 344,064 B  |
+| TP4    | 116.1          | 259.9         | 129.7          | 296.9         | 192 calls / 688,128 B |
 
-NCCL lifts TP2 single-stream from the host all-reduce's 85.4 to 142.2 tok/s and TP4 from 46.7 to
-114.2; batch8 similarly rises from 93.7 to 137.2 (TP2) and 52.6 to 131.3 (TP4). TP2 is still
-about 2x slower than one device, and TP4 about 2.5x, because each layer still has two host-issued
-collectives and the ranks cannot overlap attention and FFN. The per-token collective count is
-unchanged at 96/192 calls for TP2/TP4; NCCL cuts the copy and host-sum cost, not the barrier count.
+The collectives themselves are unchanged: TP2 and TP4 still issue 96 and 192 host-side
+all-reduces per token. What changed is where they are issued from and how often the host waits.
+Fusing the token removed 48 dispatches and 48 stream synchronizations per token, and preloading
+the rope rows removed two small pinned copies per layer. Single-stream TP rose 1.9x (TP2) and
+2.2x (TP4); batch 8 rose 1.9x and 2.3x. Both are now within 3.6-7% of one device instead of
+2-2.5x slower, and TP4 trails TP2 by 1.6% at batch 8.
+
+The remaining gap is the critical-path collective: each layer's two all-reduces are serialized
+with the local compute and with each other, and nothing overlaps another sequence's work. Making
+TP faster than one card needs batch-level collectives (one all-reduce for B sequences per layer)
+or overlap across sequences, not a wider shard.
 
 CLI smoke: TP4 serve with `--max-active 8` answered four concurrent completions with 200 and shut
 down cleanly; the banner labels the all-reduce backend (`NCCL` or `host all-reduce`).
 
-Limitations: host-issued NCCL collectives, no overlap between ranks, replicated KV/KV heads,
-replicated norms/residuals/intermediate hidden, rank-0 lm_head. NCCL buffers and the primary
-context add some memory. The next steps are P2P communication that removes the host barrier,
-KV/lm_head sharding, and a batched TP scheduler; none are in this prototype.
+Limitations: 96/192 host-issued NCCL collectives per token remain on the critical path, one
+rank's collective does not overlap the other's compute, KV/KV heads and norms are replicated, and
+only rank 0 holds lm_head. NCCL buffers and the primary context add some memory. The next steps
+are batch-level collectives, overlap across sequences, and KV/lm_head sharding; none are in this
+prototype.
 
 ### Prefill
 

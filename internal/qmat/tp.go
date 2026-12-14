@@ -356,9 +356,29 @@ func (g *GPU) DeviceTPFFN(layer int, x []float32) (partial []float32, err error)
 	return partial, nil
 }
 
-// tpAttentionLocal is tpAttention for one rank's q-head slice. The qkv group is
-// [local q | full k | full v]; attention maps local head h to global qStart+h for GQA.
+// tpAttentionLocal is tpAttention for one rank's q-head slice. It uploads this layer's rope row
+// and runs the local q-head attention half. The qkv group is [local q | full k | full v];
+// attention maps local head h to global qStart+h for GQA.
 func (st *gpuState) tpAttentionLocal(seq, layer, pos int, cos, sin []float32) error {
+	half := st.attn.cfg.RopeDim / 2
+	if len(cos) < half || len(sin) < half {
+		return fmt.Errorf("qmat: TP rope row has %d/%d values, need %d", len(cos), len(sin), half)
+	}
+	copy(st.attn.cosPin.Float32s()[:half], cos[:half])
+	copy(st.attn.sinPin.Float32s()[:half], sin[:half])
+	if err := st.ctx.CopyToAsync(st.fast.stream, st.attn.cosBuf, st.attn.cosPin, half*4); err != nil {
+		return fmt.Errorf("qmat: upload TP cos: %w", err)
+	}
+	if err := st.ctx.CopyToAsync(st.fast.stream, st.attn.sinBuf, st.attn.sinPin, half*4); err != nil {
+		return fmt.Errorf("qmat: upload TP sin: %w", err)
+	}
+	return st.tpAttentionLocalDev(seq, layer, pos, st.attn.cosBuf.Ptr(), st.attn.sinBuf.Ptr())
+}
+
+// tpAttentionLocalDev is tpAttentionLocal with the layer's rope row already resident on the
+// device; cosPtr and sinPtr each address half floats. The fused token loop uploads every layer's
+// row once before its layer loop, which is why this form exists.
+func (st *gpuState) tpAttentionLocalDev(seq, layer, pos int, cosPtr, sinPtr cuda.DevicePtr) error {
 	cfg := st.attn.cfg
 	fast := st.fast
 	ls := &st.attn.layers[layer]
@@ -393,18 +413,9 @@ func (st *gpuState) tpAttentionLocal(seq, layer, pos int, cos, sin []float32) er
 			unsafe.Pointer(&qdimArg), unsafe.Pointer(&kvdimArg)}); err != nil {
 		return err
 	}
-	copy(st.attn.cosPin.Float32s()[:len(cos)], cos)
-	copy(st.attn.sinPin.Float32s()[:len(sin)], sin)
 	half := cfg.RopeDim / 2
-	if err := st.ctx.CopyToAsync(fast.stream, st.attn.cosBuf, st.attn.cosPin, half*4); err != nil {
-		return err
-	}
-	if err := st.ctx.CopyToAsync(fast.stream, st.attn.sinBuf, st.attn.sinPin, half*4); err != nil {
-		return err
-	}
 	qPtr := qkvPtr
 	kPtr := devOff(qPtr, qdim*4)
-	cosPtr, sinPtr := st.attn.cosBuf.Ptr(), st.attn.sinBuf.Ptr()
 	qHeadsArg, kvHeadsArg := int32(ls.qHeads), int32(cfg.KVHeads)
 	headDimArg, ropeDimArg := int32(cfg.HeadDim), int32(cfg.RopeDim)
 	neoxArg := int32(0)
@@ -470,123 +481,165 @@ func (g *GPU) InitNCCL(rank, nranks int, id nccl.UniqueID) error {
 	})
 }
 
-// DeviceTPAttentionNCCL runs the local q-head attention and all-reduces its o partial in-place on
-// the device. When x is non-nil it is uploaded first (the first layer of a token); later layers
-// leave the hidden row resident in xDev. The attention residual is applied on the device.
-func (g *GPU) DeviceTPAttentionNCCL(seq, layer, pos int, x, cos, sin []float32) error {
-	return g.dispatch(func(st *gpuState) error {
+// DeviceTPTokenNCCL runs one decode token through the whole TP layer stack in a single dispatch:
+// the local q-head attention, the o all-reduce and residual, then the local FFN, its all-reduce
+// and residual, for every layer. Only the final rank runs the norm/lm_head and downloads logits;
+// the other ranks return nil after enqueuing their last residual, which stays ahead of their next
+// stream operation. Collecting the whole token in one dispatch removes the per-phase host
+// round-trip and stream synchronization the layer-by-layer calls paid for each layer.
+func (g *GPU) DeviceTPTokenNCCL(seq, pos int, x []float32, cos, sin [][]float32) ([]float32, error) {
+	var out []float32
+	err := g.dispatch(func(st *gpuState) error {
 		if st.attn == nil || st.nccl == nil {
-			return fmt.Errorf("qmat: device TP attention/NCCL is not initialized")
+			return fmt.Errorf("qmat: device TP token/NCCL is not initialized")
 		}
 		cfg := st.attn.cfg
 		fast := st.fast
-		if x != nil {
-			if len(x) < cfg.Hidden {
-				return fmt.Errorf("qmat: TP input has %d values, need %d", len(x), cfg.Hidden)
-			}
-			if err := fast.ensureX(st.ctx, cfg.Hidden); err != nil {
-				return err
-			}
-			copy(fast.xPin.Float32s()[:cfg.Hidden], x[:cfg.Hidden])
-			if err := st.ctx.CopyToAsync(fast.stream, st.attn.xDev, fast.xPin, cfg.Hidden*4); err != nil {
-				return err
+		if seq < 0 || seq >= cfg.MaxSeqs {
+			return fmt.Errorf("qmat: TP sequence %d outside [0,%d)", seq, cfg.MaxSeqs)
+		}
+		if pos < 0 || pos >= cfg.MaxPos {
+			return fmt.Errorf("qmat: TP position %d outside [0,%d)", pos, cfg.MaxPos)
+		}
+		if len(x) < cfg.Hidden {
+			return fmt.Errorf("qmat: TP input has %d values, need %d", len(x), cfg.Hidden)
+		}
+		half := cfg.RopeDim / 2
+		if len(cos) != cfg.Layers || len(sin) != cfg.Layers {
+			return fmt.Errorf("qmat: TP token has %d/%d rope layers, want %d",
+				len(cos), len(sin), cfg.Layers)
+		}
+		for l := range cfg.Layers {
+			if len(cos[l]) < half || len(sin[l]) < half {
+				return fmt.Errorf("qmat: TP layer %d rope has %d/%d values, need %d",
+					l, len(cos[l]), len(sin[l]), half)
 			}
 		}
-		if err := st.tpAttentionLocal(seq, layer, pos, cos, sin); err != nil {
+		if err := fast.ensureX(st.ctx, cfg.Hidden); err != nil {
 			return err
 		}
-		if err := st.nccl.AllReduce(uintptr(st.attn.oBuf.Ptr()), cfg.Hidden, fast.stream.Handle()); err != nil {
-			return err
+		copy(fast.xPin.Float32s()[:cfg.Hidden], x[:cfg.Hidden])
+		if err := st.ctx.CopyToAsync(fast.stream, st.attn.xDev, fast.xPin, cfg.Hidden*4); err != nil {
+			return fmt.Errorf("qmat: upload TP token: %w", err)
 		}
-		if err := st.ctx.MakeCurrent(); err != nil {
-			return err
+		ropeBytes := 2 * cfg.Layers * half * 4
+		if st.attn.ropePin.Size() < ropeBytes {
+			return fmt.Errorf("qmat: TP rope pin is %d bytes, need %d", st.attn.ropePin.Size(), ropeBytes)
 		}
-		xPtr, oPtr := st.attn.xDev.Ptr(), st.attn.oBuf.Ptr()
+		rope := st.attn.ropePin.Float32s()
+		for l := range cfg.Layers {
+			copy(rope[l*half:(l+1)*half], cos[l][:half])
+			copy(rope[(cfg.Layers+l)*half:(cfg.Layers+l+1)*half], sin[l][:half])
+		}
+		if err := st.ctx.CopyToAsync(fast.stream, st.attn.ropeDev, st.attn.ropePin, ropeBytes); err != nil {
+			return fmt.Errorf("qmat: upload TP rope tables: %w", err)
+		}
 		hiddenArg := int32(cfg.Hidden)
-		if err := st.attn.residualK.LaunchOn(fast.stream,
-			cuda.Dim3{X: uint32((cfg.Hidden + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
-			[]unsafe.Pointer{unsafe.Pointer(&xPtr), unsafe.Pointer(&oPtr), unsafe.Pointer(&hiddenArg)}); err != nil {
-			return err
+		reduce := func(buf cuda.DevicePtr) error {
+			if err := st.nccl.AllReduce(uintptr(buf), cfg.Hidden, fast.stream.Handle()); err != nil {
+				return err
+			}
+			return st.ctx.MakeCurrent()
 		}
-		if err := fast.stream.Sync(); err != nil {
-			return fmt.Errorf("qmat: sync NCCL attention: %w", err)
+		residual := func(add cuda.DevicePtr) error {
+			xPtr, addPtr := st.attn.xDev.Ptr(), add
+			return st.attn.residualK.LaunchOn(fast.stream,
+				cuda.Dim3{X: uint32((cfg.Hidden + 127) / 128), Y: 1, Z: 1},
+				cuda.Dim3{X: 128, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&xPtr), unsafe.Pointer(&addPtr),
+					unsafe.Pointer(&hiddenArg)})
+		}
+		for l := range cfg.Layers {
+			cosPtr := devOff(st.attn.ropeDev.Ptr(), l*half*4)
+			sinPtr := devOff(st.attn.ropeDev.Ptr(), (cfg.Layers+l)*half*4)
+			if err := st.tpAttentionLocalDev(seq, l, pos, cosPtr, sinPtr); err != nil {
+				return err
+			}
+			if err := reduce(st.attn.oBuf.Ptr()); err != nil {
+				return err
+			}
+			if err := residual(st.attn.oBuf.Ptr()); err != nil {
+				return err
+			}
+			if err := st.tpFFN(l); err != nil {
+				return err
+			}
+			if err := reduce(st.attn.ffnOutBuf.Ptr()); err != nil {
+				return err
+			}
+			if err := residual(st.attn.ffnOutBuf.Ptr()); err != nil {
+				return err
+			}
+		}
+		launches := 13 * cfg.Layers
+		rows := 2 * cfg.Layers
+		if cfg.Final {
+			var err error
+			out, err = st.tpFinishDevice()
+			if err != nil {
+				return err
+			}
+			launches += 2
+			rows++
+		} else if err := fast.stream.Sync(); err != nil {
+			// The next token reuses the pinned upload buffers; this sync is what makes "the
+			// copy has consumed them" a fact rather than a timing assumption.
+			return fmt.Errorf("qmat: sync TP token: %w", err)
 		}
 		g.calls.Add(1)
-		g.launches.Add(9)
-		g.rows.Add(uint64(cfg.Hidden))
+		g.launches.Add(uint64(launches))
+		g.rows.Add(uint64(cfg.Hidden * rows))
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
-// DeviceTPFFNNCCL runs the local FFN shard, all-reduces its partial on the device, and applies the
-// FFN residual to the resident hidden.
-func (g *GPU) DeviceTPFFNNCCL(layer int) error {
-	return g.dispatch(func(st *gpuState) error {
-		if st.attn == nil || st.nccl == nil {
-			return fmt.Errorf("qmat: device TP FFN/NCCL is not initialized")
-		}
-		cfg := st.attn.cfg
-		fast := st.fast
-		if err := st.tpFFN(layer); err != nil {
-			return err
-		}
-		if err := st.nccl.AllReduce(uintptr(st.attn.ffnOutBuf.Ptr()), cfg.Hidden, fast.stream.Handle()); err != nil {
-			return err
-		}
-		if err := st.ctx.MakeCurrent(); err != nil {
-			return err
-		}
-		xPtr, fPtr := st.attn.xDev.Ptr(), st.attn.ffnOutBuf.Ptr()
-		hiddenArg := int32(cfg.Hidden)
-		if err := st.attn.residualK.LaunchOn(fast.stream,
-			cuda.Dim3{X: uint32((cfg.Hidden + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
-			[]unsafe.Pointer{unsafe.Pointer(&xPtr), unsafe.Pointer(&fPtr), unsafe.Pointer(&hiddenArg)}); err != nil {
-			return err
-		}
-		if err := fast.stream.Sync(); err != nil {
-			return fmt.Errorf("qmat: sync NCCL FFN: %w", err)
-		}
-		g.calls.Add(1)
-		g.launches.Add(5)
-		g.rows.Add(uint64(cfg.Hidden))
-		return nil
-	})
+// tpFinishDevice runs the final norm and lm_head over the resident hidden and downloads logits.
+func (st *gpuState) tpFinishDevice() ([]float32, error) {
+	if st.attn == nil || !st.attn.cfg.Final {
+		return nil, fmt.Errorf("qmat: device TP finish is not initialized on a final rank")
+	}
+	cfg := st.attn.cfg
+	lmBuf, ok := st.fast.mats[cfg.LMHead]
+	if !ok {
+		return nil, fmt.Errorf("qmat: TP lm_head disappeared")
+	}
+	hiddenArg := int32(cfg.Hidden)
+	epsArg := cfg.Epsilon
+	in, wt, on := st.attn.xDev, st.attn.outputNorm, st.attn.xnDev
+	if err := st.attn.rmsK.LaunchOn(st.fast.stream, cuda.Dim3{X: 1, Y: 1, Z: 1}, cuda.Dim3{X: 256, Y: 1, Z: 1},
+		[]unsafe.Pointer{unsafe.Pointer(&in), unsafe.Pointer(&wt), unsafe.Pointer(&on),
+			unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
+		return nil, err
+	}
+	if err := st.fast.handle.SgemvRowMajor(uintptr(lmBuf.Ptr()), uintptr(st.attn.xnDev.Ptr()),
+		uintptr(st.attn.logitsDev.Ptr()), cfg.VocabSize, cfg.Hidden); err != nil {
+		return nil, err
+	}
+	if err := st.ctx.CopyFromAsync(st.fast.stream, st.attn.logitsPin, st.attn.logitsDev, cfg.VocabSize*4); err != nil {
+		return nil, fmt.Errorf("qmat: download TP logits: %w", err)
+	}
+	if err := st.fast.stream.Sync(); err != nil {
+		return nil, fmt.Errorf("qmat: sync TP finish: %w", err)
+	}
+	return append([]float32(nil), st.attn.logitsPin.Float32s()[:cfg.VocabSize]...), nil
 }
 
 // DeviceTPFinishDevice runs the final norm and lm_head over the resident xDev and downloads logits.
 func (g *GPU) DeviceTPFinishDevice() ([]float32, error) {
-	out := make([]float32, 0)
+	var out []float32
 	err := g.dispatch(func(st *gpuState) error {
-		if st.attn == nil || !st.attn.cfg.Final {
-			return fmt.Errorf("qmat: device TP finish is not initialized on a final rank")
-		}
-		cfg := st.attn.cfg
-		lmBuf, ok := st.fast.mats[cfg.LMHead]
-		if !ok {
-			return fmt.Errorf("qmat: TP lm_head disappeared")
-		}
-		hiddenArg := int32(cfg.Hidden)
-		epsArg := cfg.Epsilon
-		in, wt, on := st.attn.xDev, st.attn.outputNorm, st.attn.xnDev
-		if err := st.attn.rmsK.LaunchOn(st.fast.stream, cuda.Dim3{X: 1, Y: 1, Z: 1}, cuda.Dim3{X: 256, Y: 1, Z: 1},
-			[]unsafe.Pointer{unsafe.Pointer(&in), unsafe.Pointer(&wt), unsafe.Pointer(&on),
-				unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
+		var err error
+		out, err = st.tpFinishDevice()
+		if err != nil {
 			return err
 		}
-		if err := st.fast.handle.SgemvRowMajor(uintptr(lmBuf.Ptr()), uintptr(st.attn.xnDev.Ptr()),
-			uintptr(st.attn.logitsDev.Ptr()), cfg.VocabSize, cfg.Hidden); err != nil {
-			return err
-		}
-		if err := st.ctx.CopyFromAsync(st.fast.stream, st.attn.logitsPin, st.attn.logitsDev, cfg.VocabSize*4); err != nil {
-			return fmt.Errorf("qmat: download TP logits: %w", err)
-		}
-		if err := st.fast.stream.Sync(); err != nil {
-			return fmt.Errorf("qmat: sync TP finish: %w", err)
-		}
-		out = append([]float32(nil), st.attn.logitsPin.Float32s()[:cfg.VocabSize]...)
 		g.calls.Add(1)
 		g.launches.Add(2)
-		g.rows.Add(uint64(cfg.Hidden))
+		g.rows.Add(uint64(st.attn.cfg.Hidden))
 		return nil
 	})
 	if err != nil {

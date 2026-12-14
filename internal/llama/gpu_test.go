@@ -1,9 +1,11 @@
 package llama
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/pplmx/orbix/internal/cuda"
 	"github.com/pplmx/orbix/internal/gguftest"
 )
 
@@ -40,5 +42,96 @@ func TestGPUDeviceRequiresEncodedWeights(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "no Q4_0/Q8_0 matrices") || !strings.Contains(err.Error(), "device 0") {
 		t.Fatalf("error = %v, want it to name the device and the missing encoded matrices", err)
+	}
+}
+
+// TestTensorParallelFixture checks TP2/TP4 against the single-device whole-layer path on a
+// synthetic quantized fixture. The real-checkpoint parallel tests need a model under /tmp and a
+// mostly idle GPU; this one needs neither, so the parallel paths stay testable on a shared host.
+// The shape also gives qHeadStart something to prove: 6 q heads over 2 KV heads is a group of 3,
+// and TP4 splits the heads 2/2/1/1, so rank 1's slice covers both KV heads.
+// The single-device reference sets gpuAll because the selective upload's 64M-element floor
+// selects no matrix in a fixture this small.
+func TestTensorParallelFixture(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64}
+	path := writeQuantizedTiny(t, c, denseProjections(c.layers))
+	all := gpuParallelDevices(t, 4)
+	refDev := all[3]
+	ref, err := NewWithOptions(path, Options{Workers: 4, GPUDevice: &refDev, GPUFast: true, GPUFull: true,
+		gpuAll: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	cfg := ref.Config()
+	prompt := make([]int32, 8)
+	for i := range prompt {
+		prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+	refCache, err := NewKVCache(cfg, c.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := ref.Prefill(refCache, prompt, 0)
+	if err != nil {
+		t.Fatalf("reference prefill: %v", err)
+	}
+	const steps = 4
+	wantSteps := make([][]float32, steps)
+	token := argmax(want)
+	for s := range steps {
+		out, err := ref.DecodeStep([]Cache{refCache}, []int32{token})
+		if err != nil {
+			t.Fatalf("reference step %d: %v", s, err)
+		}
+		wantSteps[s] = append([]float32(nil), out...)
+		token = argmax(out)
+	}
+	if err := ref.Close(); err != nil {
+		t.Fatalf("reference Close: %v", err)
+	}
+
+	for _, ranks := range []int{2, 4} {
+		t.Run(fmt.Sprintf("tp%d", ranks), func(t *testing.T) {
+			m, err := NewWithOptions(path, Options{Workers: 4, GPUFast: true, GPUFull: true,
+				GPUDevices: all[:ranks], Parallel: "tp"})
+			if err != nil {
+				t.Fatalf("TP load: %v", err)
+			}
+			t.Cleanup(func() { _ = m.Close() })
+			if heads := m.TPHeads(); len(heads) != ranks {
+				t.Fatalf("%d TP head counts for %d ranks", len(heads), ranks)
+			}
+			cache, err := NewKVCache(cfg, c.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := m.TPGPUStats()
+			got, err := m.Prefill(cache, prompt, 0)
+			if err != nil {
+				t.Fatalf("TP prefill: %v", err)
+			}
+			after := m.TPGPUStats()
+			for r := range after {
+				if after[r].Calls-before[r].Calls == 0 {
+					t.Fatalf("TP prefill did not run on rank %d; it fell back to the CPU", r)
+				}
+			}
+			compareLogits(t, fmt.Sprintf("TP%d prefill", ranks), want, got)
+			token := argmax(want)
+			for s := range steps {
+				out, err := m.DecodeStep([]Cache{cache}, []int32{token})
+				if err != nil {
+					t.Fatalf("TP%d step %d: %v", ranks, s, err)
+				}
+				compareLogits(t, fmt.Sprintf("TP%d step %d", ranks, s), wantSteps[s], out)
+				if argmax(out) != argmax(wantSteps[s]) {
+					t.Fatalf("TP%d step %d greedy differs", ranks, s)
+				}
+				token = argmax(out)
+			}
+		})
 	}
 }

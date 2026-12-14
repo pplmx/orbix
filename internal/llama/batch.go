@@ -704,9 +704,9 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 		if len(m.tp) > 0 {
 			cfg := m.W.Config
 			if m.tpNCCL {
-				// Every rank must enter each NCCL collective in the same order. The layer loop
-				// stays host-sequential, but the ranks themselves are dispatched concurrently;
-				// the hidden row and both residual adds stay on the device between phases.
+				// Every rank enters the same collectives in the same order. DeviceTPTokenNCCL
+				// queues the whole token in one dispatch, so the host does not wait for each
+				// layer's collective before launching the next; rank 0 finishes with the logits.
 				for i := range tokens {
 					cache := caches[i]
 					seq, err := m.deviceSlotFor(cache)
@@ -715,34 +715,34 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 					}
 					pos := cache.Len()
 					hidden := b.x[i*cfg.Hidden : (i+1)*cfg.Hidden]
+					cos := make([][]float32, cfg.Layers)
+					sin := make([][]float32, cfg.Layers)
 					for l := range cfg.Layers {
 						rot := m.ropeFor(l)
 						if pos >= len(rot.cos) {
 							return nil, fmt.Errorf("llama: TP position %d outside the rope table (%d)", pos, len(rot.cos))
 						}
-						first := l == 0
-						if err := m.tpRanks(func(r int, g *qmat.GPU) error {
-							var x []float32
-							if first {
-								x = hidden
-							}
-							return g.DeviceTPAttentionNCCL(seq, l, pos, x, rot.cos[pos], rot.sin[pos])
-						}); err != nil {
-							return nil, err
-						}
-						if err := m.tpRanks(func(_ int, g *qmat.GPU) error {
-							return g.DeviceTPFFNNCCL(l)
-						}); err != nil {
-							return nil, err
-						}
-						m.tpAllReduceCalls += uint64(2 * len(m.tp))
-						m.tpAllReduceBytes += uint64(2 * len(m.tp) * cfg.Hidden * 4)
+						cos[l], sin[l] = rot.cos[pos], rot.sin[pos]
 					}
-					logits, err := m.tp[0].DeviceTPFinishDevice()
-					if err != nil {
+					var logits []float32
+					if err := m.tpRanks(func(rank int, g *qmat.GPU) error {
+						out, err := g.DeviceTPTokenNCCL(seq, pos, hidden, cos, sin)
+						if err != nil {
+							return err
+						}
+						if rank == 0 {
+							logits = out
+						}
+						return nil
+					}); err != nil {
 						return nil, err
 					}
+					if len(logits) == 0 {
+						return nil, fmt.Errorf("llama: TP decode returned no logits")
+					}
 					copy(b.logits[i*cfg.VocabSize:(i+1)*cfg.VocabSize], logits)
+					m.tpAllReduceCalls += uint64(2 * len(m.tp) * cfg.Layers)
+					m.tpAllReduceBytes += uint64(2 * len(m.tp) * cfg.Layers * cfg.Hidden * 4)
 				}
 				for _, c := range caches {
 					c.setLen(c.Len() + 1)

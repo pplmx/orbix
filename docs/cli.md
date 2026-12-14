@@ -134,11 +134,13 @@ gate/up→SiLU→down shard. KV heads and the KV cache stay replicated; two NCCL
 per layer sum the attention and FFN partials, with host all-reduce as the fallback when
 `libnccl.so.2` is unavailable.
 Prefill also runs on the device: each rank keeps the full KV, computes its q-head slice and local
-FFN shard, and all-reduces both partials per layer; rank 0 writes the logits. Decode is still
-slower than one device (the two host-issued collectives per layer dominate at one row), while
-prefill gains from the shard: at 4k, TP2 measured 448 ms and TP4 334 ms against 699 ms on one
-device. [Performance](performance.md#tensor-parallel) has the numbers, the per-layer all-reduce
-byte count, and the remaining work.
+FFN shard, and all-reduces both partials per layer; rank 0 writes the logits. Decode queues a
+whole token in one dispatch: measured TP2 269 tok/s and TP4 260 against 279 on one device
+(batch 1, medians), up from 142/116 before the fused dispatch. The per-layer collectives still
+keep TP from being faster than one card. Prefill gains from the shard: at 4k, TP2 measured 448 ms
+and TP4 334 ms against 699 ms on one device.
+[Performance](performance.md#tensor-parallel) has the numbers, the per-token all-reduce byte
+count, and the remaining work.
 
 `--parallel dcp` is the context-parallel prototype: exactly two ranks split the two KV heads of
 Qwen2.5-0.5B 1/1, each rank owns the seven q heads mapped to its KV head, the o partials are

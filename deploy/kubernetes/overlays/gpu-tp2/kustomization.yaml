@@ -1,8 +1,8 @@
 # Tensor-parallel GPU overlay: one pod owns two GPUs and shards q attention heads and the FFN
 # across them. Attention heads and the FFN are split; the KV cache and the norms are replicated,
 # so memory does not halve. Prefill gains from the split (4k TP2 448 ms against 699 ms on one
-# card) while single-stream decode is still slower; docs/performance.md, "Tensor parallel" has
-# the numbers.
+# card), and after the fused token dispatch single-stream decode is within 4% of one card (269
+# against 279 tok/s); docs/performance.md, "Tensor parallel" has the numbers.
 #
 # It inherits the runtime class, selector, toleration, securityContext and probes from
 # ../gpu-common and patches the GPU count, the CPU quota, the args, the rollout strategy, the PDB

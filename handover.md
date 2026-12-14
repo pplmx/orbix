@@ -17,7 +17,7 @@
 - prefill：4k **0.86s**、8k **2.19s**（CPU 分别约 66s / 215s）
 - TP prefill：4k TP2 **448ms**、TP4 **334ms**（单卡 GPUFull 约 699ms；3 次中位数）
 - TP decode：batch-1 TP2 **266 tok/s**、TP4 **254**（单卡 284）；batch-8 **414/424**（单卡 310），约 1.34–1.37×
-- TP2 serve：8 并发、48 token 输出 **374 tok/s** vs 单卡 282；p50 1.02s vs 1.35s（2201-token prompt 0.24–0.32s vs 0.34–0.45s）
+- serve（并发 8、48 token 输出）：单卡 **281**、TP2 **361**、PP4 **511**、DCP2 **149** tok/s；2201-token prompt 分别 0.35–0.38 / 0.24–0.29 / 0.40–0.46 / 0.31–0.35s
 - PP4 batch-8：**647.7 tok/s**
 - DCP2 prefill 4k：**594ms**
 - EP2 TinyMixtral：单流 **113 tok/s**，batch-8 **115–121**，CPU 约 45
@@ -61,10 +61,10 @@
 | GPU exact output-only | `--gpu-device N`                                              | Qwen            | 稳定，逐位                       | 63.5 tok/s                                                                                                                |
 | GPU fast              | `--gpu-device N --gpu-fast`                                   | Qwen            | 非逐位，1e-3                     | 87–92 tok/s                                                                                                               |
 | GPU full 单卡         | `--gpu-device N --gpu-fast --gpu-full`                        | Qwen            | decode + prefill 全 GPU          | 287–300 tok/s；4k prefill 0.86s                                                                                           |
-| PP4                   | `--gpu-devices 4,5,6,7 --parallel pp --gpu-fast --gpu-full`   | Qwen            | 正确；batch 有收益               | batch8 647.7；单流 236（气泡）                                                                                            |
+| PP4                   | `--gpu-devices 4,5,6,7 --parallel pp --gpu-fast --gpu-full`   | Qwen            | 正确；batch 有收益               | batch8 647.7；单流 236（气泡）；serve 并发8 511 tok/s（单卡 281 的 1.82×）                                                |
 | TP2/TP4               | `--gpu-devices 4,5[,...] --parallel tp --gpu-fast --gpu-full` | Qwen            | 正确；prefill/decode 都已 GPU 化 | prefill 4k TP2 448ms / TP4 334ms；decode batch-1 266/254、batch-8 414/424（single 284/310）；每 batch step 96/192 次 NCCL |
 | EP2                   | `--gpu-devices 4,5 --parallel ep --gpu-fast`                  | TinyMixtral MoE | 正确                             | 113/115–121 vs CPU 45                                                                                                     |
-| DCP2                  | `--gpu-devices 4,5 --parallel dcp --gpu-fast --gpu-full`      | Qwen            | 正确；prefill 已 GPU 化          | 4k prefill 594ms；decode 51.7ms/step(4k)                                                                                  |
+| DCP2                  | `--gpu-devices 4,5 --parallel dcp --gpu-fast --gpu-full`      | Qwen            | 正确；prefill 已 GPU 化          | 4k prefill 594ms；decode 51.7ms/step(4k)；serve 并发8 149 tok/s（0.53×，长上下文原型）                                    |
 | PCP2                  | 仅内部函数                                                    | Qwen            | 顺序原型，未 wired               | 4k 51.0s vs CPU 64.9s；**不是并行 rank**                                                                                  |
 | DP 4 副本             | 4 个 `serve --gpu-device N` + Caddy                           | Qwen            | 生产吞吐形态                     | 4 卡约 3.36×；见 §7                                                                                                       |
 
@@ -187,9 +187,12 @@ caddy run --config deploy/gpu-parallel/Caddyfile &
 
 这是短 prompt + 混合负载，不代表长上下文。
 
-TP2 单机服务形态：把单卡命令的 `--gpu-device N` 换成 `--gpu-devices N,N+1 --parallel tp`，
-其余 flag 不变。80 请求 × 48 token、并发 8 实测 374 tok/s（单卡 282），p50 1.02s（单卡
-1.35s）；并发 1 时 270 tok/s（单卡 281）。`/metrics` 的 `orbix_gpu_*` 每个 rank 一组。
+多卡单进程服务：把单卡命令的 `--gpu-device N` 换成
+`--gpu-devices d0,... --parallel pp|tp|dcp`，其余 flag 不变。同一负载（80 请求 × 48 token、
+并发 8）实测单卡 281、TP2 361、PP4 511、DCP2 149 tok/s；p50 1.36 / 1.06 / 0.73 / 2.56s。
+2,201-token prompt 分别 0.35–0.38 / 0.24–0.29 / 0.40–0.46 / 0.31–0.35s：TP2 的长 prompt
+最快，PP4 因单序列串过 4 个 stage 反而慢于单卡。`/metrics` 的 `orbix_gpu_*` 按 rank/stage
+分组；服务退出后 GPU 均释放。
 
 ### 7.4 观测
 
@@ -244,9 +247,9 @@ go test -run '^$' -bench '^BenchmarkTensorParallel$' -benchtime=1x -count=3 -v \
 ## 9. 已知限制/风险
 
 1. **TP batch-1 仍略慢于单卡**：batch-8 已做到 414/424 tok/s（单卡 310），但 batch-1 的每 step 48 次 collective 仍在关键路径上（266/254 vs 284）；KV 复制、rank 间无 overlap。下一步是跨序列 overlap、P2P 与 KV/lm_head 分片。
-2. **PP 单流慢**：流水气泡；batch-8 才有收益；stage 间 hidden 走 host。
+2. **PP 单流慢**：流水气泡；batch-8 才有收益；stage 间 hidden 走 host；单条长 prompt 跨 4 stage 串行，serve 长 prompt 反慢于单卡。
 3. **EP attention/router 在 CPU**：per-expert host dispatch，无 grouped expert GEMM。
-4. **DCP 固定 2 rank**：FFN/norm 复制；decode 仍需每层 o collective。
+4. **DCP 固定 2 rank**：FFN/norm 复制；decode 仍需每层 o collective；不是吞吐路径（serve 并发 8 约单卡 0.53×）。
 5. **PCP 未 wired**：顺序原型，不是真并行。
 6. **prefill 只覆盖单序列**；单卡、PP4、TP2/TP4、DCP2 已 GPU 化，EP 仍 CPU。开 `--prefix-cache` 时 prefill 会退回 CPU 并在 decode 前 upload，因为 prefix index 共享的是 host KV block。
 7. **低精度全部不达标**：见 §6；不要保留未验证开关。
@@ -262,7 +265,7 @@ go test -run '^$' -bench '^BenchmarkTensorParallel$' -benchtime=1x -count=3 -v \
 2. **自定义 int4 MMA + 残差补偿**：A100 没有库路径；需要 PTX/MMA kernel 和权重布局。
 3. **生产启用安全 profile**：`Caddyfile.secure`、每后端 `--api-key-file`/`--rate-limit` 已就绪并在 CPU 副本上端到端验证；缺生产证书与 GPU 池的实际启用。
 4. **K8s 实战**：push/pin 镜像、device plugin、RuntimeClass、overlay 实际 apply。
-5. **真多卡服务**：PP4/DCP2 的容量/故障切换验证。
+5. **真多卡服务**：TP2/PP4/DCP2 的 serve 容量已测（并发 8）；故障切换与多副本编排未做。
 
 ---
 

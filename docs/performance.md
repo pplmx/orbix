@@ -1783,25 +1783,30 @@ deployment, not a default.
 
 ### Serving
 
-The engine numbers carry through to HTTP. With `serve --max-active 8 --max-queued 64` on one
-device and on TP2 (`--gpu-devices 5,6 --parallel tp`), both with `--gpu-fast --gpu-full`, 80
-non-streaming completions of 48 tokens from a 41-token prompt at concurrency 8, medians of two
-interleaved runs:
+The engine numbers carry through to HTTP. All four paths were measured back to back on the same
+host, each with `serve --max-active 8 --max-queued 64 --gpu-fast --gpu-full` and 80 non-streaming
+completions of 48 tokens from a 41-token prompt at concurrency 8, medians of two runs. The
+long-prompt column is one 2,201-token prompt with eight output tokens.
 
-| path   | tok/s | p50    | p95    |
-| ------ | ----- | ------ | ------ |
-| single | 282   | 1.35 s | 1.43 s |
-| TP2    | 374   | 1.02 s | 1.11 s |
+| path   | devices | tok/s | p50    | p95    | 2,201-token prompt |
+| ------ | ------- | ----- | ------ | ------ | ------------------ |
+| single | 1       | 281   | 1.36 s | 1.41 s | 0.35-0.38 s        |
+| TP2    | 2       | 361   | 1.06 s | 1.17 s | 0.24-0.29 s        |
+| PP4    | 4       | 511   | 0.73 s | 0.87 s | 0.40-0.46 s        |
+| DCP2   | 2       | 149   | 2.56 s | 2.71 s | 0.31-0.35 s        |
 
-TP2 measured 1.33x the throughput and about 22-24% lower latency, close to the engine's 1.34x at
-batch 8. At concurrency 1 the same workload gave 281 against 270 tok/s (TP2 4% behind), matching
-the batch-1 parity above. A 2,201-token prompt with eight output tokens answered in 0.34-0.45 s
-on one device and 0.24-0.32 s on TP2.
+PP4 gave 1.82x the single-device throughput and the lowest p50; TP2 gave 1.28x with about 22%
+lower p50; both match their engine batches. PP4's long prompt is slower than one device because a
+single sequence crosses the four stages serially. DCP2 is deliberately not a throughput path:
+halving the KV heads for long contexts is its point, so it pays a per-layer collective and
+measures 0.53x, while a 2,201-token prompt still answers in the same range as one device. At
+concurrency 1 TP2 gave 270 against 281 tok/s (4% behind), matching the batch-1 parity above.
 
-All requests returned 200, streaming completions produced the usual SSE events, both ranks'
-`orbix_gpu_*` counters advanced, and `orbix_requests_active`/`queued` returned to zero after
-each run. This is an integration check of the decode path against live servers, not a capacity
-claim for a production pool.
+Every request returned 200, streaming completions produced the usual SSE events, both ranks'
+`orbix_gpu_*` counters advanced, and `orbix_requests_active`/`queued` returned to zero. This is an
+integration check against live servers, not a capacity claim for a production pool. A second TP2
+session measured 374 tok/s against a 282 tok/s single-device control, so read the HTTP ratio as
+1.28-1.33x depending on host load.
 
 ### Prefill
 

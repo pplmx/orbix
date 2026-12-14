@@ -322,3 +322,20 @@ block 的标量 nibble 操作把内核压在约 0.28 TFLOP/s（136M FMA / 0.96 m
 在同一 shape 上按 1.6 TB/s 的带宽上限运行。4 行/warp 复用 activation 没有改变结论，
 FFN/down 反而更慢（并行度下降）。真正的低精度路径必须是 int4 tensor core（`mma.sync` s4）
 加 packed layout，而不是 CUDA-core GEMV；下次直接从那一步开始，不要重复这次测量。
+
+## int4 tensor-core MMA 的可用性探测
+
+2026-12-15 用仓库同一套 nvcc 12.9 在 sm_80 上确认指令存在，而不是只凭文档：
+
+```cuda
+asm volatile(
+    "mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32 "
+    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+    : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+```
+
+`nvcc -arch=sm_80 -cubin` 编译通过（约 3 KB cubin），说明形状与操作数个数可用：A 是 4 个
+32-bit 寄存器（每寄存器 8 个 s4），B 是 2 个，C/D 是 4 个 s32。这只证明指令存在与寄存器
+数量，fragment 内元素排布、`row.col` 的 B 转置约定与 packed 权重的对应关系仍需单独验证；
+下一步是单个 GEMM 的数值原型，不是直接接入模型。

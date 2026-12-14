@@ -250,7 +250,8 @@ go test -run '^$' -bench '^BenchmarkTensorParallel$' -benchtime=1x -count=3 -v \
 
 当前最新提交上这些门禁均通过。
 
-2026-12-15 在当前 `main` 上跑过完整 GPU 真模型套件（单卡、PP、TP、DCP、EP 共 24 个测试）：
+2026-12-15 在当前 `main` 上用 `gpu-test` 跑过完整 GPU 真模型套件（单卡、PP、TP、DCP、EP
+共 25 个测试，同一次运行 1024s）：
 
 ```bash
 MODEL=/tmp/orbix-models/qwen2.5-0.5b-instruct-q4_0.gguf \

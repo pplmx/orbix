@@ -917,6 +917,11 @@ process released both of its cards. After restarting it, Caddy logged `host is u
 returned to 663.5 tok/s at p50 557 ms. Replica redundancy therefore does not require single-GPU
 servers; PP4/DCP2 replicas were not tested.
 
+SSE is not buffered by this profile: `flush_interval -1` is what keeps chunks moving, and a
+64-token stream through Caddy produced 66 `data:` events plus `[DONE]` with time-to-first-byte
+13-15 ms (146 ms cold) against 238-410 ms totals. A buffering proxy would show the first byte
+only at the end.
+
 In Kubernetes the same shape is
 [`overlays/gpu-dp`](../deploy/kubernetes/overlays/gpu-dp): one GPU per pod, four replicas, the
 Service balancing connections, and `maxSurge: 0` with `maxUnavailable: 1` so a four-GPU pool can

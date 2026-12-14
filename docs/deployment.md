@@ -1074,6 +1074,20 @@ None of this is created by the repository:
 
 ### Capacity, replicas and the cache
 
+Measured resident device memory while serving Qwen2.5-0.5B Q4_0 with `--blocks 512
+--block-size 16 --max-active 8`, after the health check and without load, on 2026-12-15:
+
+| shape  | cards | MiB per card                  |
+| ------ | ----- | ----------------------------- |
+| single | 1     | 9201                          |
+| tp2    | 2     | 8235 / 7713                   |
+| pp4    | 4     | 2335 / 2335 / 2335 / 2855     |
+| dcp2   | 2     | 5689 / 5169                   |
+
+These are the KV arena plus the resident weights, so they move with `--blocks`, context length and
+`--max-active`; tp2 splits the projections across two cards, and pp4 holds only its stage's
+layers, while the KV arena stays per rank.
+
 - **Cards the pool needs.** `gpu` 2, `gpu-dp` 4, `gpu-pp4` 4, `gpu-tp2`/`gpu-ep2`/`gpu-dcp2` 2,
   plus host CPU and memory for the model process. GPU request == limit, so a pod schedules only
   when all of its cards are free on one node.

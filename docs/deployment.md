@@ -878,16 +878,21 @@ curl -sk -o /dev/null -w '%{http_code}\n' \
 `caddy validate` checks the profile without binding a listener:
 `ORBIX_TLS_CERT=... ORBIX_TLS_KEY=... caddy validate --config deploy/gpu-parallel/Caddyfile.secure`.
 Replace the certificate files and run
-`caddy reload --force --config deploy/gpu-parallel/Caddyfile.secure` to rotate TLS. `--force` is
-not optional: the adapted configuration is identical when only the files change, and a plain
-reload answers "config is unchanged" and keeps serving the old certificate. The admin endpoint
+`ORBIX_TLS_CERT=... ORBIX_TLS_KEY=... caddy reload --force --config deploy/gpu-parallel/Caddyfile.secure`
+to rotate TLS. The environment variables must be present on the reload as well: the profile
+references them as `{$ORBIX_TLS_CERT}`, so a reload without them fails at adaptation ("wrong
+argument count ... after 'tls'") and keeps the old certificate. `--force` is not optional: the
+adapted configuration is identical when only the files change, and a plain reload answers
+"config is unchanged" and keeps serving the old certificate. The admin endpoint
 that reload needs stays on `localhost:2019`, so do not expose it. The key file needs only a
 SIGHUP (or the 30-second poll) on each backend.
 
 A GPU-pool check (2026-12-15): two TP2 backends with `--api-key-file` behind this profile on
 :8443: no key got 401, the configured key got 200, and 160 authorized completions with one backend
-killed all returned 200; the restarted backend was re-admitted by the health check. Rate limiting
-and certificate rotation were exercised on the CPU replicas earlier, not on this GPU run.
+killed all returned 200; the restarted backend was re-admitted by the health check. Rewriting the
+key file and sending SIGHUP gave old-key 401 / new-key 200, and reloading a fresh certificate
+changed the served serial while requests stayed 200. Rate limiting was exercised on the CPU
+replicas earlier; on this pool see the per-backend note below.
 
 Rate limits are per backend process, not per pool. One TP2 backend with `--rate-limit 1
 --rate-burst 1` answered 200/429/429/429 to four immediate requests, while two replicas behind

@@ -281,7 +281,7 @@ ORBIX_PP_DEVICES=4,5,6,7 ORBIX_CUDA_DEVICE=4 just gpu-test
 5. **PCP 未 wired**：顺序原型，不是真并行。
 6. **prefill 只覆盖单序列**；单卡、PP4、TP2/TP4、DCP2 已 GPU 化，EP 仍 CPU。开 `--prefix-cache` 时 prefill 会退回 CPU 并在 decode 前 upload，因为 prefix index 共享的是 host KV block。
 7. **低精度全部不达标**：见 §6；不要保留未验证开关。
-8. **默认 Caddyfile 无 API key/TLS**；生产用 `Caddyfile.secure` + 每个后端 `--api-key-file`。CPU 副本上验证过 401/200/限流/轮换；2026-12-15 又在 2×TP2 GPU 池上验证了 TLS + key + kill 故障切换（160/160 200）。限流已验证但**按后端进程**计：单后端 1 req/s、burst 1 时 200/429/429/429，两副本各放行一次，池级目标要除以副本数；证书轮换仍未在 GPU 池单独测。
+8. **默认 Caddyfile 无 API key/TLS**；生产用 `Caddyfile.secure` + 每个后端 `--api-key-file`。CPU 副本上验证过 401/200/限流/轮换；2026-12-15 又在 2×TP2 GPU 池上验证了 TLS + key + kill 故障切换（160/160 200），并验证 key SIGHUP（旧 key 401、新 key 200）与证书 reload（序列号变化、请求仍 200）；reload 必须带 `ORBIX_TLS_*` 环境变量，否则适配失败保留旧证书。限流**按后端进程**计：单后端 1 req/s、burst 1 时 200/429/429/429，两副本各放行一次，池级目标要除以副本数。
 9. **GPU 镜像未 push**；K8s overlay 未实际 apply；Podman 只读根+GPU 未端到端验证。
 10. **性能数字是快照**：机器共享，load 会漂；不要当阈值。
 11. **DP 池故障切换只验证了单机**：Caddy retry 已实测；跨主机/多副本编排、GPU 挂死检测未做；失败重试对非幂等请求可能重放。

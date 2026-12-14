@@ -132,6 +132,30 @@ available; [Deployment](deployment.md#the-gpu-image) has the build. The distrole
 still run `gpu-info` with the driver injected -- it only needs libcuda -- so `gpu-info` passing
 does not mean the image has cuBLAS.
 
+## GPU tests on a shared host
+
+The GPU tests open device 0 by default. On a shared machine a training job or another agent
+often holds it, and `just check` can fail inside `internal/cuda` with
+`CUDA_ERROR_OUT_OF_MEMORY` — the tests are fine, the card is not free. The helpers read:
+
+- `ORBIX_CUDA_DEVICE=N` for the single-device tests (`internal/cuda`, `internal/cublas`);
+- `ORBIX_PP_DEVICES=a,b,c,d` for the four-device TP/PP/DCP tests in `internal/llama`.
+
+If the free cards are 4–7, point the helpers at them:
+
+```bash
+ORBIX_CUDA_DEVICE=4 ORBIX_PP_DEVICES=4,5,6,7 just check
+```
+
+or remap at the driver level, which also moves tests that open index 0 directly:
+
+```bash
+CUDA_VISIBLE_DEVICES=4,5,6,7 ORBIX_PP_DEVICES=0,1,2,3 just check
+```
+
+The remap form is what gets `TestContextMemInfo` onto a free card; inside the process the four
+devices are then indices 0–3. Without a CUDA driver the GPU tests skip instead of failing.
+
 ## Verifying that a test can tell right from wrong
 
 A test's discriminating power comes from changing the code and rerunning, not from reading it.

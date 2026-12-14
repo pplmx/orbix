@@ -389,14 +389,14 @@ func cmdServe(args []string) error {
 			fmt.Printf("gpu-tp:     rank %d device %d q heads %d FFN width %d, %s fast weights (%s)\n",
 				i, st.Device, heads[i], widths[i], humanBytes(st.FastWeightBytes), backend)
 		}
-		fmt.Printf("gpu-full:   whole-layer device forward, %d TP ranks (non-bit-exact; CPU prefill and sampling)\n", len(tp))
+		fmt.Printf("gpu-full:   whole-layer device forward, %d TP ranks (non-bit-exact; device prefill, sampling on the host)\n", len(tp))
 	} else if pp := eng.Model().PPGPUStats(); len(pp) > 0 {
 		ranges := eng.Model().PPRanges()
 		for i, st := range pp {
 			fmt.Printf("gpu-pp:     stage %d device %d layers [%d,%d), %s fast weights\n",
 				i, st.Device, ranges[i][0], ranges[i][1], humanBytes(st.FastWeightBytes))
 		}
-		fmt.Printf("gpu-full:   whole-layer device forward, %d PP stages (non-bit-exact; CPU prefill and sampling)\n", len(pp))
+		fmt.Printf("gpu-full:   whole-layer device forward, %d PP stages (non-bit-exact; device prefill, sampling on the host)\n", len(pp))
 	} else if st, ok := eng.Model().GPUStats(); ok {
 		fmt.Printf("gpu:        device %d, %s, %s encoded on the device "+
 			"(single-row Q4_0/Q8_0 projections; prefill and batches stay on the CPU)\n",
@@ -413,7 +413,7 @@ func cmdServe(args []string) error {
 		}
 		if *gpuFull {
 			fmt.Printf("gpu-full:   whole-layer device forward (RMSNorm/residual + KV/attention + FFN + " +
-				"final norm/lm_head; up to 8 live sequences; non-bit-exact; CPU prefill and sampling)\n")
+				"final norm/lm_head; up to 8 live sequences; non-bit-exact; device prefill, sampling on the host)\n")
 		}
 	} else if st, ok := eng.Model().GPUStats(); ok {
 		fmt.Printf("gpu:        device %d, %s, %s encoded on the device "+
@@ -431,7 +431,7 @@ func cmdServe(args []string) error {
 		}
 		if *gpuFull {
 			fmt.Printf("gpu-full:   whole-layer device forward (RMSNorm/residual + KV/attention + FFN + " +
-				"final norm/lm_head; up to 8 live sequences; non-bit-exact; CPU prefill and sampling)\n")
+				"final norm/lm_head; up to 8 live sequences; non-bit-exact; device prefill, sampling on the host)\n")
 		}
 	}
 	// Beside the weights because the two answer one question together: what this process costs,

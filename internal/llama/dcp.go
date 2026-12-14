@@ -11,8 +11,8 @@ import (
 
 // enableDCP opens two decode-context-parallel ranks. Each rank owns half the KV heads (one of
 // Qwen2.5's two) and the q heads that GQA maps to them; q/k/v and o are sharded, the o partial is
-// NCCL-all-reduced, and the RMSNorm/FFN/residual are replicated. The CPU prefill is still whole
-// model; its KV is uploaded split by KV head.
+// NCCL-all-reduced, and the RMSNorm/FFN/residual are replicated. Prefill runs the same device
+// path with the o all-reduce; a CPU fallback uploads its KV split by KV head.
 func (m *Model) enableDCP(devices []int) error {
 	cfg := m.W.Config
 	if len(devices) != 2 {
@@ -167,7 +167,7 @@ func shardKV(m *qmat.Matrix, kvStart, kvHeads, hidden, headDim int) (*qmat.Matri
 	return qmat.NewFloat32(localRows, hidden, shard)
 }
 
-// uploadDCPKV splits the CPU prefill's KV by KV head and uploads each rank's local heads.
+// uploadDCPKV splits a CPU-prefilled cache's KV by KV head and uploads each rank's local heads.
 func (m *Model) uploadDCPKV(cache Cache) error {
 	cfg := m.W.Config
 	n := cache.Len()

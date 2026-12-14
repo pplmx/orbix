@@ -226,7 +226,7 @@ go test -count=1 -run 'TestTensorParallelPrefillLongPrompt' -v ./internal/llama
 3. **EP attention/router 在 CPU**：per-expert host dispatch，无 grouped expert GEMM。
 4. **DCP 固定 2 rank**：FFN/norm 复制；decode 仍需每层 o collective。
 5. **PCP 未 wired**：顺序原型，不是真并行。
-6. **prefill 只覆盖单序列**；单卡、PP4、TP2/TP4、DCP2 已 GPU 化，EP 仍 CPU。
+6. **prefill 只覆盖单序列**；单卡、PP4、TP2/TP4、DCP2 已 GPU 化，EP 仍 CPU。开 `--prefix-cache` 时 prefill 会退回 CPU 并在 decode 前 upload，因为 prefix index 共享的是 host KV block。
 7. **低精度全部不达标**：见 §6；不要保留未验证开关。
 8. **8080 无 API key/TLS**；生产前必须加。
 9. **GPU 镜像未 push**；K8s overlay 未实际 apply；Podman 只读根+GPU 未端到端验证。

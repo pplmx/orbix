@@ -483,7 +483,7 @@ func (m *Model) ReleaseDeviceKV(cache Cache) {
 	}
 }
 
-// uploadDeviceKV copies the CPU prefill cache into the device cache, once per layer and kv head.
+// uploadDeviceKV copies a CPU-prefilled cache into the device cache, once per layer and kv head.
 // The spans are the same rows the CPU attention reads; the device layout is contiguous by head.
 func (m *Model) uploadDeviceKV(cache Cache) error {
 	cfg := m.W.Config
@@ -527,7 +527,7 @@ func (m *Model) uploadDeviceKV(cache Cache) error {
 }
 
 // enablePP opens one qmat GPU per pipeline stage, uploads only that stage's layers, and gives
-// each stage its own device-KV slots. The CPU weights stay loaded for prefill.
+// each stage its own device-KV slots. The CPU weights stay loaded for the CPU fallback.
 func (m *Model) enablePP(devices []int) error {
 	cfg := m.W.Config
 	if len(devices) < 2 {

@@ -50,6 +50,12 @@ Paged cache, on `serve`, `chat` and `bench`:
 | `--prefix-cache`           | `serve` and `bench`: reuse KV blocks across shared prompt prefixes  |
 | `--no-prefix-cache`        | `chat` only: turn reuse off, which is otherwise on for a REPL       |
 
+Reuse and device prefill share KV differently: the prefix index hands out host blocks, while
+device prefill writes only the device copy. A cache with an index therefore prefills on the CPU
+and uploads to the device before decode, even under `--gpu-full` or a parallel mode; without an
+index the GPU prefill path runs as usual. See
+[Performance](performance.md#gpu-batched-prefill).
+
 `serve`, plus `--policy`, which `bench` takes as well:
 
 | Flag                  | What it controls                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |

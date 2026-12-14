@@ -44,9 +44,9 @@ type Model struct {
 	parallelAttention bool
 	// deviceAttention keeps the single-sequence qkv projection, RoPE, KV append, attention and
 	// output projection on the device. It requires GPUFast and is an unexported experiment
-	// switch: single-device GPUFull prefills on the device too; PP/TP/DCP still run the CPU
-	// prefill and upload its KV once, and decode then uses the
-	// device cache. Exact and CPU paths are unaffected.
+	// switch: the single-device, PP, TP and DCP paths prefill on the device too; a prompt that
+	// comes from the host prefix index stays on the CPU path and uploads its KV once. Decode
+	// uses the device cache. Exact and CPU paths are unaffected.
 	deviceAttention bool
 	// pp holds one pipeline stage per entry; ppRanges are the global [start,end) layer ranges
 	// and the last stage owns the final norm/lm_head.
@@ -234,7 +234,7 @@ type Options struct {
 
 	// GPUFull keeps the whole layer on the device for up to eight live sequences: RMSNorm,
 	// qkv/o, RoPE/KV/attention, the FFN gate/up to SiLU to down segment, the residual adds and
-	// the final norm/lm_head, after a CPU prefill whose KV cache is uploaded once. It requires GPUFast (and therefore
+	// the final norm/lm_head, including a batched device prefill. It requires GPUFast (and therefore
 	// GPUDevice), is explicitly non-bit-exact, and refuses models with QK normalization,
 	// attention softcap, sliding windows or mixture-of-experts layers. The exact and CPU paths
 	// do not see it.

@@ -473,10 +473,10 @@ func argmax(v []float32) int32 {
 	return best
 }
 
-// TestGPUDeviceAttentionMatchesFast exercises the device-KV path end to end: CPU prefill, one
-// upload of the CPU cache, then decode with qkv/RoPE/KV append/attention/o projection on the
-// device. The reference is the same model's fast path with CPU attention, so the comparison
-// isolates the attention kernels and not the projection implementation.
+// TestGPUDeviceAttentionMatchesFast exercises the device-KV path end to end: GPUFull prefills and
+// decodes with qkv/RoPE/KV append/attention/o projection on the device, against the fast path,
+// which prefills on the CPU and keeps attention there. The comparison therefore covers the device
+// prefill and decode attention kernels, not only the single-row projection implementation.
 func TestGPUDeviceAttentionMatchesFast(t *testing.T) {
 	path := realModelPath(t)
 	device := gpuTestDevice(t)
@@ -534,9 +534,9 @@ func TestGPUDeviceAttentionMatchesFast(t *testing.T) {
 	t.Logf("device attention counters: calls=%d rows=%d device=%v", stats.Calls, stats.Rows, time.Duration(stats.DeviceNanos))
 }
 
-// TestGPUFullBatchMatchesFast checks the device batch path for 2, 4 and 8 sequences. Each
-// cache gets its own device KV slot; CPU prefill seeds it, and the same batched DecodeStep runs
-// once with GPUFull and once with the fast CPU-attention reference.
+// TestGPUFullBatchMatchesFast checks the device batch path for 2, 4 and 8 sequences. Each cache
+// gets its own device KV slot; both paths prefill their own cache, and the same batched DecodeStep
+// runs once with GPUFull and once with the fast CPU-attention reference.
 func TestGPUFullBatchMatchesFast(t *testing.T) {
 	path := realModelPath(t)
 	device := gpuTestDevice(t)
@@ -1441,6 +1441,94 @@ func TestTensorParallelPrefillLongPrompt(t *testing.T) {
 	}
 }
 
+// TestDevicePrefixCacheUploadsKV checks the host/device split when prefix reuse is on. The prefix
+// index shares host KV blocks, while device prefill writes only the device copy: a cache with an
+// index must take the CPU prefill path and upload, both for a partial pass and for the whole-prompt
+// hit that only runs the last position. Without that, the first request fails when it publishes a
+// block it never allocated, and a reused prompt decodes from an empty device slot.
+func TestDevicePrefixCacheUploadsKV(t *testing.T) {
+	path := realModelPath(t)
+	cpu, err := NewWithOptions(path, Options{Workers: 32})
+	if err != nil {
+		t.Fatalf("CPU load: %v", err)
+	}
+	cfg := cpu.Config()
+	const promptLen, decodeSteps = 32, 4
+	prompt := make([]int32, promptLen)
+	for i := range prompt {
+		prompt[i] = int32((i*11 + 3) % cfg.VocabSize)
+	}
+	refCache, err := NewKVCache(cfg, promptLen+decodeSteps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := cpu.Prefill(refCache, prompt, 0)
+	if err != nil {
+		t.Fatalf("CPU prefill: %v", err)
+	}
+	wantSteps := make([][]float32, decodeSteps)
+	token := argmax(want)
+	for step := range decodeSteps {
+		out, err := cpu.DecodeStep([]Cache{refCache}, []int32{token})
+		if err != nil {
+			t.Fatalf("CPU step %d: %v", step, err)
+		}
+		wantSteps[step] = append([]float32(nil), out...)
+		token = argmax(out)
+	}
+	if err := cpu.Close(); err != nil {
+		t.Fatalf("CPU Close: %v", err)
+	}
+
+	all := gpuParallelDevices(t, 2)
+	modes := []struct {
+		name string
+		opts Options
+	}{
+		{"single", Options{Workers: 32, GPUDevice: &all[0], GPUFast: true, GPUFull: true}},
+		{"tp2", Options{Workers: 32, GPUDevices: all[:2], Parallel: "tp", GPUFast: true, GPUFull: true}},
+	}
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := NewWithOptions(path, tc.opts)
+			if err != nil {
+				t.Fatalf("load: %v", err)
+			}
+			t.Cleanup(func() { _ = m.Close() })
+			pool, err := NewBlockPool(cfg, BlockPoolOptions{Blocks: 64, BlockSize: 4})
+			if err != nil {
+				t.Fatalf("block pool: %v", err)
+			}
+			pool.EnablePrefixCache()
+			run := func(what string, cache *PagedKVCache, reused int) {
+				t.Helper()
+				got, err := m.PrefillWithPrefix(cache, prompt, 0)
+				if err != nil {
+					t.Fatalf("%s prefill: %v", what, err)
+				}
+				if n := cache.ReusedPositions(); n != reused {
+					t.Fatalf("%s reused %d positions, want %d", what, n, reused)
+				}
+				compareLogits(t, what+" prefill", want, got)
+				token := argmax(want)
+				for step := range decodeSteps {
+					out, err := m.DecodeStep([]Cache{cache}, []int32{token})
+					if err != nil {
+						t.Fatalf("%s step %d: %v", what, step, err)
+					}
+					compareLogits(t, fmt.Sprintf("%s step %d", what, step), wantSteps[step], out)
+					if argmax(out) != argmax(wantSteps[step]) {
+						t.Fatalf("%s step %d greedy differs", what, step)
+					}
+					token = argmax(out)
+				}
+			}
+			run("first", pool.New(), 0)
+			run("cached", pool.New(), promptLen)
+		})
+	}
+}
+
 // BenchmarkTensorParallel measures TP1/TP2/TP4 decode throughput. The decode path shards q heads
 // and the FFN and reduces both partials; the TP ranks replicate the KV cache.
 func BenchmarkTensorParallel(b *testing.B) {
@@ -2083,8 +2171,8 @@ func BenchmarkExpertParallel(b *testing.B) {
 }
 
 // TestDecodeContextParallelLongPrompt checks DCP2's KV-head split on Qwen2.5-0.5B at long prompt
-// lengths. The CPU prefill remains whole-model; the decode attention keeps one KV head per rank
-// and all-reduces the o partial over NCCL.
+// lengths. Both prefills run on the device; the decode attention keeps one KV head per rank and
+// all-reduces the o partial over NCCL.
 func TestDecodeContextParallelLongPrompt(t *testing.T) {
 	path := realModelPath(t)
 	ref, err := NewWithOptions(path, Options{Workers: 32, QuantizedWeights: true})

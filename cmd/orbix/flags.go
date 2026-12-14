@@ -178,7 +178,7 @@ func gpuFullFlag(fs *flag.FlagSet) *bool {
 		"keep the whole layer on the GPU for up to eight live sequences: device KV/attention, "+
 			"RMSNorm/residual, qkv/o, FFN gate/up to SiLU to down and the final norm/lm_head; "+
 			"requires --gpu-fast and --gpu-device. Non-bit-exact; refuses QK norm, attention "+
-			"softcap, sliding windows and mixture-of-experts models; CPU prefill and sampling remain")
+			"softcap, sliding windows and mixture-of-experts models; device prefill, sampling on the host")
 }
 
 // gpuDeviceOption maps --gpu-device's -1 sentinel onto the options pointer: nil is the CPU.

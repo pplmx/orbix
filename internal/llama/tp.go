@@ -9,9 +9,9 @@ import (
 	"github.com/pplmx/orbix/internal/qmat"
 )
 
-// enableTP opens one device per tensor-parallel rank. Attention and its KV are replicated; the
-// FFN is split by output rows for gate/up and by input columns for down. The host all-reduces
-// each layer's local FFN partial.
+// enableTP opens one device per tensor-parallel rank. Every rank keeps the full KV and a local
+// q-head slice; the FFN is split by output rows for gate/up and by input columns for down. NCCL
+// all-reduces each layer's o and FFN partials, with a host all-reduce when it is unavailable.
 func (m *Model) enableTP(devices []int) error {
 	cfg := m.W.Config
 	if len(devices) < 2 || len(devices) > cfg.FFN {

@@ -111,7 +111,16 @@ func (m *Model) PrefillWithPrefix(cache Cache, tokens []int32, startPos int) ([]
 		// The whole prompt is cached; no forward pass is needed, but the caller still
 		// needs the next-token logits. Run the last position through the model with
 		// its prefix already in place.
-		return m.logitsForCached(paged, tokens, n)
+		out, err := m.logitsForCached(paged, tokens, n)
+		if err != nil {
+			return nil, err
+		}
+		// The host KV blocks a cached prompt was adopted from are not the device copies decode
+		// reads; without this upload the first decode step attends over an empty slot.
+		if err := m.uploadDeviceCache(paged); err != nil {
+			return nil, err
+		}
+		return out, nil
 	}
 	out, err := m.Prefill(paged, tokens[n:], n)
 	if err != nil {
@@ -123,6 +132,35 @@ func (m *Model) PrefillWithPrefix(cache Cache, tokens []int32, startPos int) ([]
 		return nil, err
 	}
 	return out, nil
+}
+
+// hostPrefillKV reports whether this cache shares prompt KV through the host prefix index. Those
+// blocks are host buffers: a device prefill writes only each rank's device copy, so such a cache
+// has to take the CPU path and upload afterwards, or the first request fails publishing a block
+// that was never allocated and a reused prompt decodes from an empty device slot.
+func hostPrefillKV(cache Cache) bool {
+	paged, ok := cache.(*PagedKVCache)
+	return ok && paged.pool != nil && paged.pool.index != nil
+}
+
+// uploadDeviceCache copies a CPU-prefilled cache into the device KV slots of whichever parallel
+// path the model uses. Device prefill writes those slots itself; this is for a pass that ran on
+// the CPU, which prefix reuse forces.
+func (m *Model) uploadDeviceCache(cache Cache) error {
+	if !m.deviceAttention {
+		return nil
+	}
+	switch {
+	case len(m.dcp) > 0:
+		return m.uploadDCPKV(cache)
+	case len(m.tp) > 0:
+		return m.uploadTPKV(cache)
+	case m.pp != nil:
+		return m.uploadPPKV(cache)
+	case m.gpu != nil:
+		return m.uploadDeviceKV(cache)
+	}
+	return nil
 }
 
 // rememberPrefix publishes the blocks a prefill just completed.
@@ -249,7 +287,9 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 	// The single-device whole-layer path can run the prompt itself: one batched GEMM stack and
 	// a causal prefill attention kernel keep the hidden rows and KV on the device. The CPU
 	// prefill below remains the fallback and the reference for every other mode.
-	if m.deviceAttention && len(m.dcp) > 0 {
+	// A cache whose prefix index shares host KV blocks stays on the CPU path and uploads: device
+	// prefill writes only the device copy, so the shared blocks would be empty for a later request.
+	if m.deviceAttention && len(m.dcp) > 0 && !hostPrefillKV(cache) {
 		seq, err := m.deviceSlotFor(cache)
 		if err != nil {
 			return nil, err
@@ -278,7 +318,7 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 		cache.setLen(startPos + n)
 		return logits, nil
 	}
-	if m.deviceAttention && len(m.tp) > 0 && m.tpNCCL {
+	if m.deviceAttention && len(m.tp) > 0 && m.tpNCCL && !hostPrefillKV(cache) {
 		seq, err := m.deviceSlotFor(cache)
 		if err != nil {
 			return nil, err
@@ -307,7 +347,7 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 		cache.setLen(startPos + n)
 		return logits, nil
 	}
-	if m.deviceAttention && len(m.pp) > 0 {
+	if m.deviceAttention && len(m.pp) > 0 && !hostPrefillKV(cache) {
 		seq, err := m.deviceSlotFor(cache)
 		if err != nil {
 			return nil, err
@@ -334,7 +374,8 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 			}
 		}
 	}
-	if m.deviceAttention && m.gpu != nil && len(m.pp) == 0 && len(m.tp) == 0 && len(m.dcp) == 0 {
+	if m.deviceAttention && m.gpu != nil && len(m.pp) == 0 && len(m.tp) == 0 && len(m.dcp) == 0 &&
+		!hostPrefillKV(cache) {
 		seq, err := m.deviceSlotFor(cache)
 		if err != nil {
 			return nil, err

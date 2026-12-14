@@ -1592,7 +1592,10 @@ single sequence. TP and DCP also prefill on the device now; see
 during prefill, so the KV upload path is only reached by the CPU fallback.
 
 Limitations: single sequence, head dimension <=64 and divisible by four, causal prefill only,
-no overlap for PP4, and the attention kernel remains the dominant single stage. The batched GEMM and prefill attention are
+no overlap for PP4, and the attention kernel remains the dominant single stage. A cache with a
+host prefix index keeps the CPU prefill path and uploads afterwards: the index shares host KV
+blocks, which a device prefill never writes (see the `--prefix-cache` note in
+[Configuration](configuration.md)). The batched GEMM and prefill attention are
 additive to the existing exact/CPU paths; a device failure returns an error rather than silently
 changing numerics.
 

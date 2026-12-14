@@ -1810,6 +1810,19 @@ servers, not a capacity claim for a production pool. A second TP2 session measur
 against a 282 tok/s single-device control, so read the HTTP ratio as 1.28-1.33x depending on host
 load.
 
+Two TP2 replicas (cards 4,5 and 6,7) behind the retry Caddy profile, 160 completions of 48 tokens
+each, all 200:
+
+| concurrency | tok/s (two runs) | p50           |
+| ----------- | ---------------- | ------------- |
+| 8           | 668.2, 711.3     | 534-549 ms    |
+| 16          | 742.8, 760.9     | 1001-1014 ms  |
+| 32          | 746.9, 748.4     | 2028-2033 ms  |
+
+The pool saturates around 750 tok/s, about 2.07x one TP2 replica (361 at concurrency 8), and
+p50 doubles from 8 to 16 because the eight-slot admission limit queues the extra streams. This is
+still a two-replica integration check, not a capacity guarantee.
+
 The four-replica data-parallel pool on one host measured 1058-1096 tok/s at p50 345 ms for the
 same workload (80 requests, concurrency 8), about 3.8x one device. [`deployment.md`](deployment.md)
 documents the failure test: with the pool's retry profile, killing one of four replicas under

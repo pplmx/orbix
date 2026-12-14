@@ -355,6 +355,9 @@ PTX ISA 的 m16n8k64 页面给出了每个 lane 的元素公式，可直接作�
 
 来源：PTX ISA「Matrix Fragments for mma.m16n8k64」，
 <https://ptx.poole.ai/docs/09-instruction-set/16-warp-level-mma/mma/mma-fragments/m16n8k64>。
-尚未验证的是每个 b32 内 8 个 nibble 的低→高顺序是否对应 `a0..a7`（文档只说“contains
-eight elements”，图里按低到高排列），以及 `row.col` 下 B 的列主序打包；用一个 16×8×64
-单 tile 与 CPU int32 参考对拍即可确认，然后再谈多 tile/多 warp 的 GEMM 映射。
+
+上述假设已用 `internal/cuda/mma_test.go` 的 `TestInt4MMATile` 实测确认：16×8×64 单 tile
+与 CPU int32 参考逐元素相等（A/B 取 [-8,7]），即 fragment 公式、每个 b32 内低→高的
+nibble 顺序、`row.col` 的元素映射全部正确。`kernels/mma.cu` 由 `just cuda-ptx` 编成
+`mma.ptx`，只在该测试里 embed，不进服务二进制。下一步是把单 tile 扩成多 warp/多 tile 的
+GEMM（A 16×K、B K×8 分块与边界），再谈精度与延迟门禁。

@@ -1,0 +1,68 @@
+// Single-tile int4 tensor-core numeric probe: one warp computes a 16x8x64 GEMM with
+// mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32. A and B arrive as signed 8-bit values in
+// [-8,7]; the kernel packs each lane's fragments from the PTX ISA row/column formulas, assuming
+// the eight nibbles of a b32 are filled low-to-high from the first element. The test compares the
+// result with a CPU int32 reference; it exists to pin that packing assumption, not as a fast path.
+//
+// Build: the `cuda-ptx` just recipe compiles this to mma.ptx next to the file. Only
+// internal/cuda's tests embed it; the server binary does not.
+
+namespace {
+
+__device__ inline int rowA(int i, int group) {
+    return (i < 8 || (i >= 16 && i < 24)) ? group : group + 8;
+}
+
+__device__ inline int colA(int i, int tid) {
+    int col = tid * 8 + (i & 7);
+    return i >= 16 ? col + 32 : col;
+}
+
+}  // namespace
+
+extern "C" __global__ void orbix_int4_mma_tile(
+    const signed char* __restrict__ a,
+    const signed char* __restrict__ b,
+    int* __restrict__ d) {
+    const int lane = threadIdx.x;
+    const int group = lane >> 2;
+    const int tid = lane & 3;
+
+    unsigned pa[4];
+    for (int r = 0; r < 4; ++r) {
+        unsigned packed = 0;
+        for (int j = 0; j < 8; ++j) {
+            const int i = r * 8 + j;
+            const int row = rowA(i, group);
+            const int col = colA(i, tid);
+            packed |= (unsigned)(a[row * 64 + col] & 0x0f) << (4 * j);
+        }
+        pa[r] = packed;
+    }
+
+    unsigned pb[2];
+    for (int r = 0; r < 2; ++r) {
+        unsigned packed = 0;
+        for (int j = 0; j < 8; ++j) {
+            const int i = r * 8 + j;
+            const int row = tid * 8 + (i & 7) + (i >= 8 ? 32 : 0);
+            const int col = group;
+            packed |= (unsigned)(b[row * 8 + col] & 0x0f) << (4 * j);
+        }
+        pb[r] = packed;
+    }
+
+    int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+    asm volatile(
+        "mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+        : "r"(pa[0]), "r"(pa[1]), "r"(pa[2]), "r"(pa[3]), "r"(pb[0]), "r"(pb[1]));
+
+    const int acc[4] = {d0, d1, d2, d3};
+    for (int i = 0; i < 4; ++i) {
+        const int row = group + (i >= 2 ? 8 : 0);
+        const int col = tid * 2 + (i & 1);
+        d[row * 8 + col] = acc[i];
+    }
+}

@@ -409,10 +409,12 @@ cuda-ptx:
     }
     nvcc -ptx -arch=compute_80 -fmad=false -o internal/cuda/kernels/rowdot.ptx internal/cuda/kernels/rowdot.cu
     nvcc -ptx -arch=compute_80 -fmad=false -o internal/cuda/kernels/attention.ptx internal/cuda/kernels/attention.cu
+    nvcc -ptx -arch=compute_80 -fmad=false -o internal/cuda/kernels/mma.ptx internal/cuda/kernels/mma.cu
     @# nvcc ends the file with a blank line; the checker requires exactly one newline, so
     @# normalize it here or a regenerated image would fail the same hook every time.
     perl -0pi -e 's/\n+\z/\n/' internal/cuda/kernels/rowdot.ptx
     perl -0pi -e 's/\n+\z/\n/' internal/cuda/kernels/attention.ptx
+    perl -0pi -e 's/\n+\z/\n/' internal/cuda/kernels/mma.ptx
 
 # run the full real-model GPU suite (single, PP, TP, DCP, EP)
 gpu-test:

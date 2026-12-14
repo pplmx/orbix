@@ -15,6 +15,7 @@
 
 - decode：约 **275–299 tok/s**（batch-8 约 310–321）
 - prefill：4k **0.86s**、8k **2.19s**（CPU 分别约 66s / 215s）
+- TP prefill：4k TP2 **448ms**、TP4 **334ms**（单卡 GPUFull 约 699ms；3 次中位数）
 - PP4 batch-8：**647.7 tok/s**
 - DCP2 prefill 4k：**594ms**
 - EP2 TinyMixtral：单流 **113 tok/s**，batch-8 **115–121**，CPU 约 45
@@ -52,18 +53,18 @@
 
 ## 4. 功能矩阵
 
-| 路径                  | CLI                                                           | 模型            | 状态                    | 关键数字/限制                                     |
-| --------------------- | ------------------------------------------------------------- | --------------- | ----------------------- | ------------------------------------------------- |
-| CPU/exact             | 默认                                                          | 任意支持架构    | 稳定，逐位              | Qwen0.5B 55.4 tok/s（workers128）                 |
-| GPU exact output-only | `--gpu-device N`                                              | Qwen            | 稳定，逐位              | 63.5 tok/s                                        |
-| GPU fast              | `--gpu-device N --gpu-fast`                                   | Qwen            | 非逐位，1e-3            | 87–92 tok/s                                       |
-| GPU full 单卡         | `--gpu-device N --gpu-fast --gpu-full`                        | Qwen            | decode + prefill 全 GPU | 287–300 tok/s；4k prefill 0.86s                   |
-| PP4                   | `--gpu-devices 4,5,6,7 --parallel pp --gpu-fast --gpu-full`   | Qwen            | 正确；batch 有收益      | batch8 647.7；单流 236（气泡）                    |
-| TP2/TP4               | `--gpu-devices 4,5[,...] --parallel tp --gpu-fast --gpu-full` | Qwen            | 正确，但慢              | TP2 142/137；TP4 114/131；每 token 96/192 次 NCCL |
-| EP2                   | `--gpu-devices 4,5 --parallel ep --gpu-fast`                  | TinyMixtral MoE | 正确                    | 113/115–121 vs CPU 45                             |
-| DCP2                  | `--gpu-devices 4,5 --parallel dcp --gpu-fast --gpu-full`      | Qwen            | 正确；prefill 已 GPU 化 | 4k prefill 594ms；decode 51.7ms/step(4k)          |
-| PCP2                  | 仅内部函数                                                    | Qwen            | 顺序原型，未 wired      | 4k 51.0s vs CPU 64.9s；**不是并行 rank**          |
-| DP 4 副本             | 4 个 `serve --gpu-device N` + Caddy                           | Qwen            | 生产吞吐形态            | 4 卡约 3.36×；见 §7                               |
+| 路径                  | CLI                                                           | 模型            | 状态                                 | 关键数字/限制                                                                              |
+| --------------------- | ------------------------------------------------------------- | --------------- | ------------------------------------ | ------------------------------------------------------------------------------------------ |
+| CPU/exact             | 默认                                                          | 任意支持架构    | 稳定，逐位                           | Qwen0.5B 55.4 tok/s（workers128）                                                          |
+| GPU exact output-only | `--gpu-device N`                                              | Qwen            | 稳定，逐位                           | 63.5 tok/s                                                                                 |
+| GPU fast              | `--gpu-device N --gpu-fast`                                   | Qwen            | 非逐位，1e-3                         | 87–92 tok/s                                                                                |
+| GPU full 单卡         | `--gpu-device N --gpu-fast --gpu-full`                        | Qwen            | decode + prefill 全 GPU              | 287–300 tok/s；4k prefill 0.86s                                                            |
+| PP4                   | `--gpu-devices 4,5,6,7 --parallel pp --gpu-fast --gpu-full`   | Qwen            | 正确；batch 有收益                   | batch8 647.7；单流 236（气泡）                                                             |
+| TP2/TP4               | `--gpu-devices 4,5[,...] --parallel tp --gpu-fast --gpu-full` | Qwen            | 正确；prefill 已 GPU 化，decode 仍慢 | prefill 4k TP2 448ms / TP4 334ms；decode TP2 142/137、TP4 114/131；每 token 96/192 次 NCCL |
+| EP2                   | `--gpu-devices 4,5 --parallel ep --gpu-fast`                  | TinyMixtral MoE | 正确                                 | 113/115–121 vs CPU 45                                                                      |
+| DCP2                  | `--gpu-devices 4,5 --parallel dcp --gpu-fast --gpu-full`      | Qwen            | 正确；prefill 已 GPU 化              | 4k prefill 594ms；decode 51.7ms/step(4k)                                                   |
+| PCP2                  | 仅内部函数                                                    | Qwen            | 顺序原型，未 wired                   | 4k 51.0s vs CPU 64.9s；**不是并行 rank**                                                   |
+| DP 4 副本             | 4 个 `serve --gpu-device N` + Caddy                           | Qwen            | 生产吞吐形态                         | 4 卡约 3.36×；见 §7                                                                        |
 
 ---
 
@@ -88,19 +89,21 @@
 - `internal/qmat/prefill.go`
 - rows>1 cuBLAS GEMM + FlashAttention 风格 causal kernel。
 - Q16 × K32 tile，K/V 32-key tile 载入 shared，每 query online softmax，float4 向量化，FP32。
+- `DevicePrefillTP`（本地 q 头 + FFN 分片 + 每层两次 NCCL all-reduce）、`DevicePrefillDCP`（本地 q/KV 头 + o all-reduce）、`DevicePrefillHidden`（PP 非末段）共用同一循环。
+- `attention_prefill` 带 `qHeadStart`：TP4 的 4/4/3/3 q 头分片跨 GQA group 时也能映射到正确 KV 头。
 - `ORBIX_PREFILL_PROFILE=1` 打印 per-stage CUDA event 计时。
 - 4k profile：总 820ms，attention 577ms（70%），gate/up 109ms，qkv 54ms，down 56ms。
 
 ### 5.4 并行策略
 
-| 策略 | 核心文件                                   | 说明                                                         |
-| ---- | ------------------------------------------ | ------------------------------------------------------------ |
-| PP   | `internal/llama/gpu.go`、`batch.go`        | 按层切 stage；batch>1 每序列一 goroutine 重叠；单流仍串行    |
-| TP   | `internal/llama/tp.go`、`qmat/tp.go`       | FFN + q-head 分片；NCCL all-reduce；KV 复制                  |
-| EP   | `internal/llama/ep.go`、`qmat/ep.go`       | expert 分片；attention/router CPU；host per-expert dispatch  |
-| DCP  | `internal/llama/dcp.go`、`qmat/prefill.go` | 2 rank，7 q/1 KV head；prefill FlashAttention + o all-reduce |
-| PCP  | `internal/llama/pcp.go`                    | 顺序 K/V all-gather 原型，未接 CLI                           |
-| DP   | `deploy/gpu-parallel/Caddyfile`            | 多副本，不是单进程张量并行                                   |
+| 策略 | 核心文件                                                | 说明                                                         |
+| ---- | ------------------------------------------------------- | ------------------------------------------------------------ |
+| PP   | `internal/llama/gpu.go`、`batch.go`                     | 按层切 stage；batch>1 每序列一 goroutine 重叠；单流仍串行    |
+| TP   | `internal/llama/tp.go`、`qmat/tp.go`、`qmat/prefill.go` | q-head + FFN 分片；prefill/decode 都用 NCCL；KV 复制         |
+| EP   | `internal/llama/ep.go`、`qmat/ep.go`                    | expert 分片；attention/router CPU；host per-expert dispatch  |
+| DCP  | `internal/llama/dcp.go`、`qmat/prefill.go`              | 2 rank，7 q/1 KV head；prefill FlashAttention + o all-reduce |
+| PCP  | `internal/llama/pcp.go`                                 | 顺序 K/V all-gather 原型，未接 CLI                           |
+| DP   | `deploy/gpu-parallel/Caddyfile`                         | 多副本，不是单进程张量并行                                   |
 
 ---
 
@@ -206,6 +209,10 @@ go test -count=1 -run 'TestGPUFullPrefillLongPrompt|TestGPUDeviceAttentionMatche
 ORBIX_EP_MODEL=/tmp/orbix-models/tiny-mixtral-q8.gguf \
 ORBIX_CUDA_DEVICE=4 CGO_ENABLED=0 \
 go test -count=1 -run 'TestExpertParallel' -v ./internal/llama
+
+MODEL=/tmp/orbix-models/qwen2.5-0.5b-instruct-q4_0.gguf \
+ORBIX_PP_DEVICES=4,5,6,7 CGO_ENABLED=0 \
+go test -count=1 -run 'TestTensorParallelPrefillLongPrompt' -v ./internal/llama
 ```
 
 当前最新提交上这些门禁均通过。
@@ -214,12 +221,12 @@ go test -count=1 -run 'TestExpertParallel' -v ./internal/llama
 
 ## 9. 已知限制/风险
 
-1. **TP2/TP4 比单卡慢**：每 token 96/192 次 host 发起 NCCL，KV 复制，rank 间无 overlap。
+1. **TP2/TP4 decode 比单卡慢**：每 token 96/192 次 host 发起 NCCL，KV 复制，rank 间无 overlap。prefill 已能跑赢单卡（4k TP2 1.56×、TP4 2.09×），但 64 token 短 prompt 仍受 collective 延迟拖累。
 2. **PP 单流慢**：流水气泡；batch-8 才有收益；stage 间 hidden 走 host。
 3. **EP attention/router 在 CPU**：per-expert host dispatch，无 grouped expert GEMM。
 4. **DCP 固定 2 rank**：FFN/norm 复制；decode 仍需每层 o collective。
 5. **PCP 未 wired**：顺序原型，不是真并行。
-6. **prefill 只覆盖单序列**；DCP2 已有，TP2 仍 CPU。
+6. **prefill 只覆盖单序列**；单卡、PP4、TP2/TP4、DCP2 已 GPU 化，EP 仍 CPU。
 7. **低精度全部不达标**：见 §6；不要保留未验证开关。
 8. **8080 无 API key/TLS**；生产前必须加。
 9. **GPU 镜像未 push**；K8s overlay 未实际 apply；Podman 只读根+GPU 未端到端验证。
@@ -229,12 +236,11 @@ go test -count=1 -run 'TestExpertParallel' -v ./internal/llama
 
 ## 10. 下一步优先级
 
-1. **TP2 prefill**：每层 qkv/o + gate/up/down 两组 all-reduce；和 DCP 路径分开实现。
-2. **TP 通信优化**：grouped NCCL、async overlap、KV/lm_head 分片；这是让 TP 超过单卡的必要条件。
-3. **自定义 int4 MMA + 残差补偿**：A100 没有库路径；需要 PTX/MMA kernel 和权重布局。
-4. **安全加固**：API key/TLS、限流；当前生产池裸奔。
-5. **K8s 实战**：push/pin 镜像、device plugin、RuntimeClass、overlay 实际 apply。
-6. **真多卡服务**：PP4/DCP2 的容量/故障切换验证。
+1. **TP 通信优化**：grouped NCCL、async overlap、KV/lm_head 分片；decode 每 token 96/192 次 host 发起 collective 是 TP 超过单卡的主要障碍，也是短 prompt prefill 的瓶颈。
+2. **自定义 int4 MMA + 残差补偿**：A100 没有库路径；需要 PTX/MMA kernel 和权重布局。
+3. **安全加固**：API key/TLS、限流；当前生产池裸奔。
+4. **K8s 实战**：push/pin 镜像、device plugin、RuntimeClass、overlay 实际 apply。
+5. **真多卡服务**：PP4/DCP2 的容量/故障切换验证。
 
 ---
 
@@ -276,4 +282,4 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/healthz
 curl -s http://127.0.0.1:18110/metrics | grep '^orbix_gpu_'
 ```
 
-**当前状态**：服务停止；GPU4–7 空闲；无未提交改动；本地提交未 push（数量以 git 状态为准）。
+**当前状态**：服务停止；GPU0–7 空闲；工作区与远端状态以 `git status --short --branch` 为准。

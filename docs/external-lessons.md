@@ -90,7 +90,9 @@ residual/compensation scheme validated per GEMM, not with a library compute-type
 
 - **A custom low-precision MMA kernel.** The library paths above do not exist on A100; see the
   hardware gates section. GPU prefill itself is implemented with FP32 weights and a
-  FlashAttention-style tile.
+  FlashAttention-style tile. A CUDA-core Q4_0 GEMV prototype was measured on 2026-12-15 and lost
+  to cuBLAS FP32 by 2.8-3.0x on the lm_head shape and 2-3x on the FFN/down shapes; the path has
+  to go through the int4 tensor cores instead (see `docs/engineering-notes.md`).
 - **A family-wide parity matrix.** Orbix's tests cover the checkpoints it ships; adding 68
   families and a reference runner is a project, not a patch.
 - **A digest-verified library downloader.** The GPU image already pins the base; a downloader

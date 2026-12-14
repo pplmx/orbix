@@ -298,3 +298,27 @@ SHA-256 兜底。新增模板资产时沿用这三处，不要为了让钩子通
 冷读这个文件要 155 s；(2) holder 请求给 300 s，但脚本自己排了三个 120-token 客户端在 `--max-active 1`
 后面，实测 414.9 s，于是 503 且 duration 正好 300038 ms；(3) `orbix_requests_active` 只轮询 10 s，而排队
 那三个是在 holder 结束后才开始被推进的，实测 20 s 才归零。三处都改成按最坏规模留余量。
+
+## 低精度 Q4_0 GEMV：一次被数据否掉的方向
+
+2026-12-15 在 A100-SXM4-80GB 上验证「不做 MMA，直接用 CUDA core 读 Q4_0 权重做 GEMV」能否
+替代 cuBLAS FP32。原型是一个 warp 处理一个输出行，lane 负责一个 32 权重的 block：读取
+18 字节（F16 scale + 16 字节 nibble），解码后与 activation 做 FMA，warp shuffle 归约。
+随后试了每 warp 4 行以复用 activation。基准是同形、同 `1s x 3`、同一次 `ctx.Sync` 计费
+的一次性 harness（shape 与
+`BenchmarkGemvQwenShapes` 相同）。代码没有保留：它必须放进 `rowdot.ptx`，而那个镜像的
+`TestRowDotPTXEmbedded` 会拒绝新增的 `fma.rn.f32`（保护 exact 路径的 `-fmad=false` 契约），
+也不该为了一个已被否掉的内核放宽。
+
+| shape (rows x cols) | Q4_0 warp, 3 runs | Q4_0 warp x 4 | cuBLAS FP32, 3 runs |
+| ------------------- | ----------------- | ------------- | ------------------- |
+| 151936 x 896        | 962-1005 us       | 962 us        | 334-346 us          |
+| 4864 x 896          | 45.1-45.3 us      | 55.8 us       | 21.3-21.8 us        |
+| 896 x 4864          | 70.5-70.6 us      | 128.6 us      | 22.9-23.0 us        |
+| 896 x 896           | 23.5-23.6 us      | 34.1 us       | 20.9-21.0 us        |
+
+Q4_0 的权重字节少 4 倍，lm_head 仍慢 2.8-3.0 倍：每个输出行只有 896 个 MAC，解码 18 字节
+block 的标量 nibble 操作把内核压在约 0.28 TFLOP/s（136M FMA / 0.96 ms），而 cuBLAS FP32
+在同一 shape 上按 1.6 TB/s 的带宽上限运行。4 行/warp 复用 activation 没有改变结论，
+FFN/down 反而更慢（并行度下降）。真正的低精度路径必须是 int4 tensor core（`mma.sync` s4）
+加 packed layout，而不是 CUDA-core GEMV；下次直接从那一步开始，不要重复这次测量。

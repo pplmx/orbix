@@ -1,7 +1,7 @@
 # Orbix GPU 交接文档
 
 - 日期：2026-12-15
-- 状态：**暂停开发，所有 Orbix 服务已停止**
+- 状态：**开发进行中，所有 Orbix 服务已停止**
 - 当前分支：`main`，工作区干净
 - 领先/远端状态以 `git status --short --branch` 和 `git log --oneline --decorate` 为准
 

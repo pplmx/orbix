@@ -1727,11 +1727,12 @@ the qHeadStart case a 7/7 TP2 split cannot reach.
 
 ### Memory
 
-Fast weights per rank for TP4: **881.6, 362.2, 351.8, 351.8 MiB** (rank 0 carries lm_head); total
-1947 MiB, down from ~2.5 GiB in the single-device whole-layer path. At `--max-active 8`,
-`nvidia-smi` showed **7875, 7353, 7345, 7345 MiB** with NCCL; the replicated eight-slot KV (about
-6.4 GiB) plus NCCL/primary-context buffers dominate each card, so the weight reduction still does
-not translate into a large per-card memory win.
+Fast weights per rank for TP4: **481.6, 471.1, 481.6, 471.1 MiB** (q heads 4/3/4/3 and one
+lm_head vocabulary slice each); total about 1.9 GiB, down from ~2.5 GiB in the single-device
+whole-layer path. At `--max-active 8`, `nvidia-smi` showed **4409, 4387, 4409, 4387 MiB** with
+KV sharded; before the KV split the same setup measured 7485, 7485, 7477, 7477 MiB because the
+eight-slot KV cache was replicated (6.4 GiB per rank). NCCL and primary-context buffers still
+add a few hundred MiB per card.
 
 ### Performance
 
@@ -1774,13 +1775,11 @@ and the layer loop are untouched.
 The amortized call count is 96 per batch step for TP2 and 192 for TP4, which is 12 and 24 per
 token at batch 8; bytes per token are unchanged at 344,064 and 688,128 because the payload grows
 with the batch. A single-stream step still pays 48 collectives on the critical path, the batch
-loop does not overlap a collective with another rank's compute, and attention/KV are replicated
-on the TP4 fallback, so TP's GPU time per token (4.3-8.8 ms) is higher than one device's 3.1 ms;
-the wall-time win
-comes from the ranks running in parallel and the barrier count dropping. lm_head is sharded on
-rank boundaries when the vocabulary divides, and TP2's KV is split by KV head; TP4 keeps the
-replicated KV fallback. The next steps are overlap across sequences, P2P communication, and a
-group-aligned TP4 q split.
+loop does not overlap a collective with another rank's compute, and each q head still reads one
+KV head, so TP's GPU time per token (4.3-9.0 ms) is higher than one device's 3.1 ms; the
+wall-time win comes from the ranks running in parallel and the barrier count dropping. lm_head
+is sharded on rank boundaries when the vocabulary divides, and KV is split by head on both TP2
+and TP4 when NCCL is present. The next steps are overlap across sequences and P2P communication.
 
 The sharded-final stage moved lm_head off rank 0: each rank keeps a contiguous vocabulary slice
 (when NCCL is present and `VocabSize` divides by the rank count), projects its slice, and
@@ -1889,8 +1888,9 @@ check.
 ### Prefill
 
 TP prefill is device-resident too. `qmat.DevicePrefillTP` reuses the Q16/K32 causal kernel on each
-rank's contiguous q-head slice against the full replicated KV and runs the local
-gate/up→SiLU→down shard; each layer all-reduces the o partial and then the FFN partial in place
+rank's contiguous q-head slice against its local KV (the full replicated KV without NCCL) and
+runs the local gate/up→SiLU→down shard; each layer all-reduces the o partial and then the FFN
+partial in place
 (two host-issued collectives per layer, `rows*hidden` F32 each, 14.7 MB at 4k). The final
 norm/lm_head runs on every rank when lm_head is vocabulary-sharded (otherwise only the final
 rank), and every rank writes its own device KV during the pass, so decode starts from that cache

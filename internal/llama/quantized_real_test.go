@@ -12,6 +12,7 @@ import (
 
 	"github.com/pplmx/orbix/internal/cuda"
 	"github.com/pplmx/orbix/internal/gguf"
+	"github.com/pplmx/orbix/internal/nccl"
 )
 
 // realModelPath is the checkpoint these tests run on. MODEL is the repository's existing
@@ -1245,8 +1246,9 @@ func TestPipelineParallelBatchMatchesSingle(t *testing.T) {
 	}
 }
 
-// TestTensorParallelMatchesSingle compares TP2/TP4 (q-head and FFN shards) with the single-device
-// whole-layer reference on real weights. KV is replicated; the o and FFN partials are reduced.
+// TestTensorParallelMatchesSingle compares TP2/TP4 (q-head and FFN shards, plus the KV-head and
+// lm_head shards when NCCL is present) with the single-device whole-layer reference on real
+// weights; the o and FFN partials are reduced.
 func TestTensorParallelMatchesSingle(t *testing.T) {
 	path := realModelPath(t)
 	all := gpuParallelDevices(t, 4)
@@ -1299,15 +1301,18 @@ func TestTensorParallelMatchesSingle(t *testing.T) {
 			}
 			wantHeads := []int{7, 7}
 			if ranks == 4 {
-				wantHeads = []int{4, 3, 4, 3}
+				wantHeads = []int{4, 4, 3, 3}
+				if nccl.Available() {
+					wantHeads = []int{4, 3, 4, 3}
+				}
 			}
 			for i := range wantHeads {
 				if heads[i] != wantHeads[i] {
 					t.Fatalf("TP%d head split %v, want %v", ranks, heads, wantHeads)
 				}
 			}
-			if !m.TPKVSharded() {
-				t.Fatalf("TP%d KV sharding is off", ranks)
+			if got := m.TPKVSharded(); got != nccl.Available() {
+				t.Fatalf("TP%d KV sharded = %v, want %v (NCCL availability)", ranks, got, nccl.Available())
 			}
 			cache, err := NewKVCache(cfg, 32)
 			if err != nil {
@@ -1483,13 +1488,14 @@ func TestDevicePrefixCacheUploadsKV(t *testing.T) {
 		t.Fatalf("CPU Close: %v", err)
 	}
 
-	all := gpuParallelDevices(t, 2)
+	all := gpuParallelDevices(t, 4)
 	modes := []struct {
 		name string
 		opts Options
 	}{
 		{"single", Options{Workers: 32, GPUDevice: &all[0], GPUFast: true, GPUFull: true}},
 		{"tp2", Options{Workers: 32, GPUDevices: all[:2], Parallel: "tp", GPUFast: true, GPUFull: true}},
+		{"tp4", Options{Workers: 32, GPUDevices: all[:4], Parallel: "tp", GPUFast: true, GPUFull: true}},
 	}
 	for _, tc := range modes {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1534,8 +1540,8 @@ func TestDevicePrefixCacheUploadsKV(t *testing.T) {
 
 // BenchmarkTensorParallel measures TP1/TP2/TP4 decode throughput. The decode path shards q heads
 // and the FFN and reduces both partials; a batch step groups each layer's partial across the
-// sequences into one all-reduce, so its amortized call count falls with the batch. The TP ranks
-// replicate the KV cache.
+// sequences into one all-reduce, so its amortized call count falls with the batch. With NCCL the
+// ranks also split lm_head by vocabulary and KV by head.
 func BenchmarkTensorParallel(b *testing.B) {
 	path := realModelPath(b)
 	all := gpuParallelDevices(b, 4)

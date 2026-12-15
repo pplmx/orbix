@@ -51,7 +51,6 @@ func (m *Model) enableTP(devices []int) error {
 	// or a clean division, the q heads stay evenly split and KV stays replicated.
 	headWidths := make([]int, len(devices))
 	headStarts := make([]int, len(devices))
-	kvPerRank := 0
 	ranksPerKV := 0
 	kvGroup := 0
 	kvShard := nccl.Available() && cfg.KVHeads > 0 && cfg.Heads%cfg.KVHeads == 0 &&
@@ -115,10 +114,9 @@ func (m *Model) enableTP(devices []int) error {
 	kvStarts := make([]int, len(devices))
 	kvCounts := make([]int, len(devices))
 	if kvShard {
-		kvPerRank = 1
 		for r := range devices {
 			kvStarts[r] = r / ranksPerKV
-			kvCounts[r] = kvPerRank
+			kvCounts[r] = 1
 		}
 	}
 	ranks := make([]*qmat.GPU, 0, len(devices))
@@ -193,11 +191,20 @@ func (m *Model) enableTP(devices []int) error {
 			qStartLocal := qStart
 			if kvShard {
 				qStartLocal = 0
-				if len(kb) >= (kvStart+kvCount)*cfg.HeadDim {
-					kb = kb[kvStart*cfg.HeadDim : (kvStart+kvCount)*cfg.HeadDim]
+				need := (kvStart + kvCount) * cfg.HeadDim
+				if len(kb) > 0 {
+					if len(kb) < need {
+						return fail(fmt.Errorf("llama: TP rank %d layer %d k bias has %d values, need %d",
+							r, l, len(kb), need))
+					}
+					kb = kb[kvStart*cfg.HeadDim : need]
 				}
-				if len(vb) >= (kvStart+kvCount)*cfg.HeadDim {
-					vb = vb[kvStart*cfg.HeadDim : (kvStart+kvCount)*cfg.HeadDim]
+				if len(vb) > 0 {
+					if len(vb) < need {
+						return fail(fmt.Errorf("llama: TP rank %d layer %d v bias has %d values, need %d",
+							r, l, len(vb), need))
+					}
+					vb = vb[kvStart*cfg.HeadDim : need]
 				}
 			}
 			layers = append(layers, qmat.DeviceAttentionLayer{

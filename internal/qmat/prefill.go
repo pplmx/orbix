@@ -18,6 +18,7 @@ type prefillState struct {
 
 	rows                                      int
 	x, xn, qkv, attn, o, gateUp, gate, logits cuda.Buffer
+	localLogits, logitsGather                 cuda.Buffer
 	rope                                      cuda.Buffer
 	xPin, logitsPin, ropePin                  cuda.HostBuffer
 }
@@ -47,8 +48,19 @@ func (g *GPU) DevicePrefillDCP(seq, start int, x []float32, cos, sin [][]float32
 // replicated KV, and the local FFN row/column shard. Each layer all-reduces its o and FFN partials
 // over NCCL before both residual adds. Only the final rank returns logits.
 func (g *GPU) DevicePrefillTP(seq, start int, x []float32, cos, sin [][]float32) ([]float32, error) {
-	return g.devicePrefill(seq, start, x, cos, sin, g.StateFinal(),
+	return g.devicePrefill(seq, start, x, cos, sin, g.StateFinal() || g.StateVocabShard(),
 		prefillShards{allreduceO: true, allreduceFFN: true}, false)
+}
+
+// StateVocabShard reports whether this rank owns a vocabulary slice and must join the final
+// lm_head gather.
+func (g *GPU) StateVocabShard() bool {
+	shard := false
+	_ = g.dispatch(func(st *gpuState) error {
+		shard = st.attn != nil && st.attn.cfg.VocabShard
+		return nil
+	})
+	return shard
 }
 
 // DevicePrefillHidden is the non-final PP stage: it runs only this stage's local layers and
@@ -76,8 +88,8 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 			return fmt.Errorf("qmat: device prefill is not initialized")
 		}
 		cfg := st.attn.cfg
-		if final && !cfg.Final {
-			return fmt.Errorf("qmat: device prefill needs the final rank")
+		if final && !cfg.Final && !cfg.VocabShard {
+			return fmt.Errorf("qmat: device prefill needs the final or a sharded rank")
 		}
 		if seq < 0 || seq >= cfg.MaxSeqs {
 			return fmt.Errorf("qmat: prefill sequence %d outside [0,%d)", seq, cfg.MaxSeqs)
@@ -323,7 +335,54 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 			}
 			mark(l, 11, 1)
 		}
-		if final {
+		if final && cfg.VocabShard {
+			markFinal(0)
+			last := devOff(pf.x.Ptr(), (rows-1)*cfg.Hidden*4)
+			on := pf.xn.Ptr()
+			outNorm := st.attn.outputNorm.Ptr()
+			if err := st.attn.rmsK.LaunchOn(fast.stream, cuda.Dim3{X: 1, Y: 1, Z: 1}, cuda.Dim3{X: 256, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&last), unsafe.Pointer(&outNorm), unsafe.Pointer(&on),
+					unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
+				return err
+			}
+			lmBuf, ok := fast.mats[cfg.LMHead]
+			if !ok {
+				return fmt.Errorf("qmat: prefill lm_head shard disappeared")
+			}
+			if err := fast.handle.SgemvRowMajor(uintptr(lmBuf.Ptr()), uintptr(pf.xn.Ptr()),
+				uintptr(pf.localLogits.Ptr()), cfg.VocabCount, cfg.Hidden); err != nil {
+				return fmt.Errorf("qmat: prefill shard gemv rows=%d hidden=%d vocab=%d localBytes=%d: %w",
+					cfg.VocabCount, cfg.Hidden, cfg.VocabSize, pf.localLogits.Size(), err)
+			}
+			if st.nccl == nil {
+				return fmt.Errorf("qmat: sharded prefill needs NCCL")
+			}
+			full := pf.logitsGather
+			if cfg.Final {
+				full = pf.logits
+			}
+			if err := st.nccl.AllGather(uintptr(pf.localLogits.Ptr()), uintptr(full.Ptr()),
+				cfg.VocabCount, fast.stream.Handle()); err != nil {
+				return err
+			}
+			if err := st.ctx.MakeCurrent(); err != nil {
+				return err
+			}
+			if err := fast.stream.Sync(); err != nil {
+				return fmt.Errorf("qmat: sync sharded prefill: %w", err)
+			}
+			markFinal(1)
+			if cfg.Final {
+				if err := st.ctx.CopyFromAsync(fast.stream, pf.logitsPin, full, cfg.VocabSize*4); err != nil {
+					return err
+				}
+				if err := fast.stream.Sync(); err != nil {
+					return err
+				}
+				out = append([]float32(nil), pf.logitsPin.Float32s()[:cfg.VocabSize]...)
+			}
+		}
+		if final && !cfg.VocabShard {
 			markFinal(0)
 			// final norm on the last row, then lm_head
 			last := devOff(pf.x.Ptr(), (rows-1)*cfg.Hidden*4)
@@ -507,12 +566,27 @@ func (st *gpuState) ensurePrefill(ctx *cuda.Context, cfg DeviceAttentionConfig, 
 			}
 		}
 	}
+	if cfg.VocabShard {
+		if pf.localLogits.Size() == 0 {
+			if pf.localLogits, err = ctx.Alloc(cfg.VocabCount * 4); err != nil {
+				pf.free(ctx)
+				return nil, err
+			}
+		}
+		if !cfg.Final && pf.logitsGather.Size() == 0 {
+			if pf.logitsGather, err = ctx.Alloc(cfg.VocabSize * 4); err != nil {
+				pf.free(ctx)
+				return nil, err
+			}
+		}
+	}
 	pf.rows = rows
 	return pf, nil
 }
 
 func (p *prefillState) free(ctx *cuda.Context) {
-	for _, b := range []*cuda.Buffer{&p.x, &p.xn, &p.qkv, &p.attn, &p.o, &p.gateUp, &p.gate, &p.logits, &p.rope} {
+	for _, b := range []*cuda.Buffer{&p.x, &p.xn, &p.qkv, &p.attn, &p.o, &p.gateUp, &p.gate, &p.logits,
+		&p.localLogits, &p.logitsGather, &p.rope} {
 		if b.Size() > 0 {
 			_ = ctx.Free(*b)
 			*b = cuda.Buffer{}

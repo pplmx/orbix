@@ -339,7 +339,9 @@ func (g *GPU) InitNCCL(rank, nranks int, id nccl.UniqueID) error {
 
 // DeviceTPTokenNCCL runs one decode token through the whole TP layer stack in a single dispatch:
 // the local q-head attention, the o all-reduce and residual, then the local FFN, its all-reduce
-// and residual, for every layer. Only the final rank runs the norm/lm_head and downloads logits;
+// and residual, for every layer. The final rank runs the norm/lm_head and downloads logits; with
+// VocabShard every rank runs the norm and its slice and they all-gather, so only the final rank
+// downloads;
 // the other ranks return nil after enqueuing their last residual, which stays ahead of their next
 // stream operation. Collecting the whole token in one dispatch removes the per-phase host
 // round-trip and stream synchronization the layer-by-layer calls paid for each layer.
@@ -457,14 +459,16 @@ func (g *GPU) DeviceTPTokenNCCL(seq, pos int, x []float32, cos, sin [][]float32)
 // one all-reduce partial per sequence, plus that step's whole rope table. They are allocated on
 // first use and grown to the largest batch seen; the single-token path never allocates them.
 type tpBatchBuffers struct {
-	rows      int
-	x         cuda.Buffer
-	partial   cuda.Buffer
-	rope      cuda.Buffer
-	logits    cuda.Buffer
-	xPin      cuda.HostBuffer
-	ropePin   cuda.HostBuffer
-	logitsPin cuda.HostBuffer
+	rows         int
+	x            cuda.Buffer
+	partial      cuda.Buffer
+	rope         cuda.Buffer
+	logits       cuda.Buffer
+	localLogits  cuda.Buffer
+	logitsGather cuda.Buffer
+	xPin         cuda.HostBuffer
+	ropePin      cuda.HostBuffer
+	logitsPin    cuda.HostBuffer
 }
 
 // ensure grows the buffers to rows sequences. A failed allocation leaves the state empty rather
@@ -513,6 +517,18 @@ func (b *tpBatchBuffers) ensure(ctx *cuda.Context, cfg DeviceAttentionConfig, ro
 			return fmt.Errorf("qmat: alloc pinned TP batch logits: %w", err)
 		}
 	}
+	if cfg.VocabShard {
+		if b.localLogits, err = ctx.Alloc(rows * cfg.VocabCount * 4); err != nil {
+			_ = b.free(ctx)
+			return fmt.Errorf("qmat: alloc TP batch local logits: %w", err)
+		}
+		if !cfg.Final {
+			if b.logitsGather, err = ctx.Alloc(rows * cfg.VocabSize * 4); err != nil {
+				_ = b.free(ctx)
+				return fmt.Errorf("qmat: alloc TP batch gathered logits: %w", err)
+			}
+		}
+	}
 	b.rows = rows
 	return nil
 }
@@ -520,7 +536,7 @@ func (b *tpBatchBuffers) ensure(ctx *cuda.Context, cfg DeviceAttentionConfig, ro
 // free releases the batch buffers; the zero value is reusable.
 func (b *tpBatchBuffers) free(ctx *cuda.Context) error {
 	var errs []error
-	for _, buf := range []*cuda.Buffer{&b.x, &b.partial, &b.rope, &b.logits} {
+	for _, buf := range []*cuda.Buffer{&b.x, &b.partial, &b.rope, &b.logits, &b.localLogits, &b.logitsGather} {
 		if buf.Size() > 0 {
 			if err := ctx.Free(*buf); err != nil {
 				errs = append(errs, err)
@@ -549,7 +565,8 @@ func (b *tpBatchBuffers) free(ctx *cuda.Context) error {
 //
 // seqs and poses are the device KV slot and current position of each sequence; x is n*hidden
 // row-major host data; cos and sin are [sequence][layer][]float32 rope rows. Only the final rank
-// returns logits, one row per sequence; other ranks return nil.
+// returns logits, one row per sequence; other ranks return nil. When VocabShard is set every rank
+// projects its slice and the ranks all-gather one row at a time.
 func (g *GPU) DeviceTPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][]float32) ([][]float32, error) {
 	var out [][]float32
 	err := g.dispatch(func(st *gpuState) error {
@@ -658,7 +675,7 @@ func (g *GPU) DeviceTPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][]
 		}
 		launches := 13 * n * cfg.Layers
 		outRows := 2 * n * cfg.Layers
-		if cfg.Final {
+		if cfg.Final || cfg.VocabShard {
 			// One norm launch for every row, then one GEMM for every row: n row-wise GEMVs
 			// would read the lm_head weights -- the largest matrix on this rank -- n times,
 			// and the download would synchronize n times.
@@ -675,21 +692,51 @@ func (g *GPU) DeviceTPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][]
 			if !ok {
 				return fmt.Errorf("qmat: TP lm_head disappeared")
 			}
-			if err := gemmRows(fast.handle, lmBuf.Ptr(), b.partial.Ptr(), b.logits.Ptr(),
-				n, cfg.VocabSize, cfg.Hidden); err != nil {
+			rowsOut := cfg.VocabSize
+			dst := b.logits
+			if cfg.VocabShard {
+				rowsOut, dst = cfg.VocabCount, b.localLogits
+			}
+			if err := gemmRows(fast.handle, lmBuf.Ptr(), b.partial.Ptr(), dst.Ptr(),
+				n, rowsOut, cfg.Hidden); err != nil {
 				return err
 			}
-			if err := st.ctx.CopyFromAsync(fast.stream, b.logitsPin, b.logits,
-				n*cfg.VocabSize*4); err != nil {
-				return fmt.Errorf("qmat: download TP batch logits: %w", err)
+			if cfg.VocabShard {
+				if st.nccl == nil {
+					return fmt.Errorf("qmat: sharded lm_head needs NCCL")
+				}
+				full := b.logitsGather
+				if cfg.Final {
+					full = b.logits
+				}
+				for i := range n {
+					send := devOff(dst.Ptr(), i*cfg.VocabCount*4)
+					recv := devOff(full.Ptr(), i*cfg.VocabSize*4)
+					if err := st.nccl.AllGather(uintptr(send), uintptr(recv),
+						cfg.VocabCount, fast.stream.Handle()); err != nil {
+						return err
+					}
+				}
+				if err := st.ctx.MakeCurrent(); err != nil {
+					return err
+				}
+				dst = full
 			}
-			if err := fast.stream.Sync(); err != nil {
-				return fmt.Errorf("qmat: sync TP batch logits: %w", err)
-			}
-			host := b.logitsPin.Float32s()
-			out = make([][]float32, n)
-			for i := range n {
-				out[i] = append([]float32(nil), host[i*cfg.VocabSize:(i+1)*cfg.VocabSize]...)
+			if cfg.Final {
+				if err := st.ctx.CopyFromAsync(fast.stream, b.logitsPin, dst,
+					n*cfg.VocabSize*4); err != nil {
+					return fmt.Errorf("qmat: download TP batch logits: %w", err)
+				}
+				if err := fast.stream.Sync(); err != nil {
+					return fmt.Errorf("qmat: sync TP batch logits: %w", err)
+				}
+				host := b.logitsPin.Float32s()
+				out = make([][]float32, n)
+				for i := range n {
+					out[i] = append([]float32(nil), host[i*cfg.VocabSize:(i+1)*cfg.VocabSize]...)
+				}
+			} else if err := fast.stream.Sync(); err != nil {
+				return fmt.Errorf("qmat: sync sharded TP batch: %w", err)
 			}
 			launches += 2
 			outRows += n

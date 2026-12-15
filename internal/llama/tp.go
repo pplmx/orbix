@@ -12,6 +12,9 @@ import (
 // enableTP opens one device per tensor-parallel rank. Every rank keeps the full KV and a local
 // q-head slice; the FFN is split by output rows for gate/up and by input columns for down. NCCL
 // all-reduces each layer's o and FFN partials, with a host all-reduce when it is unavailable.
+// When NCCL is present and the vocabulary divides by the rank count, lm_head is split into
+// contiguous vocabulary slices and the final logits are all-gathered; otherwise rank 0 keeps the
+// whole matrix.
 func (m *Model) enableTP(devices []int) error {
 	cfg := m.W.Config
 	if len(devices) < 2 || len(devices) > cfg.FFN {
@@ -53,6 +56,22 @@ func (m *Model) enableTP(devices []int) error {
 	}
 	if head != cfg.Heads {
 		return fmt.Errorf("llama: TP q-head split covers %d of %d heads", head, cfg.Heads)
+	}
+	// The final norm/lm_head can be sharded over the ranks when NCCL is available and the
+	// vocabulary divides evenly. Otherwise rank 0 keeps the whole lm_head as before.
+	shardFinal := nccl.Available() && cfg.VocabSize > 0 && cfg.VocabSize%len(devices) == 0
+	vocabPer := 0
+	var lmFull []float32
+	if shardFinal {
+		vocabPer = cfg.VocabSize / len(devices)
+		lm := m.outputQuant()
+		if lm == nil {
+			return fmt.Errorf("llama: TP has no encoded output projection to shard")
+		}
+		lmFull = make([]float32, lm.Rows()*lm.Cols())
+		if err := lm.Dequantize(lmFull); err != nil {
+			return fmt.Errorf("llama: TP dequantize lm_head: %w", err)
+		}
 	}
 	ranks := make([]*qmat.GPU, 0, len(devices))
 	fail := func(err error) error {
@@ -136,7 +155,24 @@ func (m *Model) enableTP(devices []int) error {
 			Epsilon: cfg.RMSNormEps,
 			NeoX:    m.rope.layout == RopeNeox,
 		}
-		if final {
+		switch {
+		case shardFinal:
+			start := r * vocabPer
+			shard, err := qmat.NewFloat32(vocabPer, cfg.Hidden,
+				lmFull[start*cfg.Hidden:(start+vocabPer)*cfg.Hidden])
+			if err != nil {
+				return fail(fmt.Errorf("llama: TP rank %d lm_head shard: %w", r, err))
+			}
+			if err := g.UploadFast([]*qmat.Matrix{shard}); err != nil {
+				return fail(fmt.Errorf("llama: TP rank %d lm_head shard upload: %w", r, err))
+			}
+			stageCfg.VocabSize = cfg.VocabSize
+			stageCfg.VocabStart = start
+			stageCfg.VocabCount = vocabPer
+			stageCfg.VocabShard = true
+			stageCfg.OutputNorm = m.W.OutputNorm
+			stageCfg.LMHead = shard
+		case final:
 			lmHead := m.outputQuant()
 			if lmHead == nil {
 				return fail(fmt.Errorf("llama: TP final rank has no encoded output projection"))

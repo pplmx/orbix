@@ -1748,6 +1748,8 @@ collectives, and the batched final norm/lm_head; load average ranged from 5 to 4
 | fused token    | 8     | 320.5  | 301.7 | 296.9 |
 | batch collect  | 8     | 315.9  | 397.5 | 408.1 |
 | batched final  | 8     | 309.6  | 414.2 | 423.7 |
+| sharded final  | 1     | 294.0  | 299.8 | 290.4 |
+| sharded final  | 8     | 317.7  | 450.8 | 467.0 |
 
 The fused-token stage removed 48 dispatches and 48 stream synchronizations per token and
 preloaded the rope rows, lifting single-stream TP by 1.9x (TP2) and 2.2x (TP4) to within 3.6-7%
@@ -1769,15 +1771,28 @@ The amortized call count is 96 per batch step for TP2 and 192 for TP4, which is 
 token at batch 8; bytes per token are unchanged at 344,064 and 688,128 because the payload grows
 with the batch. A single-stream step still pays 48 collectives on the critical path, the batch
 loop does not overlap a collective with another rank's compute, and attention/KV are replicated,
-so TP's GPU time per token (4.5-8.5 ms) is higher than one device's 3.1 ms; the wall-time win
-comes from the ranks running in parallel and the barrier count dropping.
+so TP's GPU time per token (4.3-8.8 ms) is higher than one device's 3.1 ms; the wall-time win
+comes from the ranks running in parallel and the barrier count dropping. lm_head is no longer
+rank 0's private matrix when the shard is active; KV is still replicated, which is the next
+target.
+
+The sharded-final stage moved lm_head off rank 0: each rank keeps a contiguous vocabulary slice
+(when NCCL is present and `VocabSize` divides by the rank count), projects its slice, and
+`AllGather`s the logits; rank 0 downloads the full row and returns it. At batch 8 TP2 rose from
+414.2 to 450.8 tok/s and TP4 from 423.7 to 467.0, 1.42x and 1.47x the adjacent 317.7 tok/s
+single-device control. Batch 1 also reached parity for TP2 (299.8 against 294.0) and narrowed TP4
+to 290.4, where the earlier stages were 7-10% behind. Per-card memory became TP2 7,975 MiB on each
+rank (was 8,235/7,713) and TP4 7,485/7,485/7,477/7,477. The gather is one `AllGather` per row,
+`VocabCount` floats each; the old rank-0 full matrix is the fallback when NCCL is missing or the
+vocabulary does not divide evenly.
 
 CLI smoke: TP4 serve with `--max-active 8` answered four concurrent completions with 200 and shut
 down cleanly; the banner labels the all-reduce backend (`NCCL` or `host all-reduce`).
 
 Limitations: a single-stream step still issues 96/192 host-side collectives per batch step (48
 per rank), one rank's collective does not overlap the other's compute, attention and KV are
-replicated, and only rank 0 holds lm_head. NCCL buffers and the primary context add some memory.
+replicated; lm_head is vocabulary-sharded when NCCL is present and the vocabulary divides,
+otherwise rank 0 holds it. NCCL buffers and the primary context add some memory.
 The next steps are overlap across sequences, P2P communication, and KV/lm_head sharding; none are
 in this prototype.
 

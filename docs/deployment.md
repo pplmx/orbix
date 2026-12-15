@@ -1080,7 +1080,8 @@ Measured resident device memory while serving Qwen2.5-0.5B Q4_0 with `--blocks 5
 | shape  | cards | MiB per card                  |
 | ------ | ----- | ----------------------------- |
 | single | 1     | 9201                          |
-| tp2    | 2     | 8235 / 7713                   |
+| tp2    | 2     | 7975 / 7975                   |
+| tp4    | 4     | 7485 / 7485 / 7477 / 7477     |
 | pp4    | 4     | 2335 / 2335 / 2335 / 2855     |
 | dcp2   | 2     | 5689 / 5169                   |
 

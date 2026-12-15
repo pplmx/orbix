@@ -1797,7 +1797,8 @@ down cleanly; the banner labels the all-reduce backend (`NCCL` or `host all-redu
 Limitations: a single-stream step still issues 96/192 host-side collectives per batch step (48
 per rank), one rank's collective does not overlap the other's compute; lm_head is
 vocabulary-sharded when NCCL is present and the vocabulary divides, otherwise rank 0 holds it;
-KV is split when NCCL is present (TP2 7/7, TP4 4/3/4/3) and replicated without it. NCCL buffers
+KV is split when NCCL is present (q heads split 7/7 on TP2 and 4/3/4/3 on TP4) and replicated
+without it. NCCL buffers
 and the primary context add some memory.
 
 KV was the other replicated structure. Each rank kept all 8 slots for all 24 layers; with

@@ -44,17 +44,54 @@ func (m *Model) enableTP(devices []int) error {
 	if start != cfg.FFN {
 		return fmt.Errorf("llama: TP FFN split covers %d of %d rows", start, cfg.FFN)
 	}
+	// KV heads can be split when NCCL is available and the q-head split is made group-aligned:
+	// each KV group's q heads are divided among the ranks that share that KV head, so every rank
+	// owns one KV head. TP4's 7 q heads per KV head therefore split 4/3 within each group (ranks
+	// 0-1 own KV0, ranks 2-3 own KV1), not the even 4/4/3/3 across the two groups. Without NCCL
+	// or a clean division, the q heads stay evenly split and KV stays replicated.
 	headWidths := make([]int, len(devices))
 	headStarts := make([]int, len(devices))
-	hbase, hrem := cfg.Heads/len(devices), cfg.Heads%len(devices)
-	head := 0
-	for i := range devices {
-		w := hbase
-		if i < hrem {
-			w++
+	kvPerRank := 0
+	ranksPerKV := 0
+	kvGroup := 0
+	kvShard := nccl.Available() && cfg.KVHeads > 0 && cfg.Heads%cfg.KVHeads == 0 &&
+		len(devices)%cfg.KVHeads == 0
+	if kvShard {
+		ranksPerKV = len(devices) / cfg.KVHeads
+		kvGroup = cfg.Heads / cfg.KVHeads
+		if ranksPerKV > kvGroup {
+			kvShard = false
 		}
-		headStarts[i], headWidths[i] = head, w
-		head += w
+	}
+	head := 0
+	if kvShard {
+		base, rem := kvGroup/ranksPerKV, kvGroup%ranksPerKV
+		for r := range devices {
+			kvIdx, within := r/ranksPerKV, r%ranksPerKV
+			start := kvIdx * kvGroup
+			for j := range within {
+				start += base
+				if j < rem {
+					start++
+				}
+			}
+			w := base
+			if within < rem {
+				w++
+			}
+			headStarts[r], headWidths[r] = start, w
+			head += w
+		}
+	} else {
+		hbase, hrem := cfg.Heads/len(devices), cfg.Heads%len(devices)
+		for i := range devices {
+			w := hbase
+			if i < hrem {
+				w++
+			}
+			headStarts[i], headWidths[i] = head, w
+			head += w
+		}
 	}
 	if head != cfg.Heads {
 		return fmt.Errorf("llama: TP q-head split covers %d of %d heads", head, cfg.Heads)
@@ -75,27 +112,13 @@ func (m *Model) enableTP(devices []int) error {
 			return fmt.Errorf("llama: TP dequantize lm_head: %w", err)
 		}
 	}
-	// KV heads can be split as well when the q-head split falls on GQA group boundaries and
-	// NCCL is available: every rank then owns the KV heads its q heads attend. A split that
-	// crosses a group boundary keeps the replicated KV fallback.
-	kvShard := false
-	group := 0
 	kvStarts := make([]int, len(devices))
 	kvCounts := make([]int, len(devices))
-	if nccl.Available() && cfg.KVHeads > 0 && len(devices) <= cfg.KVHeads && cfg.Heads%cfg.KVHeads == 0 {
-		group = cfg.Heads / cfg.KVHeads
-		kvShard = true
+	if kvShard {
+		kvPerRank = 1
 		for r := range devices {
-			if headWidths[r] == 0 || headStarts[r]%group != 0 || headWidths[r]%group != 0 {
-				kvShard = false
-				break
-			}
-			kvStarts[r] = headStarts[r] / group
-			kvCounts[r] = headWidths[r] / group
-			if kvCounts[r] <= 0 || kvStarts[r]+kvCounts[r] > cfg.KVHeads {
-				kvShard = false
-				break
-			}
+			kvStarts[r] = r / ranksPerKV
+			kvCounts[r] = kvPerRank
 		}
 	}
 	ranks := make([]*qmat.GPU, 0, len(devices))

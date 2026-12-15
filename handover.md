@@ -16,7 +16,7 @@
 - decode：约 **275–299 tok/s**（batch-8 约 310–321）
 - prefill：4k **0.86s**、8k **2.19s**（CPU 分别约 66s / 215s）
 - TP prefill：4k TP2 **448ms**、TP4 **334ms**（单卡 GPUFull 约 699ms；3 次中位数）
-- TP decode：lm_head 词表分片 + TP2 KV head 分片；batch-1 TP2 **305 tok/s**、TP4 **295**（单卡 297），batch-8 **435/457**（单卡 311），约 1.40–1.47×
+- TP decode：lm_head 词表分片 + TP2/TP4 KV head 分片（TP4 改为 4/3/4/3 分组 q 切分）；batch-1 TP2 **298**、TP4 **291**（单卡 287），batch-8 **442/420**（单卡 315，范围 372–452），约 1.33–1.40×；每卡显存 TP2 4853、TP4 4409/4387 MiB
 - serve（并发 8、48 token 输出）：单卡 **281**、TP2 **361**、PP4 **511**、DCP2 **149** tok/s；2201-token prompt 分别 0.35–0.38 / 0.24–0.29 / 0.40–0.46 / 0.31–0.35s
 - PP4 batch-8：**647.7 tok/s**
 - DCP2 prefill 4k：**594ms**
@@ -57,18 +57,18 @@
 
 ## 4. 功能矩阵
 
-| 路径                  | CLI                                                           | 模型            | 状态                                                                 | 关键数字/限制                                                                                                                                                     |
-| --------------------- | ------------------------------------------------------------- | --------------- | -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| CPU/exact             | 默认                                                          | 任意支持架构    | 稳定，逐位                                                           | Qwen0.5B 55.4 tok/s（workers128）                                                                                                                                 |
-| GPU exact output-only | `--gpu-device N`                                              | Qwen            | 稳定，逐位                                                           | 63.5 tok/s                                                                                                                                                        |
-| GPU fast              | `--gpu-device N --gpu-fast`                                   | Qwen            | 非逐位，1e-3                                                         | 87–92 tok/s                                                                                                                                                       |
-| GPU full 单卡         | `--gpu-device N --gpu-fast --gpu-full`                        | Qwen            | decode + prefill 全 GPU                                              | 287–300 tok/s；4k prefill 0.86s                                                                                                                                   |
-| PP4                   | `--gpu-devices 4,5,6,7 --parallel pp --gpu-fast --gpu-full`   | Qwen            | 正确；batch 有收益                                                   | batch8 647.7；单流 236（气泡）；serve 并发8 511 tok/s（单卡 281 的 1.82×）                                                                                        |
-| TP2/TP4               | `--gpu-devices 4,5[,...] --parallel tp --gpu-fast --gpu-full` | Qwen            | 正确；prefill/decode 都已 GPU 化；lm_head 词表分片；TP2 KV head 分片 | prefill 4k TP2 448ms / TP4 334ms；decode batch-1 305/295、batch-8 435/457（single 297/311）；每 batch step 96/192 次 NCCL + 每行一次 AllGather；TP2 每卡 4853 MiB |
-| EP2                   | `--gpu-devices 4,5 --parallel ep --gpu-fast`                  | TinyMixtral MoE | 正确                                                                 | 113/115–121 vs CPU 45                                                                                                                                             |
-| DCP2                  | `--gpu-devices 4,5 --parallel dcp --gpu-fast --gpu-full`      | Qwen            | 正确；prefill 已 GPU 化                                              | 4k prefill 594ms；decode 51.7ms/step(4k)；serve 并发8 149 tok/s（0.53×，长上下文原型）                                                                            |
-| PCP2                  | 仅内部函数                                                    | Qwen            | 顺序原型，未 wired                                                   | 4k 51.0s vs CPU 64.9s；**不是并行 rank**                                                                                                                          |
-| DP 4 副本             | 4 个 `serve --gpu-device N` + Caddy                           | Qwen            | 生产吞吐形态                                                         | 4 卡约 3.36×；见 §7                                                                                                                                               |
+| 路径                  | CLI                                                           | 模型            | 状态                                                                     | 关键数字/限制                                                                                                                                                                        |
+| --------------------- | ------------------------------------------------------------- | --------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| CPU/exact             | 默认                                                          | 任意支持架构    | 稳定，逐位                                                               | Qwen0.5B 55.4 tok/s（workers128）                                                                                                                                                    |
+| GPU exact output-only | `--gpu-device N`                                              | Qwen            | 稳定，逐位                                                               | 63.5 tok/s                                                                                                                                                                           |
+| GPU fast              | `--gpu-device N --gpu-fast`                                   | Qwen            | 非逐位，1e-3                                                             | 87–92 tok/s                                                                                                                                                                          |
+| GPU full 单卡         | `--gpu-device N --gpu-fast --gpu-full`                        | Qwen            | decode + prefill 全 GPU                                                  | 287–300 tok/s；4k prefill 0.86s                                                                                                                                                      |
+| PP4                   | `--gpu-devices 4,5,6,7 --parallel pp --gpu-fast --gpu-full`   | Qwen            | 正确；batch 有收益                                                       | batch8 647.7；单流 236（气泡）；serve 并发8 511 tok/s（单卡 281 的 1.82×）                                                                                                           |
+| TP2/TP4               | `--gpu-devices 4,5[,...] --parallel tp --gpu-fast --gpu-full` | Qwen            | 正确；prefill/decode 都已 GPU 化；lm_head 词表分片；TP2/TP4 KV head 分片 | prefill 4k TP2 448ms / TP4 334ms；decode batch-1 298/291、batch-8 442/420（single 287/315）；每 batch step 96/192 次 NCCL + 每行一次 AllGather；TP2 每卡 4853 MiB、TP4 4409/4387 MiB |
+| EP2                   | `--gpu-devices 4,5 --parallel ep --gpu-fast`                  | TinyMixtral MoE | 正确                                                                     | 113/115–121 vs CPU 45                                                                                                                                                                |
+| DCP2                  | `--gpu-devices 4,5 --parallel dcp --gpu-fast --gpu-full`      | Qwen            | 正确；prefill 已 GPU 化                                                  | 4k prefill 594ms；decode 51.7ms/step(4k)；serve 并发8 149 tok/s（0.53×，长上下文原型）                                                                                               |
+| PCP2                  | 仅内部函数                                                    | Qwen            | 顺序原型，未 wired                                                       | 4k 51.0s vs CPU 64.9s；**不是并行 rank**                                                                                                                                             |
+| DP 4 副本             | 4 个 `serve --gpu-device N` + Caddy                           | Qwen            | 生产吞吐形态                                                             | 4 卡约 3.36×；见 §7                                                                                                                                                                  |
 
 ---
 
@@ -94,7 +94,7 @@
 - rows>1 cuBLAS GEMM + FlashAttention 风格 causal kernel。
 - Q16 × K32 tile，K/V 32-key tile 载入 shared，每 query online softmax，float4 向量化，FP32。
 - `DevicePrefillTP`（本地 q 头 + FFN 分片 + 每层两次 NCCL all-reduce）、`DevicePrefillDCP`（本地 q/KV 头 + o all-reduce）、`DevicePrefillHidden`（PP 非末段）共用同一循环。
-- `attention_prefill` 带 `qHeadStart`：TP4 的 4/4/3/3 q 头分片跨 GQA group 时也能映射到正确 KV 头。
+- `attention_prefill` 带 `qHeadStart`：q 头切片跨 GQA group 时（如无 NCCL 时的 TP4 4/4/3/3 回退）也能映射到正确 KV 头；NCCL 下 TP4 改为 4/3/4/3 分组切分。
 - `ORBIX_PREFILL_PROFILE=1` 打印 per-stage CUDA event 计时。
 - 4k profile：总 820ms，attention 577ms（70%），gate/up 109ms，qkv 54ms，down 56ms。
 
@@ -276,7 +276,7 @@ ORBIX_PP_DEVICES=4,5,6,7 ORBIX_CUDA_DEVICE=4 just gpu-test
 
 ## 9. 已知限制/风险
 
-1. **TP batch-1 已基本追平**：lm_head 词表分片 + TP2 KV head 分片后 batch-8 435/457 tok/s（单卡 311），batch-1 TP2 305（单卡 297）、TP4 295；每秒仍付 48 次 collective（每 step 96/192）。TP2 KV 已分片（每卡 7975→4853 MiB），TP4 因 4/4/3/3 跨越 GQA 组边界保留复制（可用 4/3/4/3 分组切分）；rank 间仍无 overlap。下一步是跨序列 overlap、P2P 与 TP4 分组 q 切分。
+1. **TP batch-1 已基本追平**：lm_head 词表分片 + TP2/TP4 KV head 分片后 batch-8 442/420 tok/s（单卡 315；该机 run 间波动大，TP2 395–452、TP4 372–425），batch-1 TP2 298、TP4 291（单卡 287）；每秒仍付 48 次 collective（每 step 96/192）。TP2 每卡 7975→4853 MiB，TP4 7485→4409/4387 MiB；TP4 改为 4/3/4/3 分组 q 切分后每 rank 持有一个 KV head；rank 间仍无 overlap。下一步是跨序列 overlap 与 P2P。
 2. **PP 单流慢**：流水气泡；batch-8 才有收益；stage 间 hidden 走 host；单条长 prompt 跨 4 stage 串行，serve 长 prompt 反慢于单卡。
 3. **EP attention/router 在 CPU**：per-expert host dispatch，无 grouped expert GEMM。
 4. **DCP 固定 2 rank**：FFN/norm 复制；decode 仍需每层 o collective；不是吞吐路径（serve 并发 8 约单卡 0.53×）。
@@ -293,7 +293,7 @@ ORBIX_PP_DEVICES=4,5,6,7 ORBIX_CUDA_DEVICE=4 just gpu-test
 
 ## 10. 下一步优先级
 
-1. **TP 通信优化（已完成五步）**：整 token 单 dispatch + rope 预上传、batch 级 collective、batch 级 final norm/lm_head、lm_head 词表分片（含 AllGather）、TP2 KV head 分片已完成，batch-8 约为单卡 1.40–1.47×，batch-1 TP2 已追平单卡。**KV 分片已完成 TP2**：每 rank 全量 KV 在 32k/8 slot/24 层下为 6.4 GB（4k 768 MiB），TP2 按 GQA 组（7 q heads/KV head）切分后减半，每卡显存 7975→4853 MiB；TP4 的 4/4/3/3 跨越组边界，保留复制，需改成 4/3/4/3 分组 q 切分才能减半。下一步：跨序列 overlap、P2P、TP4 分组 q 切分。
+1. **TP 通信优化（已完成六步）**：整 token 单 dispatch + rope 预上传、batch 级 collective、batch 级 final norm/lm_head、lm_head 词表分片（含 AllGather）、TP2 KV head 分片、TP4 4/3/4/3 分组 q 切分 + KV head 分片已完成；batch-8 约为单卡 1.33–1.40×（run 间波动大），batch-1 TP2/TP4 约 298/291 对单卡 287。每 rank 全量 KV 在 32k/8 slot/24 层下为 6.4 GB（4k 768 MiB），分片后 TP2 每卡 7975→4853 MiB、TP4 7485→4409/4387 MiB。下一步：跨序列 overlap、P2P。
 2. **自定义 int4 MMA + 残差补偿**：A100 没有库路径；CUDA-core Q4_0 GEMV 原型已在 2026-12-15 被数据否掉（慢 2.8–3.0×）。`mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32` 的 fragment 公式、b32 内 nibble 顺序、`row.col` 映射、K 累加、每 16 行一个 warp 的 grid 与 packed 4-bit A 读取均已由 `TestInt4MMATile`（64×128×8 对 CPU 参考）实测确认。下一步不是直接测延迟：Q4_0 每 32 权重一个 f16 scale，mma 的 K 求和会把 scale 混掉，
    已把量化组改成 64（一个 mma K tile）、每 tile 以 C=0 算 partial 再在 FP32 累加 scale，测试与 CPU 参考在 1e-4 相对容差内一致；plain int4 的模型误差仍远大于 1e-3，必须同时做残差补偿。见 `docs/engineering-notes.md`。
    探针基线（N=8、synthetic、单 warp/16 行）：lm_head ~201µs、FFN ~44µs、down ~194µs；down 的 K=4864 串行 76 个 mma，需先做 K 切分，且不能与 cuBLAS n=1 GEMV 直接比。见 `docs/engineering-notes.md`。

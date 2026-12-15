@@ -129,11 +129,13 @@ Batch decode overlaps one sequence per pipeline slot; see
 [Performance](performance.md#pipeline-parallel) for the PP2/PP4 batch numbers and the per-card
 memory split.
 
-`--parallel tp` shards q attention heads (7/7 for TP2, 4/4/3/3 for TP4) and the FFN: each rank
-projects and attends only its local heads, uses the o columns for those heads, and runs a local
-gate/up→SiLU→down shard. KV heads and the KV cache stay replicated; two NCCL in-place all-reduces
-per layer sum the attention and FFN partials, with host all-reduce as the fallback when
-`libnccl.so.2` is unavailable.
+`--parallel tp` shards q attention heads (7/7 for TP2; 4/3/4/3 for TP4 when KV is split, else
+4/4/3/3) and the FFN: each rank projects and attends only its local heads, uses the o columns for
+those heads, and runs a local gate/up→SiLU→down shard. With NCCL the q-head split is
+group-aligned, each rank keeps only the KV heads its q heads attend, and lm_head is split by
+vocabulary; without NCCL the KV cache, KV projections and lm_head stay on rank 0/replicated. Two
+NCCL in-place all-reduces per layer sum the attention and FFN partials, with host all-reduce as
+the fallback when `libnccl.so.2` is unavailable.
 Prefill also runs on the device: each rank keeps the full KV, computes its q-head slice and local
 FFN shard, and all-reduces both partials per layer; rank 0 writes the logits. Decode queues a
 whole step in one dispatch and, for a batch, groups each layer's all-reduce across the sequences:

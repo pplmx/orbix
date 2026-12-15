@@ -1667,11 +1667,12 @@ partial micro-batches are the next steps, not more layer splitting.
 
 ## Tensor parallel
 
-Tensor parallel is complete through the attention-head split. Every rank owns the full KV cache;
-q heads are split 7/7 for TP2 and 4/4/3/3 for TP4. A rank projects only its local q rows, keeps
-full k/v projections (the KV heads are replicated), runs attention for its local heads against
-the full KV, and multiplies by the o columns belonging to those heads. The FFN is split by rows
-(gate/up) and columns (down).
+Tensor parallel is complete through the attention-head split. With NCCL the q heads are split
+7/7 for TP2 and 4/3/4/3 for TP4 (each GQA group's 7 q heads split 4+3, so every rank's heads
+attend one KV head and the rank keeps only that KV head); without NCCL the q heads stay evenly
+split 4/4/3/3 and KV plus k/v projections are replicated. A rank projects only its local q rows,
+runs attention for its local heads against its local KV, and multiplies by the o columns
+belonging to those heads. The FFN is split by rows (gate/up) and columns (down).
 
 The TP ranks now share an NCCL communicator (`internal/nccl`, purego over `libnccl.so.2`). A
 local attention partial is all-reduced **in place on the device**, the residual is added on the
@@ -1715,7 +1716,8 @@ TP4, and `TestTensorParallelBatch2MatchesSingle` covers both TP2 and TP4 with a 
 per-sequence position and rope-row selectors are exercised rather than every row entering a step
 at the same position.
 `TestTensorParallelPrefillLongPrompt` covers prefill at 64/512/4,096 tokens (below). The tests
-also assert the head splits are 7/7 and 4/4/3/3. The `-race` sampling and the Close/release paths
+also assert the head splits are 7/7 and 4/3/4/3 when KV is sharded. The `-race` sampling and
+the Close/release paths
 pass, including repeated model construction on the primary context.
 
 `TestTensorParallelFixture` runs TP2/TP4 against the single-device path on a synthetic Q8_0
@@ -1750,8 +1752,8 @@ collectives, and the batched final norm/lm_head; load average ranged from 5 to 4
 | batched final  | 8     | 309.6  | 414.2 | 423.7 |
 | sharded final  | 1     | 294.0  | 299.8 | 290.4 |
 | sharded final  | 8     | 317.7  | 450.8 | 467.0 |
-| kv shard       | 1     | 297.2  | 305.0 | 295.4 |
-| kv shard       | 8     | 311.3  | 434.8 | 457.0 |
+| kv shard       | 1     | 286.8  | 298.1 | 290.6 |
+| kv shard       | 8     | 315.0  | 441.5 | 420.3 |
 
 The fused-token stage removed 48 dispatches and 48 stream synchronizations per token and
 preloaded the rope rows, lifting single-stream TP by 1.9x (TP2) and 2.2x (TP4) to within 3.6-7%
@@ -1796,26 +1798,26 @@ down cleanly; the banner labels the all-reduce backend (`NCCL` or `host all-redu
 Limitations: a single-stream step still issues 96/192 host-side collectives per batch step (48
 per rank), one rank's collective does not overlap the other's compute; lm_head is
 vocabulary-sharded when NCCL is present and the vocabulary divides, otherwise rank 0 holds it;
-KV is split for group-aligned q-head splits (TP2) and replicated on the TP4 fallback. NCCL
-buffers and the primary context add some memory.
+KV is split when NCCL is present (TP2 7/7, TP4 4/3/4/3) and replicated without it. NCCL buffers
+and the primary context add some memory.
 
 KV was the other replicated structure. Each rank kept all 8 slots for all 24 layers; with
 Qwen2.5-0.5B's 2 KV heads x 64 head dim x 32,768 positions x 2 tensors x 4 bytes that is 6.4 GB
-per rank (768 MiB at a 4k context). TP2 now splits it: the 7/7 q-head split lands on the GQA
-group boundary (7 q heads per KV head), so rank 0 owns KV head 0 and rank 1 owns KV head 1.
-`enableTP` checks that every rank's q-head range is group-aligned; when it is, the rank gets its
-KV slice (`k`/`v` weights and biases sliced, local `Heads`/`KVHeads`, `QStart` 0), the attention
-and prefill kernels read only that local KV, the existing o all-reduce sums the partials, and
-`uploadTPKV` uploads only the local heads for a CPU-prefilled cache. TP4's 4/4/3/3 split crosses
-the group boundary (rank 1 holds q heads 4-7, which span KV heads 0 and 1), so TP4 keeps the
-replicated fallback; a group-aligned TP4 q split of 4/3/4/3 would shard KV to half but is not
-implemented. TP2 per-card memory fell from 7,975 to 4,853 MiB (the KV cache accounts for the
-~3.1 GiB) and batch 8 measured 434.8 tok/s against 311.3 single (1.40x), batch 1 305.0 against
-297.2; TP4 is unchanged at 457.0/295.4. Attention is a small share of the step, so the win is
-memory rather than throughput. KV stays replicated when the q-head split is not group-aligned,
-as on TP4; that is the remaining fallback. The next steps are overlap across sequences, P2P
-communication, and a group-aligned TP4 q split.
-
+per rank (768 MiB at a 4k context). With NCCL, `enableTP` now makes the q-head split
+group-aligned: TP2's 7/7 split puts rank 0 on KV head 0 and rank 1 on KV head 1, and TP4 splits
+each GQA group's 7 q heads as 4/3, so ranks 0-1 own KV head 0 and ranks 2-3 own KV head 1 (KV is
+halved, not quartered). Each rank gets its KV slice (k/v weight and bias slices, local
+`Heads`/`KVHeads`, `QStart` 0), the attention and prefill kernels read only that local KV, the
+existing o all-reduce sums the partials, and `uploadTPKV` uploads only the local heads for a
+CPU-prefilled cache. Without NCCL the q heads stay evenly split and KV stays replicated.
+TP2 per-card memory fell from 7,975 to 4,853 MiB and TP4 from 7,485/7,477 to
+4,409/4,387/4,409/4,387 MiB (the KV cache accounts for the ~3.1 GiB). Throughput showed no
+clear regression: TP2 batch 8 measured 441.5 tok/s against 315.0 single (1.40x) and TP4 420.3
+against 315.0, with wide per-run spread on this shared host (TP2 395-452, TP4 372-425); a
+same-session A/B against the pre-KV commit gave TP4 414.1 median with 383-454 spread, so the
+memory win is the reason to keep the split. Batch 1 was 298.1 (TP2) and 290.6 (TP4) against
+286.8 single. Attention is a small share of the step, which is why the KV memory falls while
+wall time changes little.
 NCCL's protocol and algorithm are left at its defaults. A sweep on this host found one
 workload-dependent setting worth knowing about rather than baking in: `NCCL_ALGO=Tree
 NCCL_PROTO=LL` moved TP4 batch-1 from 253-255 to 265-270 tok/s in an ABBA test, did nothing for
@@ -1882,12 +1884,13 @@ check.
 TP prefill is device-resident too. `qmat.DevicePrefillTP` reuses the Q16/K32 causal kernel on each
 rank's contiguous q-head slice against the full replicated KV and runs the local
 gate/up→SiLU→down shard; each layer all-reduces the o partial and then the FFN partial in place
-(two host-issued collectives per layer, `rows*hidden` F32 each, 14.7 MB at 4k). Only rank 0 runs
-the final norm/lm_head, and every rank writes its own device KV during the pass, so decode starts
-from that cache without an upload. `attention_prefill` gained a q-head start argument for this:
-head `h` of a slice maps to KV head `(qHeadStart+h)/group`. That matters for TP4's 4/4/3/3 split,
-where rank 1's slice crosses a GQA group boundary; TP2's 7/7 split could have used a constant
-offset, TP4's cannot.
+(two host-issued collectives per layer, `rows*hidden` F32 each, 14.7 MB at 4k). The final
+norm/lm_head runs on every rank when lm_head is vocabulary-sharded (otherwise only the final
+rank), and every rank writes its own device KV during the pass, so decode starts from that cache
+without an upload. `attention_prefill` gained a q-head start argument for this: head `h` of a
+slice maps to KV head `(qHeadStart+h)/group`. That matters when a slice crosses a GQA group
+boundary, as the even 4/4/3/3 TP4 fallback does; the KV-sharded 4/3/4/3 split is group-aligned,
+but the kernel still supports crossing.
 
 `TestTensorParallelPrefillLongPrompt` compares TP2/TP4 with the single-device whole-layer path at
 64, 512 and 4,096 tokens, then runs eight decode steps on each. All logits pass the 1e-3

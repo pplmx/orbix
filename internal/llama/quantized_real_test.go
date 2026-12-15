@@ -1299,15 +1299,15 @@ func TestTensorParallelMatchesSingle(t *testing.T) {
 			}
 			wantHeads := []int{7, 7}
 			if ranks == 4 {
-				wantHeads = []int{4, 4, 3, 3}
+				wantHeads = []int{4, 3, 4, 3}
 			}
 			for i := range wantHeads {
 				if heads[i] != wantHeads[i] {
 					t.Fatalf("TP%d head split %v, want %v", ranks, heads, wantHeads)
 				}
 			}
-			if got := m.TPKVSharded(); got != (ranks == 2) {
-				t.Fatalf("TP%d KV sharded = %v, want %v", ranks, got, ranks == 2)
+			if !m.TPKVSharded() {
+				t.Fatalf("TP%d KV sharding is off", ranks)
 			}
 			cache, err := NewKVCache(cfg, 32)
 			if err != nil {

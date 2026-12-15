@@ -1826,24 +1826,31 @@ deployment, not a default.
 
 ### Serving
 
-The engine numbers carry through to HTTP. All four paths were measured back to back on the same
-host, each with `serve --max-active 8 --max-queued 64 --gpu-fast --gpu-full` and 80 non-streaming
-completions of 48 tokens from a 41-token prompt at concurrency 8, medians of two runs. The
-long-prompt column is one 2,201-token prompt with eight output tokens.
+The engine numbers carry through to HTTP. The single, TP2 and TP4 rows were re-measured after
+the lm_head and KV sharding (TP2/TP4 five runs, single two); the PP4 and DCP2 rows are the
+earlier four-path matrix. Each uses `serve --max-active 8 --max-queued 64 --gpu-fast
+--gpu-full` and 80 non-streaming completions of 48 tokens from a 41-token prompt at concurrency
+8. The long-prompt column is one 2,201-token prompt with eight output tokens; TP2/TP4 show the
+observed range across runs because this shared host drifted more than the shard changed the
+number.
 
-| path   | devices | tok/s | p50    | p95    | 2,201-token prompt |
-| ------ | ------- | ----- | ------ | ------ | ------------------ |
-| single | 1       | 281   | 1.36 s | 1.41 s | 0.35-0.38 s        |
-| TP2    | 2       | 361   | 1.06 s | 1.17 s | 0.24-0.29 s        |
-| PP4    | 4       | 511   | 0.73 s | 0.87 s | 0.40-0.46 s        |
-| DCP2   | 2       | 149   | 2.56 s | 2.71 s | 0.31-0.35 s        |
+| path   | devices | tok/s         | p50    | p95    | 2,201-token prompt |
+| ------ | ------- | ------------- | ------ | ------ | ------------------ |
+| single | 1       | 281           | 1.36 s | 1.44 s | 0.36-0.39 s        |
+| TP2    | 2       | 352 (319-367) | 1.06 s | 1.17 s | 0.24-0.38 s        |
+| TP4    | 4       | 349 (294-367) | 1.08 s | 1.20 s | 0.20-0.35 s        |
+| PP4    | 4       | 511           | 0.73 s | 0.87 s | 0.40-0.46 s        |
+| DCP2   | 2       | 149           | 2.56 s | 2.71 s | 0.31-0.35 s        |
 
-PP4 gave 1.82x the single-device throughput and the lowest p50; TP2 gave 1.28x with about 22%
-lower p50; both match their engine batches. PP4's long prompt is slower than one device because a
-single sequence crosses the four stages serially. DCP2 is deliberately not a throughput path:
-halving the KV heads for long contexts is its point, so it pays a per-layer collective and
-measures 0.53x, while a 2,201-token prompt still answers in the same range as one device. At
-concurrency 1 TP2 gave 270 against 281 tok/s (4% behind), matching the batch-1 parity above.
+PP4 gave 1.82x the single-device throughput and the lowest p50. TP2 and TP4 sit at 1.25x and
+1.24x here, with p50 about 1.06-1.08 s; the engine's batch-1 gain after sharding (~10%) is
+largely absorbed by HTTP and admission overhead at concurrency 8, so the shard shows up in the
+per-card memory (TP2 4,853 MiB, TP4 4,409/4,387 MiB) more than in this throughput column. PP4's
+long prompt is slower than one device because a single sequence crosses the four stages serially.
+DCP2 is deliberately not a throughput path: halving the KV heads for long contexts is its point,
+so it pays a per-layer collective and measures 0.53x, while a 2,201-token prompt still answers in
+the same range as one device. At concurrency 1 the engine now measures 298 (TP2) and 291 (TP4)
+against 287 (single) at batch 1; HTTP concurrency 1 was not re-measured after the shard.
 
 Every request returned 200, both ranks' `orbix_gpu_*` counters advanced, and
 `orbix_requests_active`/`queued` returned to zero. SSE streaming was checked separately on TP2
@@ -1851,9 +1858,9 @@ and PP4: each produced 18 `data:` events plus `[DONE]` for a 16-token completion
 Caddy pool a 64-token stream produced 66 `data:` events plus `[DONE]`, with a time-to-first-byte
 of 13-15 ms (146 ms cold) against 238-410 ms totals, so the proxy forwards rather than buffers
 the stream. The non-streaming matrix above covers all four paths. This is an integration check
-against live servers, not a capacity claim for a production pool. A second TP2 session measured
-374 tok/s against a 282 tok/s single-device control, so read the HTTP ratio as 1.28-1.33x
-depending on host load.
+against live servers, not a capacity claim for a production pool. Across sessions the TP2 HTTP
+ratio has ranged from 1.24x to 1.33x depending on host load (352 against 281 here; 374 against
+282 earlier), so treat the third digit as noise.
 
 Two TP2 replicas (cards 4,5 and 6,7) behind the retry Caddy profile, 160 completions of 48 tokens
 each, all 200:
@@ -1864,8 +1871,8 @@ each, all 200:
 | 16          | 742.8, 760.9     | 1001-1014 ms  |
 | 32          | 746.9, 748.4     | 2028-2033 ms  |
 
-The pool saturates around 750 tok/s, about 2.07x one TP2 replica (361 at concurrency 8), and
-p50 doubles from 8 to 16 because the eight-slot admission limit queues the extra streams. This is
+The pool saturates around 750 tok/s, about 2.1x one TP2 replica at concurrency 8, and p50
+doubles from 8 to 16 because the eight-slot admission limit queues the extra streams. This is
 still a two-replica integration check, not a capacity guarantee.
 
 EP2 on the TinyMixtral Q8 checkpoint (`--gpu-devices 4,5 --parallel ep --gpu-fast`; EP does not

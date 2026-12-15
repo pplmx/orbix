@@ -17,7 +17,7 @@
 - prefill：4k **0.86s**、8k **2.19s**（CPU 分别约 66s / 215s）
 - TP prefill：4k TP2 **448ms**、TP4 **334ms**（单卡 GPUFull 约 699ms；3 次中位数）
 - TP decode：lm_head 词表分片 + TP2/TP4 KV head 分片（TP4 改为 4/3/4/3 分组 q 切分）；batch-1 TP2 **298**、TP4 **291**（单卡 287），batch-8 **442/420**（单卡 315，范围 372–452），约 1.33–1.40×；每卡显存 TP2 4853、TP4 4409/4387 MiB
-- serve（并发 8、48 token 输出）：单卡 **281**、TP2 **361**、PP4 **511**、DCP2 **149** tok/s；2201-token prompt 分别 0.35–0.38 / 0.24–0.29 / 0.40–0.46 / 0.31–0.35s
+- serve（并发 8、48 token 输出）：单卡 **281**、TP2 **352**（319–367）、TP4 **349**（294–367）、PP4 **511**、DCP2 **149** tok/s；2201-token prompt 分别 0.36–0.39 / 0.24–0.38 / 0.20–0.35 / 0.40–0.46 / 0.31–0.35s；每卡显存 TP2 4853、TP4 4409/4387 MiB
 - PP4 batch-8：**647.7 tok/s**
 - DCP2 prefill 4k：**594ms**
 - EP2 TinyMixtral：单流 **113 tok/s**，batch-8 **115–121**，CPU 约 45；serve 已端到端验证（16 token 非流式 0.35s、SSE 18 事件 + `[DONE]`）
@@ -192,10 +192,11 @@ caddy run --config deploy/gpu-parallel/Caddyfile &
 
 多卡单进程服务：把单卡命令的 `--gpu-device N` 换成
 `--gpu-devices d0,... --parallel pp|tp|dcp`，其余 flag 不变。同一负载（80 请求 × 48 token、
-并发 8）实测单卡 281、TP2 361、PP4 511、DCP2 149 tok/s；p50 1.36 / 1.06 / 0.73 / 2.56s。
-2,201-token prompt 分别 0.35–0.38 / 0.24–0.29 / 0.40–0.46 / 0.31–0.35s：TP2 的长 prompt
-最快，PP4 因单序列串过 4 个 stage 反而慢于单卡。`/metrics` 的 `orbix_gpu_*` 按 rank/stage
-分组；服务退出后 GPU 均释放。
+并发 8）分片后复测：单卡 281、TP2 352（319–367，5 次）、TP4 349（294–367，5 次）、
+PP4 511、DCP2 149 tok/s；p50 1.36 / 1.06 / 1.08 / 0.73 / 2.56s。2,201-token prompt 分别
+0.36–0.39 / 0.24–0.38 / 0.20–0.35 / 0.40–0.46 / 0.31–0.35s：TP4 的长 prompt 最快，PP4
+因单序列串过 4 个 stage 反而慢于单卡。`/metrics` 的 `orbix_gpu_*` 按 rank/stage 分组；
+服务退出后 GPU 均释放。
 
 单机 DP 池故障切换（Caddy）：4 副本、300 个请求、并发 8，运行 3s 后 kill 一个副本。旧
 profile（只有 5s 健康检查）得到 76×200 / 224×502：`least_conn` 把刚死的副本当成最空闲的

@@ -68,6 +68,9 @@ type Model struct {
 	// tpWidths is each rank's local FFN width; the counters describe host all-reduce work.
 	tpWidths         []int
 	tpHeads          []int
+	tpKVShard        bool
+	tpKVStarts       []int
+	tpKVCounts       []int
 	tpNCCL           bool
 	tpAllReduceCalls uint64
 	tpAllReduceBytes uint64

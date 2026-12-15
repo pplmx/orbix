@@ -14,7 +14,9 @@ import (
 // all-reduces each layer's o and FFN partials, with a host all-reduce when it is unavailable.
 // When NCCL is present and the vocabulary divides by the rank count, lm_head is split into
 // contiguous vocabulary slices and the final logits are all-gathered; otherwise rank 0 keeps the
-// whole matrix.
+// whole matrix. When every rank's q-head range falls on a GQA group boundary, KV is split too:
+// the rank keeps only the KV heads its q heads attend, and the existing o all-reduce still sums
+// the partials.
 func (m *Model) enableTP(devices []int) error {
 	cfg := m.W.Config
 	if len(devices) < 2 || len(devices) > cfg.FFN {
@@ -73,6 +75,29 @@ func (m *Model) enableTP(devices []int) error {
 			return fmt.Errorf("llama: TP dequantize lm_head: %w", err)
 		}
 	}
+	// KV heads can be split as well when the q-head split falls on GQA group boundaries and
+	// NCCL is available: every rank then owns the KV heads its q heads attend. A split that
+	// crosses a group boundary keeps the replicated KV fallback.
+	kvShard := false
+	group := 0
+	kvStarts := make([]int, len(devices))
+	kvCounts := make([]int, len(devices))
+	if nccl.Available() && cfg.KVHeads > 0 && len(devices) <= cfg.KVHeads && cfg.Heads%cfg.KVHeads == 0 {
+		group = cfg.Heads / cfg.KVHeads
+		kvShard = true
+		for r := range devices {
+			if headWidths[r] == 0 || headStarts[r]%group != 0 || headWidths[r]%group != 0 {
+				kvShard = false
+				break
+			}
+			kvStarts[r] = headStarts[r] / group
+			kvCounts[r] = headWidths[r] / group
+			if kvCounts[r] <= 0 || kvStarts[r]+kvCounts[r] > cfg.KVHeads {
+				kvShard = false
+				break
+			}
+		}
+	}
 	ranks := make([]*qmat.GPU, 0, len(devices))
 	fail := func(err error) error {
 		for _, g := range ranks {
@@ -90,6 +115,10 @@ func (m *Model) enableTP(devices []int) error {
 		ffnStart := starts[r]
 		qStart := headStarts[r]
 		qHeads := headWidths[r]
+		kvStart, kvCount := 0, cfg.KVHeads
+		if kvShard {
+			kvStart, kvCount = kvStarts[r], kvCounts[r]
+		}
 		layers := make([]qmat.DeviceAttentionLayer, 0, cfg.Layers)
 		for l := range cfg.Layers {
 			layer := &m.W.Layers[l]
@@ -101,7 +130,20 @@ func (m *Model) enableTP(devices []int) error {
 			if err != nil {
 				return fail(fmt.Errorf("llama: TP rank %d layer %d q shard: %w", r, l, err))
 			}
-			qkv, err := g.UploadFastGroup([]*qmat.Matrix{qLocal, layer.qwk, layer.qwv})
+			var qkv *qmat.FastGroup
+			if kvShard {
+				kLocal, kerr := shardKV(layer.qwk, kvStart, kvCount, cfg.Hidden, cfg.HeadDim)
+				if kerr != nil {
+					return fail(fmt.Errorf("llama: TP rank %d layer %d k shard: %w", r, l, kerr))
+				}
+				vLocal, verr := shardKV(layer.qwv, kvStart, kvCount, cfg.Hidden, cfg.HeadDim)
+				if verr != nil {
+					return fail(fmt.Errorf("llama: TP rank %d layer %d v shard: %w", r, l, verr))
+				}
+				qkv, err = g.UploadFastGroup([]*qmat.Matrix{qLocal, kLocal, vLocal})
+			} else {
+				qkv, err = g.UploadFastGroup([]*qmat.Matrix{qLocal, layer.qwk, layer.qwv})
+			}
 			if err != nil {
 				return fail(fmt.Errorf("llama: TP rank %d layer %d qkv: %w", r, l, err))
 			}
@@ -124,6 +166,17 @@ func (m *Model) enableTP(devices []int) error {
 			if len(qb) >= (qStart+qHeads)*cfg.HeadDim {
 				qb = qb[qStart*cfg.HeadDim : (qStart+qHeads)*cfg.HeadDim]
 			}
+			kb, vb := layer.kBias, layer.vBias
+			qStartLocal := qStart
+			if kvShard {
+				qStartLocal = 0
+				if len(kb) >= (kvStart+kvCount)*cfg.HeadDim {
+					kb = kb[kvStart*cfg.HeadDim : (kvStart+kvCount)*cfg.HeadDim]
+				}
+				if len(vb) >= (kvStart+kvCount)*cfg.HeadDim {
+					vb = vb[kvStart*cfg.HeadDim : (kvStart+kvCount)*cfg.HeadDim]
+				}
+			}
 			layers = append(layers, qmat.DeviceAttentionLayer{
 				QKV:      qkv,
 				O:        oLocal,
@@ -131,20 +184,24 @@ func (m *Model) enableTP(devices []int) error {
 				Down:     down,
 				FFN:      local,
 				QHeads:   qHeads,
-				QStart:   qStart,
+				QStart:   qStartLocal,
 				AttnNorm: layer.attnNorm,
 				FFNNorm:  layer.ffnNorm,
 				QBias:    qb,
-				KBias:    layer.kBias,
-				VBias:    layer.vBias,
+				KBias:    kb,
+				VBias:    vb,
 			})
 		}
 		final := r == 0
+		stageHeads, stageKVHeads := cfg.Heads, cfg.KVHeads
+		if kvShard {
+			stageHeads, stageKVHeads = qHeads, kvCount
+		}
 		stageCfg := qmat.DeviceAttentionConfig{
 			Layers:  cfg.Layers,
 			Hidden:  cfg.Hidden,
-			Heads:   cfg.Heads,
-			KVHeads: cfg.KVHeads,
+			Heads:   stageHeads,
+			KVHeads: stageKVHeads,
 			HeadDim: cfg.HeadDim,
 			RopeDim: cfg.RopeDim,
 			FFN:     cfg.FFN,
@@ -191,6 +248,11 @@ func (m *Model) enableTP(devices []int) error {
 	m.tp = ranks
 	m.tpWidths = widths
 	m.tpHeads = headWidths
+	m.tpKVShard = kvShard
+	if kvShard {
+		m.tpKVStarts = kvStarts
+		m.tpKVCounts = kvCounts
+	}
 	if nccl.Available() {
 		id, err := nccl.GetUniqueID()
 		if err != nil {
@@ -287,7 +349,8 @@ func shardDown(g *qmat.GPU, layer *layer, ffnStart, local, hidden int) (*qmat.Ma
 	return qmat.NewFloat32(hidden, local, shard)
 }
 
-// uploadTPKV copies the prefilled CPU cache into every rank's replicated attention KV.
+// uploadTPKV copies the prefilled CPU cache into each rank's attention KV: the local KV heads
+// when KV is split, otherwise all heads.
 func (m *Model) uploadTPKV(cache Cache) error {
 	cfg := m.W.Config
 	n := cache.Len()
@@ -298,14 +361,18 @@ func (m *Model) uploadTPKV(cache Cache) error {
 	if err != nil {
 		return err
 	}
-	for _, g := range m.tp {
+	for r, g := range m.tp {
+		start, count := 0, cfg.KVHeads
+		if m.tpKVShard {
+			start, count = m.tpKVStarts[r], m.tpKVCounts[r]
+		}
 		for l := range cfg.Layers {
-			for kv := range cfg.KVHeads {
+			for kv := start; kv < start+count; kv++ {
 				kHost, vHost, err := gatherHeadKV(cache, l, kv, n, cfg.HeadDim)
 				if err != nil {
 					return err
 				}
-				if err := g.UploadDeviceKV(seq, l, kv, kHost, vHost, n); err != nil {
+				if err := g.UploadDeviceKV(seq, l, kv-start, kHost, vHost, n); err != nil {
 					return err
 				}
 			}

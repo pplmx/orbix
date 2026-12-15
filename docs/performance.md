@@ -1750,6 +1750,8 @@ collectives, and the batched final norm/lm_head; load average ranged from 5 to 4
 | batched final  | 8     | 309.6  | 414.2 | 423.7 |
 | sharded final  | 1     | 294.0  | 299.8 | 290.4 |
 | sharded final  | 8     | 317.7  | 450.8 | 467.0 |
+| kv shard       | 1     | 297.2  | 305.0 | 295.4 |
+| kv shard       | 8     | 311.3  | 434.8 | 457.0 |
 
 The fused-token stage removed 48 dispatches and 48 stream synchronizations per token and
 preloaded the rope rows, lifting single-stream TP by 1.9x (TP2) and 2.2x (TP4) to within 3.6-7%
@@ -1770,11 +1772,13 @@ and the layer loop are untouched.
 The amortized call count is 96 per batch step for TP2 and 192 for TP4, which is 12 and 24 per
 token at batch 8; bytes per token are unchanged at 344,064 and 688,128 because the payload grows
 with the batch. A single-stream step still pays 48 collectives on the critical path, the batch
-loop does not overlap a collective with another rank's compute, and attention/KV are replicated,
-so TP's GPU time per token (4.3-8.8 ms) is higher than one device's 3.1 ms; the wall-time win
-comes from the ranks running in parallel and the barrier count dropping. lm_head is no longer
-rank 0's private matrix when the shard is active; KV is still replicated, which is the next
-target.
+loop does not overlap a collective with another rank's compute, and attention/KV are replicated
+on the TP4 fallback, so TP's GPU time per token (4.3-8.8 ms) is higher than one device's 3.1 ms;
+the wall-time win
+comes from the ranks running in parallel and the barrier count dropping. lm_head is sharded on
+rank boundaries when the vocabulary divides, and TP2's KV is split by KV head; TP4 keeps the
+replicated KV fallback. The next steps are overlap across sequences, P2P communication, and a
+group-aligned TP4 q split.
 
 The sharded-final stage moved lm_head off rank 0: each rank keeps a contiguous vocabulary slice
 (when NCCL is present and `VocabSize` divides by the rank count), projects its slice, and
@@ -1790,23 +1794,27 @@ CLI smoke: TP4 serve with `--max-active 8` answered four concurrent completions 
 down cleanly; the banner labels the all-reduce backend (`NCCL` or `host all-reduce`).
 
 Limitations: a single-stream step still issues 96/192 host-side collectives per batch step (48
-per rank), one rank's collective does not overlap the other's compute, attention and KV are
-replicated; lm_head is vocabulary-sharded when NCCL is present and the vocabulary divides,
-otherwise rank 0 holds it. NCCL buffers and the primary context add some memory.
+per rank), one rank's collective does not overlap the other's compute; lm_head is
+vocabulary-sharded when NCCL is present and the vocabulary divides, otherwise rank 0 holds it;
+KV is split for group-aligned q-head splits (TP2) and replicated on the TP4 fallback. NCCL
+buffers and the primary context add some memory.
 
-KV is the other replicated structure. Each rank currently keeps all `deviceMaxSeqs` (8) slots:
-Qwen2.5-0.5B has 2 KV heads x 128 x 4096 positions x 2 tensors x 4 bytes = 8 MiB per slot, so
-64 MiB per rank at the 4k context and 512 MiB at 32k. Splitting KV by head would halve that
-(32/256 MiB) and halve each rank's KV reads. The mapping is natural because the q-head split
-already follows the GQA groups: TP2's 7/7 split puts rank 0 on KV head 0 and rank 1 on KV head 1;
-TP4's 4/4/3/3 split leaves ranks 0-1 sharing KV head 0 and ranks 2-3 sharing KV head 1, so KV is
-halved but not quartered. No new collective is needed -- each rank's q heads attend its local KV
-and the existing o all-reduce sums the partials, which is what the DCP attention path already
-does. The work is a config split (KVStart/KVCount) plus pointing the TP attention and prefill
-kernels at the local KV; the assessment is that it is worth doing for long-context TP, with TP2
-the cleaner first target, but it is a separate kernel change from the lm_head shard.
-The next steps are overlap across sequences, P2P communication, and KV/lm_head sharding; none are
-in this prototype.
+KV was the other replicated structure. Each rank kept all 8 slots for all 24 layers; with
+Qwen2.5-0.5B's 2 KV heads x 64 head dim x 32,768 positions x 2 tensors x 4 bytes that is 6.4 GB
+per rank (768 MiB at a 4k context). TP2 now splits it: the 7/7 q-head split lands on the GQA
+group boundary (7 q heads per KV head), so rank 0 owns KV head 0 and rank 1 owns KV head 1.
+`enableTP` checks that every rank's q-head range is group-aligned; when it is, the rank gets its
+KV slice (`k`/`v` weights and biases sliced, local `Heads`/`KVHeads`, `QStart` 0), the attention
+and prefill kernels read only that local KV, the existing o all-reduce sums the partials, and
+`uploadTPKV` uploads only the local heads for a CPU-prefilled cache. TP4's 4/4/3/3 split crosses
+the group boundary (rank 1 holds q heads 4-7, which span KV heads 0 and 1), so TP4 keeps the
+replicated fallback; a group-aligned TP4 q split of 4/3/4/3 would shard KV to half but is not
+implemented. TP2 per-card memory fell from 7,975 to 4,853 MiB (the KV cache accounts for the
+~3.1 GiB) and batch 8 measured 434.8 tok/s against 311.3 single (1.40x), batch 1 305.0 against
+297.2; TP4 is unchanged at 457.0/295.4. Attention is a small share of the step, so the win is
+memory rather than throughput. KV stays replicated when the q-head split is not group-aligned,
+as on TP4; that is the remaining fallback. The next steps are overlap across sequences, P2P
+communication, and a group-aligned TP4 q split.
 
 NCCL's protocol and algorithm are left at its defaults. A sweep on this host found one
 workload-dependent setting worth knowing about rather than baking in: `NCCL_ALGO=Tree

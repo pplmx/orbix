@@ -91,6 +91,9 @@ func (m *Model) Close() error {
 		}
 		m.tp = nil
 		m.tpWidths = nil
+		m.tpKVShard = false
+		m.tpKVStarts = nil
+		m.tpKVCounts = nil
 		m.deviceAttention = false
 		return errors.Join(errs...)
 	}

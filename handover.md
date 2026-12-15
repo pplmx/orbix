@@ -293,7 +293,7 @@ ORBIX_PP_DEVICES=4,5,6,7 ORBIX_CUDA_DEVICE=4 just gpu-test
 
 ## 10. 下一步优先级
 
-1. **TP 通信优化（已完成四步）**：整 token 单 dispatch + rope 预上传、batch 级 collective、batch 级 final norm/lm_head、lm_head 词表分片（含 AllGather）已完成，batch-8 约为单卡 1.42–1.47×，batch-1 TP2 已追平单卡。下一步：KV 分片、跨序列 overlap、P2P。
+1. **TP 通信优化（已完成四步）**：整 token 单 dispatch + rope 预上传、batch 级 collective、batch 级 final norm/lm_head、lm_head 词表分片（含 AllGather）已完成，batch-8 约为单卡 1.42–1.47×，batch-1 TP2 已追平单卡。**KV 分片评估完成**：每 rank 4k KV 64 MiB / 32k 512 MiB，按 KV head 分片可减半（32/256 MiB）；q-head 切分已对齐 GQA 组（TP2 7/7 正好一 rank 一个 KV head，TP4 两两共享），无需新增 collective，复用 DCP attention 的 local-KV 路径即可；建议 TP2 先行。下一步：KV 分片实现、跨序列 overlap、P2P。
 2. **自定义 int4 MMA + 残差补偿**：A100 没有库路径；CUDA-core Q4_0 GEMV 原型已在 2026-12-15 被数据否掉（慢 2.8–3.0×）。`mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32` 的 fragment 公式、b32 内 nibble 顺序、`row.col` 映射、K 累加、每 16 行一个 warp 的 grid 与 packed 4-bit A 读取均已由 `TestInt4MMATile`（64×128×8 对 CPU 参考）实测确认。下一步不是直接测延迟：Q4_0 每 32 权重一个 f16 scale，mma 的 K 求和会把 scale 混掉，
    已把量化组改成 64（一个 mma K tile）、每 tile 以 C=0 算 partial 再在 FP32 累加 scale，测试与 CPU 参考在 1e-4 相对容差内一致；plain int4 的模型误差仍远大于 1e-3，必须同时做残差补偿。见 `docs/engineering-notes.md`。
    探针基线（N=8、synthetic、单 warp/16 行）：lm_head ~201µs、FFN ~44µs、down ~194µs；down 的 K=4864 串行 76 个 mma，需先做 K 切分，且不能与 cuBLAS n=1 GEMV 直接比。见 `docs/engineering-notes.md`。

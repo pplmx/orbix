@@ -1793,6 +1793,18 @@ Limitations: a single-stream step still issues 96/192 host-side collectives per 
 per rank), one rank's collective does not overlap the other's compute, attention and KV are
 replicated; lm_head is vocabulary-sharded when NCCL is present and the vocabulary divides,
 otherwise rank 0 holds it. NCCL buffers and the primary context add some memory.
+
+KV is the other replicated structure. Each rank currently keeps all `deviceMaxSeqs` (8) slots:
+Qwen2.5-0.5B has 2 KV heads x 128 x 4096 positions x 2 tensors x 4 bytes = 8 MiB per slot, so
+64 MiB per rank at the 4k context and 512 MiB at 32k. Splitting KV by head would halve that
+(32/256 MiB) and halve each rank's KV reads. The mapping is natural because the q-head split
+already follows the GQA groups: TP2's 7/7 split puts rank 0 on KV head 0 and rank 1 on KV head 1;
+TP4's 4/4/3/3 split leaves ranks 0-1 sharing KV head 0 and ranks 2-3 sharing KV head 1, so KV is
+halved but not quartered. No new collective is needed -- each rank's q heads attend its local KV
+and the existing o all-reduce sums the partials, which is what the DCP attention path already
+does. The work is a config split (KVStart/KVCount) plus pointing the TP attention and prefill
+kernels at the local KV; the assessment is that it is worth doing for long-context TP, with TP2
+the cleaner first target, but it is a separate kernel change from the lm_head shard.
 The next steps are overlap across sequences, P2P communication, and KV/lm_head sharding; none are
 in this prototype.
 

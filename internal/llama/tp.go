@@ -381,6 +381,9 @@ func (m *Model) uploadTPKV(cache Cache) error {
 	return nil
 }
 
+// TPKVSharded reports whether the TP ranks own distinct KV-head slices.
+func (m *Model) TPKVSharded() bool { return m.tpKVShard }
+
 // TPGPUStats returns one counter snapshot per TP rank.
 func (m *Model) TPGPUStats() []qmat.GPUStats {
 	if len(m.tp) == 0 {

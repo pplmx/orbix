@@ -163,6 +163,7 @@ read to do something, what you look things up in, and what records how a decisio
 | [Engineering notes](docs/engineering-notes.md) | Method lessons: what misled a measurement, and why         |
 | [Contributing](CONTRIBUTING.md)                | Build commands, the gates, and the constraints CI enforces |
 | [Changelog](CHANGELOG.md)                      | What changed in each release                               |
+| [Local RSI ledger](docs/rsi.md)                | Recording and comparing local GPU experiments              |
 
 ## At a glance
 

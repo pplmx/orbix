@@ -148,8 +148,9 @@ func gpuTestDevice(tb testing.TB) int {
 	return n
 }
 
-// gpuParallelDevices returns at least n device indices for the TP/PP tests. ORBIX_PP_DEVICES keeps
-// its historical name so existing invocations still select the cards.
+// gpuParallelDevices returns the configured PP/TP/EP/DCP device indices, requiring at least n.
+// Callers that need an exact rank count slice the result (EP and DCP reject anything but two).
+// ORBIX_PP_DEVICES keeps its historical name so existing invocations still select the cards.
 func gpuParallelDevices(tb testing.TB, n int) []int {
 	tb.Helper()
 	spec := os.Getenv("ORBIX_PP_DEVICES")
@@ -667,7 +668,11 @@ func TestPipelineParallelMatchesSingle(t *testing.T) {
 		t.Fatalf("reference Close: %v", err)
 	}
 
-	for _, stages := range []int{2, 4} {
+	stageCounts := []int{2, 4}
+	if len(all) >= 8 {
+		stageCounts = append(stageCounts, 8)
+	}
+	for _, stages := range stageCounts {
 		t.Run(fmt.Sprintf("pp%d", stages), func(t *testing.T) {
 			devices := all[:stages]
 			pp, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true, GPUFull: true,
@@ -1065,7 +1070,11 @@ func BenchmarkPipelineParallel(b *testing.B) {
 		b.Fatalf("ORBIX_PP_DEVICES needs four devices, got %v", all)
 	}
 	batch := decodeBatchSize(b)
-	for _, stages := range []int{1, 2, 4} {
+	stageCounts := []int{1, 2, 4}
+	if len(all) >= 8 {
+		stageCounts = append(stageCounts, 8)
+	}
+	for _, stages := range stageCounts {
 		name := "pp1"
 		devices := []int{all[3]}
 		optimal := &Options{Workers: 32, GPUDevice: &devices[0], GPUFast: true, GPUFull: true}
@@ -1283,7 +1292,11 @@ func TestTensorParallelMatchesSingle(t *testing.T) {
 		t.Fatalf("reference Close: %v", err)
 	}
 
-	for _, ranks := range []int{2, 4} {
+	rankCounts := []int{2, 4}
+	if len(all) >= 8 {
+		rankCounts = append(rankCounts, 8)
+	}
+	for _, ranks := range rankCounts {
 		t.Run(fmt.Sprintf("tp%d", ranks), func(t *testing.T) {
 			devices := all[:ranks]
 			m, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true, GPUFull: true,
@@ -1304,6 +1317,12 @@ func TestTensorParallelMatchesSingle(t *testing.T) {
 				wantHeads = []int{4, 4, 3, 3}
 				if nccl.Available() {
 					wantHeads = []int{4, 3, 4, 3}
+				}
+			}
+			if ranks == 8 {
+				wantHeads = []int{2, 2, 2, 2, 2, 2, 1, 1}
+				if nccl.Available() {
+					wantHeads = []int{2, 2, 2, 1, 2, 2, 2, 1}
 				}
 			}
 			for i := range wantHeads {
@@ -1395,7 +1414,11 @@ func TestTensorParallelPrefillLongPrompt(t *testing.T) {
 		t.Fatalf("reference Close: %v", err)
 	}
 
-	for _, ranks := range []int{2, 4} {
+	rankCounts := []int{2, 4}
+	if len(all) >= 8 {
+		rankCounts = append(rankCounts, 8)
+	}
+	for _, ranks := range rankCounts {
 		t.Run(fmt.Sprintf("tp%d", ranks), func(t *testing.T) {
 			m, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true, GPUFull: true,
 				GPUDevices: all[:ranks], Parallel: "tp"})
@@ -1546,7 +1569,11 @@ func BenchmarkTensorParallel(b *testing.B) {
 	path := realModelPath(b)
 	all := gpuParallelDevices(b, 4)
 	batch := decodeBatchSize(b)
-	for _, ranks := range []int{1, 2, 4} {
+	rankCounts := []int{1, 2, 4}
+	if len(all) >= 8 {
+		rankCounts = append(rankCounts, 8)
+	}
+	for _, ranks := range rankCounts {
 		name := fmt.Sprintf("tp%d", ranks)
 		devices := all[:ranks]
 		opts := &Options{Workers: 32, GPUFast: true, GPUFull: true}
@@ -1904,7 +1931,11 @@ func TestTensorParallelBatch2MatchesSingle(t *testing.T) {
 	if err := ref.Close(); err != nil {
 		t.Fatal(err)
 	}
-	for _, ranks := range []int{2, 4} {
+	rankCounts := []int{2, 4}
+	if len(devices) >= 8 {
+		rankCounts = append(rankCounts, 8)
+	}
+	for _, ranks := range rankCounts {
 		t.Run(fmt.Sprintf("tp%d", ranks), func(t *testing.T) {
 			m, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true, GPUFull: true,
 				GPUDevices: devices[:ranks], Parallel: "tp"})
@@ -1948,6 +1979,7 @@ func TestExpertParallelMatchesCPU(t *testing.T) {
 	if _, err := os.Stat(path); err != nil {
 		t.Skipf("TinyMixtral checkpoint %s is not present: %v", path, err)
 	}
+	devices := gpuParallelDevices(t, 2)[:2]
 	ref, err := NewWithOptions(path, Options{Workers: 32, QuantizedWeights: true})
 	if err != nil {
 		t.Fatalf("CPU reference load: %v", err)
@@ -1982,7 +2014,7 @@ func TestExpertParallelMatchesCPU(t *testing.T) {
 	}
 
 	ep, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true,
-		GPUDevices: []int{4, 5}, Parallel: "ep"})
+		GPUDevices: devices, Parallel: "ep"})
 	if err != nil {
 		t.Fatalf("EP load: %v", err)
 	}
@@ -2021,6 +2053,7 @@ func TestExpertParallelBatchMatchesCPU(t *testing.T) {
 	if _, err := os.Stat(path); err != nil {
 		t.Skipf("TinyMixtral checkpoint %s is not present: %v", path, err)
 	}
+	devices := gpuParallelDevices(t, 2)[:2]
 	const batch, steps = 8, 3
 	ref, err := NewWithOptions(path, Options{Workers: 32, QuantizedWeights: true})
 	if err != nil {
@@ -2073,7 +2106,7 @@ func TestExpertParallelBatchMatchesCPU(t *testing.T) {
 		t.Fatal(err)
 	}
 	ep, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true,
-		GPUDevices: []int{4, 5}, Parallel: "ep"})
+		GPUDevices: devices, Parallel: "ep"})
 	if err != nil {
 		t.Fatalf("EP load: %v", err)
 	}
@@ -2116,13 +2149,14 @@ func BenchmarkExpertParallel(b *testing.B) {
 	if _, err := os.Stat(path); err != nil {
 		b.Skipf("TinyMixtral checkpoint %s is not present: %v", path, err)
 	}
+	devices := gpuParallelDevices(b, 2)[:2]
 	batch := decodeBatchSize(b)
 	for _, mode := range []string{"cpu", "ep2"} {
 		b.Run(fmt.Sprintf("%s/batch=%d", mode, batch), func(b *testing.B) {
 			opts := Options{Workers: 32, QuantizedWeights: true}
 			if mode == "ep2" {
 				opts.GPUFast = true
-				opts.GPUDevices = []int{4, 5}
+				opts.GPUDevices = devices
 				opts.Parallel = "ep"
 			}
 			m, err := NewWithOptions(path, opts)
@@ -2186,6 +2220,7 @@ func BenchmarkExpertParallel(b *testing.B) {
 // all-reduces the o partial over NCCL.
 func TestDecodeContextParallelLongPrompt(t *testing.T) {
 	path := realModelPath(t)
+	devices := gpuParallelDevices(t, 2)[:2]
 	ref, err := NewWithOptions(path, Options{Workers: 32, QuantizedWeights: true})
 	if err != nil {
 		t.Fatalf("CPU reference load: %v", err)
@@ -2221,7 +2256,7 @@ func TestDecodeContextParallelLongPrompt(t *testing.T) {
 				token = argmax(out)
 			}
 			dcp, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true, GPUFull: true,
-				GPUDevices: []int{4, 5}, Parallel: "dcp"})
+				GPUDevices: devices, Parallel: "dcp"})
 			if err != nil {
 				t.Fatalf("DCP load: %v", err)
 			}
@@ -2376,8 +2411,9 @@ func TestGPUFullPagedCacheMatchesContiguous(t *testing.T) {
 // spans as well as the contiguous cache; both must produce the same decode logits.
 func TestDecodeContextParallelPagedCache(t *testing.T) {
 	path := realModelPath(t)
+	devices := gpuParallelDevices(t, 2)[:2]
 	m, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true, GPUFull: true,
-		GPUDevices: []int{4, 5}, Parallel: "dcp"})
+		GPUDevices: devices, Parallel: "dcp"})
 	if err != nil {
 		t.Fatalf("DCP load: %v", err)
 	}
@@ -2417,8 +2453,9 @@ func TestExpertParallelPagedCache(t *testing.T) {
 	if path == "" {
 		t.Skip("set ORBIX_EP_MODEL to run the TinyMixtral expert-parallel paged-cache comparison")
 	}
+	devices := gpuParallelDevices(t, 2)[:2]
 	m, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true,
-		GPUDevices: []int{4, 5}, Parallel: "ep"})
+		GPUDevices: devices, Parallel: "ep"})
 	if err != nil {
 		t.Fatalf("EP load: %v", err)
 	}
@@ -2551,13 +2588,14 @@ func TestGPUFullPrefillLongPrompt(t *testing.T) {
 // produces logits. It compares prefill and eight decode steps with the CPU reference.
 func TestPipelineParallelPrefill(t *testing.T) {
 	path := realModelPath(t)
+	devices := gpuParallelDevices(t, 4)[:4]
 	cpu, err := NewWithOptions(path, Options{Workers: 32, QuantizedWeights: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = cpu.Close() })
 	pp, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true, GPUFull: true,
-		GPUDevices: []int{4, 5, 6, 7}, Parallel: "pp"})
+		GPUDevices: devices, Parallel: "pp"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2612,13 +2650,14 @@ func TestPipelineParallelPrefill(t *testing.T) {
 // all-reduce per layer.
 func TestDecodeContextParallelPrefill(t *testing.T) {
 	path := realModelPath(t)
+	devices := gpuParallelDevices(t, 2)[:2]
 	cpu, err := NewWithOptions(path, Options{Workers: 32, QuantizedWeights: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = cpu.Close() })
 	dcp, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true, GPUFull: true,
-		GPUDevices: []int{4, 5}, Parallel: "dcp"})
+		GPUDevices: devices, Parallel: "dcp"})
 	if err != nil {
 		t.Fatal(err)
 	}

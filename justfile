@@ -419,13 +419,18 @@ cuda-ptx:
 # run the full real-model GPU suite (single, PP, TP, DCP, EP)
 gpu-test:
     @# MODEL selects the Qwen checkpoint; ORBIX_EP_MODEL selects the TinyMixtral one and those
-    @# tests skip without it. ORBIX_PP_DEVICES selects four free cards (default 4,5,6,7 in the
-    @# tests); ORBIX_CUDA_DEVICE picks the single-device card.
+    @# tests skip without it. ORBIX_PP_DEVICES selects the parallel card list (default 4,5,6,7
+    @# in the tests; eight cards also exercise PP8/TP8); ORBIX_CUDA_DEVICE picks the
+    @# single-device card.
     @# -timeout 25m is required in practice: the default 10m fires on the 4k/8k CPU reference
     @# prefills, which is a test-runner timeout, not a failure.
     go test -count=1 -timeout 25m -v \
         -run 'Test(PipelineParallel|DecodeContextParallel|ExpertParallel|TensorParallel|DevicePrefixCache|GPUFull|GPUDevice|GPUFast)' \
         ./internal/llama
+
+# run the local experiment ledger (see docs/rsi.md)
+rsi *ARGS:
+    @go run ./scripts/rsi {{ARGS}}
 
 # The targets live beside the code they check and `just test` runs their seed corpus on every
 # run, which is what keeps a known crash from coming back. This recipe is for finding new ones:

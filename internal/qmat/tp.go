@@ -654,10 +654,10 @@ func (g *GPU) DeviceTPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][]
 			if err := reduce(); err != nil {
 				return err
 			}
-			for i := range n {
-				if err := residualRows(st, fast, row(i), partial(i), cfg.Hidden); err != nil {
-					return err
-				}
+			// One kernel over every row instead of n launches: the rows are contiguous and the
+			// residual element index is independent of the sequence.
+			if err := residualRows(st, fast, b.x.Ptr(), b.partial.Ptr(), n*cfg.Hidden); err != nil {
+				return err
 			}
 			for i := range n {
 				if err := st.tpFFNRow(l, row(i), st.attn.xnDev.Ptr(), partial(i)); err != nil {
@@ -667,10 +667,8 @@ func (g *GPU) DeviceTPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][]
 			if err := reduce(); err != nil {
 				return err
 			}
-			for i := range n {
-				if err := residualRows(st, fast, row(i), partial(i), cfg.Hidden); err != nil {
-					return err
-				}
+			if err := residualRows(st, fast, b.x.Ptr(), b.partial.Ptr(), n*cfg.Hidden); err != nil {
+				return err
 			}
 		}
 		launches := 13 * n * cfg.Layers

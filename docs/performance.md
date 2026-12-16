@@ -1824,6 +1824,26 @@ NCCL_PROTO=LL` moved TP4 batch-1 from 253-255 to 265-270 tok/s in an ABBA test, 
 TP2, and cost about 3.5% at batch 8 (408 to 393). It is an environment knob for a batch-1
 deployment, not a default.
 
+### Batched decode and eight-card measurements
+
+Batch decode now launches one residual kernel for the whole `[n, hidden]` buffer per layer
+instead of one per sequence. Same protocol on 8xA100 (device 0–7, batch 8, `-benchtime=2s
+-count=3`, baseline commit `8af4561`, candidate `c0c7db0`, Qwen2.5-0.5B Q4_0):
+
+| path | baseline median tok/s | candidate median tok/s | change |
+| ---- | --------------------- | ---------------------- | ------ |
+| TP1  | 317.4                 | 312.1                  | -1.7%  |
+| TP2  | 438.5                 | 464.5                  | +5.9%  |
+| TP4  | 456.5                 | 489.5                  | +7.2%  |
+| TP8  | 420.1                 | 451.9                  | +7.6%  |
+| PP8  | 797.8                 | 791.6                  | -0.8%  |
+
+TP2 and TP8 clear the ledger's spread and gain gates (PASS); TP4's delta is inside its observed
+spread (INCONCLUSIVE); TP1/PP8 move within noise and do not use the batched TP residual path.
+The same run also measured PP8 decode at 797.8 tok/s and forced TP8/PP8 correctness to run in
+the full suite. Raw records live in `.cache/rsi/records/`; rerun with the command in
+`docs/rsi.md`.
+
 ### Serving
 
 The engine numbers carry through to HTTP. The single, TP2 and TP4 rows were re-measured after

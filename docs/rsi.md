@@ -36,9 +36,8 @@ go run ./scripts/rsi show <record-id>
 go run ./scripts/rsi find "tp8 prefill"
 
 # Compare a candidate against a baseline on one metric with repeated samples.
-go run ./scripts/rsi compare <baseline-id> <candidate-id> \
-  --metric "BenchmarkTensorParallel/tp8/batch=8 tok/s" \
-  --direction maximize --min-gain 0.05 --require-pass
+go run ./scripts/rsi compare --metric "BenchmarkTensorParallel/tp8/batch=8 tok/s" \
+  --direction maximize --min-gain 0.05 --require-pass <baseline-id> <candidate-id>
 ```
 
 ## Comparison rules

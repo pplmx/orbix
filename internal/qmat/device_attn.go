@@ -63,16 +63,19 @@ type DeviceAttentionLayer struct {
 }
 
 type deviceAttentionState struct {
-	cfg       DeviceAttentionConfig
-	final     bool
-	module    *cuda.Module
-	qkvBiasK  *cuda.Kernel
-	ropeK     *cuda.Kernel
-	appendK   *cuda.Kernel
-	attnK     *cuda.Kernel
-	siluK     *cuda.Kernel
-	rmsK      *cuda.Kernel
-	residualK *cuda.Kernel
+	cfg          DeviceAttentionConfig
+	final        bool
+	module       *cuda.Module
+	qkvBiasK     *cuda.Kernel
+	qkvBiasRowsK *cuda.Kernel
+	ropeK        *cuda.Kernel
+	ropeRowsK    *cuda.Kernel
+	appendK      *cuda.Kernel
+	attnK        *cuda.Kernel
+	siluK        *cuda.Kernel
+	siluRowsK    *cuda.Kernel
+	rmsK         *cuda.Kernel
+	residualK    *cuda.Kernel
 
 	layers []deviceAttentionLayerState
 
@@ -158,10 +161,13 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 			dst  **cuda.Kernel
 		}{
 			{"qkv_bias", &state.qkvBiasK},
+			{"qkv_bias_rows", &state.qkvBiasRowsK},
 			{"rope_qk", &state.ropeK},
+			{"rope_qk_rows", &state.ropeRowsK},
 			{"kv_append", &state.appendK},
 			{"attention_decode", &state.attnK},
 			{"silu_mul", &state.siluK},
+			{"silu_mul_rows", &state.siluRowsK},
 			{"rmsnorm", &state.rmsK},
 			{"residual_add", &state.residualK},
 		}

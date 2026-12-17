@@ -460,8 +460,14 @@ func (g *GPU) DeviceTPTokenNCCL(seq, pos int, x []float32, cos, sin [][]float32)
 // first use and grown to the largest batch seen; the single-token path never allocates them.
 type tpBatchBuffers struct {
 	rows         int
+	ffn          int
 	x            cuda.Buffer
+	xn           cuda.Buffer
 	partial      cuda.Buffer
+	gateUp       cuda.Buffer
+	gate         cuda.Buffer
+	qkv          cuda.Buffer
+	attn         cuda.Buffer
 	rope         cuda.Buffer
 	logits       cuda.Buffer
 	localLogits  cuda.Buffer
@@ -473,8 +479,8 @@ type tpBatchBuffers struct {
 
 // ensure grows the buffers to rows sequences. A failed allocation leaves the state empty rather
 // than half-sized, so the next call retries from scratch.
-func (b *tpBatchBuffers) ensure(ctx *cuda.Context, cfg DeviceAttentionConfig, rows int) error {
-	if b.rows >= rows {
+func (b *tpBatchBuffers) ensure(ctx *cuda.Context, cfg DeviceAttentionConfig, rows, maxQKV, maxQ, maxFFN int) error {
+	if b.rows >= rows && b.ffn >= maxFFN && b.qkv.Size() >= rows*maxQKV*4 && b.attn.Size() >= rows*maxQ*4 {
 		return nil
 	}
 	if err := b.free(ctx); err != nil {
@@ -486,7 +492,12 @@ func (b *tpBatchBuffers) ensure(ctx *cuda.Context, cfg DeviceAttentionConfig, ro
 		n   int
 	}{
 		{&b.x, rows * cfg.Hidden},
+		{&b.xn, rows * cfg.Hidden},
 		{&b.partial, rows * cfg.Hidden},
+		{&b.gateUp, rows * 2 * maxFFN},
+		{&b.gate, rows * maxFFN},
+		{&b.qkv, rows * maxQKV},
+		{&b.attn, rows * maxQ},
 		{&b.rope, rows * 2 * cfg.Layers * half},
 	} {
 		buf, err := ctx.Alloc(a.n * 4)
@@ -530,13 +541,14 @@ func (b *tpBatchBuffers) ensure(ctx *cuda.Context, cfg DeviceAttentionConfig, ro
 		}
 	}
 	b.rows = rows
+	b.ffn = maxFFN
 	return nil
 }
 
 // free releases the batch buffers; the zero value is reusable.
 func (b *tpBatchBuffers) free(ctx *cuda.Context) error {
 	var errs []error
-	for _, buf := range []*cuda.Buffer{&b.x, &b.partial, &b.rope, &b.logits, &b.localLogits, &b.logitsGather} {
+	for _, buf := range []*cuda.Buffer{&b.x, &b.xn, &b.partial, &b.gateUp, &b.gate, &b.qkv, &b.attn, &b.rope, &b.logits, &b.localLogits, &b.logitsGather} {
 		if buf.Size() > 0 {
 			if err := ctx.Free(*buf); err != nil {
 				errs = append(errs, err)
@@ -553,6 +565,7 @@ func (b *tpBatchBuffers) free(ctx *cuda.Context) error {
 		}
 	}
 	b.rows = 0
+	b.ffn = 0
 	return errors.Join(errs...)
 }
 
@@ -610,32 +623,40 @@ func (g *GPU) DeviceTPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][]
 			b = &tpBatchBuffers{}
 			st.attn.tpBatch = b
 		}
-		if err := b.ensure(st.ctx, cfg, n); err != nil {
+		var maxQKV, maxQ, maxFFN int
+		for l := range cfg.Layers {
+			ls := &st.attn.layers[l]
+			qdim := ls.qHeads * cfg.HeadDim
+			qkvStride := qdim + 2*cfg.KVHeads*cfg.HeadDim
+			if qkvStride > maxQKV {
+				maxQKV = qkvStride
+			}
+			if qdim > maxQ {
+				maxQ = qdim
+			}
+			if ls.ffn > maxFFN {
+				maxFFN = ls.ffn
+			}
+		}
+		if err := b.ensure(st.ctx, cfg, n, maxQKV, maxQ, maxFFN); err != nil {
 			return err
 		}
 		copy(b.xPin.Float32s()[:n*cfg.Hidden], x[:n*cfg.Hidden])
 		if err := st.ctx.CopyToAsync(fast.stream, b.x, b.xPin, n*cfg.Hidden*4); err != nil {
 			return fmt.Errorf("qmat: upload TP batch hidden: %w", err)
 		}
-		perSeq := 2 * cfg.Layers * half
+		// Rope tables are per layer: cos[l] and sin[l] are each [n, half] contiguous so the
+		// batched rope_qk_rows kernel can read one row per sequence.
+		perLayer := 2 * n * half
 		rope := b.ropePin.Float32s()
-		for i := range n {
-			base := i * perSeq
-			for l := range cfg.Layers {
-				copy(rope[base+l*half:base+(l+1)*half], cos[i][l][:half])
-				copy(rope[base+(cfg.Layers+l)*half:base+(cfg.Layers+l+1)*half], sin[i][l][:half])
+		for l := range cfg.Layers {
+			for i := range n {
+				copy(rope[l*perLayer+i*half:l*perLayer+(i+1)*half], cos[i][l][:half])
+				copy(rope[l*perLayer+n*half+i*half:l*perLayer+n*half+(i+1)*half], sin[i][l][:half])
 			}
 		}
-		if err := st.ctx.CopyToAsync(fast.stream, b.rope, b.ropePin, n*perSeq*4); err != nil {
+		if err := st.ctx.CopyToAsync(fast.stream, b.rope, b.ropePin, cfg.Layers*perLayer*4); err != nil {
 			return fmt.Errorf("qmat: upload TP batch rope: %w", err)
-		}
-		hiddenBytes := cfg.Hidden * 4
-		row := func(i int) cuda.DevicePtr { return devOff(b.x.Ptr(), i*hiddenBytes) }
-		partial := func(i int) cuda.DevicePtr { return devOff(b.partial.Ptr(), i*hiddenBytes) }
-		ropeAt := func(i, l int) (cuda.DevicePtr, cuda.DevicePtr) {
-			base := i * perSeq * 4
-			return devOff(b.rope.Ptr(), base+l*half*4),
-				devOff(b.rope.Ptr(), base+(cfg.Layers+l)*half*4)
 		}
 		reduce := func() error {
 			if err := st.nccl.AllReduce(uintptr(b.partial.Ptr()), n*cfg.Hidden, fast.stream.Handle()); err != nil {
@@ -644,12 +665,102 @@ func (g *GPU) DeviceTPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][]
 			return st.ctx.MakeCurrent()
 		}
 		for l := range cfg.Layers {
+			ls := &st.attn.layers[l]
+			qdim := ls.qHeads * cfg.HeadDim
+			kvdim := cfg.KVHeads * cfg.HeadDim
+			qkvStride := qdim + 2*kvdim
+			ffn := ls.ffn
+			groupBuf, ok := fast.groups[ls.qkv]
+			if !ok {
+				return fmt.Errorf("qmat: TP layer %d qkv group disappeared", l)
+			}
+			oBuf, ok := fast.mats[ls.o]
+			if !ok {
+				return fmt.Errorf("qmat: TP layer %d o shard disappeared", l)
+			}
+			gateUpBuf, ok := fast.groups[ls.gateUp]
+			if !ok {
+				return fmt.Errorf("qmat: TP layer %d gate/up shard disappeared", l)
+			}
+			downBuf, ok := fast.mats[ls.down]
+			if !ok {
+				return fmt.Errorf("qmat: TP layer %d down shard disappeared", l)
+			}
+			xPtr, wt, xnPtr := b.x.Ptr(), ls.attnNorm.Ptr(), b.xn.Ptr()
+			hiddenArg := int32(cfg.Hidden)
+			epsArg := cfg.Epsilon
+			if err := st.attn.rmsK.LaunchOn(fast.stream, cuda.Dim3{X: uint32(n), Y: 1, Z: 1},
+				cuda.Dim3{X: 256, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&xPtr), unsafe.Pointer(&wt), unsafe.Pointer(&xnPtr),
+					unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
+				return err
+			}
+			if err := gemmRows(fast.handle, groupBuf.Ptr(), b.xn.Ptr(), b.qkv.Ptr(),
+				n, qkvStride, cfg.Hidden); err != nil {
+				return err
+			}
+			qkvPtr := b.qkv.Ptr()
+			qbPtr, kbPtr, vbPtr := ls.qb.Ptr(), ls.kb.Ptr(), ls.vb.Ptr()
+			qdimArg, kvdimArg, rowsArg := int32(qdim), int32(kvdim), int32(n)
+			if err := st.attn.qkvBiasRowsK.LaunchOn(fast.stream,
+				cuda.Dim3{X: uint32((n*qkvStride + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&qkvPtr), unsafe.Pointer(&qbPtr), unsafe.Pointer(&kbPtr), unsafe.Pointer(&vbPtr),
+					unsafe.Pointer(&rowsArg), unsafe.Pointer(&qdimArg), unsafe.Pointer(&kvdimArg)}); err != nil {
+				return err
+			}
+			cosPtr := devOff(b.rope.Ptr(), l*perLayer*4)
+			sinPtr := devOff(cosPtr, n*half*4)
+			qHeadsArg, kvHeadsArg := int32(ls.qHeads), int32(cfg.KVHeads)
+			headDimArg, ropeDimArg := int32(cfg.HeadDim), int32(cfg.RopeDim)
+			strideArg := int32(qkvStride)
+			neoxArg := int32(0)
+			if cfg.NeoX {
+				neoxArg = 1
+			}
+			if err := st.attn.ropeRowsK.LaunchOn(fast.stream,
+				cuda.Dim3{X: uint32((n*(ls.qHeads+cfg.KVHeads)*half + 127) / 128), Y: 1, Z: 1},
+				cuda.Dim3{X: 128, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&qkvPtr), unsafe.Pointer(&cosPtr), unsafe.Pointer(&sinPtr),
+					unsafe.Pointer(&rowsArg), unsafe.Pointer(&qHeadsArg), unsafe.Pointer(&kvHeadsArg),
+					unsafe.Pointer(&headDimArg), unsafe.Pointer(&ropeDimArg), unsafe.Pointer(&neoxArg),
+					unsafe.Pointer(&strideArg)}); err != nil {
+				return err
+			}
 			for i := range n {
-				c, s := ropeAt(i, l)
-				if err := st.tpAttentionRow(seqs[i], l, poses[i], row(i), st.attn.xnDev.Ptr(),
-					partial(i), c, s); err != nil {
+				qRow := devOff(qkvPtr, i*qkvStride*4)
+				kPtr := devOff(qRow, qdim*4)
+				vPtr := devOff(qRow, (qdim+kvdim)*4)
+				seqKVOff := seqs[i] * cfg.KVHeads * cfg.MaxPos * cfg.HeadDim * 4
+				kCachePtr, vCachePtr := devOff(ls.kKV.Ptr(), seqKVOff), devOff(ls.vKV.Ptr(), seqKVOff)
+				kvHeadsArg2, headDimArg2 := int32(cfg.KVHeads), int32(cfg.HeadDim)
+				maxPosArg, posArg := int32(cfg.MaxPos), int32(poses[i])
+				if err := st.attn.appendK.LaunchOn(fast.stream,
+					cuda.Dim3{X: uint32((kvdim + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+					[]unsafe.Pointer{unsafe.Pointer(&kPtr), unsafe.Pointer(&vPtr), unsafe.Pointer(&kCachePtr), unsafe.Pointer(&vCachePtr),
+						unsafe.Pointer(&kvHeadsArg2), unsafe.Pointer(&headDimArg2), unsafe.Pointer(&maxPosArg), unsafe.Pointer(&posArg)}); err != nil {
 					return err
 				}
+				attnQPtr := qRow
+				attnKPtr, attnVPtr := kCachePtr, vCachePtr
+				scoresPtr := st.attn.scoresBuf.Ptr()
+				attnOutPtr := devOff(b.attn.Ptr(), i*qdim*4)
+				headsArg3, kvHeadsArg3, headDimArg3 := int32(ls.qHeads), int32(cfg.KVHeads), int32(cfg.HeadDim)
+				maxPosArg3, nposArg, groupArg := int32(cfg.MaxPos), int32(poses[i]+1), int32(cfg.Heads/cfg.KVHeads)
+				scaleArg := cfg.Scale
+				qStartArg := int32(ls.qStart)
+				if err := st.attn.attnK.LaunchOn(fast.stream,
+					cuda.Dim3{X: uint32(ls.qHeads), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+					[]unsafe.Pointer{unsafe.Pointer(&attnQPtr), unsafe.Pointer(&attnKPtr), unsafe.Pointer(&attnVPtr),
+						unsafe.Pointer(&scoresPtr), unsafe.Pointer(&attnOutPtr),
+						unsafe.Pointer(&headsArg3), unsafe.Pointer(&kvHeadsArg3), unsafe.Pointer(&headDimArg3),
+						unsafe.Pointer(&maxPosArg3), unsafe.Pointer(&nposArg), unsafe.Pointer(&groupArg),
+						unsafe.Pointer(&scaleArg), unsafe.Pointer(&qStartArg)}); err != nil {
+					return err
+				}
+			}
+			if err := gemmRows(fast.handle, oBuf.Ptr(), b.attn.Ptr(), b.partial.Ptr(),
+				n, cfg.Hidden, qdim); err != nil {
+				return err
 			}
 			if err := reduce(); err != nil {
 				return err
@@ -659,10 +770,28 @@ func (g *GPU) DeviceTPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][]
 			if err := residualRows(st, fast, b.x.Ptr(), b.partial.Ptr(), n*cfg.Hidden); err != nil {
 				return err
 			}
-			for i := range n {
-				if err := st.tpFFNRow(l, row(i), st.attn.xnDev.Ptr(), partial(i)); err != nil {
-					return err
-				}
+			xPtr, wt, xnPtr = b.x.Ptr(), ls.ffnNorm.Ptr(), b.xn.Ptr()
+			if err := st.attn.rmsK.LaunchOn(fast.stream, cuda.Dim3{X: uint32(n), Y: 1, Z: 1},
+				cuda.Dim3{X: 256, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&xPtr), unsafe.Pointer(&wt), unsafe.Pointer(&xnPtr),
+					unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
+				return err
+			}
+			if err := gemmRows(fast.handle, gateUpBuf.Ptr(), b.xn.Ptr(), b.gateUp.Ptr(),
+				n, 2*ffn, cfg.Hidden); err != nil {
+				return err
+			}
+			gateUpPtr, gatePtr := b.gateUp.Ptr(), b.gate.Ptr()
+			ffnArg := int32(ffn)
+			if err := st.attn.siluRowsK.LaunchOn(fast.stream,
+				cuda.Dim3{X: uint32((n*ffn + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&gateUpPtr), unsafe.Pointer(&gatePtr),
+					unsafe.Pointer(&rowsArg), unsafe.Pointer(&ffnArg)}); err != nil {
+				return err
+			}
+			if err := gemmRows(fast.handle, downBuf.Ptr(), b.gate.Ptr(), b.partial.Ptr(),
+				n, cfg.Hidden, ffn); err != nil {
+				return err
 			}
 			if err := reduce(); err != nil {
 				return err
@@ -671,7 +800,8 @@ func (g *GPU) DeviceTPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][]
 				return err
 			}
 		}
-		launches := 13 * n * cfg.Layers
+		// Per layer: 11 per-layer kernels plus appendK and attention_decode once per sequence.
+		launches := (11 + 2*n) * cfg.Layers
 		outRows := 2 * n * cfg.Layers
 		if cfg.Final || cfg.VocabShard {
 			// One norm launch for every row, then one GEMM for every row: n row-wise GEMVs

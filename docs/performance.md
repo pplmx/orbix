@@ -1844,6 +1844,26 @@ The same run also measured PP8 decode at 797.8 tok/s and forced TP8/PP8 correctn
 the full suite. Raw records live in `.cache/rsi/records/`; rerun with the command in
 `docs/rsi.md`.
 
+### Batched per-layer projections
+
+The TP batch decode path now runs one row-major GEMM per layer for the local qkv, o, gate/up
+and down projections instead of one GEMV per sequence. Norm, bias, RoPE, SiLU, KV append and
+attention stay per-sequence kernels, while residual adds remain one kernel over the whole
+`[n, hidden]` block. Strict A/B with the same command on 8xA100, batch 8, `-benchtime=2s -count=3`
+— baseline built from clean commit `5f0120f`, candidate from clean `d0d5119`:
+
+| path | baseline tok/s | candidate tok/s | change | ledger verdict |
+| ---- | -------------- | --------------- | ------ | -------------- |
+| TP2  | 451.6          | 809.1           | +79.2% | PASS           |
+| TP4  | 470.1          | 790.9           | +68.2% | PASS           |
+| TP8  | 460.7          | 765.0           | +66.1% | PASS           |
+
+All three paths pass the ledger's spread/gain gates (same command, same GPU model, clean
+trees). All three pass the real-model `TestTensorParallelMatchesSingle`,
+`TestTensorParallelBatchMatchesSingle` and `TestTensorParallelBatch2MatchesSingle` comparisons
+(1e-3 fast-path tolerance and greedy tokens). TP1 is unchanged (single-device path does not use
+the batched kernels); TP8/PP8 correctness also remains green.
+
 ### Serving
 
 The engine numbers carry through to HTTP. The single, TP2 and TP4 rows were re-measured after

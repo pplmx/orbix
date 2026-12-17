@@ -2153,6 +2153,27 @@ against the serial attention loop; the existing `TestParallelAttentionMatchesSer
 `TestBatchMatchesSequential`, `TestDecodeStepMatchesForward`, `TestGPUFullBatchMatchesFast` and
 `TestTensorParallelBatchMatchesSingle` tests also pass.
 
+### EP single-row GPU fast path
+
+Single-row EP decode previously kept q/k/v, o and lm_head on the quantized CPU path: the EP
+fast dispatch guarded on `rows > 1`, so a batch-1 step paid the CPU row dots for every replicated
+projection. The guard is gone; `epFastMatMul` calls `FastMatMul` (which chooses SGEMMV for one row
+and a batched GEMM otherwise), `epFastMatMulQKV` calls `FastGroupMatVec` for one row, and
+`matVec` routes the replicated output projection through `epFastMatVec`. The CPU row-dot session
+still runs around the step, so the non-projection CPU work is unchanged.
+
+Same-command 8xA100 measurement, EP2 batch 1, `-benchtime=2s -count=3`, clean baseline `8cd49ea`
+(`ep-batch1-baseline`) vs clean `f8e26f1` (`ep-batch1-clean`):
+
+| path         | baseline tok/s | candidate tok/s | change |
+| ------------ | -------------- | --------------- | ------ |
+| EP2 batch 1  | 160.3          | 185.7           | +15.9% |
+
+Batch 8 was re-checked on the same idle host after the change: `ep-batch8-after-b1fix` measured
+507.6-530.0 tok/s (median 509.6), in line with the 510.5-517.5 tok/s recorded for grouped-QKV
+`59c554a`, so the single-row path did not regress the batch path. `TestExpertParallelMatchesCPU`,
+`TestExpertParallelBatchMatchesCPU` and `TestExpertParallelPagedCache` pass.
+
 ### EP and context-parallel status
 
 The data-parallel, pipeline-parallel, tensor-parallel and expert-parallel paths are wired into

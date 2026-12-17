@@ -1472,6 +1472,9 @@ func (m *Model) feedForwardMoERows(r ffnRows, l int, layer *layer, cfg Config) e
 	// rows and the same summation order as the CPU loop below, but one batched GEMM stack per
 	// expert instead of the widened CPU matmuls.
 	if len(m.ep) > 0 {
+		var work []epGroupWork
+		var rowsList [][]int
+		var weightsList [][]float32
 		for _, e := range distinctExperts(assigned) {
 			var rows []int
 			var weights []float32
@@ -1488,13 +1491,19 @@ func (m *Model) feedForwardMoERows(r ffnRows, l int, layer *layer, cfg Config) e
 			for i, row := range rows {
 				copy(gathered[i*hidden:(i+1)*hidden], r.xn[row*hidden:(row+1)*hidden])
 			}
-			outs, err := m.ep[m.epOwner[e]].ExpertFFNBatch(l, m.epLocal[e], gathered, len(rows))
-			if err != nil {
-				return err
-			}
-			for i, out := range outs {
-				row := rows[i]
-				w := weights[i]
+			work = append(work, epGroupWork{expert: e, x: gathered, n: len(rows)})
+			rowsList = append(rowsList, rows)
+			weightsList = append(weightsList, weights)
+		}
+		outs, err := m.runEPGroups(l, work)
+		if err != nil {
+			return err
+		}
+		for i, outsForExpert := range outs {
+			rows, weights := rowsList[i], weightsList[i]
+			for k, out := range outsForExpert {
+				row := rows[k]
+				w := weights[k]
 				dst := r.scatter[row*hidden : (row+1)*hidden]
 				for j := range dst {
 					dst[j] += w * out[j]

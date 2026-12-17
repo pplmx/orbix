@@ -2,6 +2,7 @@ package llama
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/pplmx/orbix/internal/kernel"
 	"github.com/pplmx/orbix/internal/qmat"
@@ -211,6 +212,62 @@ func (m *Model) projectQKV(l int, dstQ, dstK, dstV, a []float32, rows, qdim, kvd
 	return m.matMulTransposed(dstV, layer.wv, layer.qwv, a, rows, kvdim, hidden)
 }
 
+// epGroupWork is one expert's gathered rows for a single MoE layer.
+type epGroupWork struct {
+	expert int
+	x      []float32
+	n      int
+}
+
+// runEPGroups dispatches each expert group to its owner rank's GPU. Ranks run concurrently so
+// two owners' FFNs overlap; within one rank the experts run in ascending order. Results keep the
+// input work order, so the caller can accumulate in the same deterministic order the serial CPU
+// loop used.
+func (m *Model) runEPGroups(l int, work []epGroupWork) ([][][]float32, error) {
+	if len(work) == 0 {
+		return nil, nil
+	}
+	res := make([][][]float32, len(work))
+	byRank := make([][]int, len(m.ep))
+	for i, w := range work {
+		r := m.epOwner[w.expert]
+		byRank[r] = append(byRank[r], i)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, len(m.ep))
+	for r, idxs := range byRank {
+		if len(idxs) == 0 {
+			continue
+		}
+		wg.Go(func() {
+			for _, i := range idxs {
+				w := work[i]
+				if w.n == 1 {
+					out, err := m.ep[r].ExpertFFN(l, m.epLocal[w.expert], w.x)
+					if err != nil {
+						errs <- err
+						return
+					}
+					res[i] = [][]float32{out}
+					continue
+				}
+				outs, err := m.ep[r].ExpertFFNBatch(l, m.epLocal[w.expert], w.x, w.n)
+				if err != nil {
+					errs <- err
+					return
+				}
+				res[i] = outs
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	if err := <-errs; err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
 // feedForwardEP runs one MoE layer with the expert FFNs on their owner GPUs. The CPU performs
 // the norm, router and weighted sum; only the expert inputs/outputs cross to the devices.
 func (m *Model) feedForwardEP(b *decodeBatch, l int) error {
@@ -234,6 +291,9 @@ func (m *Model) feedForwardEP(b *decodeBatch, l int) error {
 			}
 		}
 		clear(b.attnOut[:b.n*cfg.Hidden])
+		var work []epGroupWork
+		var rowsList [][]int
+		var weightsList [][]float32
 		for _, e := range distinctExperts(assigned) {
 			var rows []int
 			var weights []float32
@@ -250,13 +310,19 @@ func (m *Model) feedForwardEP(b *decodeBatch, l int) error {
 			for i, row := range rows {
 				copy(gathered[i*cfg.Hidden:(i+1)*cfg.Hidden], b.xn[row*cfg.Hidden:(row+1)*cfg.Hidden])
 			}
-			outs, err := m.ep[m.epOwner[e]].ExpertFFNBatch(l, m.epLocal[e], gathered, len(rows))
-			if err != nil {
-				return err
-			}
-			for i, out := range outs {
-				row := rows[i]
-				w := weights[i]
+			work = append(work, epGroupWork{expert: e, x: gathered, n: len(rows)})
+			rowsList = append(rowsList, rows)
+			weightsList = append(weightsList, weights)
+		}
+		outs, err := m.runEPGroups(l, work)
+		if err != nil {
+			return err
+		}
+		for i, outsForExpert := range outs {
+			rows, weights := rowsList[i], weightsList[i]
+			for k, out := range outsForExpert {
+				row := rows[k]
+				w := weights[k]
 				for j := range out {
 					b.attnOut[row*cfg.Hidden+j] += w * out[j]
 				}
@@ -274,16 +340,24 @@ func (m *Model) feedForwardEP(b *decodeBatch, l int) error {
 		}
 		selected, weights := selectExperts(m.routerLogits, cfg.ExpertUsed)
 		clear(m.expertOut)
+		var work []epGroupWork
+		var weightList []float32
 		for i, e := range selected {
 			if weights[i] == 0 {
 				continue
 			}
-			out, err := m.ep[m.epOwner[e]].ExpertFFN(l, m.epLocal[e], in)
-			if err != nil {
-				return err
-			}
+			work = append(work, epGroupWork{expert: e, x: in, n: 1})
+			weightList = append(weightList, weights[i])
+		}
+		outs, err := m.runEPGroups(l, work)
+		if err != nil {
+			return err
+		}
+		for i, outsForExpert := range outs {
+			w := weightList[i]
+			out := outsForExpert[0]
 			for j := range m.expertOut {
-				m.expertOut[j] += weights[i] * out[j]
+				m.expertOut[j] += w * out[j]
 			}
 		}
 		if err := kernel.AddInPlace(b.x[row*cfg.Hidden:(row+1)*cfg.Hidden], m.expertOut); err != nil {

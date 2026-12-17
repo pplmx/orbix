@@ -3,6 +3,7 @@ package qmat
 import (
 	"errors"
 	"fmt"
+	"os"
 	"unsafe"
 
 	"github.com/pplmx/orbix/internal/cuda"
@@ -104,6 +105,8 @@ type deviceAttentionState struct {
 	sinPin       cuda.HostBuffer
 	kvPin        cuda.HostBuffer
 	tpBatch      *tpBatchBuffers
+	tpProfile    bool
+	tpEvents     []*cuda.Event
 }
 
 type deviceAttentionLayerState struct {
@@ -379,6 +382,20 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 			}
 		}
 		state.final = cfg.Final
+		if os.Getenv("ORBIX_TP_PROFILE") != "" {
+			state.tpProfile = true
+			// Two boundary events plus before/after events for the two all-reduces per layer.
+			events := make([]*cuda.Event, 2+4*cfg.Layers)
+			for i := range events {
+				ev, err := st.ctx.NewEvent()
+				if err != nil {
+					_ = module.Close()
+					return err
+				}
+				events[i] = ev
+			}
+			state.tpEvents = events
+		}
 		st.attn = state
 		return nil
 	})
@@ -937,6 +954,12 @@ func (st *deviceAttentionState) close(ctx *cuda.Context) error {
 			errs = append(errs, err)
 		}
 	}
+	for _, ev := range st.tpEvents {
+		if err := ev.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	st.tpEvents = nil
 	if st.tpBatch != nil {
 		if err := st.tpBatch.free(ctx); err != nil {
 			errs = append(errs, err)

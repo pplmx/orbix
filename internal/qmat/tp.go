@@ -3,6 +3,7 @@ package qmat
 import (
 	"errors"
 	"fmt"
+	"os"
 	"unsafe"
 
 	"github.com/pplmx/orbix/internal/cuda"
@@ -701,6 +702,22 @@ func (g *GPU) DeviceTPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][]
 			}
 			return st.ctx.MakeCurrent()
 		}
+		var events []*cuda.Event
+		if st.attn.tpProfile {
+			events = st.attn.tpEvents
+		}
+		record := func(i int) error {
+			if events == nil {
+				return nil
+			}
+			if err := events[i].Record(fast.stream); err != nil {
+				return fmt.Errorf("qmat: TP profile event %d: %w", i, err)
+			}
+			return nil
+		}
+		if err := record(0); err != nil {
+			return err
+		}
 		for l := range cfg.Layers {
 			ls := &st.attn.layers[l]
 			qdim := ls.qHeads * cfg.HeadDim
@@ -795,7 +812,13 @@ func (g *GPU) DeviceTPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][]
 				n, cfg.Hidden, qdim); err != nil {
 				return err
 			}
+			if err := record(2 + 4*l); err != nil {
+				return err
+			}
 			if err := reduce(); err != nil {
+				return err
+			}
+			if err := record(3 + 4*l); err != nil {
 				return err
 			}
 			// One kernel over every row instead of n launches: the rows are contiguous and the
@@ -826,12 +849,21 @@ func (g *GPU) DeviceTPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][]
 				n, cfg.Hidden, ffn); err != nil {
 				return err
 			}
+			if err := record(4 + 4*l); err != nil {
+				return err
+			}
 			if err := reduce(); err != nil {
+				return err
+			}
+			if err := record(5 + 4*l); err != nil {
 				return err
 			}
 			if err := residualRows(st, fast, b.x.Ptr(), b.partial.Ptr(), n*cfg.Hidden); err != nil {
 				return err
 			}
+		}
+		if err := record(1); err != nil {
+			return err
 		}
 		// Per layer: 11 kernels plus the two batched KV-append/attention launches.
 		launches := 13 * cfg.Layers
@@ -909,6 +941,27 @@ func (g *GPU) DeviceTPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][]
 		g.calls.Add(1)
 		g.launches.Add(uint64(launches))
 		g.rows.Add(uint64(cfg.Hidden * outRows))
+		if events != nil {
+			if err := fast.stream.Sync(); err != nil {
+				return fmt.Errorf("qmat: sync TP profile: %w", err)
+			}
+			total, err := events[0].Elapsed(events[1])
+			if err != nil {
+				return err
+			}
+			var reduceMs float64
+			for l := range cfg.Layers {
+				for _, base := range []int{2 + 4*l, 4 + 4*l} {
+					ms, err := events[base].Elapsed(events[base+1])
+					if err != nil {
+						return err
+					}
+					reduceMs += float64(ms)
+				}
+			}
+			fmt.Fprintf(os.Stderr, "TP profile device=%d batch=%d total=%.3fms allreduce=%.3fms (%.1f%%)\n",
+				g.device, n, float64(total), reduceMs, 100*reduceMs/float64(total))
+		}
 		return nil
 	})
 	if err != nil {

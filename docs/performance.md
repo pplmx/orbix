@@ -1884,6 +1884,37 @@ fast-path tolerance with matching greedy tokens. The table uses clean-tree ledge
 (`20261217-022242-tp-attn-batch-baseline` vs `20261217-024043-tp-attn-batch-clean`), all in the
 same command and GPU model; the ledger verdict is PASS for all three paths.
 
+### TP degree, batch size, and communication share
+
+The same 8xA100 host measured TP1/TP2/TP4/TP8 at batch 1, 2 and 8 with the same command
+(`BenchmarkTensorParallel`, `-benchtime=2s -count=3`, Qwen2.5-0.5B Q4_0; ledger labels
+`tp-matrix-batch1`, `tp-matrix-batch2`, `tp-attn-batch-clean`):
+
+| batch | TP1 tok/s | TP2 tok/s | TP4 tok/s | TP8 tok/s |
+| ----- | --------- | --------- | --------- | --------- |
+| 1     | 282.4     | 294.8     | 282.1     | 263.9     |
+| 2     | 309.2     | 490.1     | 507.2     | 453.0     |
+| 8     | 311.8     | 1193      | 1307      | 1156      |
+
+Batch 1 is dominated by per-token collective latency: TP2/TP4/TP8 issue 12/24/48 all-reduces per
+token, so all three sit at single-card speed or below, and per-card `gpu-ms/token` rises from
+3.49 (TP1) to 6.42/13.24/29.26. At batch 8 the collectives amortize across the batch and TP2/TP4
+beat one card by 3.8-4.2x, while TP4 peaks and TP8 loses the extra sharding to 48 collectives per
+layer pair.
+
+`ORBIX_TP_PROFILE=1` records CUDA events around the two all-reduces per layer in the batched TP
+path. On the same workload (batch 8, `-benchtime=1x` probe) all-reduce accounts for about 20% of
+the stream timeline on TP2, 30-37% on TP4 and 35-43% on TP8; per-rank totals occasionally jump
+from ~4.6 ms to 5-7 ms when one rank arrives late, which the other ranks pay at the collective.
+This is why packing more TP ranks behind the same layer loop stops helping: the extra rank
+shortens the GEMMs but lengthens the collective critical path.
+
+An NCCL environment sweep at batch 8 was negative: `NCCL_ALGO=Tree NCCL_PROTO=LL` fails in the
+prefill logits `AllGather` with `ncclInvalidUsage`, and `NCCL_ALGO=Ring NCCL_PROTO=LL` gives
+1154/1224/1175 tok/s for TP2/TP4/TP8, inside the default-config noise. No algorithm/protocol
+override is baked in. Raw ledger records: `tp-nccl-tree-ll-b8`, `tp-nccl-ring-ll-b8`,
+`tp-profile-probe`, `tp-profile-probe-all`.
+
 ### Serving
 
 The engine numbers carry through to HTTP. The single, TP2 and TP4 rows were re-measured after

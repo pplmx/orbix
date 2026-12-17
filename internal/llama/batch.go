@@ -890,6 +890,39 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 			}
 			return b.logits, nil
 		}
+		if n > 1 {
+			seqs := make([]int, n)
+			poses := make([]int, n)
+			cos := make([][][]float32, n)
+			sin := make([][][]float32, n)
+			for i := range tokens {
+				seq, err := m.deviceSlotFor(caches[i])
+				if err != nil {
+					return nil, err
+				}
+				seqs[i], poses[i] = seq, caches[i].Len()
+				cos[i] = make([][]float32, cfg.Layers)
+				sin[i] = make([][]float32, cfg.Layers)
+				for l := range cfg.Layers {
+					rot := m.ropeFor(l)
+					if poses[i] >= len(rot.cos) {
+						return nil, fmt.Errorf("llama: device forward position %d outside the rope table (%d)", poses[i], len(rot.cos))
+					}
+					cos[i][l], sin[i][l] = rot.cos[poses[i]], rot.sin[poses[i]]
+				}
+			}
+			out, err := m.gpu.DeviceForwardBatch(seqs, poses, b.x[:n*cfg.Hidden], cos, sin)
+			if err != nil {
+				return nil, err
+			}
+			for i := range n {
+				copy(b.logits[i*cfg.VocabSize:(i+1)*cfg.VocabSize], out[i])
+			}
+			for _, c := range caches {
+				c.setLen(c.Len() + 1)
+			}
+			return b.logits, nil
+		}
 		for i := range tokens {
 			cache := caches[i]
 			seq, err := m.deviceSlotFor(cache)

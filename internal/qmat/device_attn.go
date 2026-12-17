@@ -104,7 +104,7 @@ type deviceAttentionState struct {
 	cosPin       cuda.HostBuffer
 	sinPin       cuda.HostBuffer
 	kvPin        cuda.HostBuffer
-	tpBatch      *tpBatchBuffers
+	decodeBatch  *decodeBatchBuffers
 	tpProfile    bool
 	tpEvents     []*cuda.Event
 }
@@ -875,6 +875,250 @@ func (g *GPU) DeviceForward(seq, pos int, x []float32, cos, sin [][]float32) ([]
 	return out, nil
 }
 
+// DeviceForwardBatch runs n independent single-GPU whole-layer forwards in one dispatch:
+// the whole batch shares one GEMM per layer for qkv/o/gate-up/down, one rmsnorm per layer,
+// one batched KV-append, one batched attention kernel and one batched residual. seqs/poses are
+// the device KV slots and positions of the sequences, x is n*hidden row-major, and cos/sin are
+// [sequence][layer][]float32 rope rows. It returns one logits row per sequence.
+func (g *GPU) DeviceForwardBatch(seqs, poses []int, x []float32, cos, sin [][][]float32) ([][]float32, error) {
+	var out [][]float32
+	err := g.dispatch(func(st *gpuState) error {
+		if st.attn == nil {
+			return fmt.Errorf("qmat: whole-layer device forward is not initialized")
+		}
+		cfg := st.attn.cfg
+		n := len(seqs)
+		if n == 0 || len(poses) != n || len(cos) != n || len(sin) != n {
+			return fmt.Errorf("qmat: device forward batch has %d sequences, %d positions, %d/%d rope rows",
+				n, len(poses), len(cos), len(sin))
+		}
+		if n > cfg.MaxSeqs {
+			return fmt.Errorf("qmat: device forward batch of %d exceeds %d device slots", n, cfg.MaxSeqs)
+		}
+		if len(x) < n*cfg.Hidden {
+			return fmt.Errorf("qmat: device forward batch input has %d values, need %d", len(x), n*cfg.Hidden)
+		}
+		half := cfg.RopeDim / 2
+		for i := range n {
+			if seqs[i] < 0 || seqs[i] >= cfg.MaxSeqs {
+				return fmt.Errorf("qmat: device forward batch sequence %d outside [0,%d)", seqs[i], cfg.MaxSeqs)
+			}
+			if poses[i] < 0 || poses[i] >= cfg.MaxPos {
+				return fmt.Errorf("qmat: device forward batch position %d outside [0,%d)", poses[i], cfg.MaxPos)
+			}
+			if len(cos[i]) != cfg.Layers || len(sin[i]) != cfg.Layers {
+				return fmt.Errorf("qmat: device forward batch row %d has %d/%d rope layers, want %d",
+					i, len(cos[i]), len(sin[i]), cfg.Layers)
+			}
+			for l := range cfg.Layers {
+				if len(cos[i][l]) < half || len(sin[i][l]) < half {
+					return fmt.Errorf("qmat: device forward batch row %d layer %d rope has %d/%d values, need %d",
+						i, l, len(cos[i][l]), len(sin[i][l]), half)
+				}
+			}
+		}
+		fast := st.fast
+		if !cfg.Final {
+			return fmt.Errorf("qmat: device forward batch requires a final stage")
+		}
+		lmBuf, ok := fast.mats[cfg.LMHead]
+		if !ok {
+			return fmt.Errorf("qmat: whole-layer lm_head disappeared")
+		}
+		qdim := cfg.Heads * cfg.HeadDim
+		kvdim := cfg.KVHeads * cfg.HeadDim
+		qkvStride := qdim + 2*kvdim
+		b := st.attn.decodeBatch
+		if b == nil {
+			b = &decodeBatchBuffers{}
+			st.attn.decodeBatch = b
+		}
+		if err := b.ensure(st.ctx, cfg, n, qkvStride, qdim, cfg.FFN); err != nil {
+			return err
+		}
+		copy(b.xPin.Float32s()[:n*cfg.Hidden], x[:n*cfg.Hidden])
+		if err := st.ctx.CopyToAsync(fast.stream, b.x, b.xPin, n*cfg.Hidden*4); err != nil {
+			return fmt.Errorf("qmat: upload device forward batch hidden: %w", err)
+		}
+		perLayer := 2 * n * half
+		rope := b.ropePin.Float32s()
+		for l := range cfg.Layers {
+			for i := range n {
+				copy(rope[l*perLayer+i*half:l*perLayer+(i+1)*half], cos[i][l][:half])
+				copy(rope[l*perLayer+n*half+i*half:l*perLayer+n*half+(i+1)*half], sin[i][l][:half])
+			}
+		}
+		if err := st.ctx.CopyToAsync(fast.stream, b.rope, b.ropePin, cfg.Layers*perLayer*4); err != nil {
+			return fmt.Errorf("qmat: upload device forward batch rope: %w", err)
+		}
+		meta := b.metaHost
+		metaInt := func(off int, v int) {
+			*(*int32)(unsafe.Add(meta.Ptr(), off)) = int32(v)
+		}
+		for i := range n {
+			metaInt(i*4, seqs[i])
+			metaInt((n+i)*4, poses[i])
+			metaInt((2*n+i)*4, poses[i]+1)
+		}
+		if err := st.ctx.CopyToAsync(fast.stream, b.seqMeta, meta.Slice(0), n*4); err != nil {
+			return fmt.Errorf("qmat: upload device forward batch sequence metadata: %w", err)
+		}
+		if err := st.ctx.CopyToAsync(fast.stream, b.posMeta, meta.Slice(n*4), n*4); err != nil {
+			return fmt.Errorf("qmat: upload device forward batch position metadata: %w", err)
+		}
+		if err := st.ctx.CopyToAsync(fast.stream, b.nposMeta, meta.Slice(2*n*4), n*4); err != nil {
+			return fmt.Errorf("qmat: upload device forward batch npos metadata: %w", err)
+		}
+		hiddenArg := int32(cfg.Hidden)
+		epsArg := cfg.Epsilon
+		if epsArg == 0 {
+			epsArg = 1e-6
+		}
+		for l := range cfg.Layers {
+			ls := &st.attn.layers[l]
+			groupBuf, ok := fast.groups[ls.qkv]
+			if !ok {
+				return fmt.Errorf("qmat: layer %d qkv group disappeared", l)
+			}
+			oBuf, ok := fast.mats[ls.o]
+			if !ok {
+				return fmt.Errorf("qmat: layer %d output matrix disappeared", l)
+			}
+			xPtr, wt, xnPtr := b.x.Ptr(), ls.attnNorm.Ptr(), b.xn.Ptr()
+			if err := st.attn.rmsK.LaunchOn(fast.stream, cuda.Dim3{X: uint32(n), Y: 1, Z: 1},
+				cuda.Dim3{X: 256, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&xPtr), unsafe.Pointer(&wt), unsafe.Pointer(&xnPtr),
+					unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
+				return err
+			}
+			if err := gemmRows(fast.handle, groupBuf.Ptr(), b.xn.Ptr(), b.qkv.Ptr(), n, qkvStride, cfg.Hidden); err != nil {
+				return err
+			}
+			qkvPtr := b.qkv.Ptr()
+			qbPtr, kbPtr, vbPtr := ls.qb.Ptr(), ls.kb.Ptr(), ls.vb.Ptr()
+			qdimArg, kvdimArg, rowsArg := int32(qdim), int32(kvdim), int32(n)
+			if err := st.attn.qkvBiasRowsK.LaunchOn(fast.stream,
+				cuda.Dim3{X: uint32((n*qkvStride + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&qkvPtr), unsafe.Pointer(&qbPtr), unsafe.Pointer(&kbPtr), unsafe.Pointer(&vbPtr),
+					unsafe.Pointer(&rowsArg), unsafe.Pointer(&qdimArg), unsafe.Pointer(&kvdimArg)}); err != nil {
+				return err
+			}
+			cosPtr := devOff(b.rope.Ptr(), l*perLayer*4)
+			sinPtr := devOff(cosPtr, n*half*4)
+			headsArg, kvHeadsArg := int32(cfg.Heads), int32(cfg.KVHeads)
+			headDimArg, ropeDimArg := int32(cfg.HeadDim), int32(cfg.RopeDim)
+			strideArg := int32(qkvStride)
+			neoxArg := int32(0)
+			if cfg.NeoX {
+				neoxArg = 1
+			}
+			if err := st.attn.ropeRowsK.LaunchOn(fast.stream,
+				cuda.Dim3{X: uint32((n*(cfg.Heads+cfg.KVHeads)*half + 127) / 128), Y: 1, Z: 1},
+				cuda.Dim3{X: 128, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&qkvPtr), unsafe.Pointer(&cosPtr), unsafe.Pointer(&sinPtr),
+					unsafe.Pointer(&rowsArg), unsafe.Pointer(&headsArg), unsafe.Pointer(&kvHeadsArg),
+					unsafe.Pointer(&headDimArg), unsafe.Pointer(&ropeDimArg), unsafe.Pointer(&neoxArg),
+					unsafe.Pointer(&strideArg)}); err != nil {
+				return err
+			}
+			kCacheBase, vCacheBase := ls.kKV.Ptr(), ls.vKV.Ptr()
+			maxPosArg := int32(cfg.MaxPos)
+			seqsPtr, posesPtr, nposPtr := b.seqMeta.Ptr(), b.posMeta.Ptr(), b.nposMeta.Ptr()
+			if err := st.attn.appendBatchK.LaunchOn(fast.stream,
+				cuda.Dim3{X: uint32((n*kvdim + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&qkvPtr), unsafe.Pointer(&kCacheBase), unsafe.Pointer(&vCacheBase),
+					unsafe.Pointer(&seqsPtr), unsafe.Pointer(&posesPtr),
+					unsafe.Pointer(&rowsArg), unsafe.Pointer(&strideArg), unsafe.Pointer(&qdimArg),
+					unsafe.Pointer(&kvHeadsArg), unsafe.Pointer(&headDimArg), unsafe.Pointer(&maxPosArg)}); err != nil {
+				return err
+			}
+			scoresPtr, attnOutPtr := b.scores.Ptr(), b.attn.Ptr()
+			groupArg := int32(cfg.Heads / cfg.KVHeads)
+			scaleArg := cfg.Scale
+			qStartArg := int32(0)
+			if err := st.attn.attnBatchK.LaunchOn(fast.stream,
+				cuda.Dim3{X: uint32(cfg.Heads), Y: uint32(n), Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&qkvPtr), unsafe.Pointer(&kCacheBase), unsafe.Pointer(&vCacheBase),
+					unsafe.Pointer(&scoresPtr), unsafe.Pointer(&attnOutPtr),
+					unsafe.Pointer(&seqsPtr), unsafe.Pointer(&nposPtr),
+					unsafe.Pointer(&rowsArg), unsafe.Pointer(&strideArg),
+					unsafe.Pointer(&headsArg), unsafe.Pointer(&kvHeadsArg), unsafe.Pointer(&headDimArg),
+					unsafe.Pointer(&maxPosArg), unsafe.Pointer(&groupArg),
+					unsafe.Pointer(&scaleArg), unsafe.Pointer(&qStartArg)}); err != nil {
+				return err
+			}
+			if err := gemmRows(fast.handle, oBuf.Ptr(), b.attn.Ptr(), b.partial.Ptr(), n, cfg.Hidden, qdim); err != nil {
+				return err
+			}
+			if err := residualRows(st, fast, b.x.Ptr(), b.partial.Ptr(), n*cfg.Hidden); err != nil {
+				return err
+			}
+			xPtr, wt, xnPtr = b.x.Ptr(), ls.ffnNorm.Ptr(), b.xn.Ptr()
+			if err := st.attn.rmsK.LaunchOn(fast.stream, cuda.Dim3{X: uint32(n), Y: 1, Z: 1},
+				cuda.Dim3{X: 256, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&xPtr), unsafe.Pointer(&wt), unsafe.Pointer(&xnPtr),
+					unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
+				return err
+			}
+			gateUpBuf, ok := fast.groups[ls.gateUp]
+			if !ok {
+				return fmt.Errorf("qmat: layer %d gate/up group disappeared", l)
+			}
+			downBuf, ok := fast.mats[ls.down]
+			if !ok {
+				return fmt.Errorf("qmat: layer %d down matrix disappeared", l)
+			}
+			if err := gemmRows(fast.handle, gateUpBuf.Ptr(), b.xn.Ptr(), b.gateUp.Ptr(), n, 2*ls.ffn, cfg.Hidden); err != nil {
+				return err
+			}
+			gateUpPtr, gatePtr := b.gateUp.Ptr(), b.gate.Ptr()
+			ffnArg := int32(ls.ffn)
+			if err := st.attn.siluRowsK.LaunchOn(fast.stream,
+				cuda.Dim3{X: uint32((n*ls.ffn + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&gateUpPtr), unsafe.Pointer(&gatePtr),
+					unsafe.Pointer(&rowsArg), unsafe.Pointer(&ffnArg)}); err != nil {
+				return err
+			}
+			if err := gemmRows(fast.handle, downBuf.Ptr(), b.gate.Ptr(), b.partial.Ptr(), n, cfg.Hidden, ls.ffn); err != nil {
+				return err
+			}
+			if err := residualRows(st, fast, b.x.Ptr(), b.partial.Ptr(), n*cfg.Hidden); err != nil {
+				return err
+			}
+		}
+		// Final norm over every row and one GEMM for the whole batch, then one download.
+		in, wt, on := b.x.Ptr(), st.attn.outputNorm.Ptr(), b.xn.Ptr()
+		if err := st.attn.rmsK.LaunchOn(fast.stream, cuda.Dim3{X: uint32(n), Y: 1, Z: 1},
+			cuda.Dim3{X: 256, Y: 1, Z: 1},
+			[]unsafe.Pointer{unsafe.Pointer(&in), unsafe.Pointer(&wt), unsafe.Pointer(&on),
+				unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
+			return err
+		}
+		if err := gemmRows(fast.handle, lmBuf.Ptr(), b.xn.Ptr(), b.logits.Ptr(), n, cfg.VocabSize, cfg.Hidden); err != nil {
+			return err
+		}
+		if err := st.ctx.CopyFromAsync(fast.stream, b.logitsPin, b.logits, n*cfg.VocabSize*4); err != nil {
+			return fmt.Errorf("qmat: download device forward batch logits: %w", err)
+		}
+		if err := fast.stream.Sync(); err != nil {
+			return fmt.Errorf("qmat: sync device forward batch: %w", err)
+		}
+		host := b.logitsPin.Float32s()
+		out = make([][]float32, n)
+		for i := range n {
+			out[i] = append([]float32(nil), host[i*cfg.VocabSize:(i+1)*cfg.VocabSize]...)
+		}
+		g.calls.Add(1)
+		g.launches.Add(uint64(13*cfg.Layers + 3))
+		g.rows.Add(uint64(cfg.Hidden * n))
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // DeviceFFN runs one layer's feed-forward segment on the device: the caller supplies the
 // normalized hidden row, gate/up stay in device memory, the SiLU/mul kernel transforms them in
 // place, and down reads that result. Only the down output is downloaded; the caller does the
@@ -960,11 +1204,11 @@ func (st *deviceAttentionState) close(ctx *cuda.Context) error {
 		}
 	}
 	st.tpEvents = nil
-	if st.tpBatch != nil {
-		if err := st.tpBatch.free(ctx); err != nil {
+	if st.decodeBatch != nil {
+		if err := st.decodeBatch.free(ctx); err != nil {
 			errs = append(errs, err)
 		}
-		st.tpBatch = nil
+		st.decodeBatch = nil
 	}
 	if st.cosPin.Size() > 0 {
 		if err := ctx.FreeHost(st.cosPin); err != nil {

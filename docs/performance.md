@@ -1915,6 +1915,26 @@ prefill logits `AllGather` with `ncclInvalidUsage`, and `NCCL_ALGO=Ring NCCL_PRO
 override is baked in. Raw ledger records: `tp-nccl-tree-ll-b8`, `tp-nccl-ring-ll-b8`,
 `tp-profile-probe`, `tp-profile-probe-all`.
 
+### Single-GPU GPUFull batch forward
+
+`GPUFull` batch decode now runs one whole-layer batched forward per step instead of calling
+`DeviceForward` once per sequence. The existing `decodeBatchBuffers` (shared with TP) hold the
+per-step buffers; one GEMM per layer serves qkv/o/gate-up/down, one `rmsnorm`, one batched KV
+append, one batched decode-attention kernel and one batched residual per layer.
+
+Same-command 8xA100 measurement, batch 8, `-benchtime=2s -count=3` (ledger records
+`20261217-051825-gpufull-batch8-baseline` from clean `d5fa700` and
+`20261217-052309-gpufull-batch8-clean` from clean `7dec0f0`):
+
+| path            | baseline tok/s | candidate tok/s | change  |
+| --------------- | -------------- | --------------- | ------- |
+| GPUFull batch 8 | 317.0          | 1064            | +235.7% |
+
+The baseline spends about 3.1-3.4 ms/token and 1032 GPU calls per benchmark iteration; the
+candidate spends 0.94-1.03 ms/token and 272-408 calls. `TestGPUFullBatchMatchesFast` (batches
+2/4/8 over eight decode steps) and the single-device GPU tests still pass within the 1e-3
+fast-path tolerance with matching greedy tokens.
+
 ### Serving
 
 The engine numbers carry through to HTTP. The single, TP2 and TP4 rows were re-measured after

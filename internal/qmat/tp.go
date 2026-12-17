@@ -456,10 +456,11 @@ func (g *GPU) DeviceTPTokenNCCL(seq, pos int, x []float32, cos, sin [][]float32)
 	return out, nil
 }
 
-// tpBatchBuffers are the multi-row buffers a batched TP decode step needs: one hidden row and
-// one all-reduce partial per sequence, plus that step's whole rope table. They are allocated on
-// first use and grown to the largest batch seen; the single-token path never allocates them.
-type tpBatchBuffers struct {
+// decodeBatchBuffers are the multi-row buffers a batched decode step needs: one hidden row and
+// one partial per sequence, plus that step's whole rope table. They are allocated on first
+// use and grown to the largest batch seen; the single-token path never allocates them. TP and
+// single-GPU GPUFull batches share this layout.
+type decodeBatchBuffers struct {
 	rows         int
 	ffn          int
 	x            cuda.Buffer
@@ -485,7 +486,7 @@ type tpBatchBuffers struct {
 
 // ensure grows the buffers to rows sequences. A failed allocation leaves the state empty rather
 // than half-sized, so the next call retries from scratch.
-func (b *tpBatchBuffers) ensure(ctx *cuda.Context, cfg DeviceAttentionConfig, rows, maxQKV, maxQ, maxFFN int) error {
+func (b *decodeBatchBuffers) ensure(ctx *cuda.Context, cfg DeviceAttentionConfig, rows, maxQKV, maxQ, maxFFN int) error {
 	if b.rows >= rows && b.ffn >= maxFFN && b.qkv.Size() >= rows*maxQKV*4 &&
 		b.attn.Size() >= rows*maxQ*4 && b.scores.Size() >= rows*cfg.Heads*cfg.MaxPos*4 &&
 		b.metaHost.Size() >= 3*rows*4 {
@@ -515,7 +516,7 @@ func (b *tpBatchBuffers) ensure(ctx *cuda.Context, cfg DeviceAttentionConfig, ro
 		buf, err := ctx.Alloc(a.n * 4)
 		if err != nil {
 			_ = b.free(ctx)
-			return fmt.Errorf("qmat: alloc TP batch buffer %d floats: %w", a.n, err)
+			return fmt.Errorf("qmat: alloc decode batch buffer %d floats: %w", a.n, err)
 		}
 		*a.dst = buf
 	}
@@ -524,37 +525,37 @@ func (b *tpBatchBuffers) ensure(ctx *cuda.Context, cfg DeviceAttentionConfig, ro
 	pin, err := ctx.AllocHost(rows * cfg.Hidden * 4)
 	if err != nil {
 		_ = b.free(ctx)
-		return fmt.Errorf("qmat: alloc pinned TP batch hidden: %w", err)
+		return fmt.Errorf("qmat: alloc pinned decode batch hidden: %w", err)
 	}
 	b.xPin = pin
 	if pin, err = ctx.AllocHost(rows * 2 * cfg.Layers * half * 4); err != nil {
 		_ = b.free(ctx)
-		return fmt.Errorf("qmat: alloc pinned TP batch rope: %w", err)
+		return fmt.Errorf("qmat: alloc pinned decode batch rope: %w", err)
 	}
 	b.ropePin = pin
 	if b.metaHost, err = ctx.AllocHost(3 * rows * 4); err != nil {
 		_ = b.free(ctx)
-		return fmt.Errorf("qmat: alloc pinned TP batch metadata: %w", err)
+		return fmt.Errorf("qmat: alloc pinned decode batch metadata: %w", err)
 	}
 	if cfg.Final {
 		if b.logits, err = ctx.Alloc(rows * cfg.VocabSize * 4); err != nil {
 			_ = b.free(ctx)
-			return fmt.Errorf("qmat: alloc TP batch logits: %w", err)
+			return fmt.Errorf("qmat: alloc decode batch logits: %w", err)
 		}
 		if b.logitsPin, err = ctx.AllocHost(rows * cfg.VocabSize * 4); err != nil {
 			_ = b.free(ctx)
-			return fmt.Errorf("qmat: alloc pinned TP batch logits: %w", err)
+			return fmt.Errorf("qmat: alloc pinned decode batch logits: %w", err)
 		}
 	}
 	if cfg.VocabShard {
 		if b.localLogits, err = ctx.Alloc(rows * cfg.VocabCount * 4); err != nil {
 			_ = b.free(ctx)
-			return fmt.Errorf("qmat: alloc TP batch local logits: %w", err)
+			return fmt.Errorf("qmat: alloc decode batch local logits: %w", err)
 		}
 		if !cfg.Final {
 			if b.logitsGather, err = ctx.Alloc(rows * cfg.VocabSize * 4); err != nil {
 				_ = b.free(ctx)
-				return fmt.Errorf("qmat: alloc TP batch gathered logits: %w", err)
+				return fmt.Errorf("qmat: alloc decode batch gathered logits: %w", err)
 			}
 		}
 	}
@@ -564,7 +565,7 @@ func (b *tpBatchBuffers) ensure(ctx *cuda.Context, cfg DeviceAttentionConfig, ro
 }
 
 // free releases the batch buffers; the zero value is reusable.
-func (b *tpBatchBuffers) free(ctx *cuda.Context) error {
+func (b *decodeBatchBuffers) free(ctx *cuda.Context) error {
 	var errs []error
 	for _, buf := range []*cuda.Buffer{&b.x, &b.xn, &b.partial, &b.gateUp, &b.gate, &b.qkv, &b.attn, &b.scores, &b.seqMeta, &b.posMeta, &b.nposMeta, &b.rope, &b.logits, &b.localLogits, &b.logitsGather} {
 		if buf.Size() > 0 {
@@ -636,10 +637,10 @@ func (g *GPU) DeviceTPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][]
 				}
 			}
 		}
-		b := st.attn.tpBatch
+		b := st.attn.decodeBatch
 		if b == nil {
-			b = &tpBatchBuffers{}
-			st.attn.tpBatch = b
+			b = &decodeBatchBuffers{}
+			st.attn.decodeBatch = b
 		}
 		var maxQKV, maxQ, maxFFN int
 		for l := range cfg.Layers {

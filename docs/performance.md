@@ -2107,6 +2107,24 @@ Same-command 8xA100 measurement, EP2 batch 8, `-benchtime=2s -count=3`, clean ba
 `TestExpertParallelPagedCache` pass; the new `TestGPUFastMatMulMatchesCPU` and
 `TestGPUFastGroupMatMulMatchesCPU` cover the batched cuBLAS GEMMs at rows 1/2/3/8.
 
+### EP grouped q/k/v GEMM
+
+EP batch decode now uploads each layer's q/k/v weights as one `FastGroup` on the first rank and
+runs `projectQKV` as a single `FastGroupMatMul` per layer instead of three `FastMatMul` calls. That
+removes two GPU dispatches per layer — 24 per batch-8 decode step at 12 layers — and the
+`epDenseFast` per-matrix path stays for layers whose q/k/v group is incomplete or for single-row
+steps.
+
+The host was under heavy shared load (load average 40-50 during the runs), so the wall-clock A/B
+is noisy; the structural effect is measured through `GPUStats` instead: EP2 batch 8 step now
+issues 68.8 GPU calls and 244.1 launches per step, against ~92.8 calls before the grouping. Clean
+same-command records (`-benchtime=2s`): 3-sample `ep-qkv-group-batch8-baseline` 467.1 tok/s vs
+`ep-qkv-group-batch8-candidate` 484.7; interleaved clean 3-sample rounds had candidate medians
+503.5 vs 293.3 and 484.2 vs 459.2 in the candidate's favor, all under the same load caveat.
+
+`TestExpertParallelMatchesCPU`, `TestExpertParallelBatchMatchesCPU` and
+`TestExpertParallelPagedCache` pass.
+
 ### Parallel batched decode attention
 
 With the EP dense projections on the GPU, a CPU profile of EP2 batch 8 showed `attend` taking

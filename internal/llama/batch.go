@@ -446,13 +446,7 @@ func (m *Model) attentionBatch(b *batch, cache Cache, l, startPos int) error {
 	if err := m.normRowWise(rowsFromBatch(b, cfg), layer.attnNorm); err != nil {
 		return err
 	}
-	if err := m.matMulTransposed(b.q, layer.wq, layer.qwq, b.xn, n, qdim, cfg.Hidden); err != nil {
-		return err
-	}
-	if err := m.matMulTransposed(b.k, layer.wk, layer.qwk, b.xn, n, kvdim, cfg.Hidden); err != nil {
-		return err
-	}
-	if err := m.matMulTransposed(b.v, layer.wv, layer.qwv, b.xn, n, kvdim, cfg.Hidden); err != nil {
+	if err := m.projectQKV(l, b.q, b.k, b.v, b.xn, n, qdim, kvdim, cfg.Hidden); err != nil {
 		return err
 	}
 	if err := m.addBiasTo(layer, b.q, b.k, b.v, n); err != nil {
@@ -1240,16 +1234,8 @@ func (b *decodeBatch) attention(m *Model, caches []Cache, l int) error {
 		if err := m.matVecQKV(b.q, b.k, b.v, b.xn[:cfg.Hidden], layer); err != nil {
 			return err
 		}
-	} else {
-		if err := m.matMulTransposed(b.q, layer.wq, layer.qwq, b.xn, n, qdim, cfg.Hidden); err != nil {
-			return err
-		}
-		if err := m.matMulTransposed(b.k, layer.wk, layer.qwk, b.xn, n, kvdim, cfg.Hidden); err != nil {
-			return err
-		}
-		if err := m.matMulTransposed(b.v, layer.wv, layer.qwv, b.xn, n, kvdim, cfg.Hidden); err != nil {
-			return err
-		}
+	} else if err := m.projectQKV(l, b.q, b.k, b.v, b.xn, n, qdim, kvdim, cfg.Hidden); err != nil {
+		return err
 	}
 	if err := m.addBiasTo(layer, b.q, b.k, b.v, n); err != nil {
 		return err

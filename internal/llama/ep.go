@@ -109,12 +109,29 @@ func (m *Model) enableEP(devices []int) error {
 			return fail(fmt.Errorf("llama: EP rank %d init: %w", r, err))
 		}
 	}
+	// q/k/v share the attention input, so the three projections are uploaded as one group and
+	// one batched GEMM per layer replaces three upload/GEMM/download dispatches. A layer with
+	// any widened projection keeps the per-matrix path for whichever tensors stayed encoded.
 	for l := range cfg.Layers {
 		layer := &m.W.Layers[l]
-		for _, q := range []*qmat.Matrix{layer.qwq, layer.qwk, layer.qwv, layer.qwo} {
-			if q != nil {
-				dense = append(dense, q)
+		if layer.qwq != nil && layer.qwk != nil && layer.qwv != nil {
+			grp, err := ranks[0].UploadFastGroup([]*qmat.Matrix{layer.qwq, layer.qwk, layer.qwv})
+			if err != nil {
+				return fail(fmt.Errorf("llama: EP dense qkv group layer %d: %w", l, err))
 			}
+			if m.epQKVGroup == nil {
+				m.epQKVGroup = make(map[int]*qmat.FastGroup)
+			}
+			m.epQKVGroup[l] = grp
+		} else {
+			for _, q := range []*qmat.Matrix{layer.qwq, layer.qwk, layer.qwv} {
+				if q != nil {
+					dense = append(dense, q)
+				}
+			}
+		}
+		if layer.qwo != nil {
+			dense = append(dense, layer.qwo)
 		}
 	}
 	if out := m.outputQuant(); out != nil {
@@ -147,6 +164,36 @@ func (m *Model) epFastMatMul(dst, w []float32, q *qmat.Matrix, a []float32, rows
 		return false, nil
 	}
 	return m.ep[0].FastMatMul(q, dst, a, rows, n, k)
+}
+
+// epFastMatMulQKV runs one layer's three projections as a single batched GEMM on the first EP
+// rank's uploaded q/k/v group. It reports handled=false when the layer has no group or the
+// batch is a single row, in which case callers keep the per-matrix path.
+func (m *Model) epFastMatMulQKV(l int, dstQ, dstK, dstV, a []float32, rows int) (bool, error) {
+	if rows <= 1 || len(m.ep) == 0 || m.epQKVGroup == nil {
+		return false, nil
+	}
+	grp := m.epQKVGroup[l]
+	if grp == nil {
+		return false, nil
+	}
+	return m.ep[0].FastGroupMatMul(grp, [][]float32{dstQ, dstK, dstV}, a, rows)
+}
+
+// projectQKV runs a batch q/k/v projection for one layer: the grouped EP fast GEMM when it
+// applies, otherwise the three per-matrix paths.
+func (m *Model) projectQKV(l int, dstQ, dstK, dstV, a []float32, rows, qdim, kvdim, hidden int) error {
+	if handled, err := m.epFastMatMulQKV(l, dstQ, dstK, dstV, a, rows); handled || err != nil {
+		return err
+	}
+	layer := &m.W.Layers[l]
+	if err := m.matMulTransposed(dstQ, layer.wq, layer.qwq, a, rows, qdim, hidden); err != nil {
+		return err
+	}
+	if err := m.matMulTransposed(dstK, layer.wk, layer.qwk, a, rows, kvdim, hidden); err != nil {
+		return err
+	}
+	return m.matMulTransposed(dstV, layer.wv, layer.qwv, a, rows, kvdim, hidden)
 }
 
 // feedForwardEP runs one MoE layer with the expert FFNs on their owner GPUs. The CPU performs

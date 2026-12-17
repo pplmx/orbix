@@ -60,6 +60,9 @@ type Model struct {
 	// epDenseFast marks the replicated dense weights uploaded to the first EP rank's fast
 	// state, so a batch step can run their GEMMs there instead of the quantized CPU path.
 	epDenseFast map[*qmat.Matrix]struct{}
+	// epQKVGroup is each layer's concatenated q/k/v fast group on the first EP rank, indexed
+	// by layer; one grouped GEMM serves a batch's three attention projections.
+	epQKVGroup map[int]*qmat.FastGroup
 	// dcp holds the two decode-context-parallel ranks, each with half the KV heads.
 	dcp        []*qmat.GPU
 	dcpQHeads  int

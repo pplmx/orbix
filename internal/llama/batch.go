@@ -1231,7 +1231,11 @@ func (b *decodeBatch) attention(m *Model, caches []Cache, l int) error {
 	// the one-sequence decode shape and takes the fused q/k/v dispatch; more rows keep the
 	// batched multiply, whose per-row dot products are interleaved.
 	if n == 1 {
-		if err := m.matVecQKV(b.q, b.k, b.v, b.xn[:cfg.Hidden], layer); err != nil {
+		if handled, err := m.epFastMatMulQKV(l, b.q, b.k, b.v, b.xn[:cfg.Hidden], 1); handled || err != nil {
+			if err != nil {
+				return err
+			}
+		} else if err := m.matVecQKV(b.q, b.k, b.v, b.xn[:cfg.Hidden], layer); err != nil {
 			return err
 		}
 	} else if err := m.projectQKV(l, b.q, b.k, b.v, b.xn, n, qdim, kvdim, cfg.Hidden); err != nil {

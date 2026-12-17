@@ -155,9 +155,9 @@ func (m *Model) enableEP(devices []int) error {
 }
 
 // epFastMatMul runs dst = a @ qᵀ on the first EP rank when q is one of the replicated dense
-// weights uploaded there. rows > 1 only: the single-row EP path keeps the CPU row dot.
+// weights uploaded there. FastMatMul chooses SGEMMV for one row and a batched GEMM otherwise.
 func (m *Model) epFastMatMul(dst, w []float32, q *qmat.Matrix, a []float32, rows, n, k int) (bool, error) {
-	if rows <= 1 || q == nil || len(m.ep) == 0 || m.epDenseFast == nil {
+	if q == nil || len(m.ep) == 0 || m.epDenseFast == nil {
 		return false, nil
 	}
 	if _, ok := m.epDenseFast[q]; !ok {
@@ -166,16 +166,31 @@ func (m *Model) epFastMatMul(dst, w []float32, q *qmat.Matrix, a []float32, rows
 	return m.ep[0].FastMatMul(q, dst, a, rows, n, k)
 }
 
-// epFastMatMulQKV runs one layer's three projections as a single batched GEMM on the first EP
-// rank's uploaded q/k/v group. It reports handled=false when the layer has no group or the
-// batch is a single row, in which case callers keep the per-matrix path.
+// epFastMatVec runs dst = q @ v on the first EP rank for the replicated dense weights uploaded
+// there. It gives single-row EP steps the same GPU matvec the single-device fast path uses.
+func (m *Model) epFastMatVec(q *qmat.Matrix, dst, v []float32, n, k int) (bool, error) {
+	if q == nil || len(m.ep) == 0 || m.epDenseFast == nil {
+		return false, nil
+	}
+	if _, ok := m.epDenseFast[q]; !ok {
+		return false, nil
+	}
+	return m.ep[0].FastMatVec(q, dst, v, n, k)
+}
+
+// epFastMatMulQKV runs one layer's three projections on the first EP rank's uploaded q/k/v
+// group: one grouped GEMV for a single row, one grouped GEMM for a batch. It reports
+// handled=false when the layer has no group, in which case callers keep the per-matrix path.
 func (m *Model) epFastMatMulQKV(l int, dstQ, dstK, dstV, a []float32, rows int) (bool, error) {
-	if rows <= 1 || len(m.ep) == 0 || m.epQKVGroup == nil {
+	if len(m.ep) == 0 || m.epQKVGroup == nil {
 		return false, nil
 	}
 	grp := m.epQKVGroup[l]
 	if grp == nil {
 		return false, nil
+	}
+	if rows == 1 {
+		return m.ep[0].FastGroupMatVec(grp, [][]float32{dstQ, dstK, dstV}, a)
 	}
 	return m.ep[0].FastGroupMatMul(grp, [][]float32{dstQ, dstK, dstV}, a, rows)
 }

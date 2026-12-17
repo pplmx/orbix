@@ -605,6 +605,9 @@ func (m *Model) outputQuant() *qmat.Matrix {
 // block to the values quant.Decode would produce and accumulates in the kernel's order.
 func (m *Model) matVec(dst, w []float32, q *qmat.Matrix, v []float32, n, k int) error {
 	if q != nil {
+		if handled, err := m.epFastMatVec(q, dst, v, n, k); handled || err != nil {
+			return err
+		}
 		if m.gpuFastHas(q) {
 			handled, err := m.gpu.FastMatVec(q, dst, v, n, k)
 			if handled || err != nil {

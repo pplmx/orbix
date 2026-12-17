@@ -126,3 +126,71 @@ func TestDecodeBatchReuseAllocatesHeadScores(t *testing.T) {
 		}
 	}
 }
+
+// TestParallelBatchAttentionMatchesSerial pins the batched decode attention contract: a batch
+// step spreads (sequence, head) pairs across workers, so the comparison against the serial
+// loop catches a shared score slot or a mis-indexed head. The caches hold different positions
+// so a swapped sequence or head changes the logits.
+func TestParallelBatchAttentionMatchesSerial(t *testing.T) {
+	path := fixtureModelPath(t, 64)
+	parallel, err := NewWithOptions(path, Options{Workers: 8})
+	if err != nil {
+		t.Fatalf("parallel load: %v", err)
+	}
+	t.Cleanup(func() { _ = parallel.Close() })
+	serial, err := NewWithOptions(path, Options{Workers: 8, serialAttention: true})
+	if err != nil {
+		t.Fatalf("serial load: %v", err)
+	}
+	t.Cleanup(func() { _ = serial.Close() })
+	cfg := parallel.Config()
+	if cfg.Heads < 2 {
+		t.Fatalf("fixture has %d heads; the comparison needs at least 2", cfg.Heads)
+	}
+	const batch = 4
+	build := func(m *Model) []Cache {
+		caches := make([]Cache, batch)
+		for j := range batch {
+			c, err := NewKVCache(cfg, 32)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prompt := make([]int32, 4+j*3)
+			for i := range prompt {
+				prompt[i] = int32((i*7 + j*11 + 1) % cfg.VocabSize)
+			}
+			if _, err := m.Prefill(c, prompt, 0); err != nil {
+				t.Fatalf("prefill %d: %v", j, err)
+			}
+			caches[j] = c
+		}
+		return caches
+	}
+	pc, sc := build(parallel), build(serial)
+	tokens := make([]int32, batch)
+	for j := range batch {
+		tokens[j] = int32((j*5 + 3) % cfg.VocabSize)
+	}
+	for step := range 4 {
+		p, err := parallel.DecodeStep(pc, tokens)
+		if err != nil {
+			t.Fatalf("parallel step %d: %v", step, err)
+		}
+		s, err := serial.DecodeStep(sc, tokens)
+		if err != nil {
+			t.Fatalf("serial step %d: %v", step, err)
+		}
+		if len(p) != len(s) {
+			t.Fatalf("step %d: %d logits, serial %d", step, len(p), len(s))
+		}
+		for i := range p {
+			if pb, sb := math.Float32bits(p[i]), math.Float32bits(s[i]); pb != sb {
+				t.Fatalf("step %d logit %d: parallel %v (%#08x) != serial %v (%#08x)",
+					step, i, p[i], pb, s[i], sb)
+			}
+		}
+		for j := range tokens {
+			tokens[j] = int32((j*5 + step + 4) % cfg.VocabSize)
+		}
+	}
+}

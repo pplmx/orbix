@@ -2107,6 +2107,27 @@ Same-command 8xA100 measurement, EP2 batch 8, `-benchtime=2s -count=3`, clean ba
 `TestExpertParallelPagedCache` pass; the new `TestGPUFastMatMulMatchesCPU` and
 `TestGPUFastGroupMatMulMatchesCPU` cover the batched cuBLAS GEMMs at rows 1/2/3/8.
 
+### Parallel batched decode attention
+
+With the EP dense projections on the GPU, a CPU profile of EP2 batch 8 showed `attend` taking
+about 70% of remaining CPU samples. `decodeBatch.attention` now spreads `(sequence, head)` pairs
+across the kernel workers for `n > 1` when `parallelAttention` is on (the default), using a
+per-worker score-buffer pool indexed by `Runner.Parallel`'s slot so concurrently softmaxed heads
+never share a logits buffer. `serialAttention` still forces the serial loop.
+
+Same-command 8xA100 measurement, EP2 batch 8, `-benchtime=2s -count=3`, clean baseline
+`92361fe`/`ep-dense-batch8-clean` (265.4 tok/s) vs clean candidate
+`ep-attn-par-batch8-clean`:
+
+| path        | baseline tok/s | candidate tok/s | change |
+| ----------- | -------------- | --------------- | ------ |
+| EP2 batch 8 | 265.4          | 457.5           | +72.4% |
+
+`TestParallelBatchAttentionMatchesSerial` compares a four-sequence batch step bit for bit
+against the serial attention loop; the existing `TestParallelAttentionMatchesSerial`,
+`TestBatchMatchesSequential`, `TestDecodeStepMatchesForward`, `TestGPUFullBatchMatchesFast` and
+`TestTensorParallelBatchMatchesSingle` tests also pass.
+
 ### EP and context-parallel status
 
 The data-parallel, pipeline-parallel, tensor-parallel and expert-parallel paths are wired into

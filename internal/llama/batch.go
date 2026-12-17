@@ -1093,7 +1093,11 @@ type decodeBatch struct {
 	// own logits buffer so the head loop can run in parallel without two workers writing the
 	// same slice. For n > 1 the serial per-sequence loop keeps scores.
 	headScores [][]float32
-	logits     []float32 // [n, vocab] one row per sequence
+	// workerScores gives every concurrently running attention worker its own score buffer for
+	// a batched decode. Slots come from Runner.Parallel and are distinct per active worker; a
+	// shared buffer would let two heads corrupt each other's softmax.
+	workerScores [][]float32
+	logits       []float32 // [n, vocab] one row per sequence
 }
 
 // newDecodeBatch allocates scratch for n sequences.
@@ -1143,6 +1147,18 @@ func (b *decodeBatch) ensureHeadScores() {
 	}
 }
 
+// ensureWorkerScores returns one score buffer per concurrent worker, growing the pool to
+// slots buffers the first time a larger batch runs.
+func (b *decodeBatch) ensureWorkerScores(slots int) [][]float32 {
+	if slots < 1 {
+		slots = 1
+	}
+	for len(b.workerScores) < slots {
+		b.workerScores = append(b.workerScores, make([]float32, b.cfg.ContextLen))
+	}
+	return b.workerScores[:slots]
+}
+
 // embed copies one sequence's token embedding into its row.
 func (b *decodeBatch) embed(m *Model, row, token int) error {
 	h := m.W.Config.Hidden
@@ -1151,21 +1167,20 @@ func (b *decodeBatch) embed(m *Model, row, token int) error {
 
 // attention runs one block's attention for every sequence in the batch.
 //
-// This loop is serial, unlike the prefill path which parallelises over positions. The
-// reason is that there is nothing to parallelise over: a decode step advances each
-// sequence by exactly one position, so the position axis has n entries where n is the
-// batch size, and with a single sequence in flight that is one worker. The head axis
-// exists, but attention is a small share of a decode step: on stories15M (6 layers, 288
-// hidden, 6 heads of 48) at a 64-token context it is about 1.4% of the multiply-adds,
-// 0.22 MFLOP against the projections' 15.2 -- of which the output projection alone is
-// 9.2. Parallelising it would buy that percent while adding a spawn-and-join per layer.
+// When parallelAttention is on, the (sequence, head) pairs are spread across the workers:
+// each pair reads a cache and writes a disjoint output slice, so the batch and the head
+// axes are both independent work. Each worker takes a score buffer from the pool indexed
+// by its slot, because a shared buffer would let two concurrently softmaxed heads corrupt
+// each other. That pool grows when a larger batch runs; the serial fallback below is the
+// serialAttention switch's path.
 //
-// Measured, medians of five interleaved runs over 64 tokens: 3.031 s at --workers 1 and
-// 2.513 s at --workers 128, 17% faster. That is the projections using the workers rather
-// than this loop, since 17% is far more than attention's 1.4% share. The 17% is also far
-// less than a perfect split would give, which is the expected shape: the projections are
-// ~98% of the work, but only the ones large enough to clear minParallelWork can be split,
-// and 128 workers on a 288-wide row still leaves the reduction serial by design.
+// Attention was a small share of a CPU decode step (stories15M, 6 layers, 288 hidden, 6
+// heads of 48, 64-token context: about 1.4% of the multiply-adds), but once the EP dense
+// projections moved to the GPU it became the dominant CPU cost (a CPU profile showed about
+// 70% of samples in attend), which is why the batch now spreads the pairs as well.
+//
+// The older single-sequence measurement, medians of five interleaved runs over 64 tokens:
+// 3.031 s at --workers 1 and 2.513 s at --workers 128, 17% faster.
 //
 // The 17% is machine-dependent, and any figure here is a reading of one machine rather than a
 // property of the code. On the 128-core EPYC 7742 (load average 10-33 during the runs) the same
@@ -1274,7 +1289,8 @@ func (b *decodeBatch) attention(m *Model, caches []Cache, l int) error {
 
 	// A single-sequence decode has one position but several heads, and the heads are the only
 	// independent work: each reads the same cache and q row, writes a disjoint out slice, and
-	// needs its own logits buffer. n > 1 keeps the serial per-sequence loop.
+	// needs its own logits buffer. A batch spreads (sequence, head) pairs across the workers the
+	// same way: each pair writes a disjoint out slice and takes a slot's score buffer.
 	if n == 1 && m.parallelAttention {
 		b.ensureHeadScores()
 		cache := caches[0]
@@ -1301,6 +1317,43 @@ func (b *decodeBatch) attention(m *Model, caches []Cache, l int) error {
 			qh := qRow[h*cfg.HeadDim : (h+1)*cfg.HeadDim]
 			out := b.attn[h*cfg.HeadDim : (h+1)*cfg.HeadDim]
 			if err := attend(qh, keys, values, nWin, b.headScores[h], out, params); err != nil {
+				attMu.Lock()
+				attErr = err
+				attMu.Unlock()
+			}
+		})
+		if attErr != nil {
+			return attErr
+		}
+	} else if m.parallelAttention {
+		count := n * cfg.Heads
+		slots := min(m.run.Workers(), count)
+		scorers := b.ensureWorkerScores(slots)
+		var (
+			attMu  sync.Mutex
+			attErr error
+		)
+		m.run.Parallel(count, func(i, slot int) {
+			r := i / cfg.Heads
+			h := i % cfg.Heads
+			cache := caches[r]
+			m2 := cache.Len() + 1
+			kv := h / group
+			keys, values, err := cache.spans(l, kv, m2)
+			if err != nil {
+				attMu.Lock()
+				attErr = err
+				attMu.Unlock()
+				return
+			}
+			if w := windowFor(cfg, l); w > 0 {
+				keys = trimSpans(keys, w)
+				values = trimSpans(values, w)
+			}
+			nWin := spanRows(keys)
+			qh := b.q[r*qdim+h*cfg.HeadDim : r*qdim+(h+1)*cfg.HeadDim]
+			out := b.attn[r*qdim+h*cfg.HeadDim : r*qdim+(h+1)*cfg.HeadDim]
+			if err := attend(qh, keys, values, nWin, scorers[slot], out, params); err != nil {
 				attMu.Lock()
 				attErr = err
 				attMu.Unlock()

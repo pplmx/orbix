@@ -2194,6 +2194,27 @@ vs candidate `676135e`):
 `TestExpertParallelPagedCache` pass; ledger records are `ep-prefill-baseline-shell` and
 `ep-prefill-clean`.
 
+### Concurrent EP expert dispatch
+
+EP decode and prefill previously called each expert's FFN on its owner rank one after another,
+so the two GPU owners ran serially even when a layer's tokens split across both. `runEPGroups`
+now groups the gathered expert rows by owner rank, runs one goroutine per owner so different
+ranks' FFN stacks overlap, and keeps the ascending-expert accumulation order of the serial loop;
+single-row steps call `ExpertFFN`, multi-row groups call `ExpertFFNBatch` (including the
+grouped gate/up GEMM).
+
+Clean interleaved EP2 batch-8 A/B on an idle host (`-benchtime=2s -count=5`, baseline `2c3999f`
+vs candidate `916a06d`):
+
+| round | baseline median tok/s | candidate median tok/s | change |
+| ----- | --------------------- | ---------------------- | ------ |
+| 1     | 534.6                 | 708.7                  | +32.6% |
+| 2     | 559.6                 | 722.5                  | +29.1% |
+
+Ledger records: `ep-conc-base-r1`, `ep-conc-cand-r1`, `ep-conc-base-r2`, `ep-conc-cand-r2`.
+`TestExpertParallelMatchesCPU`, `TestExpertParallelBatchMatchesCPU` and
+`TestExpertParallelPagedCache` pass.
+
 ### EP and context-parallel status
 
 The data-parallel, pipeline-parallel, tensor-parallel and expert-parallel paths are wired into

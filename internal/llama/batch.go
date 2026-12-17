@@ -560,7 +560,7 @@ func (m *Model) attentionBatch(b *batch, cache Cache, l, startPos int) error {
 
 // feedForwardBatch runs one block's feed-forward network for every row.
 func (m *Model) feedForwardBatch(b *batch, cfg Config, l int) error {
-	return m.feedForwardRows(rowsFromBatch(b, cfg), &m.W.Layers[l], cfg)
+	return m.feedForwardRows(rowsFromBatch(b, cfg), l, &m.W.Layers[l], cfg)
 }
 
 // finishBatch normalizes the last position and projects it onto the vocabulary.
@@ -1409,7 +1409,7 @@ func (b *decodeBatch) feedForward(m *Model, l int) error {
 		}
 		return kernel.AddInPlace(b.x[:b.n*cfg.Hidden], b.attnOut[:b.n*cfg.Hidden])
 	}
-	return m.feedForwardRows(rowsFromDecode(b, cfg), layer, cfg)
+	return m.feedForwardRows(rowsFromDecode(b, cfg), l, layer, cfg)
 }
 
 // finish normalizes every row and projects the batch onto the vocabulary.
@@ -1443,7 +1443,7 @@ func (b *decodeBatch) finish(m *Model) error {
 // A token whose weight is zero contributes nothing, so a row joins an expert's group
 // only when its weight is non-zero. That also keeps the accumulation order independent
 // of how many rows happened to round to zero.
-func (m *Model) feedForwardMoERows(r ffnRows, layer *layer, cfg Config) error {
+func (m *Model) feedForwardMoERows(r ffnRows, l int, layer *layer, cfg Config) error {
 	n, hidden, ffn := r.n, r.hidden, r.ffn
 
 	// Route every row first, so the grouping below is a pure rearrangement. The router
@@ -1467,6 +1467,42 @@ func (m *Model) feedForwardMoERows(r ffnRows, layer *layer, cfg Config) error {
 	// adding straight into the residual stream would let a later expert see an earlier
 	// one's contribution.
 	clear(r.scatter[:n*hidden])
+
+	// With expert-parallel ranks, each expert group runs on its owner GPU: the same grouped
+	// rows and the same summation order as the CPU loop below, but one batched GEMM stack per
+	// expert instead of the widened CPU matmuls.
+	if len(m.ep) > 0 {
+		for _, e := range distinctExperts(assigned) {
+			var rows []int
+			var weights []float32
+			for _, a := range assigned {
+				if a.expert == e {
+					rows = append(rows, a.row)
+					weights = append(weights, a.weight)
+				}
+			}
+			if len(rows) == 0 {
+				continue
+			}
+			gathered := make([]float32, len(rows)*hidden)
+			for i, row := range rows {
+				copy(gathered[i*hidden:(i+1)*hidden], r.xn[row*hidden:(row+1)*hidden])
+			}
+			outs, err := m.ep[m.epOwner[e]].ExpertFFNBatch(l, m.epLocal[e], gathered, len(rows))
+			if err != nil {
+				return err
+			}
+			for i, out := range outs {
+				row := rows[i]
+				w := weights[i]
+				dst := r.scatter[row*hidden : (row+1)*hidden]
+				for j := range dst {
+					dst[j] += w * out[j]
+				}
+			}
+		}
+		return kernel.AddInPlace(r.x[:n*hidden], r.scatter[:n*hidden])
+	}
 
 	// One pass per distinct expert, ascending, so the accumulation order -- and the
 	// float rounding it implies -- does not depend on map iteration.
@@ -1547,14 +1583,14 @@ type ffnRows struct {
 // The two paths are required to agree bit for bit (TestDecodeStepMatchesForward asserts exact
 // equality, not a tolerance), and they do because this is now one sequence of calls over the
 // same arithmetic in the same order.
-func (m *Model) feedForwardRows(r ffnRows, layer *layer, cfg Config) error {
+func (m *Model) feedForwardRows(r ffnRows, l int, layer *layer, cfg Config) error {
 	n, hidden, ffn := r.n, r.hidden, r.ffn
 
 	if err := m.normRowWise(r, layer.ffnNorm); err != nil {
 		return err
 	}
 	if cfg.Experts > 0 {
-		return m.feedForwardMoERows(r, layer, cfg)
+		return m.feedForwardMoERows(r, l, layer, cfg)
 	}
 	if n == 1 {
 		if err := m.matVecGateUp(r.gate, r.up, r.xn[:hidden], layer); err != nil {

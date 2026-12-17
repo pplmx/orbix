@@ -2841,3 +2841,53 @@ func BenchmarkDecodeContextParallel(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkExpertParallelPrefill compares CPU prefill with EP2 prefill on the same TinyMixtral
+// prompt. Both arms route every row through the same group order; the EP arm runs each expert
+// group on its owner GPU.
+func BenchmarkExpertParallelPrefill(b *testing.B) {
+	path := os.Getenv("ORBIX_EP_MODEL")
+	if path == "" {
+		b.Skip("set ORBIX_EP_MODEL to run the TinyMixtral expert-parallel prefill benchmark")
+	}
+	if _, err := os.Stat(path); err != nil {
+		b.Skipf("TinyMixtral checkpoint %s is not present: %v", path, err)
+	}
+	devices := gpuParallelDevices(b, 2)[:2]
+	const promptLen = 64
+	for _, mode := range []string{"cpu", "ep2"} {
+		b.Run(mode, func(b *testing.B) {
+			opts := Options{Workers: 32, QuantizedWeights: true}
+			if mode == "ep2" {
+				opts.GPUFast = true
+				opts.GPUDevices = devices
+				opts.Parallel = "ep"
+			}
+			m, err := NewWithOptions(path, opts)
+			if err != nil {
+				b.Fatalf("load: %v", err)
+			}
+			b.Cleanup(func() { _ = m.Close() })
+			cfg := m.Config()
+			prompt := make([]int32, promptLen)
+			for i := range prompt {
+				prompt[i] = int32((i*7 + 1) % cfg.VocabSize)
+			}
+			cache, err := NewKVCache(cfg, promptLen+8)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ResetTimer()
+			for range b.N {
+				if err := cache.Reset(); err != nil {
+					b.Fatal(err)
+				}
+				if _, err := m.Prefill(cache, prompt, 0); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(promptLen*b.N)/(b.Elapsed().Seconds()), "tokens/s")
+		})
+	}
+}

@@ -2069,6 +2069,24 @@ Same-command 8xA100 measurement, EP2 batch 8, `-benchtime=2s -count=3`, baseline
 `TestExpertParallelMatchesCPU`, `TestExpertParallelBatchMatchesCPU` and
 `TestExpertParallelPagedCache` pass.
 
+### Batched DCP decode
+
+DCP2 batch decode now uses `DeviceDCPTokensNCCL`: one dispatch per rank runs the whole batch
+through one qkv GEMM, one batched KV append/attention, one `[n,hidden]` o all-reduce, one
+replicated FFN and one residual per layer. Previously the o all-reduce was per sequence per layer
+(one collective per layer and token), so batch 8 paid eight collectives per layer; the batch now
+pays one per layer with an `n*hidden` payload.
+
+Same-command 8xA100 measurement, DCP2 batch 8, `-benchtime=2s -count=3`, baseline clean `68969ea` with the
+benchmark harness (`dcp-batch8-baseline-clean`) and clean candidate `46cec59` (`dcp-batch8-clean`):
+
+| path         | baseline tok/s | candidate tok/s | change |
+| ------------ | -------------- | --------------- | ------ |
+| DCP2 batch 8 | 150.8          | 1053            | +598%  |
+
+`TestDecodeContextParallelBatchMatchesCPU` (batch 2 x 2 steps against the quantized CPU
+reference) and `TestDecodeContextParallelLongPrompt/prompt=64` pass.
+
 ### EP and context-parallel status
 
 The data-parallel, pipeline-parallel, tensor-parallel and expert-parallel paths are wired into

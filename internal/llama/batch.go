@@ -658,44 +658,53 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 		}
 		if len(m.dcp) > 0 {
 			cfg := m.W.Config
+			seqs := make([]int, len(tokens))
+			poses := make([]int, len(tokens))
+			cos := make([][][]float32, len(tokens))
+			sin := make([][][]float32, len(tokens))
 			for i := range tokens {
-				cache := caches[i]
-				seq, err := m.deviceSlotFor(cache)
+				seq, err := m.deviceSlotFor(caches[i])
 				if err != nil {
 					return nil, err
 				}
-				pos := cache.Len()
-				hidden := b.x[i*cfg.Hidden : (i+1)*cfg.Hidden]
+				seqs[i], poses[i] = seq, caches[i].Len()
+				cos[i] = make([][]float32, cfg.Layers)
+				sin[i] = make([][]float32, cfg.Layers)
 				for l := range cfg.Layers {
 					rot := m.ropeFor(l)
-					if pos >= len(rot.cos) {
-						return nil, fmt.Errorf("llama: DCP position %d outside the rope table (%d)", pos, len(rot.cos))
+					if poses[i] >= len(rot.cos) {
+						return nil, fmt.Errorf("llama: DCP position %d outside the rope table (%d)", poses[i], len(rot.cos))
 					}
-					first := l == 0
-					if err := m.tpRanksOn(m.dcp, func(_ int, g *qmat.GPU) error {
-						var x []float32
-						if first {
-							x = hidden
-						}
-						return g.DeviceDCPAttentionNCCL(seq, l, pos, x, rot.cos[pos], rot.sin[pos])
-					}); err != nil {
-						return nil, err
-					}
-					if err := m.tpRanksOn(m.dcp, func(_ int, g *qmat.GPU) error {
-						return g.DeviceDCPFFN(l)
-					}); err != nil {
-						return nil, err
-					}
-					// One o-partial collective per layer; each rank contributes Hidden*4 bytes.
-					m.tpAllReduceCalls++
-					m.tpAllReduceBytes += uint64(cfg.Hidden * 4)
+					cos[i][l], sin[i][l] = rot.cos[poses[i]], rot.sin[poses[i]]
 				}
-				logits, err := m.dcp[0].DeviceTPFinishDevice()
-				if err != nil {
-					return nil, err
-				}
-				copy(b.logits[i*cfg.VocabSize:(i+1)*cfg.VocabSize], logits)
 			}
+			var logits [][]float32
+			if err := m.tpRanksOn(m.dcp, func(rank int, g *qmat.GPU) error {
+				out, err := g.DeviceDCPTokensNCCL(seqs, poses, b.x[:len(tokens)*cfg.Hidden], cos, sin)
+				if err != nil {
+					return err
+				}
+				if rank == 0 {
+					logits = out
+				}
+				return nil
+			}); err != nil {
+				return nil, err
+			}
+			if len(logits) != len(tokens) {
+				return nil, fmt.Errorf("llama: DCP batch decode returned %d logit rows, want %d",
+					len(logits), len(tokens))
+			}
+			for i := range tokens {
+				if len(logits[i]) != cfg.VocabSize {
+					return nil, fmt.Errorf("llama: DCP batch row %d has %d logits, want %d",
+						i, len(logits[i]), cfg.VocabSize)
+				}
+				copy(b.logits[i*cfg.VocabSize:(i+1)*cfg.VocabSize], logits[i])
+			}
+			// One o-partial collective per layer and token; each rank contributes Hidden*4 bytes.
+			m.tpAllReduceCalls += uint64(cfg.Layers * len(tokens))
+			m.tpAllReduceBytes += uint64(cfg.Layers * len(tokens) * cfg.Hidden * 4)
 			for _, c := range caches {
 				c.setLen(c.Len() + 1)
 			}

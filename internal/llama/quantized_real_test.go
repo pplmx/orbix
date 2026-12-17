@@ -2706,3 +2706,138 @@ func TestDecodeContextParallelPrefill(t *testing.T) {
 		})
 	}
 }
+
+// TestDecodeContextParallelBatchMatchesCPU checks that a DCP2 batch decode step matches the
+// quantized CPU reference at the same positions for every sequence; the single-sequence and
+// batched DCP steps share the attention kernel but differ in how the o partial is all-reduced.
+func TestDecodeContextParallelBatchMatchesCPU(t *testing.T) {
+	path := realModelPath(t)
+	devices := gpuParallelDevices(t, 2)[:2]
+	ref, err := NewWithOptions(path, Options{Workers: 32, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("CPU reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	cfg := ref.Config()
+	dcp, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true, GPUFull: true,
+		GPUDevices: devices, Parallel: "dcp"})
+	if err != nil {
+		t.Fatalf("DCP load: %v", err)
+	}
+	t.Cleanup(func() { _ = dcp.Close() })
+	const batch, promptLen, steps = 2, 16, 2
+	prompts := make([][]int32, batch)
+	refCaches := make([]Cache, batch)
+	dcpCaches := make([]Cache, batch)
+	for j := range batch {
+		prompts[j] = make([]int32, promptLen)
+		for i := range prompts[j] {
+			prompts[j][i] = int32((i*7 + j*3 + 1) % cfg.VocabSize)
+		}
+		rc, err := NewKVCache(cfg, promptLen+steps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dc, err := NewKVCache(cfg, promptLen+steps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ref.Prefill(rc, prompts[j], 0); err != nil {
+			t.Fatalf("CPU prefill %d: %v", j, err)
+		}
+		if _, err := dcp.Prefill(dc, prompts[j], 0); err != nil {
+			t.Fatalf("DCP prefill %d: %v", j, err)
+		}
+		refCaches[j], dcpCaches[j] = rc, dc
+	}
+	tokens := make([]int32, batch)
+	for j := range batch {
+		tokens[j] = int32((j*5 + 2) % cfg.VocabSize)
+	}
+	for step := range steps {
+		want, err := ref.DecodeStep(refCaches, tokens)
+		if err != nil {
+			t.Fatalf("CPU step %d: %v", step, err)
+		}
+		got, err := dcp.DecodeStep(dcpCaches, tokens)
+		if err != nil {
+			t.Fatalf("DCP step %d: %v", step, err)
+		}
+		for j := range batch {
+			compareLogits(t, fmt.Sprintf("DCP batch step %d seq %d", step, j),
+				want[j*cfg.VocabSize:(j+1)*cfg.VocabSize], got[j*cfg.VocabSize:(j+1)*cfg.VocabSize])
+			if argmax(want[j*cfg.VocabSize:(j+1)*cfg.VocabSize]) != argmax(got[j*cfg.VocabSize:(j+1)*cfg.VocabSize]) {
+				t.Fatalf("DCP batch step %d seq %d greedy differs", step, j)
+			}
+		}
+	}
+}
+
+// BenchmarkDecodeContextParallel measures DCP2 single- and batched-decode throughput with the
+// batch size from ORBIX_BENCH_BATCH. It exists so the batched o all-reduce is compared on the
+// same command as the single-sequence path.
+func BenchmarkDecodeContextParallel(b *testing.B) {
+	path := realModelPath(b)
+	devices := gpuParallelDevices(b, 2)[:2]
+	batch := decodeBatchSize(b)
+	for _, mode := range []string{"dcp2"} {
+		b.Run(fmt.Sprintf("%s/batch=%d", mode, batch), func(b *testing.B) {
+			m, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true, GPUFull: true,
+				GPUDevices: devices, Parallel: "dcp"})
+			if err != nil {
+				b.Fatalf("load: %v", err)
+			}
+			b.Cleanup(func() { _ = m.Close() })
+			cfg := m.Config()
+			promptLen := 72
+			if batch > 1 {
+				promptLen = 8
+			}
+			prompts := make([][]int32, batch)
+			for j := range prompts {
+				prompts[j] = make([]int32, promptLen)
+				for i := range prompts[j] {
+					prompts[j][i] = int32((i*7 + j + 1) % cfg.VocabSize)
+				}
+			}
+			caches := make([]Cache, batch)
+			for j := range caches {
+				c, err := NewKVCache(cfg, promptLen+128)
+				if err != nil {
+					b.Fatal(err)
+				}
+				caches[j] = c
+			}
+			stepTokens := make([]int32, batch)
+			base, _ := m.GPUStats()
+			b.ResetTimer()
+			var decodeNanos int64
+			for range b.N {
+				for j := range caches {
+					if err := caches[j].Reset(); err != nil {
+						b.Fatal(err)
+					}
+					if _, err := m.Prefill(caches[j], prompts[j], 0); err != nil {
+						b.Fatal(err)
+					}
+				}
+				start := time.Now()
+				for step := range 128 {
+					for j := range batch {
+						stepTokens[j] = prompts[j][step%promptLen]
+					}
+					if _, err := m.DecodeStep(caches, stepTokens); err != nil {
+						b.Fatal(err)
+					}
+				}
+				decodeNanos += time.Since(start).Nanoseconds()
+			}
+			b.StopTimer()
+			tokens := float64(128 * batch * b.N)
+			b.ReportMetric(tokens/(float64(decodeNanos)/1e9), "tok/s")
+			b.ReportMetric(float64(decodeNanos)/tokens/1e6, "ms/token")
+			stats, _ := m.GPUStats()
+			b.ReportMetric(float64(stats.DeviceNanos-base.DeviceNanos)/tokens/1e6, "gpu-ms/token")
+		})
+	}
+}

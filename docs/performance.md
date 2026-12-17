@@ -1924,14 +1924,14 @@ append, one batched decode-attention kernel and one batched residual per layer.
 
 Same-command 8xA100 measurement, batch 8, `-benchtime=2s -count=3` (ledger records
 `20261217-051825-gpufull-batch8-baseline` from clean `d5fa700` and
-`20261217-052309-gpufull-batch8-clean` from clean `7dec0f0`):
+`20261217-052309-gpufull-batch8-clean` from clean `1476c16`):
 
 | path            | baseline tok/s | candidate tok/s | change  |
 | --------------- | -------------- | --------------- | ------- |
-| GPUFull batch 8 | 317.0          | 1064            | +235.7% |
+| GPUFull batch 8 | 317.0          | 1166            | +267.8% |
 
 The baseline spends about 3.1-3.4 ms/token and 1032 GPU calls per benchmark iteration; the
-candidate spends 0.94-1.03 ms/token and 272-408 calls. `TestGPUFullBatchMatchesFast` (batches
+candidate spends 0.82-0.97 ms/token and 272-408 calls. `TestGPUFullBatchMatchesFast` (batches
 2/4/8 over eight decode steps) and the single-device GPU tests still pass within the 1e-3
 fast-path tolerance with matching greedy tokens.
 

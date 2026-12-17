@@ -918,12 +918,13 @@ func (g *GPU) DeviceForwardBatch(seqs, poses []int, x []float32, cos, sin [][][]
 			}
 		}
 		fast := st.fast
-		if !cfg.Final {
-			return fmt.Errorf("qmat: device forward batch requires a final stage")
-		}
-		lmBuf, ok := fast.mats[cfg.LMHead]
-		if !ok {
-			return fmt.Errorf("qmat: whole-layer lm_head disappeared")
+		var lmBuf cuda.Buffer
+		if cfg.Final {
+			var ok bool
+			lmBuf, ok = fast.mats[cfg.LMHead]
+			if !ok {
+				return fmt.Errorf("qmat: whole-layer lm_head disappeared")
+			}
 		}
 		qdim := cfg.Heads * cfg.HeadDim
 		kvdim := cfg.KVHeads * cfg.HeadDim
@@ -1085,6 +1086,26 @@ func (g *GPU) DeviceForwardBatch(seqs, poses []int, x []float32, cos, sin [][][]
 			if err := residualRows(st, fast, b.x.Ptr(), b.partial.Ptr(), n*cfg.Hidden); err != nil {
 				return err
 			}
+		}
+		if !cfg.Final {
+			if err := fast.ensureOut(st.ctx, n*cfg.Hidden); err != nil {
+				return err
+			}
+			if err := st.ctx.CopyFromAsync(fast.stream, fast.outPin, b.x, n*cfg.Hidden*4); err != nil {
+				return fmt.Errorf("qmat: download device forward batch hidden: %w", err)
+			}
+			if err := fast.stream.Sync(); err != nil {
+				return fmt.Errorf("qmat: sync device forward batch hidden: %w", err)
+			}
+			host := fast.outPin.Float32s()
+			out = make([][]float32, n)
+			for i := range n {
+				out[i] = append([]float32(nil), host[i*cfg.Hidden:(i+1)*cfg.Hidden]...)
+			}
+			g.calls.Add(1)
+			g.launches.Add(uint64(13 * cfg.Layers))
+			g.rows.Add(uint64(cfg.Hidden * n))
+			return nil
 		}
 		// Final norm over every row and one GEMM for the whole batch, then one download.
 		in, wt, on := b.x.Ptr(), st.attn.outputNorm.Ptr(), b.xn.Ptr()

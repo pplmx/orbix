@@ -830,6 +830,52 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 			return b.logits, nil
 		}
 		if m.pp != nil {
+			if n > 1 {
+				seqs := make([]int, n)
+				poses := make([]int, n)
+				for i := range tokens {
+					seq, err := m.deviceSlotFor(caches[i])
+					if err != nil {
+						return nil, err
+					}
+					seqs[i], poses[i] = seq, caches[i].Len()
+				}
+				hidden := b.x[:n*cfg.Hidden]
+				for s, g := range m.pp {
+					start, end := m.ppRanges[s][0], m.ppRanges[s][1]
+					cos := make([][][]float32, n)
+					sin := make([][][]float32, n)
+					for i := range n {
+						cos[i] = make([][]float32, end-start)
+						sin[i] = make([][]float32, end-start)
+						for l := start; l < end; l++ {
+							rot := m.ropeFor(l)
+							if poses[i] >= len(rot.cos) {
+								return nil, fmt.Errorf("llama: pipeline position %d outside the rope table (%d)", poses[i], len(rot.cos))
+							}
+							cos[i][l-start], sin[i][l-start] = rot.cos[poses[i]], rot.sin[poses[i]]
+						}
+					}
+					out, err := g.DeviceForwardBatch(seqs, poses, hidden, cos, sin)
+					if err != nil {
+						return nil, fmt.Errorf("llama: pipeline stage %d batch: %w", s, err)
+					}
+					if s == len(m.pp)-1 {
+						for i := range n {
+							copy(b.logits[i*cfg.VocabSize:(i+1)*cfg.VocabSize], out[i])
+						}
+						break
+					}
+					hidden = make([]float32, n*cfg.Hidden)
+					for i := range n {
+						copy(hidden[i*cfg.Hidden:(i+1)*cfg.Hidden], out[i])
+					}
+				}
+				for _, c := range caches {
+					c.setLen(c.Len() + 1)
+				}
+				return b.logits, nil
+			}
 			// One goroutine per sequence keeps all stages busy: while stage 0 works on
 			// sequence i+1, stage 1 can process sequence i. Each stage's qmat worker still
 			// serializes its own calls, but the host no longer waits for a whole sequence

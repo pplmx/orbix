@@ -1935,6 +1935,22 @@ candidate spends 0.82-0.97 ms/token and 272-408 calls. `TestGPUFullBatchMatchesF
 2/4/8 over eight decode steps) and the single-device GPU tests still pass within the 1e-3
 fast-path tolerance with matching greedy tokens.
 
+### Pipeline-parallel batched decode forward
+
+PP batch decode now runs one `DeviceForwardBatch` per stage for the whole batch instead of
+`DeviceForward` once per sequence, so each stage pays one GEMM/rmsnorm/batch-attention/residual
+set per step. Same-command 8xA100 measurement, batch 8, `-benchtime=2s -count=3`, baseline from
+clean `b8e7377` (`pp-batch8-baseline`) and clean `e1a2772` (`pp-batch8-clean`):
+
+| path | baseline tok/s | candidate tok/s | change  |
+| ---- | -------------- | --------------- | ------- |
+| PP2  | 465.8          | 1078            | +131.4% |
+| PP4  | 651.2          | 963.2           | +47.9%  |
+
+`TestPipelineParallelMatchesSingle`, `TestPipelineParallelBatchMatchesSingle`,
+`TestPipelineParallelBatch2And4MatchSingle` and `TestPipelineParallelPrefill` pass within the
+1e-3 fast-path tolerance with matching greedy tokens.
+
 ### Serving
 
 The engine numbers carry through to HTTP. The single, TP2 and TP4 rows were re-measured after

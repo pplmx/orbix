@@ -2174,6 +2174,26 @@ Batch 8 was re-checked on the same idle host after the change: `ep-batch8-after-
 `59c554a`, so the single-row path did not regress the batch path. `TestExpertParallelMatchesCPU`,
 `TestExpertParallelBatchMatchesCPU` and `TestExpertParallelPagedCache` pass.
 
+### EP prefill expert groups on the GPU
+
+The EP prefill path ran every expert through the CPU `feedForwardMoERows` loop, even though the
+decode path already grouped rows per expert on the owner GPUs. `feedForwardMoERows` now takes the
+layer index and, when EP ranks are open, runs each distinct expert's gathered rows through
+`ExpertFFNBatch` on its owner GPU before the residual add; the CPU expert loop stays as the
+non-EP fallback. `feedForwardRows`/`feedForwardMoERows` gained the layer index for the qmat lookup.
+
+`BenchmarkExpertParallelPrefill` compares a 64-token TinyMixtral prompt on the CPU and EP2. Clean
+same-command records (`-benchtime=2s -count=3`, baseline `6d619be` with only the benchmark harness
+vs candidate `676135e`):
+
+| path        | baseline ep2 tok/s | candidate ep2 tok/s | change | cpu control   |
+| ----------- | ------------------ | ------------------- | ------ | ------------- |
+| EP2 prefill | 78.33              | 1135                | +1349% | 71.29 / 72.54 |
+
+`TestExpertParallelMatchesCPU`, `TestExpertParallelBatchMatchesCPU` and
+`TestExpertParallelPagedCache` pass; ledger records are `ep-prefill-baseline-shell` and
+`ep-prefill-clean`.
+
 ### EP and context-parallel status
 
 The data-parallel, pipeline-parallel, tensor-parallel and expert-parallel paths are wired into

@@ -68,9 +68,10 @@ func (m *Model) enableEP(devices []int) error {
 					l, len(layer.expertGate), len(layer.expertUp), len(layer.expertDown), cfg.Experts))
 			}
 			el := qmat.EPLayer{
-				Gate: make([]*qmat.Matrix, 0, widths[r]),
-				Up:   make([]*qmat.Matrix, 0, widths[r]),
-				Down: make([]*qmat.Matrix, 0, widths[r]),
+				Gate:   make([]*qmat.Matrix, 0, widths[r]),
+				Up:     make([]*qmat.Matrix, 0, widths[r]),
+				Down:   make([]*qmat.Matrix, 0, widths[r]),
+				GateUp: make([]*qmat.FastGroup, 0, widths[r]),
 			}
 			for e := starts[r]; e < starts[r]+widths[r]; e++ {
 				// The GGUF expert slices are already row-major [FFN,Hidden] for gate/up and
@@ -91,9 +92,14 @@ func (m *Model) enableEP(devices []int) error {
 				if err := g.UploadFast([]*qmat.Matrix{gate, up, down}); err != nil {
 					return fail(fmt.Errorf("llama: EP rank %d layer %d expert %d upload: %w", r, l, e, err))
 				}
+				grp, err := g.UploadFastGroup([]*qmat.Matrix{gate, up})
+				if err != nil {
+					return fail(fmt.Errorf("llama: EP rank %d layer %d expert %d gate/up group: %w", r, l, e, err))
+				}
 				el.Gate = append(el.Gate, gate)
 				el.Up = append(el.Up, up)
 				el.Down = append(el.Down, down)
+				el.GateUp = append(el.GateUp, grp)
 			}
 			epLayers = append(epLayers, el)
 			experts[r] = append(experts[r], starts[r])
@@ -117,6 +123,54 @@ func (m *Model) feedForwardEP(b *decodeBatch, l int) error {
 	layer := &m.W.Layers[l]
 	if err := m.normRowWise(rowsFromDecode(b, cfg), layer.ffnNorm); err != nil {
 		return err
+	}
+	if b.n > 1 {
+		var assigned []expertAssignment
+		for row := range b.n {
+			in := b.xn[row*cfg.Hidden : (row+1)*cfg.Hidden]
+			if err := m.matVec(m.routerLogits, layer.router, layer.qRouter, in, cfg.Experts, cfg.Hidden); err != nil {
+				return err
+			}
+			selected, weights := selectExperts(m.routerLogits, cfg.ExpertUsed)
+			for i, e := range selected {
+				if weights[i] != 0 {
+					assigned = append(assigned, expertAssignment{expert: e, row: row, weight: weights[i]})
+				}
+			}
+		}
+		clear(b.attnOut[:b.n*cfg.Hidden])
+		for _, e := range distinctExperts(assigned) {
+			var rows []int
+			var weights []float32
+			for _, a := range assigned {
+				if a.expert == e {
+					rows = append(rows, a.row)
+					weights = append(weights, a.weight)
+				}
+			}
+			if len(rows) == 0 {
+				continue
+			}
+			gathered := make([]float32, len(rows)*cfg.Hidden)
+			for i, row := range rows {
+				copy(gathered[i*cfg.Hidden:(i+1)*cfg.Hidden], b.xn[row*cfg.Hidden:(row+1)*cfg.Hidden])
+			}
+			outs, err := m.ep[m.epOwner[e]].ExpertFFNBatch(l, m.epLocal[e], gathered, len(rows))
+			if err != nil {
+				return err
+			}
+			for i, out := range outs {
+				row := rows[i]
+				w := weights[i]
+				for j := range out {
+					b.attnOut[row*cfg.Hidden+j] += w * out[j]
+				}
+			}
+		}
+		if err := kernel.AddInPlace(b.x[:b.n*cfg.Hidden], b.attnOut[:b.n*cfg.Hidden]); err != nil {
+			return err
+		}
+		return nil
 	}
 	for row := range b.n {
 		in := b.xn[row*cfg.Hidden : (row+1)*cfg.Hidden]

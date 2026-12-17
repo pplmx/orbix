@@ -2050,6 +2050,25 @@ over only 64 rows of work. The CPU prefill of the same 4k prompt is about 66 s, 
 path is what makes long prompts usable; TP gains most where the rows make the sharded GEMMs
 dominate the barrier cost.
 
+### Grouped EP batch dispatch
+
+For batch decode EP now groups selected rows by owning expert and calls `ExpertFFNBatch` once
+per distinct expert group. `ExpertFFNBatch` runs one gate/up GEMM stack, one `silu_mul_rows`
+kernel and one down GEMM for all rows in the group, with one pinned upload and one download,
+instead of one dispatch per token-expert pair. Gate/up matrices are uploaded both as packed
+handles and as a single `FastGroup` per local expert; single-sequence EP keeps the per-expert
+path.
+
+Same-command 8xA100 measurement, EP2 batch 8, `-benchtime=2s -count=3`, baseline clean
+`b8e7377` (`ep-batch8-baseline`) vs candidate (`ep-batch8-candidate`):
+
+| path        | baseline tok/s | candidate tok/s | change |
+| ----------- | -------------- | --------------- | ------ |
+| EP2 batch 8 | 122.6          | 161.6           | +31.8% |
+
+`TestExpertParallelMatchesCPU`, `TestExpertParallelBatchMatchesCPU` and
+`TestExpertParallelPagedCache` pass.
+
 ### EP and context-parallel status
 
 The data-parallel, pipeline-parallel, tensor-parallel and expert-parallel paths are wired into

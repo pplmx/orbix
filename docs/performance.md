@@ -2088,6 +2088,25 @@ Same-command 8xA100 measurement, DCP2 batch 8, `-benchtime=2s -count=3`, baselin
 `TestDecodeContextParallelBatchMatchesCPU` (batch 2 x 2 steps against the quantized CPU
 reference) and `TestDecodeContextParallelLongPrompt/prompt=64` pass.
 
+### EP dense projections on the GPU
+
+EP now uploads each layer's replicated dense weights (q/k/v/o) and the output projection to the
+first rank's fast state and routes `matMulTransposed` rows > 1 through the new
+`qmat.FastMatMul` / `FastGroupMatMul` cuBLAS GEMMs. Before this, EP keep attention and lm_head on
+the quantized CPU path, and a CPU profile of the batch-8 decode showed about 83% of CPU samples
+in `matMulColsRow` / `decodeQ8_0` running those replicated projections.
+
+Same-command 8xA100 measurement, EP2 batch 8, `-benchtime=2s -count=3`, clean baseline `12cd42d`
+(`ep-dense-batch8-baseline`) vs candidate (`ep-dense-batch8-candidate`):
+
+| path        | baseline tok/s | candidate tok/s | change |
+| ----------- | -------------- | --------------- | ------ |
+| EP2 batch 8 | 145.9          | 255.9           | +75.4% |
+
+`TestExpertParallelMatchesCPU`, `TestExpertParallelBatchMatchesCPU` and
+`TestExpertParallelPagedCache` pass; the new `TestGPUFastMatMulMatchesCPU` and
+`TestGPUFastGroupMatMulMatchesCPU` cover the batched cuBLAS GEMMs at rows 1/2/3/8.
+
 ### EP and context-parallel status
 
 The data-parallel, pipeline-parallel, tensor-parallel and expert-parallel paths are wired into

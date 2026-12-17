@@ -57,6 +57,9 @@ type Model struct {
 	tp []*qmat.GPU
 	// ep holds one GPU per expert-parallel rank; each rank owns a contiguous expert slice.
 	ep []*qmat.GPU
+	// epDenseFast marks the replicated dense weights uploaded to the first EP rank's fast
+	// state, so a batch step can run their GEMMs there instead of the quantized CPU path.
+	epDenseFast map[*qmat.Matrix]struct{}
 	// dcp holds the two decode-context-parallel ranks, each with half the KV heads.
 	dcp        []*qmat.GPU
 	dcpQHeads  int

@@ -708,6 +708,9 @@ func (m *Model) matVecGateUp(dstGate, dstUp, x []float32, layer *layer) error {
 // q is set. It is matVec's counterpart for the batched paths and exists for the same reason.
 func (m *Model) matMulTransposed(dst, w []float32, q *qmat.Matrix, a []float32, rows, n, k int) error {
 	if q != nil {
+		if handled, err := m.epFastMatMul(dst, w, q, a, rows, n, k); handled || err != nil {
+			return err
+		}
 		if rows == 1 && m.gpuFastHas(q) {
 			handled, err := m.gpu.FastMatVec(q, dst, a, n, k)
 			if handled || err != nil {

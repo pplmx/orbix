@@ -48,6 +48,47 @@ func (g *GPU) FastMatVec(m *Matrix, dst, v []float32, n, k int) (bool, error) {
 	return handled, err
 }
 
+// FastMatMul is FastMatVec for several activation rows: dst is rows*n row-major, a is
+// rows*k row-major. One matrix upload, one activation upload, one GEMM and one download serve
+// every row, so a batched decode reads the FP32 weights once. The result is the cuBLAS FP32
+// accumulation order, compared with a tolerance rather than bit for bit.
+func (g *GPU) FastMatMul(m *Matrix, dst, a []float32, rows, n, k int) (bool, error) {
+	if m == nil {
+		return false, nil
+	}
+	if err := m.checkShape(n, k); err != nil {
+		return true, err
+	}
+	if rows < 1 {
+		return true, fmt.Errorf("qmat: fast matmul needs at least one row, got %d", rows)
+	}
+	if len(a) < rows*k {
+		return true, fmt.Errorf("qmat: fast matmul a has %d values, need %d", len(a), rows*k)
+	}
+	if len(dst) < rows*n {
+		return true, fmt.Errorf("qmat: fast matmul dst has %d values, need %d", len(dst), rows*n)
+	}
+	handled := false
+	err := g.dispatch(func(st *gpuState) error {
+		if st.fast == nil {
+			return nil
+		}
+		buf, ok := st.fast.mats[m]
+		if !ok {
+			return nil
+		}
+		handled = true
+		if err := st.fast.matmul(st, m, buf, dst[:rows*n], a[:rows*k], rows, n, k); err != nil {
+			return err
+		}
+		g.calls.Add(1)
+		g.launches.Add(1)
+		g.rows.Add(uint64(rows * n))
+		return nil
+	})
+	return handled, err
+}
+
 // FastMatVecMany is FastMatVec for several matrices that share one activation vector: one
 // activation upload, one synchronization, one output download, and one cuBLAS GEMV per target.
 // The llama fast path uses it for q/k/v and gate/up, which are the only groups that multiply the
@@ -243,6 +284,48 @@ func (g *GPU) FastGroupMatVec(grp *FastGroup, dsts [][]float32, v []float32) (bo
 	return handled, err
 }
 
+// FastGroupMatMul is FastGroupMatVec for rows activation rows: a is rows*cols row-major and
+// each dsts[i] receives rows*parts[i] row-major rows. One GEMM covers the concatenated group
+// for the whole batch.
+func (g *GPU) FastGroupMatMul(grp *FastGroup, dsts [][]float32, a []float32, rows int) (bool, error) {
+	if grp == nil {
+		return false, nil
+	}
+	if len(dsts) != len(grp.parts) {
+		return false, fmt.Errorf("qmat: FastGroup has %d parts, got %d destinations", len(grp.parts), len(dsts))
+	}
+	if rows < 1 {
+		return false, fmt.Errorf("qmat: fast group matmul needs at least one row, got %d", rows)
+	}
+	for i, n := range grp.parts {
+		if len(dsts[i]) < rows*n {
+			return false, fmt.Errorf("qmat: FastGroup destination %d has %d values, need %d", i, len(dsts[i]), rows*n)
+		}
+	}
+	if len(a) < rows*grp.cols {
+		return false, fmt.Errorf("qmat: FastGroup a has %d values, need %d", len(a), rows*grp.cols)
+	}
+	handled := false
+	err := g.dispatch(func(st *gpuState) error {
+		if st.fast == nil {
+			return nil
+		}
+		buf, ok := st.fast.groups[grp]
+		if !ok {
+			return nil
+		}
+		handled = true
+		if err := st.fast.groupMatmul(st, grp, buf, dsts, a[:rows*grp.cols], rows); err != nil {
+			return err
+		}
+		g.calls.Add(1)
+		g.launches.Add(1)
+		g.rows.Add(uint64(rows * grp.rows))
+		return nil
+	})
+	return handled, err
+}
+
 // dequantize expands a matrix's encoded rows into dst, block by block, with the same decoder the
 // CPU path uses. It is a load-time operation; the decode is paid once here rather than per
 // projection.
@@ -349,6 +432,46 @@ func (st *fastState) groupMatvec(gs *gpuState, grp *FastGroup, w cuda.Buffer, ds
 	return nil
 }
 
+// groupMatmul is groupMatvec for rows activation rows. The concatenated group's output is
+// rows*grp.rows row-major; each part's rows sit at the same column offset in every row, so the
+// download is unpacked row by row into the caller's per-part buffers.
+func (st *fastState) groupMatmul(gs *gpuState, grp *FastGroup, w cuda.Buffer, dsts [][]float32, a []float32, rows int) error {
+	totalIn, totalOut := rows*grp.cols, rows*grp.rows
+	if err := st.ensureX(gs.ctx, totalIn); err != nil {
+		return err
+	}
+	if err := st.ensureOut(gs.ctx, totalOut); err != nil {
+		return err
+	}
+	copy(st.xPin.Float32s()[:totalIn], a[:totalIn])
+	if err := gs.ctx.CopyToAsync(st.stream, st.xBuf, st.xPin, totalIn*4); err != nil {
+		return fmt.Errorf("qmat: upload activation: %w", err)
+	}
+	if rows == 1 {
+		if err := st.handle.SgemvRowMajor(uintptr(w.Ptr()), uintptr(st.xBuf.Ptr()),
+			uintptr(st.outBuf.Ptr()), grp.rows, grp.cols); err != nil {
+			return err
+		}
+	} else if err := gemmRows(st.handle, w.Ptr(), st.xBuf.Ptr(), st.outBuf.Ptr(), rows, grp.rows, grp.cols); err != nil {
+		return err
+	}
+	if err := gs.ctx.CopyFromAsync(st.stream, st.outPin, st.outBuf, totalOut*4); err != nil {
+		return fmt.Errorf("qmat: download output: %w", err)
+	}
+	if err := st.stream.Sync(); err != nil {
+		return fmt.Errorf("qmat: sync stream: %w", err)
+	}
+	host := st.outPin.Float32s()[:totalOut]
+	for r := range rows {
+		offset := 0
+		for i, part := range grp.parts {
+			copy(dsts[i][r*part:(r+1)*part], host[r*grp.rows+offset:r*grp.rows+offset+part])
+			offset += part
+		}
+	}
+	return nil
+}
+
 // matvec uploads the activation, runs one row-major GEMV, and downloads the FP32 output.
 //
 // One synchronization per projection is the same pattern the exact path uses; the cuBLAS call
@@ -375,6 +498,38 @@ func (st *fastState) matvec(gs *gpuState, m *Matrix, w cuda.Buffer, dst, v []flo
 		return fmt.Errorf("qmat: sync stream: %w", err)
 	}
 	copy(dst, st.outPin.Float32s()[:len(dst)])
+	return nil
+}
+
+// matmul is matvec for rows activation rows: one activation upload, one cuBLAS GEMM and one
+// download. rows==1 keeps the dedicated SGEMMV kernel the single-row fast path measured.
+func (st *fastState) matmul(gs *gpuState, m *Matrix, w cuda.Buffer, dst, a []float32, rows, n, k int) error {
+	totalIn, totalOut := rows*k, rows*n
+	if err := st.ensureX(gs.ctx, totalIn); err != nil {
+		return err
+	}
+	if err := st.ensureOut(gs.ctx, totalOut); err != nil {
+		return err
+	}
+	copy(st.xPin.Float32s()[:totalIn], a[:totalIn])
+	if err := gs.ctx.CopyToAsync(st.stream, st.xBuf, st.xPin, totalIn*4); err != nil {
+		return fmt.Errorf("qmat: upload activation: %w", err)
+	}
+	if rows == 1 {
+		if err := st.handle.SgemvRowMajor(uintptr(w.Ptr()), uintptr(st.xBuf.Ptr()),
+			uintptr(st.outBuf.Ptr()), n, k); err != nil {
+			return err
+		}
+	} else if err := gemmRows(st.handle, w.Ptr(), st.xBuf.Ptr(), st.outBuf.Ptr(), rows, n, k); err != nil {
+		return err
+	}
+	if err := gs.ctx.CopyFromAsync(st.stream, st.outPin, st.outBuf, totalOut*4); err != nil {
+		return fmt.Errorf("qmat: download output: %w", err)
+	}
+	if err := st.stream.Sync(); err != nil {
+		return fmt.Errorf("qmat: sync stream: %w", err)
+	}
+	copy(dst[:totalOut], st.outPin.Float32s()[:totalOut])
 	return nil
 }
 

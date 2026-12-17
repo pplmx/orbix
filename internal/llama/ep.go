@@ -48,6 +48,7 @@ func (m *Model) enableEP(devices []int) error {
 	}
 	ranks := make([]*qmat.GPU, 0, len(devices))
 	experts := make([][]int, len(devices))
+	dense := make([]*qmat.Matrix, 0, cfg.Layers*4+1)
 	fail := func(err error) error {
 		for _, g := range ranks {
 			_ = g.Close()
@@ -108,12 +109,44 @@ func (m *Model) enableEP(devices []int) error {
 			return fail(fmt.Errorf("llama: EP rank %d init: %w", r, err))
 		}
 	}
+	for l := range cfg.Layers {
+		layer := &m.W.Layers[l]
+		for _, q := range []*qmat.Matrix{layer.qwq, layer.qwk, layer.qwv, layer.qwo} {
+			if q != nil {
+				dense = append(dense, q)
+			}
+		}
+	}
+	if out := m.outputQuant(); out != nil {
+		dense = append(dense, out)
+	}
+	if len(dense) > 0 {
+		if err := ranks[0].UploadFast(dense); err != nil {
+			return fail(fmt.Errorf("llama: EP dense upload: %w", err))
+		}
+	}
 	m.ep = ranks
 	m.epStarts = starts
 	m.epWidths = widths
 	m.epOwner = owner
 	m.epLocal = local
+	m.epDenseFast = make(map[*qmat.Matrix]struct{}, len(dense))
+	for _, q := range dense {
+		m.epDenseFast[q] = struct{}{}
+	}
 	return nil
+}
+
+// epFastMatMul runs dst = a @ qᵀ on the first EP rank when q is one of the replicated dense
+// weights uploaded there. rows > 1 only: the single-row EP path keeps the CPU row dot.
+func (m *Model) epFastMatMul(dst, w []float32, q *qmat.Matrix, a []float32, rows, n, k int) (bool, error) {
+	if rows <= 1 || q == nil || len(m.ep) == 0 || m.epDenseFast == nil {
+		return false, nil
+	}
+	if _, ok := m.epDenseFast[q]; !ok {
+		return false, nil
+	}
+	return m.ep[0].FastMatMul(q, dst, a, rows, n, k)
 }
 
 // feedForwardEP runs one MoE layer with the expert FFNs on their owner GPUs. The CPU performs

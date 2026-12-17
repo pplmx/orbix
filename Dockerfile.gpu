@@ -68,7 +68,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build \
 # other's manifest entry. The version tag is immutable in practice; docs/deployment.md records
 # the amd64 manifest digest to pin when a deployment needs one. Base changes (a new CUDA patch
 # release) are deliberate and need the verification script rerun.
-FROM nvidia/cuda:12.9.1-runtime-ubuntu24.04
+FROM nvidia/cuda:12.9.2-runtime-ubuntu24.04
 
 COPY --from=build /out/orbix /orbix
 

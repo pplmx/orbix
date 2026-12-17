@@ -468,6 +468,11 @@ type tpBatchBuffers struct {
 	gate         cuda.Buffer
 	qkv          cuda.Buffer
 	attn         cuda.Buffer
+	scores       cuda.Buffer
+	seqMeta      cuda.Buffer
+	posMeta      cuda.Buffer
+	nposMeta     cuda.Buffer
+	metaHost     cuda.HostBuffer
 	rope         cuda.Buffer
 	logits       cuda.Buffer
 	localLogits  cuda.Buffer
@@ -480,7 +485,9 @@ type tpBatchBuffers struct {
 // ensure grows the buffers to rows sequences. A failed allocation leaves the state empty rather
 // than half-sized, so the next call retries from scratch.
 func (b *tpBatchBuffers) ensure(ctx *cuda.Context, cfg DeviceAttentionConfig, rows, maxQKV, maxQ, maxFFN int) error {
-	if b.rows >= rows && b.ffn >= maxFFN && b.qkv.Size() >= rows*maxQKV*4 && b.attn.Size() >= rows*maxQ*4 {
+	if b.rows >= rows && b.ffn >= maxFFN && b.qkv.Size() >= rows*maxQKV*4 &&
+		b.attn.Size() >= rows*maxQ*4 && b.scores.Size() >= rows*cfg.Heads*cfg.MaxPos*4 &&
+		b.metaHost.Size() >= 3*rows*4 {
 		return nil
 	}
 	if err := b.free(ctx); err != nil {
@@ -498,6 +505,10 @@ func (b *tpBatchBuffers) ensure(ctx *cuda.Context, cfg DeviceAttentionConfig, ro
 		{&b.gate, rows * maxFFN},
 		{&b.qkv, rows * maxQKV},
 		{&b.attn, rows * maxQ},
+		{&b.scores, rows * cfg.Heads * cfg.MaxPos},
+		{&b.seqMeta, rows},
+		{&b.posMeta, rows},
+		{&b.nposMeta, rows},
 		{&b.rope, rows * 2 * cfg.Layers * half},
 	} {
 		buf, err := ctx.Alloc(a.n * 4)
@@ -507,6 +518,8 @@ func (b *tpBatchBuffers) ensure(ctx *cuda.Context, cfg DeviceAttentionConfig, ro
 		}
 		*a.dst = buf
 	}
+	// The meta buffers hold int32 values, not float32; Alloc above multiplies by 4 already,
+	// which matches both element sizes.
 	pin, err := ctx.AllocHost(rows * cfg.Hidden * 4)
 	if err != nil {
 		_ = b.free(ctx)
@@ -518,6 +531,10 @@ func (b *tpBatchBuffers) ensure(ctx *cuda.Context, cfg DeviceAttentionConfig, ro
 		return fmt.Errorf("qmat: alloc pinned TP batch rope: %w", err)
 	}
 	b.ropePin = pin
+	if b.metaHost, err = ctx.AllocHost(3 * rows * 4); err != nil {
+		_ = b.free(ctx)
+		return fmt.Errorf("qmat: alloc pinned TP batch metadata: %w", err)
+	}
 	if cfg.Final {
 		if b.logits, err = ctx.Alloc(rows * cfg.VocabSize * 4); err != nil {
 			_ = b.free(ctx)
@@ -548,7 +565,7 @@ func (b *tpBatchBuffers) ensure(ctx *cuda.Context, cfg DeviceAttentionConfig, ro
 // free releases the batch buffers; the zero value is reusable.
 func (b *tpBatchBuffers) free(ctx *cuda.Context) error {
 	var errs []error
-	for _, buf := range []*cuda.Buffer{&b.x, &b.xn, &b.partial, &b.gateUp, &b.gate, &b.qkv, &b.attn, &b.rope, &b.logits, &b.localLogits, &b.logitsGather} {
+	for _, buf := range []*cuda.Buffer{&b.x, &b.xn, &b.partial, &b.gateUp, &b.gate, &b.qkv, &b.attn, &b.scores, &b.seqMeta, &b.posMeta, &b.nposMeta, &b.rope, &b.logits, &b.localLogits, &b.logitsGather} {
 		if buf.Size() > 0 {
 			if err := ctx.Free(*buf); err != nil {
 				errs = append(errs, err)
@@ -556,7 +573,7 @@ func (b *tpBatchBuffers) free(ctx *cuda.Context) error {
 			*buf = cuda.Buffer{}
 		}
 	}
-	for _, pin := range []*cuda.HostBuffer{&b.xPin, &b.ropePin, &b.logitsPin} {
+	for _, pin := range []*cuda.HostBuffer{&b.xPin, &b.ropePin, &b.logitsPin, &b.metaHost} {
 		if pin.Size() > 0 {
 			if err := ctx.FreeHost(*pin); err != nil {
 				errs = append(errs, err)
@@ -658,6 +675,26 @@ func (g *GPU) DeviceTPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][]
 		if err := st.ctx.CopyToAsync(fast.stream, b.rope, b.ropePin, cfg.Layers*perLayer*4); err != nil {
 			return fmt.Errorf("qmat: upload TP batch rope: %w", err)
 		}
+		// seqs/poses/npos travel as device int32 arrays so one launch per layer can index every
+		// sequence's KV slot and position; the host layout is [seqs | poses | npos].
+		meta := b.metaHost
+		metaInt := func(off int, v int) {
+			*(*int32)(unsafe.Add(meta.Ptr(), off)) = int32(v)
+		}
+		for i := range n {
+			metaInt(i*4, seqs[i])
+			metaInt((n+i)*4, poses[i])
+			metaInt((2*n+i)*4, poses[i]+1)
+		}
+		if err := st.ctx.CopyToAsync(fast.stream, b.seqMeta, meta.Slice(0), n*4); err != nil {
+			return fmt.Errorf("qmat: upload TP batch sequence metadata: %w", err)
+		}
+		if err := st.ctx.CopyToAsync(fast.stream, b.posMeta, meta.Slice(n*4), n*4); err != nil {
+			return fmt.Errorf("qmat: upload TP batch position metadata: %w", err)
+		}
+		if err := st.ctx.CopyToAsync(fast.stream, b.nposMeta, meta.Slice(2*n*4), n*4); err != nil {
+			return fmt.Errorf("qmat: upload TP batch npos metadata: %w", err)
+		}
 		reduce := func() error {
 			if err := st.nccl.AllReduce(uintptr(b.partial.Ptr()), n*cfg.Hidden, fast.stream.Handle()); err != nil {
 				return err
@@ -726,37 +763,33 @@ func (g *GPU) DeviceTPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][]
 					unsafe.Pointer(&strideArg)}); err != nil {
 				return err
 			}
-			for i := range n {
-				qRow := devOff(qkvPtr, i*qkvStride*4)
-				kPtr := devOff(qRow, qdim*4)
-				vPtr := devOff(qRow, (qdim+kvdim)*4)
-				seqKVOff := seqs[i] * cfg.KVHeads * cfg.MaxPos * cfg.HeadDim * 4
-				kCachePtr, vCachePtr := devOff(ls.kKV.Ptr(), seqKVOff), devOff(ls.vKV.Ptr(), seqKVOff)
-				kvHeadsArg2, headDimArg2 := int32(cfg.KVHeads), int32(cfg.HeadDim)
-				maxPosArg, posArg := int32(cfg.MaxPos), int32(poses[i])
-				if err := st.attn.appendK.LaunchOn(fast.stream,
-					cuda.Dim3{X: uint32((kvdim + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
-					[]unsafe.Pointer{unsafe.Pointer(&kPtr), unsafe.Pointer(&vPtr), unsafe.Pointer(&kCachePtr), unsafe.Pointer(&vCachePtr),
-						unsafe.Pointer(&kvHeadsArg2), unsafe.Pointer(&headDimArg2), unsafe.Pointer(&maxPosArg), unsafe.Pointer(&posArg)}); err != nil {
-					return err
-				}
-				attnQPtr := qRow
-				attnKPtr, attnVPtr := kCachePtr, vCachePtr
-				scoresPtr := st.attn.scoresBuf.Ptr()
-				attnOutPtr := devOff(b.attn.Ptr(), i*qdim*4)
-				headsArg3, kvHeadsArg3, headDimArg3 := int32(ls.qHeads), int32(cfg.KVHeads), int32(cfg.HeadDim)
-				maxPosArg3, nposArg, groupArg := int32(cfg.MaxPos), int32(poses[i]+1), int32(cfg.Heads/cfg.KVHeads)
-				scaleArg := cfg.Scale
-				qStartArg := int32(ls.qStart)
-				if err := st.attn.attnK.LaunchOn(fast.stream,
-					cuda.Dim3{X: uint32(ls.qHeads), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
-					[]unsafe.Pointer{unsafe.Pointer(&attnQPtr), unsafe.Pointer(&attnKPtr), unsafe.Pointer(&attnVPtr),
-						unsafe.Pointer(&scoresPtr), unsafe.Pointer(&attnOutPtr),
-						unsafe.Pointer(&headsArg3), unsafe.Pointer(&kvHeadsArg3), unsafe.Pointer(&headDimArg3),
-						unsafe.Pointer(&maxPosArg3), unsafe.Pointer(&nposArg), unsafe.Pointer(&groupArg),
-						unsafe.Pointer(&scaleArg), unsafe.Pointer(&qStartArg)}); err != nil {
-					return err
-				}
+			kCacheBase, vCacheBase := ls.kKV.Ptr(), ls.vKV.Ptr()
+			kvHeadsArg2, headDimArg2 := int32(cfg.KVHeads), int32(cfg.HeadDim)
+			maxPosArg := int32(cfg.MaxPos)
+			seqsPtr, posesPtr, nposPtr := b.seqMeta.Ptr(), b.posMeta.Ptr(), b.nposMeta.Ptr()
+			if err := st.attn.appendBatchK.LaunchOn(fast.stream,
+				cuda.Dim3{X: uint32((n*kvdim + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&qkvPtr), unsafe.Pointer(&kCacheBase), unsafe.Pointer(&vCacheBase),
+					unsafe.Pointer(&seqsPtr), unsafe.Pointer(&posesPtr),
+					unsafe.Pointer(&rowsArg), unsafe.Pointer(&strideArg), unsafe.Pointer(&qdimArg),
+					unsafe.Pointer(&kvHeadsArg2), unsafe.Pointer(&headDimArg2), unsafe.Pointer(&maxPosArg)}); err != nil {
+				return err
+			}
+			scoresPtr, attnOutPtr := b.scores.Ptr(), b.attn.Ptr()
+			headsArg3, kvHeadsArg3, headDimArg3 := int32(ls.qHeads), int32(cfg.KVHeads), int32(cfg.HeadDim)
+			groupArg := int32(cfg.Heads / cfg.KVHeads)
+			scaleArg := cfg.Scale
+			qStartArg := int32(ls.qStart)
+			if err := st.attn.attnBatchK.LaunchOn(fast.stream,
+				cuda.Dim3{X: uint32(ls.qHeads), Y: uint32(n), Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+				[]unsafe.Pointer{unsafe.Pointer(&qkvPtr), unsafe.Pointer(&kCacheBase), unsafe.Pointer(&vCacheBase),
+					unsafe.Pointer(&scoresPtr), unsafe.Pointer(&attnOutPtr),
+					unsafe.Pointer(&seqsPtr), unsafe.Pointer(&nposPtr),
+					unsafe.Pointer(&rowsArg), unsafe.Pointer(&strideArg),
+					unsafe.Pointer(&headsArg3), unsafe.Pointer(&kvHeadsArg3), unsafe.Pointer(&headDimArg3),
+					unsafe.Pointer(&maxPosArg), unsafe.Pointer(&groupArg),
+					unsafe.Pointer(&scaleArg), unsafe.Pointer(&qStartArg)}); err != nil {
+				return err
 			}
 			if err := gemmRows(fast.handle, oBuf.Ptr(), b.attn.Ptr(), b.partial.Ptr(),
 				n, cfg.Hidden, qdim); err != nil {
@@ -800,8 +833,8 @@ func (g *GPU) DeviceTPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][]
 				return err
 			}
 		}
-		// Per layer: 11 per-layer kernels plus appendK and attention_decode once per sequence.
-		launches := (11 + 2*n) * cfg.Layers
+		// Per layer: 11 kernels plus the two batched KV-append/attention launches.
+		launches := 13 * cfg.Layers
 		outRows := 2 * n * cfg.Layers
 		if cfg.Final || cfg.VocabShard {
 			// One norm launch for every row, then one GEMM for every row: n row-wise GEMVs

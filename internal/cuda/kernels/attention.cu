@@ -134,6 +134,112 @@ extern "C" __global__ void attention_decode(const float* q,
     }
 }
 
+
+
+// kv_append_batch copies one token's K/V for every sequence in a batch into its own KV slot.
+// blockIdx.y selects the sequence; seqs and poses are device int32 arrays. qkv rows are
+// [n, qStride] with q at offset qdim, then k and v.
+extern "C" __global__ void kv_append_batch(const float* qkv, float* kcache, float* vcache,
+                                           const int* seqs, const int* poses,
+                                           int n, int qStride, int qdim,
+                                           int kvHeads, int headDim, int maxPos) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long perSeq = (long long)kvHeads * headDim;
+    if (idx >= (long long)n * perSeq) {
+        return;
+    }
+    int si = (int)(idx / perSeq);
+    int i = (int)(idx % perSeq);
+    int h = i / headDim;
+    int d = i % headDim;
+    int seq = seqs[si];
+    int pos = poses[si];
+    long long dst = ((long long)seq * kvHeads + h) * maxPos * headDim + (long long)pos * headDim + d;
+    const float* row = qkv + (long long)si * qStride;
+    kcache[dst] = row[qdim + h * headDim + d];
+    vcache[dst] = row[qdim + kvHeads * headDim + h * headDim + d];
+}
+
+// attention_decode_batch is attention_decode for n independent sequences in one launch. blockIdx.y
+// selects the sequence; each sequence has its own Q row, KV cache slot, scores scratch and
+// output row. seqs, poses and npos are device arrays of n int32 values (the sequence slot, its
+// current position, and position+1), so the host issues one launch per layer instead of n.
+extern "C" __global__ void attention_decode_batch(const float* q,
+                                                  const float* kcache,
+                                                  const float* vcache,
+                                                  float* scores,
+                                                  float* out,
+                                                  const int* seqs,
+                                                  const int* nposArr,
+                                                  int n, int qStride,
+                                                  int heads, int kvHeads, int headDim,
+                                                  int maxPos, int group, float scale,
+                                                  int qHeadStart) {
+    int si = blockIdx.y;
+    int h = blockIdx.x;
+    if (si >= n || h >= heads) {
+        return;
+    }
+    int tid = threadIdx.x;
+    int nthreads = blockDim.x;
+    int seq = seqs[si];
+    int npos = nposArr[si];
+    int kv = (qHeadStart + h) / group;
+    const float* qh = q + (long long)si * qStride + h * headDim;
+    long long seqOff = (long long)seq * kvHeads * maxPos * headDim;
+    const float* kh = kcache + seqOff + (long long)kv * maxPos * headDim;
+    const float* vh = vcache + seqOff + (long long)kv * maxPos * headDim;
+    float* sh = scores + ((long long)si * heads + h) * maxPos;
+
+    float localMax = -INFINITY;
+    for (int p = tid; p < npos; p += nthreads) {
+        const float* kp = kh + (long long)p * headDim;
+        float dot = 0.0f;
+        for (int d = 0; d < headDim; ++d) {
+            dot += qh[d] * kp[d];
+        }
+        dot *= scale;
+        sh[p] = dot;
+        if (dot > localMax) {
+            localMax = dot;
+        }
+    }
+    __shared__ float red[256];
+    red[tid] = localMax;
+    __syncthreads();
+    for (int stride = nthreads / 2; stride > 0; stride >>= 1) {
+        if (tid < stride && red[tid + stride] > red[tid]) {
+            red[tid] = red[tid + stride];
+        }
+        __syncthreads();
+    }
+    float maxv = red[0];
+
+    float localSum = 0.0f;
+    for (int p = tid; p < npos; p += nthreads) {
+        float e = __expf(sh[p] - maxv);
+        sh[p] = e;
+        localSum += e;
+    }
+    red[tid] = localSum;
+    __syncthreads();
+    for (int stride = nthreads / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            red[tid] += red[tid + stride];
+        }
+        __syncthreads();
+    }
+    float invSum = 1.0f / red[0];
+    __syncthreads();
+    if (tid < headDim) {
+        float acc = 0.0f;
+        for (int p = 0; p < npos; ++p) {
+            acc += sh[p] * invSum * vh[(long long)p * headDim + tid];
+        }
+        out[((long long)si * heads + h) * headDim + tid] = acc;
+    }
+}
+
 // silu_mul applies the gated feed-forward activation in place: the buffer is [gate | up] and the
 // first half becomes silu(gate) * up. It runs between the gate/up and down cuBLAS calls, so the
 // only host copy in the FFN segment is the normalised input and the down output.

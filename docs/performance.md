@@ -1864,6 +1864,26 @@ trees). All three pass the real-model `TestTensorParallelMatchesSingle`,
 (1e-3 fast-path tolerance and greedy tokens). TP1 is unchanged (single-device path does not use
 the batched kernels); TP8/PP8 correctness also remains green.
 
+### Batched decode attention and KV append
+
+TP batch decode now launches one `kv_append_batch` and one `attention_decode_batch` per layer, with
+the per-sequence slot/position metadata uploaded once per step as int32 device arrays. This removes
+the remaining `2*(n-1)*layers` per-sequence launches per batch step. Same command and 8xA100 host,
+batch 8, `-benchtime=2s -count=3` — baseline from clean `bedbd79`, candidate from the batched
+attention commit:
+
+| path | baseline tok/s | candidate tok/s | change |
+| ---- | -------------- | --------------- | ------ |
+| TP2  | 832.4          | 1193            | +43.3% |
+| TP4  | 823.8          | 1307            | +58.7% |
+| TP8  | 721.7          | 1156            | +60.2% |
+
+The batched kernels are compared against their single-sequence forms in
+`TestAttentionBatchKernels`; real-model TP2/TP8 batch correctness remains inside the 1e-3
+fast-path tolerance with matching greedy tokens. The table uses clean-tree ledger records
+(`20261217-022242-tp-attn-batch-baseline` vs `20261217-024043-tp-attn-batch-clean`), all in the
+same command and GPU model; the ledger verdict is PASS for all three paths.
+
 ### Serving
 
 The engine numbers carry through to HTTP. The single, TP2 and TP4 rows were re-measured after

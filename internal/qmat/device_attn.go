@@ -71,7 +71,9 @@ type deviceAttentionState struct {
 	ropeK        *cuda.Kernel
 	ropeRowsK    *cuda.Kernel
 	appendK      *cuda.Kernel
+	appendBatchK *cuda.Kernel
 	attnK        *cuda.Kernel
+	attnBatchK   *cuda.Kernel
 	siluK        *cuda.Kernel
 	siluRowsK    *cuda.Kernel
 	rmsK         *cuda.Kernel
@@ -165,7 +167,9 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 			{"rope_qk", &state.ropeK},
 			{"rope_qk_rows", &state.ropeRowsK},
 			{"kv_append", &state.appendK},
+			{"kv_append_batch", &state.appendBatchK},
 			{"attention_decode", &state.attnK},
+			{"attention_decode_batch", &state.attnBatchK},
 			{"silu_mul", &state.siluK},
 			{"silu_mul_rows", &state.siluRowsK},
 			{"rmsnorm", &state.rmsK},

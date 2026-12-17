@@ -384,3 +384,216 @@ func TestRMSNormResidualKernels(t *testing.T) {
 		}
 	}
 }
+
+// TestAttentionBatchKernels checks the batched KV-append and decode-attention kernels against
+// the single-sequence kernels: two sequences at different positions, each reading its own KV
+// slot and scores scratch, must produce the same outputs as the per-sequence launches.
+func TestAttentionBatchKernels(t *testing.T) {
+	ctx := openTestContext(t)
+	module, err := ctx.LoadPTX(cuda.AttentionPTX())
+	if err != nil {
+		t.Fatalf("LoadPTX(AttentionPTX): %v", err)
+	}
+	t.Cleanup(func() { _ = module.Close() })
+	singleAppend, err := module.Kernel("kv_append")
+	if err != nil {
+		t.Fatalf("Kernel(kv_append): %v", err)
+	}
+	singleAttn, err := module.Kernel("attention_decode")
+	if err != nil {
+		t.Fatalf("Kernel(attention_decode): %v", err)
+	}
+	batchAppend, err := module.Kernel("kv_append_batch")
+	if err != nil {
+		t.Fatalf("Kernel(kv_append_batch): %v", err)
+	}
+	batchAttn, err := module.Kernel("attention_decode_batch")
+	if err != nil {
+		t.Fatalf("Kernel(attention_decode_batch): %v", err)
+	}
+	const heads, kvHeads, headDim, maxPos = 2, 1, 4, 8
+	const n = 2
+	qdim, kvdim := heads*headDim, kvHeads*headDim
+	qkvStride := qdim + 2*kvdim
+	seqs := []int32{1, 0}
+	poses := []int32{2, 4}
+	// Each row differs so a swapped sequence would change both the appended KV and the logits.
+	qkvHost := make([]float32, n*qkvStride)
+	for i := range qkvHost {
+		qkvHost[i] = float32((i*7)%19-9) / 10
+	}
+	qkvBuf, err := ctx.Upload(float32sToBytes(qkvHost))
+	if err != nil {
+		t.Fatalf("upload qkv: %v", err)
+	}
+	t.Cleanup(func() { _ = ctx.Free(qkvBuf) })
+	metaHost := make([]int32, 3*n)
+	copy(metaHost[0:n], seqs)
+	copy(metaHost[n:2*n], poses)
+	for i := range n {
+		metaHost[2*n+i] = poses[i] + 1
+	}
+	seqBuf, err := ctx.Upload(cudaBytes(metaHost[0:n]))
+	if err != nil {
+		t.Fatalf("upload seqs: %v", err)
+	}
+	t.Cleanup(func() { _ = ctx.Free(seqBuf) })
+	posBuf, err := ctx.Upload(cudaBytes(metaHost[n : 2*n]))
+	if err != nil {
+		t.Fatalf("upload poses: %v", err)
+	}
+	t.Cleanup(func() { _ = ctx.Free(posBuf) })
+	nposBuf, err := ctx.Upload(cudaBytes(metaHost[2*n:]))
+	if err != nil {
+		t.Fatalf("upload npos: %v", err)
+	}
+	t.Cleanup(func() { _ = ctx.Free(nposBuf) })
+
+	kvSize := n * kvHeads * maxPos * headDim
+	kcache, err := ctx.Alloc(kvSize * 4)
+	if err != nil {
+		t.Fatalf("alloc kcache: %v", err)
+	}
+	t.Cleanup(func() { _ = ctx.Free(kcache) })
+	vcache, err := ctx.Alloc(kvSize * 4)
+	if err != nil {
+		t.Fatalf("alloc vcache: %v", err)
+	}
+	t.Cleanup(func() { _ = ctx.Free(vcache) })
+	// Seed every slot so the prior positions carry different values per sequence.
+	seed := make([]float32, kvSize)
+	for i := range seed {
+		seed[i] = float32((i*5)%17-8) / 13
+	}
+	if err := ctx.CopyTo(kcache, float32sToBytes(seed)); err != nil {
+		t.Fatalf("seed kcache: %v", err)
+	}
+	if err := ctx.CopyTo(vcache, float32sToBytes(seed)); err != nil {
+		t.Fatalf("seed vcache: %v", err)
+	}
+
+	qkvPtr, kcPtr, vcPtr := qkvBuf.Ptr(), kcache.Ptr(), vcache.Ptr()
+	nArg, strideArg, qdimArg := int32(n), int32(qkvStride), int32(qdim)
+	kvArg, hdArg, mpArg := int32(kvHeads), int32(headDim), int32(maxPos)
+	seqsPtr, posesPtr, nposPtr := seqBuf.Ptr(), posBuf.Ptr(), nposBuf.Ptr()
+	if err := batchAppend.Launch(cuda.Dim3{X: uint32((n*kvdim + 127) / 128), Y: 1, Z: 1},
+		cuda.Dim3{X: 128, Y: 1, Z: 1},
+		[]unsafe.Pointer{unsafe.Pointer(&qkvPtr), unsafe.Pointer(&kcPtr), unsafe.Pointer(&vcPtr),
+			unsafe.Pointer(&seqsPtr), unsafe.Pointer(&posesPtr),
+			unsafe.Pointer(&nArg), unsafe.Pointer(&strideArg), unsafe.Pointer(&qdimArg),
+			unsafe.Pointer(&kvArg), unsafe.Pointer(&hdArg), unsafe.Pointer(&mpArg)}); err != nil {
+		t.Fatalf("kv_append_batch: %v", err)
+	}
+	scoresSize := n * heads * maxPos
+	scoresBuf, err := ctx.Alloc(scoresSize * 4)
+	if err != nil {
+		t.Fatalf("alloc scores: %v", err)
+	}
+	t.Cleanup(func() { _ = ctx.Free(scoresBuf) })
+	outSize := n * qdim
+	outBuf, err := ctx.Alloc(outSize * 4)
+	if err != nil {
+		t.Fatalf("alloc out: %v", err)
+	}
+	t.Cleanup(func() { _ = ctx.Free(outBuf) })
+	scoresPtr, outPtr := scoresBuf.Ptr(), outBuf.Ptr()
+	headsArg, kvHeadsArg, headDimArg := int32(heads), int32(kvHeads), int32(headDim)
+	groupArg := int32(heads / kvHeads)
+	scaleArg := float32(1 / math.Sqrt(float64(headDim)))
+	qStartArg := int32(0)
+	if err := batchAttn.Launch(cuda.Dim3{X: uint32(heads), Y: uint32(n), Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+		[]unsafe.Pointer{unsafe.Pointer(&qkvPtr), unsafe.Pointer(&kcPtr), unsafe.Pointer(&vcPtr),
+			unsafe.Pointer(&scoresPtr), unsafe.Pointer(&outPtr),
+			unsafe.Pointer(&seqsPtr), unsafe.Pointer(&nposPtr),
+			unsafe.Pointer(&nArg), unsafe.Pointer(&strideArg),
+			unsafe.Pointer(&headsArg), unsafe.Pointer(&kvHeadsArg), unsafe.Pointer(&headDimArg),
+			unsafe.Pointer(&mpArg), unsafe.Pointer(&groupArg),
+			unsafe.Pointer(&scaleArg), unsafe.Pointer(&qStartArg)}); err != nil {
+		t.Fatalf("attention_decode_batch: %v", err)
+	}
+	if err := ctx.Sync(); err != nil {
+		t.Fatalf("sync batch: %v", err)
+	}
+	got := make([]float32, outSize)
+	raw := make([]byte, outSize*4)
+	if err := ctx.CopyFrom(outBuf, raw); err != nil {
+		t.Fatalf("download batch out: %v", err)
+	}
+	copy(got, decodeFloat32s(raw))
+
+	// Same two rows through the single-sequence kernels on separate buffers.
+	kcRef, _ := ctx.Alloc(kvSize * 4)
+	t.Cleanup(func() { _ = ctx.Free(kcRef) })
+	vcRef, _ := ctx.Alloc(kvSize * 4)
+	t.Cleanup(func() { _ = ctx.Free(vcRef) })
+	if err := ctx.CopyTo(kcRef, float32sToBytes(seed)); err != nil {
+		t.Fatalf("seed ref kcache: %v", err)
+	}
+	if err := ctx.CopyTo(vcRef, float32sToBytes(seed)); err != nil {
+		t.Fatalf("seed ref vcache: %v", err)
+	}
+	scoresRef, _ := ctx.Alloc(heads * maxPos * 4)
+	t.Cleanup(func() { _ = ctx.Free(scoresRef) })
+	outRef, _ := ctx.Alloc(outSize * 4)
+	t.Cleanup(func() { _ = ctx.Free(outRef) })
+	kRef, vRef := kcRef.Ptr(), vcRef.Ptr()
+	scRef, oRef := scoresRef.Ptr(), outRef.Ptr()
+	kvHeadsArg2, headDimArg2 := int32(kvHeads), int32(headDim)
+	for i := range n {
+		rowPtr := cuda.DevicePtr(uint64(qkvPtr) + uint64(i*qkvStride*4))
+		kRow := cuda.DevicePtr(uint64(rowPtr) + uint64(qdim*4))
+		vRow := cuda.DevicePtr(uint64(rowPtr) + uint64((qdim+kvdim)*4))
+		// attention_decode expects q at the start of the row; copy the row into a fresh buffer
+		// so the q layout and the qkv layout stay independent.
+		qRow, err := ctx.Alloc(qdim * 4)
+		if err != nil {
+			t.Fatalf("alloc qRow: %v", err)
+		}
+		t.Cleanup(func() { _ = ctx.Free(qRow) })
+		rowHost := append([]float32(nil), qkvHost[i*qkvStride:i*qkvStride+qdim]...)
+		if err := ctx.CopyTo(qRow, float32sToBytes(rowHost)); err != nil {
+			t.Fatalf("copy qRow: %v", err)
+		}
+		qp := qRow.Ptr()
+		posArg := int32(poses[i])
+		seqOff := uint64(seqs[i]) * uint64(kvHeads*maxPos*headDim) * 4
+		kSlot := cuda.DevicePtr(uint64(kRef) + seqOff)
+		vSlot := cuda.DevicePtr(uint64(vRef) + seqOff)
+		if err := singleAppend.Launch(cuda.Dim3{X: uint32((kvdim + 127) / 128), Y: 1, Z: 1},
+			cuda.Dim3{X: 128, Y: 1, Z: 1},
+			[]unsafe.Pointer{unsafe.Pointer(&kRow), unsafe.Pointer(&vRow), unsafe.Pointer(&kSlot), unsafe.Pointer(&vSlot),
+				unsafe.Pointer(&kvHeadsArg2), unsafe.Pointer(&headDimArg2), unsafe.Pointer(&mpArg), unsafe.Pointer(&posArg)}); err != nil {
+			t.Fatalf("kv_append row %d: %v", i, err)
+		}
+		nposArg := int32(poses[i] + 1)
+		oq := cuda.DevicePtr(uint64(oRef) + uint64(i*qdim*4))
+		if err := singleAttn.Launch(cuda.Dim3{X: uint32(heads), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+			[]unsafe.Pointer{unsafe.Pointer(&qp), unsafe.Pointer(&kSlot), unsafe.Pointer(&vSlot),
+				unsafe.Pointer(&scRef), unsafe.Pointer(&oq),
+				unsafe.Pointer(&headsArg), unsafe.Pointer(&kvHeadsArg), unsafe.Pointer(&headDimArg),
+				unsafe.Pointer(&mpArg), unsafe.Pointer(&nposArg), unsafe.Pointer(&groupArg),
+				unsafe.Pointer(&scaleArg), unsafe.Pointer(&qStartArg)}); err != nil {
+			t.Fatalf("attention_decode row %d: %v", i, err)
+		}
+	}
+	if err := ctx.Sync(); err != nil {
+		t.Fatalf("sync ref: %v", err)
+	}
+	refRaw := make([]byte, outSize*4)
+	if err := ctx.CopyFrom(outRef, refRaw); err != nil {
+		t.Fatalf("download ref out: %v", err)
+	}
+	ref := decodeFloat32s(refRaw)
+	for i := range got {
+		if diff := math.Abs(float64(got[i] - ref[i])); diff > 1e-5 {
+			t.Fatalf("batch out[%d] = %v, single = %v (diff %g)", i, got[i], ref[i], diff)
+		}
+	}
+}
+
+func cudaBytes(v []int32) []byte {
+	if len(v) == 0 {
+		return nil
+	}
+	return unsafe.Slice((*byte)(unsafe.Pointer(&v[0])), len(v)*4)
+}

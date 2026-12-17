@@ -2115,12 +2115,19 @@ removes two GPU dispatches per layer — 24 per batch-8 decode step at 12 layers
 `epDenseFast` per-matrix path stays for layers whose q/k/v group is incomplete or for single-row
 steps.
 
-The host was under heavy shared load (load average 40-50 during the runs), so the wall-clock A/B
-is noisy; the structural effect is measured through `GPUStats` instead: EP2 batch 8 step now
-issues 68.8 GPU calls and 244.1 launches per step, against ~92.8 calls before the grouping. Clean
-same-command records (`-benchtime=2s`): 3-sample `ep-qkv-group-batch8-baseline` 467.1 tok/s vs
-`ep-qkv-group-batch8-candidate` 484.7; interleaved clean 3-sample rounds had candidate medians
-503.5 vs 293.3 and 484.2 vs 459.2 in the candidate's favor, all under the same load caveat.
+Re-measured on an idle host (load average 4.5-10.9, EP2 batch 8, `-benchtime=2s -count=5`,
+clean trees, alternating baseline `68bd854` / candidate `59c554a`):
+
+| round | baseline median tok/s | candidate median tok/s | change |
+| ----- | --------------------- | ---------------------- | ------ |
+| 1     | 472.7                 | 510.5                  | +8.0%  |
+| 2     | 452.2                 | 517.5                  | +14.4% |
+
+The earlier shared-load runs (load average 40-50) had been noisy, and the idle pairs confirm the
+grouped path is a consistent win. The structural effect is visible in `GPUStats` too: EP2 batch 8
+now issues 68.8 GPU calls and 244.1 launches per step, against ~92.8 calls before the grouping.
+Ledger records: `ep-qkv-idle-base-r1`, `ep-qkv-idle-cand-r1`, `ep-qkv-idle-base-r2`,
+`ep-qkv-idle-cand-r2`.
 
 `TestExpertParallelMatchesCPU`, `TestExpertParallelBatchMatchesCPU` and
 `TestExpertParallelPagedCache` pass.

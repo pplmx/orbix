@@ -2097,7 +2097,7 @@ the quantized CPU path, and a CPU profile of the batch-8 decode showed about 83%
 in `matMulColsRow` / `decodeQ8_0` running those replicated projections.
 
 Same-command 8xA100 measurement, EP2 batch 8, `-benchtime=2s -count=3`, clean baseline `12cd42d`
-(`ep-dense-batch8-baseline`) vs candidate (`ep-dense-batch8-candidate`):
+(`ep-dense-batch8-baseline`) vs clean candidate `4ab7767` (`ep-dense-batch8-clean`):
 
 | path        | baseline tok/s | candidate tok/s | change |
 | ----------- | -------------- | --------------- | ------ |

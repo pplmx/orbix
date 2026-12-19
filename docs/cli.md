@@ -99,30 +99,33 @@ orbix model inspect --json ./model.gguf   # machine-readable; see the note on ar
 
 `bench --gpu-device N` prices the same run with the single-row Q4_0/Q8_0 projections on CUDA
 device `N`; `serve --gpu-device N` serves them the same way. `-1`, the default, is the CPU path.
-The flag implies `--quantized-weights` and changes only a one-sequence decode: prefill and
-batches of two or more stay on the CPU. It is linux/amd64-only and fails at load rather than
-falling back when the device cannot be used. On the measured Qwen2.5-0.5B Q4_0 the one output
-projection it moves measured about 15% faster for a single stream, while moving the feed-forward
-projections as well is slower; [Performance](performance.md) has the numbers and why.
+The flag implies `--quantized-weights`; on its own it changes only a one-sequence decode, with
+prefill and batches of two or more on the CPU (under `--gpu-full` or a parallel mode the device
+handles those too). It is linux/amd64-only and fails at load rather than falling back when the
+device cannot be used. On the measured Qwen2.5-0.5B Q4_0 the one output projection it moves
+measured about 15% faster for a single stream, while moving the feed-forward projections as well
+is slower; [Performance](performance.md) has the numbers and why.
 
-`--gpu-fast` is the larger opt-in: it requires `--gpu-device`, dequantizes every 2-D matrix to
-FP32 in device memory and runs the single-row projections through cuBLAS. It is explicitly **not
-bit-exact** -- the fast path is compared with a tolerance while the exact row-dot path stays
-bit-identical and remains the default. On the measured Qwen2.5-0.5B Q4_0, with parallel
-single-stream attention and concatenated qkv/gateup groups, it reaches about 87.5 tok/s at 128
-workers and 92.3 at 32 against a 55 tok/s CPU session, meeting the 2x-old-CPU target;
-[Performance](performance.md#parallel-single-stream-attention) has the breakdown.
+`--gpu-fast` is the larger opt-in: it requires `--gpu-device` (or `--gpu-devices` with a
+parallel mode), dequantizes every 2-D matrix to FP32 in device memory and runs projections
+through cuBLAS. It is explicitly **not bit-exact** -- the fast path is compared with a tolerance
+while the exact row-dot path stays bit-identical and remains the default. On the measured
+Qwen2.5-0.5B Q4_0, with parallel single-stream attention and concatenated qkv/gateup groups, it
+reaches about 87.5 tok/s at 128 workers and 92.3 at 32 against a 55 tok/s CPU session, meeting
+the 2x-old-CPU target; [Performance](performance.md#parallel-single-stream-attention) has the
+breakdown.
 
 `--gpu-full` is the opt-in that removes the CPU attention segment: it requires `--gpu-fast` and
-`--gpu-device`, keeps the whole layer (RMSNorm/residual, device KV/attention, qkv/o, FFN and final
-norm/lm_head) on the GPU for up to eight live sequences, and is explicitly **not bit-exact**. It
-refuses QK normalization, attention softcap, post-norms, sliding windows and mixture-of-experts
-models on the single-device path and PP/TP/DCP; sampling remains on the host. The single-device
-GPUFull path also prefills on the GPU, as do PP, TP and DCP; only a prefix-indexed cache keeps
-the CPU prefill because its shared blocks are host KV. TP device prefill requires NCCL. On the
-measured Qwen2.5-0.5B Q4_0 it reaches a median 285.9 tok/s single-stream and 309.8 tok/s for
-batch 8 at `--workers 32`; [Performance](performance.md#whole-layer-device-forward) has the
-table.
+`--gpu-device` (or `--gpu-devices` with a non-EP parallel mode), keeps the whole layer
+(RMSNorm/residual, device KV/attention, qkv/o, FFN and final norm/lm_head) on the GPU for up to
+eight live sequences, and is explicitly **not bit-exact**. It refuses QK normalization,
+attention softcap, post-norms, sliding windows and mixture-of-experts models on the
+single-device path and PP/TP/DCP; sampling remains on the host. The single-device GPUFull path
+also prefills on the GPU, as do PP, TP and DCP; only a prefix-indexed cache keeps the CPU prefill
+because its shared blocks are host KV. TP device prefill requires NCCL; without NCCL TP prefills
+on the CPU and uploads KV. On the measured Qwen2.5-0.5B Q4_0 it reaches a median 285.9 tok/s
+single-stream and 309.8 tok/s for batch 8 at `--workers 32`;
+[Performance](performance.md#whole-layer-device-forward) has the table.
 
 `--gpu-devices 4,5,6,7 --parallel pp` splits the layers into contiguous pipeline stages, one
 device each. Every stage uploads only its own projections and KV; the hidden row crosses stages
@@ -139,15 +142,16 @@ group-aligned, each rank keeps only the KV heads its q heads attend, and lm_head
 vocabulary; without NCCL the KV cache, KV projections and lm_head stay on rank 0/replicated. Two
 NCCL in-place all-reduces per layer sum the attention and FFN partials, with host all-reduce as
 the fallback when `libnccl.so.2` is unavailable.
-Prefill also runs on the device: each rank keeps the full KV, computes its q-head slice and local
-FFN shard, and all-reduces both partials per layer; rank 0 writes the logits. Decode queues a
-whole step in one dispatch and, for a batch, groups each layer's all-reduce across the sequences:
-batch-1 measured TP2 266 tok/s and TP4 254 against 284 on one device (medians), and batch-8
-measured 451 and 467 against 318, so TP is faster than one card at batch 8; lm_head is sharded
-across the ranks when NCCL is present and the vocabulary divides evenly. Prefill gains from
-the shard: at 4k, TP2 measured 448 ms and TP4 334 ms against 699 ms on one device.
-[Performance](performance.md#tensor-parallel) has the numbers, the per-token all-reduce byte
-count, and the remaining work.
+With NCCL, prefill also runs on the device: each rank computes its q-head slice and local FFN
+shard against its local KV (the full replicated KV unless NCCL splits it by KV head), and
+all-reduces both partials per layer; rank 0 writes the logits. Without NCCL TP prefills on the
+CPU and uploads KV. Decode queues a whole step in one dispatch and, for a batch, groups each
+layer's all-reduce across the sequences: batch-1 measured TP2 266 tok/s and TP4 254 against 284
+on one device (medians), and batch-8 measured 451 and 467 against 318, so TP is faster than one
+card at batch 8; lm_head is sharded across the ranks when NCCL is present and the vocabulary
+divides evenly. Prefill gains from the shard: at 4k, TP2 measured 448 ms and TP4 334 ms against
+699 ms on one device. [Performance](performance.md#tensor-parallel) has the numbers, the
+per-token all-reduce byte count, and the remaining work.
 
 `--parallel dcp` is the context-parallel prototype: exactly two ranks split the two KV heads of
 Qwen2.5-0.5B 1/1, each rank owns the seven q heads mapped to its KV head, the o partials are
@@ -161,9 +165,9 @@ to `--parallel`; [Performance](performance.md#prefill-context-parallel) has the 
 
 `--parallel ep` is the mixture-of-experts prototype: `--gpu-devices 4,5` gives each rank a
 contiguous half of the experts, while attention, the router and sampling stay on the CPU. It
-requires `--gpu-fast` but not `--gpu-full`; the host routes each selected expert's input to its
-owner and sums the returned hidden rows. [Performance](performance.md#expert-parallel) has the
-TinyMixtral correctness/memory/throughput data and the dispatch bottleneck.
+requires `--gpu-fast` and rejects `--gpu-full`; the host routes each selected expert's input to
+its owner and sums the returned hidden rows. [Performance](performance.md#expert-parallel) has
+the TinyMixtral correctness/memory/throughput data and the dispatch bottleneck.
 
 A one-off `bench` prints `first token:` -- the same latency the suite's FIRST column reports --
 and, when `--gpu-device` is on, a closing `gpu:` line with the device's dispatch, kernel and row

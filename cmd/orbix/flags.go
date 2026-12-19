@@ -99,8 +99,8 @@ func gpuDeviceFlag(fs *flag.FlagSet) *int {
 		"CUDA device for single-row Q4_0/Q8_0 projections; -1 keeps the CPU path. Implies "+
 			"--quantized-weights, because the device path consumes encoded matrices. Load fails "+
 			"if the driver, device or PTX is unusable; there is no silent CPU fallback. "+
-			"linux/amd64 only, and only single-stream decode uses it. Measured on Qwen2.5-0.5B "+
-			"Q4_0: about 15% faster when the output projection alone qualifies")
+			"linux/amd64 only; on its own only single-stream decode uses it. Measured on "+
+			"Qwen2.5-0.5B Q4_0: about 15% faster when the output projection alone qualifies")
 }
 
 // matrixCount names a matrix count for a banner line, where "1 matrices" reads as a defect.
@@ -114,12 +114,13 @@ func matrixCount(n int) string {
 // gpuFastFlag registers --gpu-fast, the non-bit-exact cuBLAS path. It is separate from
 // --gpu-device because the exact row-dot path and the fast path answer different questions:
 // one is bit-identical and one is faster but tolerance-compared. The command validators require
-// an explicit device when the flag is set.
+// --gpu-device or --gpu-devices with a parallel mode when the flag is set.
 func gpuFastFlag(fs *flag.FlagSet) *bool {
 	return fs.Bool("gpu-fast", false,
-		"run single-row Q4_0/Q8_0 projections through cuBLAS on FP32 device weights; requires "+
-			"--gpu-device. Not bit-exact: compared with a tolerance, unlike the exact row-dot path. "+
-			"Attention, prefill and batches stay on the CPU; measure the checkpoint before choosing it")
+		"run projections through cuBLAS on FP32 device weights; requires --gpu-device (or "+
+			"--gpu-devices with --parallel). Not bit-exact: compared with a tolerance, unlike the "+
+			"exact row-dot path. Without --gpu-full or a parallel mode, attention, prefill and "+
+			"batches stay on the CPU; measure the checkpoint before choosing it")
 }
 
 // gpuDevicesFlag registers the parallel device list. The empty default is the single-device
@@ -177,9 +178,9 @@ func gpuFullFlag(fs *flag.FlagSet) *bool {
 	return fs.Bool("gpu-full", false,
 		"keep the whole layer on the GPU for up to eight live sequences: device KV/attention, "+
 			"RMSNorm/residual, qkv/o, FFN gate/up to SiLU to down and the final norm/lm_head; "+
-			"requires --gpu-fast and --gpu-device. Non-bit-exact; refuses QK norm, attention "+
-			"softcap, post-norms, sliding windows and mixture-of-experts models; device prefill, "+
-			"sampling on the host")
+			"requires --gpu-fast and --gpu-device (or --gpu-devices with a non-EP parallel "+
+			"mode). Non-bit-exact; refuses QK norm, attention softcap, post-norms, sliding "+
+			"windows and mixture-of-experts models; device prefill, sampling on the host")
 }
 
 // gpuDeviceOption maps --gpu-device's -1 sentinel onto the options pointer: nil is the CPU.

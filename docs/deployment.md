@@ -752,8 +752,9 @@ Without either, `gpu-info` exits 1 rather than crashing. The specific surfaces:
   single-row projections through cuBLAS; adding `--gpu-full` keeps the whole decode layer on
   the device (RMSNorm/residual, KV/attention, FFN and lm_head). `--gpu-device` implies
   `--quantized-weights`, the default (no flag) never opens the driver, and a requested GPU that
-  cannot be opened is a load failure rather than a silent CPU fallback. Prefill and sampling
-  stay on the CPU. [Performance](performance.md) has the measured results.
+  cannot be opened is a load failure rather than a silent CPU fallback. Without `--gpu-full`
+  prefill and batches stay on the CPU; under `--gpu-full` prefill runs on the device and
+  sampling stays on the host. [Performance](performance.md) has the measured results.
 - The overlay keeps the base `runAsUser: 65534`, read-only root filesystem and dropped
   capabilities. Device nodes and driver libraries are injected by the NVIDIA runtime/device
   plugin, not granted by adding a privileged container or a hostPath; do not relax the base
@@ -1114,8 +1115,9 @@ layers, while the KV arena stays per rank.
   cache once before decode. Removing `--blocks` switches to the contiguous arena, where every
   sequence reserves the whole context at Submit: at `--max-active 8` a 32k checkpoint reserves
   eight 32k arenas (24 KiB per position on the example), which is why the manifests keep paging on. TP
-  replicates KV on each rank, DCP halves it per rank, PP splits it by layer, and EP has none on
-  the device; those differences, not `--blocks`, drive the per-card figures in
+  replicates KV on each rank without NCCL and splits it by KV head when NCCL is present, DCP
+  halves it per rank, PP splits it by layer, and EP has none on the device; those differences,
+  not `--blocks`, drive the per-card figures in
   [Performance](performance.md#tensor-parallel).
 - **Host memory.** The widened CPU weights (the fallback and reference) and, on EP, the
   attention/router live in host memory on every path; device prefill does not remove them.

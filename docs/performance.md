@@ -2268,9 +2268,11 @@ has a wired two-rank prototype below; PCP is a sequential CPU prototype without 
 
 [`internal/parallel`](../internal/parallel/plan.go) computes contiguous expert ranges
 (`PlanExperts`), routes expert ids to their owner (`Route`), and splits prefill positions or KV
-heads into contiguous context chunks (`PlanContext`, `PlanKVHeads`). EP uses `PlanExperts` and
-DCP uses `PlanKVHeads`; the planners reject empty ranges, duplicate expert ids and out-of-range
-experts, and their tests cover completeness and remainders without a CUDA context.
+heads into contiguous context chunks (`PlanContext`, `PlanKVHeads`). EP uses `PlanExperts` for
+its rank ranges and `Route` to map each layer's distinct expert ids to owner ranks; DCP uses
+`PlanKVHeads`, and the PCP2 prototype uses `PlanContext` for its odd-position split. The planners
+reject empty ranges, duplicate expert ids and out-of-range experts, and their tests cover
+completeness and remainders without a CUDA context.
 
 PCP is a sequential CPU prototype (`PrefillContextParallel2`, not CLI-wired); `validateServeFlags`
 and `validateBenchFlags` reject `--parallel pcp`, and `TestServeRejectsFlagCombinationsThatCannotWork`

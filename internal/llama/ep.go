@@ -143,6 +143,7 @@ func (m *Model) enableEP(devices []int) error {
 	m.epWidths = widths
 	m.epOwner = owner
 	m.epLocal = local
+	m.epShards = shards
 	m.epDenseFast = make(map[*qmat.Matrix]struct{}, len(dense))
 	for _, q := range dense {
 		m.epDenseFast[q] = struct{}{}
@@ -214,6 +215,32 @@ type epGroupWork struct {
 	n      int
 }
 
+// routeEPGroups maps each work entry to its owner rank through parallel.Route. The work list
+// carries the distinct expert ids of one layer, so Route's duplicate check is a useful assertion:
+// a repeated id would otherwise mean an extra expert pass over the same rows.
+func routeEPGroups(shards []parallel.ExpertShard, work []epGroupWork) ([][]int, error) {
+	byRank := make([][]int, len(shards))
+	if len(work) == 0 {
+		return byRank, nil
+	}
+	ids := make([]int, len(work))
+	index := make(map[int]int, len(work))
+	for i, w := range work {
+		ids[i] = w.expert
+		index[w.expert] = i
+	}
+	routed, err := parallel.Route(shards, ids)
+	if err != nil {
+		return nil, err
+	}
+	for r, experts := range routed {
+		for _, expert := range experts {
+			byRank[r] = append(byRank[r], index[expert])
+		}
+	}
+	return byRank, nil
+}
+
 // runEPGroups dispatches each expert group to its owner rank's GPU. Work is grouped per owner
 // rank, and each rank's local experts are concatenated into one activation buffer so a single
 // ExpertFFNBatchMany dispatch serves every local expert: one upload, one download, one stream
@@ -224,10 +251,9 @@ func (m *Model) runEPGroups(l int, work []epGroupWork) ([][][]float32, error) {
 		return nil, nil
 	}
 	res := make([][][]float32, len(work))
-	byRank := make([][]int, len(m.ep))
-	for i, w := range work {
-		r := m.epOwner[w.expert]
-		byRank[r] = append(byRank[r], i)
+	byRank, err := routeEPGroups(m.epShards, work)
+	if err != nil {
+		return nil, err
 	}
 	var wg sync.WaitGroup
 	errs := make(chan error, len(m.ep))

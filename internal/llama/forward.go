@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/pplmx/orbix/internal/kernel"
+	"github.com/pplmx/orbix/internal/parallel"
 	"github.com/pplmx/orbix/internal/qmat"
 )
 
@@ -72,6 +73,7 @@ type Model struct {
 	epWidths   []int
 	epOwner    []int
 	epLocal    []int
+	epShards   []parallel.ExpertShard
 	// tpWidths is each rank's local FFN width; the counters describe host all-reduce work.
 	tpWidths         []int
 	tpHeads          []int

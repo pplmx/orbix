@@ -1,6 +1,10 @@
 package llama
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/pplmx/orbix/internal/parallel"
+)
 
 // PrefillContextParallel2 is the two-rank PCP prototype. It splits the prompt positions into two
 // contiguous chunks, prefills each chunk with its own replicated model/cache, and copies the
@@ -16,14 +20,18 @@ func PrefillContextParallel2(rank0, rank1 *Model, c0, c1 Cache, tokens []int32) 
 	if n < 2 {
 		return nil, fmt.Errorf("llama: PCP2 needs at least two prompt tokens, got %d", n)
 	}
-	half := n / 2
-	if _, err := rank0.Prefill(c0, tokens[:half], 0); err != nil {
+	chunks, err := parallel.PlanContext(n, 2)
+	if err != nil {
+		return nil, fmt.Errorf("llama: PCP2 position plan: %w", err)
+	}
+	first, second := chunks[0], chunks[1]
+	if _, err := rank0.Prefill(c0, tokens[first.Start:first.End], first.Start); err != nil {
 		return nil, fmt.Errorf("llama: PCP2 rank0 prefill: %w", err)
 	}
-	if err := copyCacheKV(c1, c0, half); err != nil {
+	if err := copyCacheKV(c1, c0, first.End); err != nil {
 		return nil, fmt.Errorf("llama: PCP2 K/V all-gather: %w", err)
 	}
-	out, err := rank1.Prefill(c1, tokens[half:], half)
+	out, err := rank1.Prefill(c1, tokens[second.Start:second.End], second.Start)
 	if err != nil {
 		return nil, fmt.Errorf("llama: PCP2 rank1 prefill: %w", err)
 	}

@@ -214,10 +214,11 @@ type epGroupWork struct {
 	n      int
 }
 
-// runEPGroups dispatches each expert group to its owner rank's GPU. Ranks run concurrently so
-// two owners' FFNs overlap; within one rank the experts run in ascending order. Results keep the
-// input work order, so the caller can accumulate in the same deterministic order the serial CPU
-// loop used.
+// runEPGroups dispatches each expert group to its owner rank's GPU. Work is grouped per owner
+// rank, and each rank's local experts are concatenated into one activation buffer so a single
+// ExpertFFNBatchMany dispatch serves every local expert: one upload, one download, one stream
+// sync. Results keep the input work order, so the caller accumulates in the same deterministic
+// order the serial CPU loop used.
 func (m *Model) runEPGroups(l int, work []epGroupWork) ([][][]float32, error) {
 	if len(work) == 0 {
 		return nil, nil
@@ -235,23 +236,34 @@ func (m *Model) runEPGroups(l int, work []epGroupWork) ([][][]float32, error) {
 			continue
 		}
 		wg.Go(func() {
+			hidden := m.W.Config.Hidden
+			total := 0
+			for _, i := range idxs {
+				total += work[i].n
+			}
+			flat := make([]float32, total*hidden)
+			entries := make([]qmat.EPExpertWork, 0, len(idxs))
+			off := 0
 			for _, i := range idxs {
 				w := work[i]
-				if w.n == 1 {
-					out, err := m.ep[r].ExpertFFN(l, m.epLocal[w.expert], w.x)
-					if err != nil {
-						errs <- err
-						return
-					}
-					res[i] = [][]float32{out}
-					continue
+				copy(flat[off*hidden:(off+w.n)*hidden], w.x[:w.n*hidden])
+				entries = append(entries, qmat.EPExpertWork{Expert: m.epLocal[w.expert], Rows: w.n})
+				off += w.n
+			}
+			flatOut, err := m.ep[r].ExpertFFNBatchMany(l, entries, flat)
+			if err != nil {
+				errs <- err
+				return
+			}
+			off = 0
+			for _, i := range idxs {
+				n := work[i].n
+				rows := make([][]float32, n)
+				for k := range n {
+					rows[k] = append([]float32(nil), flatOut[(off+k)*hidden:(off+k+1)*hidden]...)
 				}
-				outs, err := m.ep[r].ExpertFFNBatch(l, m.epLocal[w.expert], w.x, w.n)
-				if err != nil {
-					errs <- err
-					return
-				}
-				res[i] = outs
+				res[i] = rows
+				off += n
 			}
 		})
 	}

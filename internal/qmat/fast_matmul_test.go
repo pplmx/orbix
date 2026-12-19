@@ -178,12 +178,16 @@ func TestGPUEPGroupedSingleAndBatchMatchCPU(t *testing.T) {
 		}
 		closeEnough(t, fmt.Sprintf("ExpertFFN row %d", i), want, got)
 	}
-	outs, err := gpu.ExpertFFNBatch(0, 0, x, 3)
+	flat, err := gpu.ExpertFFNBatchMany(0, []qmat.EPExpertWork{{Expert: 0, Rows: 3}}, x)
 	if err != nil {
-		t.Fatalf("ExpertFFNBatch: %v", err)
+		t.Fatalf("ExpertFFNBatchMany: %v", err)
+	}
+	if len(flat) != len(x) {
+		t.Fatalf("ExpertFFNBatchMany returned %d values, want %d", len(flat), len(x))
 	}
 	for i := range 3 {
 		want := rowRef(x[i*hidden : (i+1)*hidden])
-		closeEnough(t, fmt.Sprintf("ExpertFFNBatch row %d", i), want, outs[i])
+		got := flat[i*hidden : (i+1)*hidden]
+		closeEnough(t, fmt.Sprintf("ExpertFFNBatchMany row %d", i), want, got)
 	}
 }

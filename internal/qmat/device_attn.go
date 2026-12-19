@@ -825,67 +825,31 @@ func (g *GPU) DeviceForwardBatch(seqs, poses []int, x []float32, cos, sin [][][]
 			if !ok {
 				return fmt.Errorf("qmat: layer %d output matrix disappeared", l)
 			}
-			xPtr, wt, xnPtr := b.x.Ptr(), ls.attnNorm.Ptr(), b.xn.Ptr()
-			if err := st.attn.rmsK.LaunchOn(fast.stream, cuda.Dim3{X: uint32(n), Y: 1, Z: 1},
-				cuda.Dim3{X: 256, Y: 1, Z: 1},
-				[]unsafe.Pointer{unsafe.Pointer(&xPtr), unsafe.Pointer(&wt), unsafe.Pointer(&xnPtr),
-					unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
+			if err := st.batchRMSNorm(b.x.Ptr(), ls.attnNorm.Ptr(), b.xn.Ptr(), n, cfg.Hidden); err != nil {
 				return err
 			}
 			if err := gemmRows(fast.handle, groupBuf.Ptr(), b.xn.Ptr(), b.qkv.Ptr(), n, qkvStride, cfg.Hidden); err != nil {
 				return err
 			}
 			qkvPtr := b.qkv.Ptr()
-			qbPtr, kbPtr, vbPtr := ls.qb.Ptr(), ls.kb.Ptr(), ls.vb.Ptr()
-			qdimArg, kvdimArg, rowsArg := int32(qdim), int32(kvdim), int32(n)
-			if err := st.attn.qkvBiasRowsK.LaunchOn(fast.stream,
-				cuda.Dim3{X: uint32((n*qkvStride + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
-				[]unsafe.Pointer{unsafe.Pointer(&qkvPtr), unsafe.Pointer(&qbPtr), unsafe.Pointer(&kbPtr), unsafe.Pointer(&vbPtr),
-					unsafe.Pointer(&rowsArg), unsafe.Pointer(&qdimArg), unsafe.Pointer(&kvdimArg)}); err != nil {
+			if err := st.batchQKVBias(qkvPtr, ls.qb.Ptr(), ls.kb.Ptr(), ls.vb.Ptr(), n, qdim, kvdim); err != nil {
 				return err
 			}
 			cosPtr := devOff(b.rope.Ptr(), l*perLayer*4)
 			sinPtr := devOff(cosPtr, n*half*4)
-			headsArg, kvHeadsArg := int32(cfg.Heads), int32(cfg.KVHeads)
-			headDimArg, ropeDimArg := int32(cfg.HeadDim), int32(cfg.RopeDim)
-			strideArg := int32(qkvStride)
-			neoxArg := int32(0)
-			if cfg.NeoX {
-				neoxArg = 1
-			}
-			if err := st.attn.ropeRowsK.LaunchOn(fast.stream,
-				cuda.Dim3{X: uint32((n*(cfg.Heads+cfg.KVHeads)*half + 127) / 128), Y: 1, Z: 1},
-				cuda.Dim3{X: 128, Y: 1, Z: 1},
-				[]unsafe.Pointer{unsafe.Pointer(&qkvPtr), unsafe.Pointer(&cosPtr), unsafe.Pointer(&sinPtr),
-					unsafe.Pointer(&rowsArg), unsafe.Pointer(&headsArg), unsafe.Pointer(&kvHeadsArg),
-					unsafe.Pointer(&headDimArg), unsafe.Pointer(&ropeDimArg), unsafe.Pointer(&neoxArg),
-					unsafe.Pointer(&strideArg)}); err != nil {
+			if err := st.batchRoPE(qkvPtr, cosPtr, sinPtr, n, cfg.Heads, cfg.KVHeads,
+				cfg.HeadDim, cfg.RopeDim, qkvStride, cfg.NeoX); err != nil {
 				return err
 			}
 			kCacheBase, vCacheBase := ls.kKV.Ptr(), ls.vKV.Ptr()
-			maxPosArg := int32(cfg.MaxPos)
 			seqsPtr, posesPtr, nposPtr := b.seqMeta.Ptr(), b.posMeta.Ptr(), b.nposMeta.Ptr()
-			if err := st.attn.appendBatchK.LaunchOn(fast.stream,
-				cuda.Dim3{X: uint32((n*kvdim + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
-				[]unsafe.Pointer{unsafe.Pointer(&qkvPtr), unsafe.Pointer(&kCacheBase), unsafe.Pointer(&vCacheBase),
-					unsafe.Pointer(&seqsPtr), unsafe.Pointer(&posesPtr),
-					unsafe.Pointer(&rowsArg), unsafe.Pointer(&strideArg), unsafe.Pointer(&qdimArg),
-					unsafe.Pointer(&kvHeadsArg), unsafe.Pointer(&headDimArg), unsafe.Pointer(&maxPosArg)}); err != nil {
+			if err := st.batchKVAppend(qkvPtr, kCacheBase, vCacheBase, seqsPtr, posesPtr,
+				n, qkvStride, qdim, cfg.KVHeads, cfg.HeadDim, cfg.MaxPos); err != nil {
 				return err
 			}
-			scoresPtr, attnOutPtr := b.scores.Ptr(), b.attn.Ptr()
-			groupArg := int32(cfg.Heads / cfg.KVHeads)
-			scaleArg := cfg.Scale
-			qStartArg := int32(0)
-			if err := st.attn.attnBatchK.LaunchOn(fast.stream,
-				cuda.Dim3{X: uint32(cfg.Heads), Y: uint32(n), Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
-				[]unsafe.Pointer{unsafe.Pointer(&qkvPtr), unsafe.Pointer(&kCacheBase), unsafe.Pointer(&vCacheBase),
-					unsafe.Pointer(&scoresPtr), unsafe.Pointer(&attnOutPtr),
-					unsafe.Pointer(&seqsPtr), unsafe.Pointer(&nposPtr),
-					unsafe.Pointer(&rowsArg), unsafe.Pointer(&strideArg),
-					unsafe.Pointer(&headsArg), unsafe.Pointer(&kvHeadsArg), unsafe.Pointer(&headDimArg),
-					unsafe.Pointer(&maxPosArg), unsafe.Pointer(&groupArg),
-					unsafe.Pointer(&scaleArg), unsafe.Pointer(&qStartArg)}); err != nil {
+			if err := st.batchAttention(qkvPtr, kCacheBase, vCacheBase, b.scores.Ptr(), b.attn.Ptr(),
+				seqsPtr, nposPtr, n, qkvStride, cfg.Heads, cfg.KVHeads, cfg.HeadDim, cfg.MaxPos,
+				cfg.Heads/cfg.KVHeads, 0); err != nil {
 				return err
 			}
 			if err := gemmRows(fast.handle, oBuf.Ptr(), b.attn.Ptr(), b.partial.Ptr(), n, cfg.Hidden, qdim); err != nil {
@@ -894,11 +858,7 @@ func (g *GPU) DeviceForwardBatch(seqs, poses []int, x []float32, cos, sin [][][]
 			if err := residualRows(st, fast, b.x.Ptr(), b.partial.Ptr(), n*cfg.Hidden); err != nil {
 				return err
 			}
-			xPtr, wt, xnPtr = b.x.Ptr(), ls.ffnNorm.Ptr(), b.xn.Ptr()
-			if err := st.attn.rmsK.LaunchOn(fast.stream, cuda.Dim3{X: uint32(n), Y: 1, Z: 1},
-				cuda.Dim3{X: 256, Y: 1, Z: 1},
-				[]unsafe.Pointer{unsafe.Pointer(&xPtr), unsafe.Pointer(&wt), unsafe.Pointer(&xnPtr),
-					unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
+			if err := st.batchRMSNorm(b.x.Ptr(), ls.ffnNorm.Ptr(), b.xn.Ptr(), n, cfg.Hidden); err != nil {
 				return err
 			}
 			gateUpBuf, ok := fast.groups[ls.gateUp]
@@ -912,6 +872,7 @@ func (g *GPU) DeviceForwardBatch(seqs, poses []int, x []float32, cos, sin [][][]
 			if err := gemmRows(fast.handle, gateUpBuf.Ptr(), b.xn.Ptr(), b.gateUp.Ptr(), n, 2*ls.ffn, cfg.Hidden); err != nil {
 				return err
 			}
+			rowsArg := int32(n)
 			gateUpPtr, gatePtr := b.gateUp.Ptr(), b.gate.Ptr()
 			ffnArg := int32(ls.ffn)
 			if err := st.attn.siluRowsK.LaunchOn(fast.stream,

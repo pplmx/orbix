@@ -2215,6 +2215,26 @@ Ledger records: `ep-conc-base-r1`, `ep-conc-cand-r1`, `ep-conc-base-r2`, `ep-con
 `TestExpertParallelMatchesCPU`, `TestExpertParallelBatchMatchesCPU` and
 `TestExpertParallelPagedCache` pass.
 
+### EP batched decode in a kernel session
+
+Batch decode normally stays on the spawn path; the session existed only for `n == 1`. In EP both
+the projections and the expert FFNs run on the GPU, so the remaining parallel work per layer is
+the attention head dispatch across `(sequence, head)` pairs. `DecodeStep` now wraps `n > 1` in
+`RunSession` whenever EP ranks are open, removing the spawn and join per attention dispatch.
+
+Three interleaved clean EP2 batch-8 rounds on an idle host (`-benchtime=2s -count=5`, baseline
+`4ea29f5` vs candidate `7e112d7`):
+
+| round | baseline median tok/s | candidate median tok/s | change |
+| ----- | --------------------- | ---------------------- | ------ |
+| 1     | 700.0                 | 802.9                  | +14.7% |
+| 2     | 723.3                 | 805.5                  | +11.4% |
+| 3     | 666.9                 | 767.1                  | +15.0% |
+
+Ledger records: `ep-sess-base-r1`/`ep-sess-cand-r1`, `ep-sess-base-r2`/`ep-sess-cand-r2`, and
+`ep-sess-base-r3`/`ep-sess-cand-r3`. `TestExpertParallelMatchesCPU`,
+`TestExpertParallelBatchMatchesCPU` and `TestExpertParallelPagedCache` pass.
+
 ### EP and context-parallel status
 
 The data-parallel, pipeline-parallel, tensor-parallel and expert-parallel paths are wired into

@@ -1033,17 +1033,20 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 	// Q4_0: 23.2-23.5 tok/s for the spawn path against 39-42 here, at about twice the CPU time
 	// per token.
 	//
-	// Batches stay on the spawn path: this is the shape the session measured and this prototype
-	// wraps only it; a batched pass has its own barrier count and would need its own measurement
-	// before it can claim the same gain. Installing session state on m.run is safe only because a
-	// Model is not safe for concurrent use, which its doc comment already requires.
+	// Plain CPU batches stay on the spawn path: a batched pass has its own barrier count and
+	// would need its own measurement before it can claim the same gain. EP batches are the
+	// exception: their projections and expert FFNs are on the GPU, so the remaining Parallel
+	// work is the per-layer attention head dispatch, where the session removes the spawn cost
+	// (measured on TinyMixtral EP2 batch 8, 666.9-723.3 -> 767.1-805.5 tok/s across three
+	// interleaved rounds). Installing session state on m.run is safe only because a Model is
+	// not safe for concurrent use, which its doc comment already requires.
 	//
 	// A model whose every encoded matrix lives on the device skips the session even for one
 	// sequence: the session's benefit is making the CPU row dots' spawn cost disappear, and
 	// those are exactly the row dots the device took over, so its participants would spin with
 	// no work to wait for. The selective upload keeps q/k/v/o on the CPU, and there the session
 	// is the shape that makes those projections fast.
-	if n == 1 && m.W.Quantized() && !m.gpuCoversAll && (!m.gpuFast || m.gpuFastSession) {
+	if (n == 1 || len(m.ep) > 0) && m.W.Quantized() && !m.gpuCoversAll && (!m.gpuFast || m.gpuFastSession) {
 		var err error
 		m.run.RunSession(func() { err = step() })
 		if err != nil {

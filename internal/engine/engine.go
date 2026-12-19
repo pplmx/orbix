@@ -369,15 +369,16 @@ type Options struct {
 	GPUFast bool
 
 	// GPUFull keeps the whole decode layer on the device. It requires GPUFast, is
-	// non-bit-exact, and refuses QK normalization, softcap, sliding windows and
-	// mixture-of-experts layers. See llama.Options.GPUFull.
+	// non-bit-exact, and refuses QK normalization, softcap, post-norms, sliding windows and
+	// mixture-of-experts layers on the paths that use device attention. See
+	// llama.Options.GPUFull.
 	GPUFull bool
 
-	// GPUDevices selects pipeline-parallel stages, one device per stage. It requires
-	// Parallel == "pp", GPUFull and GPUFast; GPUDevice must stay nil. See
-	// llama.Options.GPUDevices.
+	// GPUDevices selects the devices for the multi-device strategy in Parallel. It requires
+	// GPUFast; PP/TP/DCP also require GPUFull, while EP rejects GPUFull; GPUDevice must stay
+	// nil. See llama.Options.GPUDevices.
 	GPUDevices []int
-	// Parallel is the multi-device strategy. "pp" is implemented; empty is single-device.
+	// Parallel is the multi-device strategy: pp, tp, ep or dcp; empty is single-device.
 	Parallel string
 }
 

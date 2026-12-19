@@ -169,16 +169,17 @@ func parseGPUDevices(spec string) ([]int, error) {
 	return out, nil
 }
 
-// gpuFullFlag registers --gpu-full, the experimental single-sequence path that keeps device
-// KV/attention and the FFN gate/up to SiLU to down segment on the GPU. It is a separate opt-in
-// from --gpu-fast because it refuses models with QK norm, softcap, sliding windows or MoE, and
-// because it is not bit-exact. The command validators require both --gpu-fast and --gpu-device.
+// gpuFullFlag registers --gpu-full, the whole-layer device path used by single-device, PP, TP
+// and DCP. It is a separate opt-in from --gpu-fast because it refuses models with QK norm,
+// softcap, post-norms, sliding windows or MoE and because it is not bit-exact. The command
+// validators require both --gpu-fast and --gpu-device (or --gpu-devices with a non-EP mode).
 func gpuFullFlag(fs *flag.FlagSet) *bool {
 	return fs.Bool("gpu-full", false,
 		"keep the whole layer on the GPU for up to eight live sequences: device KV/attention, "+
 			"RMSNorm/residual, qkv/o, FFN gate/up to SiLU to down and the final norm/lm_head; "+
 			"requires --gpu-fast and --gpu-device. Non-bit-exact; refuses QK norm, attention "+
-			"softcap, sliding windows and mixture-of-experts models; device prefill, sampling on the host")
+			"softcap, post-norms, sliding windows and mixture-of-experts models; device prefill, "+
+			"sampling on the host")
 }
 
 // gpuDeviceOption maps --gpu-device's -1 sentinel onto the options pointer: nil is the CPU.

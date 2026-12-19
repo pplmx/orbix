@@ -180,4 +180,7 @@ ceiling of each.
 [`internal/parallel`](../internal/parallel/doc.go) is a planner, not a backend: it computes
 contiguous expert shards and prefill/KV context chunks and is tested without a CUDA context.
 `internal/llama` consumes PlanExperts in EP and PlanKVHeads in DCP; PP, TP and DCP's serving
-paths stay in `internal/llama`, and PCP remains a sequential CPU prototype.
+paths stay in `internal/llama`, and PCP remains a sequential CPU prototype. EP exchanges each
+layer's expert rows between rank 0 and the owners with NCCL Send/Recv when the library is present
+and falls back to host dispatch otherwise; [Performance](performance.md#expert-parallel) records
+the backend and its limits.

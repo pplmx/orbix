@@ -983,7 +983,8 @@ the load path: PP/TP/DCP/single-device GPUFull refuses QK normalization, attenti
 post-norms, sliding windows and mixture-of-experts layers; EP refuses a dense model
 (`llama: EP requires a mixture-of-experts model`); DCP is hard-wired to two ranks with an even
 q/KV head split and requires NCCL. TP device prefill requires NCCL; without NCCL TP prefills on
-the CPU and uploads KV.
+the CPU and uploads KV. EP exchanges rows between rank 0 and the expert owners with grouped NCCL
+Send/Recv when `libnccl.so.2` is present and falls back to the host dispatch without it.
 [Performance](performance.md#pipeline-parallel) has the measured throughput and per-card memory
 for each path. The shapes are Qwen2.5-0.5B Q4_0 (EP: TinyMixtral Q8_0) on A100-SXM4-80GB, so
 they size a deployment; they do not promise it.
@@ -1134,7 +1135,8 @@ GPU load is seconds on the measured checkpoints, so a pod still starting after t
 larger model or stuck in upload. `kubectl describe pod` saying `insufficient nvidia.com/gpu` is
 a pool-size or node-selector problem, not an inference one. A Ready pod's startup banner names
 the active path: `gpu-device`/`gpu-full`, `gpu-pp: stage ...`, `gpu-tp: rank ...`, `gpu-ep:
-rank ...` or `gpu-dcp: rank ...`; a TP banner also says `(NCCL)` or `(host all-reduce)`.
+rank ...` or `gpu-dcp: rank ...`; a TP banner also says `(NCCL)` or `(host all-reduce)`, and
+the EP `gpu-full` line names `NCCL Send/Recv` or `host dispatch`.
 
 **Device out of memory.** The load fails with a CUDA out-of-memory while uploading fast weights
 or allocating the eight KV slots. Because the slots are fixed, lowering `--max-active` does not
@@ -1144,8 +1146,9 @@ instead shows `OOMKilled` and the container limit in `kubectl describe`; raise
 `resources.memory` (the `ep2` values are a starting point) and re-measure in the pod.
 
 **NCCL fails to initialize.** DCP refuses to load without the library (`llama: DCP requires
-libnccl.so.2 for the o all-reduce`); TP falls back to the host all-reduce only when the library
-is *missing*, and fails the load on a real NCCL error (`llama: TP NCCL rank N: ...`). Common
+libnccl.so.2 for the o all-reduce`); TP and EP fall back to their host paths only when the
+library is *missing*, and fail the load on a real NCCL error (`llama: TP NCCL rank N: ...`,
+`llama: EP NCCL rank N: ...`). Common
 causes are a `/dev/shm` below what NCCL needs (fix with the overlay's memory emptyDir), a driver
 and CUDA runtime that do not agree, or the ranks not seeing the same cards. `NCCL_DEBUG=INFO` on
 the container prints NCCL's own diagnosis; a working TP pod then banners `NCCL`.

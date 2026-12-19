@@ -1,9 +1,12 @@
 package llama
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"sync"
 
+	"github.com/pplmx/orbix/internal/nccl"
 	"github.com/pplmx/orbix/internal/parallel"
 	"github.com/pplmx/orbix/internal/qmat"
 )
@@ -11,7 +14,9 @@ import (
 // enableEP opens one GPU per expert-parallel rank. Attention, the router and the residual stay
 // on the CPU; each rank holds only its contiguous expert slice (gate/up/down, widened to F32).
 // Routing is per token, so the decode path sends each selected expert's input to its owner rank
-// and sums the returned hidden rows on the host.
+// and sums the returned hidden rows on the host. With NCCL the row exchange between rank 0 and
+// the expert owners uses grouped Send/Recv on each rank's primary context; without it the host
+// dispatches the owner GPUs directly.
 func (m *Model) enableEP(devices []int) error {
 	cfg := m.W.Config
 	if cfg.Experts <= 0 {
@@ -46,6 +51,7 @@ func (m *Model) enableEP(devices []int) error {
 	}
 	ranks := make([]*qmat.GPU, 0, len(devices))
 	dense := make([]*qmat.Matrix, 0, cfg.Layers*4+1)
+	useNCCL := nccl.Available()
 	fail := func(err error) error {
 		for _, g := range ranks {
 			_ = g.Close()
@@ -53,7 +59,13 @@ func (m *Model) enableEP(devices []int) error {
 		return err
 	}
 	for r, dev := range devices {
-		g, err := qmat.OpenGPU(dev)
+		open := qmat.OpenGPU
+		if useNCCL {
+			// NCCL creates its communicator on the primary context; an explicit context would put
+			// the communicator in a different address space from the uploaded weights.
+			open = qmat.OpenGPUPrimary
+		}
+		g, err := open(dev)
 		if err != nil {
 			return fail(fmt.Errorf("llama: EP rank %d: %w", r, err))
 		}
@@ -105,6 +117,26 @@ func (m *Model) enableEP(devices []int) error {
 			return fail(fmt.Errorf("llama: EP rank %d init: %w", r, err))
 		}
 	}
+	if useNCCL {
+		id, err := nccl.GetUniqueID()
+		if err != nil {
+			return fail(fmt.Errorf("llama: EP NCCL id: %w", err))
+		}
+		errs := make(chan error, len(ranks))
+		var wg sync.WaitGroup
+		for i, g := range ranks {
+			wg.Go(func() {
+				if err := g.InitNCCL(i, len(ranks), id); err != nil {
+					errs <- fmt.Errorf("llama: EP NCCL rank %d: %w", i, err)
+				}
+			})
+		}
+		wg.Wait()
+		close(errs)
+		if err := <-errs; err != nil {
+			return fail(err)
+		}
+	}
 	// q/k/v share the attention input, so the three projections are uploaded as one group and
 	// one batched GEMM per layer replaces three upload/GEMM/download dispatches. A layer with
 	// any widened projection keeps the per-matrix path for whichever tensors stayed encoded.
@@ -150,6 +182,7 @@ func (m *Model) enableEP(devices []int) error {
 	m.epOwner = owner
 	m.epLocal = local
 	m.epShards = shards
+	m.epNCCL = useNCCL
 	m.epDenseFast = make(map[*qmat.Matrix]struct{}, len(dense))
 	for _, q := range dense {
 		m.epDenseFast[q] = struct{}{}
@@ -247,11 +280,80 @@ func routeEPGroups(shards []parallel.ExpertShard, work []epGroupWork) ([][]int, 
 	return byRank, nil
 }
 
+// epExchangePlan returns a copy of byRank with each rank's work indices in ascending expert
+// order. The NCCL exchange sends rows per local expert in that order, so packing and unpacking
+// both use this plan rather than the caller's work order.
+func epExchangePlan(work []epGroupWork, byRank [][]int) [][]int {
+	out := make([][]int, len(byRank))
+	for r, idxs := range byRank {
+		if len(idxs) == 0 {
+			continue
+		}
+		cp := append([]int(nil), idxs...)
+		slices.SortFunc(cp, func(a, b int) int { return cmp.Compare(work[a].expert, work[b].expert) })
+		out[r] = cp
+	}
+	return out
+}
+
+// epExchangeInputs packs one layer's work for rank 0's ExpertFFNExchangeNCCL call: rank-major
+// local-expert entries and a flat activation clipped to each entry's rows. plan is epExchangePlan
+// over the same work, and local maps global expert ids to the owner's local index.
+func epExchangeInputs(work []epGroupWork, plan [][]int, local []int, hidden int) ([][]qmat.EPExpertWork, []float32) {
+	xwork := make([][]qmat.EPExpertWork, len(plan))
+	total := 0
+	for _, idxs := range plan {
+		for _, i := range idxs {
+			total += work[i].n
+		}
+	}
+	flat := make([]float32, total*hidden)
+	off := 0
+	for r, idxs := range plan {
+		for _, i := range idxs {
+			w := work[i]
+			copy(flat[off*hidden:(off+w.n)*hidden], w.x[:w.n*hidden])
+			xwork[r] = append(xwork[r], qmat.EPExpertWork{Expert: local[w.expert], Rows: w.n})
+			off += w.n
+		}
+	}
+	return xwork, flat
+}
+
+// splitEPExchange unpacks rank 0's rank-major exchange result back into each work entry's rows.
+func splitEPExchange(flatOut []float32, work []epGroupWork, plan [][]int, hidden int) ([][][]float32, error) {
+	total := 0
+	for _, idxs := range plan {
+		for _, i := range idxs {
+			total += work[i].n
+		}
+	}
+	if len(flatOut) != total*hidden {
+		return nil, fmt.Errorf("llama: EP exchange returned %d values for %d rows, want %d",
+			len(flatOut), total, total*hidden)
+	}
+	res := make([][][]float32, len(work))
+	off := 0
+	for _, idxs := range plan {
+		for _, i := range idxs {
+			n := work[i].n
+			rows := make([][]float32, n)
+			for k := range n {
+				rows[k] = append([]float32(nil), flatOut[(off+k)*hidden:(off+k+1)*hidden]...)
+			}
+			res[i] = rows
+			off += n
+		}
+	}
+	return res, nil
+}
+
 // runEPGroups dispatches each expert group to its owner rank's GPU. Work is grouped per owner
 // rank, and each rank's local experts are concatenated into one activation buffer so a single
 // ExpertFFNBatchMany dispatch serves every local expert: one upload, one download, one stream
 // sync. Results keep the input work order, so the caller accumulates in the same deterministic
-// order the serial CPU loop used.
+// order the serial CPU loop used. With NCCL, rank 0 sends each owner its rows and receives the
+// results in one grouped exchange per phase; the host path below remains the no-NCCL fallback.
 func (m *Model) runEPGroups(l int, work []epGroupWork) ([][][]float32, error) {
 	if len(work) == 0 {
 		return nil, nil
@@ -260,6 +362,25 @@ func (m *Model) runEPGroups(l int, work []epGroupWork) ([][][]float32, error) {
 	byRank, err := routeEPGroups(m.epShards, work)
 	if err != nil {
 		return nil, err
+	}
+	if m.epNCCL {
+		hidden := m.W.Config.Hidden
+		plan := epExchangePlan(work, byRank)
+		xwork, flat := epExchangeInputs(work, plan, m.epLocal, hidden)
+		var flatOut []float32
+		err := m.tpRanksOn(m.ep, func(r int, g *qmat.GPU) error {
+			if r == 0 {
+				out, err := g.ExpertFFNExchangeNCCL(l, m.epWidths, xwork, flat)
+				flatOut = out
+				return err
+			}
+			_, err := g.ExpertFFNExchangeNCCL(l, m.epWidths, nil, nil)
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
+		return splitEPExchange(flatOut, work, plan, hidden)
 	}
 	var wg sync.WaitGroup
 	errs := make(chan error, len(m.ep))
@@ -306,6 +427,10 @@ func (m *Model) runEPGroups(l int, work []epGroupWork) ([][][]float32, error) {
 	}
 	return res, nil
 }
+
+// EPNCCL reports whether the expert-parallel path exchanges rows with NCCL rather than the host
+// dispatch fallback.
+func (m *Model) EPNCCL() bool { return m.epNCCL }
 
 // EPGPUStats returns one counter snapshot per EP rank.
 func (m *Model) EPGPUStats() []qmat.GPUStats {

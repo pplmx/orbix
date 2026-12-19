@@ -16,6 +16,7 @@ type gpuBannerInfo struct {
 	dcpKV     int
 	ep        []qmat.GPUStats
 	epExperts [][]int
+	epNCCL    bool
 	tp        []qmat.GPUStats
 	tpWidths  []int
 	tpHeads   []int
@@ -39,6 +40,7 @@ func gpuBannerInfoFor(m *llama.Model) gpuBannerInfo {
 	if ep := m.EPGPUStats(); len(ep) > 0 {
 		info.ep = ep
 		info.epExperts = m.EPExperts()
+		info.epNCCL = m.EPNCCL()
 		return info
 	}
 	if tp := m.TPGPUStats(); len(tp) > 0 {
@@ -74,11 +76,15 @@ func gpuBannerLines(info gpuBannerInfo, gpuFull bool) []string {
 		}
 		add("gpu-full:   decode-context-parallel attention, %d ranks (non-bit-exact)", len(info.dcp))
 	case len(info.ep) > 0:
+		backend := "host dispatch"
+		if info.epNCCL {
+			backend = "NCCL Send/Recv"
+		}
 		for i, st := range info.ep {
 			add("gpu-ep:     rank %d device %d experts %v, %s fast weights",
 				i, st.Device, info.epExperts[i], humanBytes(st.FastWeightBytes))
 		}
-		add("gpu-full:   expert-parallel FFN, CPU attention/router, %d ranks (non-bit-exact)", len(info.ep))
+		add("gpu-full:   expert-parallel FFN, CPU attention/router, %d ranks (%s; non-bit-exact)", len(info.ep), backend)
 	case len(info.tp) > 0:
 		backend := "host all-reduce"
 		if info.tpNCCL {

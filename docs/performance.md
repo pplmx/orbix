@@ -2291,10 +2291,17 @@ recorded in the historical numbers below.
 
 A decode step computes the router and attention on the CPU, batches rows by owner rank into
 grouped expert GEMMs, and sums the returned hidden rows with the routing weight on the host.
-The host dispatch is still the all-to-all transport: there is no NCCL all-to-all and the dense
-projections are replicated or rank-0 uploaded rather than expert-sharded. The initial prototype
-processed batch rows one at a time; later sections record the grouped batch path and its
-measurements.
+With `libnccl.so.2` present (`qmat.ExpertFFNExchangeNCCL`), rank 0 holds the batch and each
+layer's row exchange between rank 0 and the expert owners runs as grouped NCCL Send/Recv on every
+rank's primary context: a metadata group carries each owner its local-expert row counts, then a
+payload group sends its rows and a return group brings the expert outputs back. A peer with no
+rows gets zero counts and adds no payload or return operation, and rank 0 adds none for it;
+rank 0's own experts run locally without a transfer. Without NCCL the host dispatch above
+remains the fallback, and the startup banner names the backend (`NCCL Send/Recv` or `host
+dispatch`). There is still no NCCL
+all-to-all — this is point-to-point between rank 0 and each owner — and the dense projections are
+replicated or rank-0 uploaded rather than expert-sharded. The initial prototype processed batch
+rows one at a time; later sections record the grouped batch path and its measurements.
 
 ### Correctness
 
@@ -2317,17 +2324,15 @@ reached 162 tok/s. Batch 8 measured about **115-121 tok/s** against **45.1 tok/s
 figures then fell as low as 21 tok/s and some model opens failed with CUDA out-of-memory, while
 the CPU reference stayed stable. Treat the EP figures as provisional and rerun on an idle pair:
 `ORBIX_EP_MODEL=/tmp/orbix-models/tiny-mixtral-q8.gguf ORBIX_BENCH_BATCH=8 go test ./internal/llama -run '^$' -bench BenchmarkExpertParallel -benchtime=2s -count=3`.
-The bottleneck is the host per-expert dispatch and the CPU attention/router, not the expert GEMVs;
-batch 8 amplifies the dispatch count instead of batching it.
+Those figures predate the NCCL expert exchange and reflect the older host per-expert dispatch;
+the remaining CPU work is attention and the router.
 
 CLI smoke: EP2 serve answered a completion with 200 and shut down cleanly; the banner names each
 rank's devices and expert ids. Errors are explicit: EP refuses a dense model, a repeated device,
 or a rank count outside 2..Experts.
 
-Limitations and next steps: replace the host dispatch with NCCL all-to-all, move attention and
-the router to the GPU, and measure again. This prototype proves the sharding and routing
-arithmetic; it is not a
-throughput claim.
+Limitations and next steps: move attention and the router to the GPU, and measure again. The
+sharding and routing arithmetic is what this prototype proves; it is not a throughput claim.
 
 ## Decode context parallel
 

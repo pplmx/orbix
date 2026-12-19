@@ -2,6 +2,9 @@ package llama
 
 import (
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -424,12 +427,12 @@ func TestDecodeContextParallelFixture(t *testing.T) {
 
 // TestExpertParallelFixture checks EP2 on a synthetic mixture-of-experts fixture with 4 experts
 // and top-2 routing. The expert stacks stay F32 and the dense projections and router are
-// quantized, as in the real TinyMixtral checkpoint, so this keeps the routing split, the host
-// expert dispatch and the dense EP fast path covered on any two CUDA devices without downloading
-// a model. EP's host dispatch needs no NCCL, so the test does not skip when the library is
-// absent. It runs prefill and batch 1, 2, 4 and 8 decode steps against the quantized CPU
-// reference, and checks each EP rank's GPU calls and rows advanced so a silent fallback to CPU
-// experts cannot pass.
+// quantized, as in the real TinyMixtral checkpoint, so this keeps the routing split, the expert
+// exchange and the dense EP fast path covered on any two CUDA devices without downloading a
+// model. With NCCL available the ranks exchange rows with grouped Send/Recv; without it the host
+// dispatch runs and the test does not skip. It runs prefill and batch 1, 2, 4 and 8 decode steps
+// against the quantized CPU reference, and checks each EP rank's GPU calls and rows advanced so
+// a silent fallback to CPU experts cannot pass.
 func TestExpertParallelFixture(t *testing.T) {
 	if !cuda.Available() {
 		t.Skip("no CUDA driver or device available")
@@ -467,6 +470,10 @@ func TestExpertParallelFixture(t *testing.T) {
 	if got := ep.EPExperts(); len(got) != 2 || !slices.Equal(got[0], []int{0, 1}) || !slices.Equal(got[1], []int{2, 3}) {
 		t.Fatalf("EP expert split = %v, want [[0 1] [2 3]]", got)
 	}
+	if got, want := ep.EPNCCL(), nccl.Available(); got != want {
+		t.Fatalf("EP NCCL exchange = %v, want %v (library availability)", got, want)
+	}
+	t.Logf("expert exchange backend: NCCL=%v", ep.EPNCCL())
 	// Each subtest prefills its prompts on both models and then drives the same greedy token
 	// schedule through DecodeStep, comparing every logits row.
 	for _, batch := range []int{1, 2, 4, 8} {
@@ -548,5 +555,28 @@ func TestExpertParallelFixture(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestExpertParallelHostFallback reruns TestExpertParallelFixture in a child process whose
+// ORBIX_NCCL_LIB points at a missing file, so nccl.Available reports false from the first load
+// and the host dispatch fallback is the one exercised. NCCL is loaded once per process, so the
+// child is the only way to cover both transports in one test binary.
+func TestExpertParallelHostFallback(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !cublas.Available() {
+		t.Skip("EP fast path requires libcublas.so.12")
+	}
+	missing := filepath.Join(t.TempDir(), "missing-libnccl.so.2")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestExpertParallelFixture$", "-test.v=true")
+	cmd.Env = append(os.Environ(), "ORBIX_NCCL_LIB="+missing)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("host-fallback child failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "expert exchange backend: NCCL=false") {
+		t.Fatalf("host-fallback child did not report the host dispatch backend:\n%s", out)
 	}
 }

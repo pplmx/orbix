@@ -289,6 +289,8 @@ func (g *GPU) InitNCCL(rank, nranks int, id nccl.UniqueID) error {
 			return err
 		}
 		st.nccl = comm
+		st.ncclRank = rank
+		st.ncclRanks = nranks
 		return nil
 	})
 }

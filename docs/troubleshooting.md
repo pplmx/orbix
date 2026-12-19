@@ -139,7 +139,7 @@ often holds it, and `just check` can fail inside `internal/cuda` with
 `CUDA_ERROR_OUT_OF_MEMORY` — the tests are fine, the card is not free. The helpers read:
 
 - `ORBIX_CUDA_DEVICE=N` for the single-device tests (`internal/cuda`, `internal/cublas`);
-- `ORBIX_PP_DEVICES=a,b,c,d` for the TP/PP/DCP tests in `internal/llama` (four cards; eight
+- `ORBIX_PP_DEVICES=a,b,c,d` for the TP/PP/EP/DCP tests in `internal/llama` and `internal/qmat` (four cards; eight
   cards also run PP8 and TP8).
 
 If the free cards are 4–7, point the helpers at them:

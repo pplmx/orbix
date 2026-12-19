@@ -74,6 +74,9 @@ type Model struct {
 	epOwner    []int
 	epLocal    []int
 	epShards   []parallel.ExpertShard
+	// epNCCL reports that EP exchanges expert rows with NCCL Send/Recv instead of the host
+	// dispatch. It is set only when every rank initialized its communicator.
+	epNCCL bool
 	// tpWidths is each rank's local FFN width; the counters describe host all-reduce work.
 	tpWidths         []int
 	tpHeads          []int

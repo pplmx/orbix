@@ -1955,7 +1955,7 @@ func TestExpertParallelMatchesCPU(t *testing.T) {
 	}
 }
 
-// TestExpertParallelBatchMatchesCPU checks the EP host dispatch for eight sequences against the
+// TestExpertParallelBatchMatchesCPU checks the EP expert exchange for eight sequences against the
 // quantized CPU reference.
 func TestExpertParallelBatchMatchesCPU(t *testing.T) {
 	path := os.Getenv("ORBIX_EP_MODEL")
@@ -2051,8 +2051,8 @@ func TestExpertParallelBatchMatchesCPU(t *testing.T) {
 }
 
 // BenchmarkExpertParallel compares the quantized CPU reference with EP2 across the two batch
-// shapes the task asks for. Expert dispatch is per selected expert and host-mediated in this
-// prototype, so the numbers are expected to be communication-bound, not a speed claim.
+// shapes the task asks for. The numbers are a measurement record, not a speed claim: attention,
+// the router and sampling stay on the CPU and the expert exchange is point-to-point rank 0 links.
 func BenchmarkExpertParallel(b *testing.B) {
 	path := os.Getenv("ORBIX_EP_MODEL")
 	if path == "" {

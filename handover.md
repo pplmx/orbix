@@ -104,7 +104,7 @@
 | ---- | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | PP   | `internal/llama/gpu.go`、`batch.go`                     | 按层切 stage；batch>1 每序列一 goroutine 重叠；单流仍串行                                                     |
 | TP   | `internal/llama/tp.go`、`qmat/tp.go`、`qmat/prefill.go` | q-head + FFN 分片；decode 每 step 一次 dispatch，batch 内每层一次 collective（`DeviceTPTokensNCCL`）；KV 复制 |
-| EP   | `internal/llama/ep.go`、`qmat/ep.go`                    | expert 分片；attention/router CPU；host per-expert dispatch                                                   |
+| EP   | `internal/llama/ep.go`、`qmat/ep.go`                    | expert 分片；attention/router CPU；NCCL Send/Recv（无 NCCL 时 host dispatch）                                 |
 | DCP  | `internal/llama/dcp.go`、`qmat/prefill.go`              | 2 rank，7 q/1 KV head；prefill FlashAttention + o all-reduce                                                  |
 | PCP  | `internal/llama/pcp.go`                                 | 顺序 K/V all-gather 原型，未接 CLI                                                                            |
 | DP   | `deploy/gpu-parallel/Caddyfile`                         | 多副本，不是单进程张量并行                                                                                    |
@@ -279,10 +279,10 @@ ORBIX_PP_DEVICES=4,5,6,7 ORBIX_CUDA_DEVICE=4 just gpu-test
 
 1. **TP batch-1 已基本追平**：lm_head 词表分片 + TP2/TP4 KV head 分片后 batch-8 442/420 tok/s（单卡 315；该机 run 间波动大，TP2 395–452、TP4 372–425），batch-1 TP2 298、TP4 291（单卡 287）；每秒仍付 48 次 collective（每 step 96/192）。TP2 每卡 7975→4853 MiB，TP4 7485→4409/4387 MiB；TP4 改为 4/3/4/3 分组 q 切分后每 rank 持有一个 KV head；rank 间仍无 overlap。下一步是跨序列 overlap 与 P2P。
 2. **PP 单流慢**：流水气泡；batch-8 才有收益；stage 间 hidden 走 host；单条长 prompt 跨 4 stage 串行，serve 长 prompt 反慢于单卡。
-3. **EP attention/router 在 CPU**：per-expert host dispatch，无 grouped expert GEMM。
+3. **EP attention/router 在 CPU**：rank 0 与各 owner 间用成组 NCCL Send/Recv 交换专家行（无 NCCL 回退到 host dispatch），attention 与 router 仍在 CPU。
 4. **DCP 固定 2 rank**：FFN/norm 复制；decode 仍需每层 o collective；不是吞吐路径（serve 并发 8 约单卡 0.53×）。
 5. **PCP 未 wired**：顺序原型，不是真并行。
-6. **prefill 只覆盖单序列**；单卡、PP4、TP2/TP4、DCP2 已 GPU 化，EP 仍 CPU。开 `--prefix-cache` 时 prefill 会退回 CPU 并在 decode 前 upload，因为 prefix index 共享的是 host KV block。
+6. **prefill 只覆盖单序列**；单卡、PP4、TP2/TP4、DCP2 已 GPU 化，EP 的 attention/prefix 仍在 CPU。开 `--prefix-cache` 时 prefill 会退回 CPU 并在 decode 前 upload，因为 prefix index 共享的是 host KV block。
 7. **低精度全部不达标**：见 §6；不要保留未验证开关。
 8. **默认 Caddyfile 无 API key/TLS**；生产用 `Caddyfile.secure` + 每个后端 `--api-key-file`。CPU 副本上验证过 401/200/限流/轮换；2026-12-15 又在 2×TP2 GPU 池上验证了 TLS + key + kill 故障切换（160/160 200），并验证 key SIGHUP（旧 key 401、新 key 200）与证书 reload（序列号变化、请求仍 200）；reload 必须带 `ORBIX_TLS_*` 环境变量，否则适配失败保留旧证书。限流**按后端进程**计：单后端 1 req/s、burst 1 时 200/429/429/429，两副本各放行一次，池级目标要除以副本数。
 9. **GPU 镜像未 push**；K8s overlay 未实际 apply；Podman 只读根+GPU 未端到端验证。

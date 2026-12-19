@@ -40,8 +40,8 @@ func TestGPUBannerLinesParallelModes(t *testing.T) {
 		},
 		{
 			"ep",
-			gpuBannerInfo{ep: []qmat.GPUStats{{Device: 4}, {Device: 5}}, epExperts: [][]int{{0, 1}, {2, 3}}},
-			[]string{"gpu-ep:     rank 0 device 4 experts [0 1]", "rank 1 device 5 experts [2 3]", "expert-parallel FFN, CPU attention/router, 2 ranks"},
+			gpuBannerInfo{ep: []qmat.GPUStats{{Device: 4}, {Device: 5}}, epExperts: [][]int{{0, 1}, {2, 3}}, epNCCL: true},
+			[]string{"gpu-ep:     rank 0 device 4 experts [0 1]", "rank 1 device 5 experts [2 3]", "expert-parallel FFN, CPU attention/router, 2 ranks (NCCL Send/Recv; non-bit-exact)"},
 		},
 		{
 			"tp",

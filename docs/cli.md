@@ -165,9 +165,11 @@ to `--parallel`; [Performance](performance.md#prefill-context-parallel) has the 
 
 `--parallel ep` is the mixture-of-experts prototype: `--gpu-devices 4,5` gives each rank a
 contiguous half of the experts, while attention, the router and sampling stay on the CPU. It
-requires `--gpu-fast` and rejects `--gpu-full`; the host routes each selected expert's input to
-its owner and sums the returned hidden rows. [Performance](performance.md#expert-parallel) has
-the TinyMixtral correctness/memory/throughput data and the dispatch bottleneck.
+requires `--gpu-fast` and rejects `--gpu-full`. With `libnccl.so.2` present, rank 0 exchanges each
+expert's rows with its owner through grouped NCCL Send/Recv on the primary context, and the
+banner names `NCCL Send/Recv`; without the library the host routes each selected expert's input to
+its owner instead and sums the returned hidden rows. [Performance](performance.md#expert-parallel)
+has the TinyMixtral correctness/memory/throughput data and the dispatch bottleneck.
 
 A one-off `bench` prints `first token:` -- the same latency the suite's FIRST column reports --
 and, when `--gpu-device` is on, a closing `gpu:` line with the device's dispatch, kernel and row

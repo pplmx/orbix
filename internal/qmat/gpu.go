@@ -103,8 +103,11 @@ type gpuState struct {
 	fast *fastState
 	// attn is the optional device-KV attention state; nil unless InitDeviceAttention ran.
 	attn *deviceAttentionState
-	// nccl is the optional tensor-parallel communicator, created on this worker's context.
-	nccl *nccl.Comm
+	// nccl is the optional communicator shared with TP, DCP and EP, created on this worker's
+	// primary context.
+	nccl      *nccl.Comm
+	ncclRank  int
+	ncclRanks int
 	// ep is the optional expert-parallel FFN state.
 	ep *epState
 	// prefill holds the batched device-prefill activation buffers.
@@ -132,9 +135,9 @@ type gpuMatrix struct {
 // --gpu-device that silently ran on the CPU would be a measurement of the wrong thing.
 func OpenGPU(device int) (*GPU, error) { return openGPU(device, false) }
 
-// OpenGPUPrimary opens a worker on the device's primary context. The tensor-parallel path uses
-// it because NCCL creates and all-reduces on the primary context; an explicit context would make
-// NCCL operate on a different address space.
+// OpenGPUPrimary opens a worker on the device's primary context. NCCL creates and communicates
+// on the primary context, so the TP, DCP and EP paths that use it open their workers this way;
+// an explicit context would put the communicator in a different address space from the weights.
 func OpenGPUPrimary(device int) (*GPU, error) { return openGPU(device, true) }
 
 func openGPU(device int, primary bool) (*GPU, error) {

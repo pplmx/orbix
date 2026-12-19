@@ -122,21 +122,21 @@ func gpuFastFlag(fs *flag.FlagSet) *bool {
 			"Attention, prefill and batches stay on the CPU; measure the checkpoint before choosing it")
 }
 
-// gpuDevicesFlag registers the pipeline-parallel device list. The empty default is the
-// single-device path; a comma-separated list requires --parallel pp and the whole-layer flags.
+// gpuDevicesFlag registers the parallel device list. The empty default is the single-device
+// path; a comma-separated list requires --parallel and the mode's fast/full prerequisites.
 func gpuDevicesFlag(fs *flag.FlagSet) *string {
 	return fs.String("gpu-devices", "",
-		"comma-separated CUDA devices for pp/tp parallelism, e.g. 4,5,6,7; requires "+
-			"--parallel pp, --gpu-fast and --gpu-full, and is exclusive with --gpu-device")
+		"comma-separated CUDA devices for a parallel strategy, e.g. 4,5,6,7; requires "+
+			"--parallel and the strategy's prerequisite flags, and is exclusive with --gpu-device")
 }
 
 // parallelFlag registers the multi-device strategy name. PP, TP, EP and DCP are wired into the
-// engine; PCP remains an experiment.
+// engine; PCP is an internal CPU prototype and not accepted by the CLI.
 func parallelFlag(fs *flag.FlagSet) *string {
 	return fs.String("parallel", "",
 		"multi-device strategy: pp (pipeline), tp (q-head/FFN shards), ep (expert shards) "+
-			"or dcp (decode context parallel KV heads); pcp is experimental; empty means the "+
-			"single-device --gpu-device and --gpu-full path")
+			"or dcp (decode context parallel KV heads); empty means the single-device "+
+			"--gpu-device and --gpu-full path")
 }
 
 // parseGPUDevices turns "4,5,6,7" into a slice, refusing negatives, duplicates and empty

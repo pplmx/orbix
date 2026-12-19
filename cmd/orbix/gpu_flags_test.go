@@ -190,7 +190,7 @@ func TestTensorParallelFlags(t *testing.T) {
 					t.Fatalf("%s -h: %v", command, err)
 				}
 			})
-			if !strings.Contains(out, "tp") {
+			if !strings.Contains(out, "tp (q-head/FFN shards)") {
 				t.Errorf("%s help does not mention the tp strategy:\n%s", command, out)
 			}
 		})
@@ -217,7 +217,7 @@ func TestExpertParallelFlags(t *testing.T) {
 					t.Fatalf("%s -h: %v", command, err)
 				}
 			})
-			if !strings.Contains(out, "ep") {
+			if !strings.Contains(out, "ep (expert shards)") {
 				t.Errorf("%s help does not mention ep:\n%s", command, out)
 			}
 		})
@@ -244,7 +244,7 @@ func TestDecodeContextParallelFlags(t *testing.T) {
 					t.Fatalf("%s -h: %v", command, err)
 				}
 			})
-			if !strings.Contains(out, "dcp") {
+			if !strings.Contains(out, "dcp (decode context parallel KV heads)") {
 				t.Errorf("%s help does not mention dcp:\n%s", command, out)
 			}
 		})
@@ -284,6 +284,23 @@ func TestExpertParallelRejectsGPUFull(t *testing.T) {
 				"--gpu-devices", "4,5", "--parallel", "ep", "--gpu-fast", "--gpu-full"})
 			if err == nil || !strings.Contains(err.Error(), "does not support --gpu-full") {
 				t.Fatalf("error = %v, want the EP/GPUFull rejection", err)
+			}
+			if strings.Contains(err.Error(), "no such file") {
+				t.Fatalf("the checkpoint was opened before flags were validated: %v", err)
+			}
+		})
+	}
+}
+
+// TestParallelRejectsPCP pins the explicit CLI boundary: PCP is an internal prototype and must
+// not be accepted through --parallel, even though the help no longer advertises it.
+func TestParallelRejectsPCP(t *testing.T) {
+	for _, command := range []string{"serve", "bench"} {
+		t.Run(command, func(t *testing.T) {
+			err := run([]string{command, "--model", "/nonexistent/pcp-check.gguf",
+				"--gpu-devices", "4,5", "--parallel", "pcp"})
+			if err == nil || !strings.Contains(err.Error(), "use pp, tp, ep or dcp") {
+				t.Fatalf("error = %v, want the supported-mode list", err)
 			}
 			if strings.Contains(err.Error(), "no such file") {
 				t.Fatalf("the checkpoint was opened before flags were validated: %v", err)

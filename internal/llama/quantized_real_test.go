@@ -620,14 +620,11 @@ func TestPipelineParallelMatchesSingle(t *testing.T) {
 	path := realModelPath(t)
 	all := gpuParallelDevices(t, 4)
 	cfgDevice := all[3]
-	cfg := Config{}
-	_ = cfg
-
 	ref, err := NewWithOptions(path, Options{Workers: 32, GPUDevice: &cfgDevice, GPUFast: true, GPUFull: true})
 	if err != nil {
 		t.Fatalf("single reference load: %v", err)
 	}
-	cfg = ref.Config()
+	cfg := ref.Config()
 	prompt := make([]int32, 16)
 	for i := range prompt {
 		prompt[i] = int32((i*7 + 3) % cfg.VocabSize)

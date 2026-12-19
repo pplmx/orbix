@@ -2272,8 +2272,10 @@ heads into contiguous context chunks (`PlanContext`, `PlanKVHeads`). EP uses `Pl
 DCP uses `PlanKVHeads`; the planners reject empty ranges, duplicate expert ids and out-of-range
 experts, and their tests cover completeness and remainders without a CUDA context.
 
-PCP is a sequential CPU prototype (`PrefillContextParallel2`, not CLI-wired). DCP's measurements
-are in the section below; the planner tests alone are not an inference speed result.
+PCP is a sequential CPU prototype (`PrefillContextParallel2`, not CLI-wired); `validateServeFlags`
+and `validateBenchFlags` reject `--parallel pcp`, and `TestServeRejectsFlagCombinationsThatCannotWork`
+plus `TestBenchRejectsFlagsItWouldIgnore` pin the anti-wiring. DCP's measurements are in the section
+below; the planner tests alone are not an inference speed result.
 
 ## Expert parallel
 

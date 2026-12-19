@@ -7,6 +7,7 @@ import (
 
 	"github.com/pplmx/orbix/internal/cuda"
 	"github.com/pplmx/orbix/internal/gguftest"
+	"github.com/pplmx/orbix/internal/nccl"
 )
 
 // TestModelCloseCPUPathDoesNothing pins the lifecycle contract that lets every caller defer
@@ -282,4 +283,138 @@ func TestValidateDeviceAttentionModelNamesEveryUnsupportedFeature(t *testing.T) 
 	if err := validateDeviceAttentionModel(base, "testmode"); err != nil {
 		t.Fatalf("plain config rejected: %v", err)
 	}
+}
+
+// TestPipelineParallelFixture checks the PP2/PP4 device path on a synthetic quantized fixture.
+// Like the TP fixture it needs no downloaded checkpoint, so a regression in stage dispatch or
+// the batched decode return path fails on any CUDA host instead of only on a full model machine.
+func TestPipelineParallelFixture(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64}
+	path := writeQuantizedTiny(t, c, denseProjections(c.layers))
+	devices := gpuParallelDevices(t, 2)
+	refDev := devices[1]
+	ref, err := NewWithOptions(path, Options{Workers: 4, GPUDevice: &refDev, GPUFast: true, GPUFull: true, gpuAll: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	cfg := ref.Config()
+	prompt := make([]int32, 8)
+	for i := range prompt {
+		prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+	refCache, err := NewKVCache(cfg, c.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := ref.Prefill(refCache, prompt, 0)
+	if err != nil {
+		t.Fatalf("reference prefill: %v", err)
+	}
+	const steps = 3
+	wantSteps := make([][]float32, steps)
+	token := argmax(want)
+	for s := range steps {
+		out, err := ref.DecodeStep([]Cache{refCache}, []int32{token})
+		if err != nil {
+			t.Fatalf("reference step %d: %v", s, err)
+		}
+		wantSteps[s] = append([]float32(nil), out...)
+		token = argmax(out)
+	}
+	if err := ref.Close(); err != nil {
+		t.Fatalf("reference Close: %v", err)
+	}
+	for _, stages := range []int{2} {
+		t.Run(fmt.Sprintf("pp%d", stages), func(t *testing.T) {
+			m, err := NewWithOptions(path, Options{Workers: 4, GPUFast: true, GPUFull: true,
+				GPUDevices: devices[:stages], Parallel: "pp"})
+			if err != nil {
+				t.Fatalf("PP load: %v", err)
+			}
+			t.Cleanup(func() { _ = m.Close() })
+			cache, err := NewKVCache(cfg, c.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := m.Prefill(cache, prompt, 0)
+			if err != nil {
+				t.Fatalf("PP prefill: %v", err)
+			}
+			compareLogits(t, fmt.Sprintf("PP%d prefill", stages), want, got)
+			token := argmax(want)
+			for s := range steps {
+				out, err := m.DecodeStep([]Cache{cache}, []int32{token})
+				if err != nil {
+					t.Fatalf("PP%d step %d: %v", stages, s, err)
+				}
+				compareLogits(t, fmt.Sprintf("PP%d step %d", stages, s), wantSteps[s], out)
+				if argmax(out) != argmax(wantSteps[s]) {
+					t.Fatalf("PP%d step %d greedy differs", stages, s)
+				}
+				token = argmax(out)
+			}
+		})
+	}
+}
+
+// TestDecodeContextParallelFixture checks DCP2 on the synthetic quantized fixture. Two ranks
+// split q/KV heads and all-reduce o; the fixture stays small enough to run on any two CUDA
+// devices without downloading a model.
+func TestDecodeContextParallelFixture(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !nccl.Available() {
+		t.Skip("DCP requires libnccl.so.2")
+	}
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64}
+	path := writeQuantizedTiny(t, c, denseProjections(c.layers))
+	devices := gpuParallelDevices(t, 2)
+	refDev := devices[1]
+	ref, err := NewWithOptions(path, Options{Workers: 4, GPUDevice: &refDev, GPUFast: true, GPUFull: true, gpuAll: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	cfg := ref.Config()
+	prompt := make([]int32, 8)
+	for i := range prompt {
+		prompt[i] = int32((i*5 + 3) % cfg.VocabSize)
+	}
+	refCache, err := NewKVCache(cfg, c.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := ref.Prefill(refCache, prompt, 0)
+	if err != nil {
+		t.Fatalf("reference prefill: %v", err)
+	}
+	dcp, err := NewWithOptions(path, Options{Workers: 4, GPUFast: true, GPUFull: true,
+		GPUDevices: devices[:2], Parallel: "dcp"})
+	if err != nil {
+		t.Fatalf("DCP load: %v", err)
+	}
+	t.Cleanup(func() { _ = dcp.Close() })
+	cache, err := NewKVCache(cfg, c.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := dcp.Prefill(cache, prompt, 0)
+	if err != nil {
+		t.Fatalf("DCP prefill: %v", err)
+	}
+	compareLogits(t, "DCP2 prefill", want, got)
+	token := argmax(want)
+	wantStep, err := ref.DecodeStep([]Cache{refCache}, []int32{token})
+	if err != nil {
+		t.Fatalf("reference step: %v", err)
+	}
+	out, err := dcp.DecodeStep([]Cache{cache}, []int32{token})
+	if err != nil {
+		t.Fatalf("DCP step: %v", err)
+	}
+	compareLogits(t, "DCP2 step", append([]float32(nil), wantStep...), out)
 }

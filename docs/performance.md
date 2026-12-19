@@ -2236,6 +2236,30 @@ Ledger records: `ep-sess-base-r1`/`ep-sess-cand-r1`, `ep-sess-base-r2`/`ep-sess-
 `ep-sess-base-r3`/`ep-sess-cand-r3`. `TestExpertParallelMatchesCPU`,
 `TestExpertParallelBatchMatchesCPU` and `TestExpertParallelPagedCache` pass.
 
+### EP local expert groups in one dispatch
+
+Batch decode no longer dispatches each local expert's FFN separately on its owner GPU.
+`qmat.ExpertFFNBatchMany` takes one activation upload, one output download and one stream
+synchronization for every local expert entry on a rank, and `runEPGroups` concatenates that
+rank's gathered expert rows into one call. The grouped gate/up and down matrix math is unchanged;
+only the host/device dispatch boundary moved.
+
+Three interleaved clean EP2 batch-8 rounds on 8xA100 (load average 5.2-10.0,
+`-benchtime=2s -count=5`, baseline `602398d` vs candidate `6c85f80`):
+
+| round | baseline median tok/s | candidate median tok/s | change |
+| ----- | --------------------- | ---------------------- | ------ |
+| 1     | 818.9                 | 827.0                  | +1.0%  |
+| 2     | 788.3                 | 827.8                  | +5.0%  |
+| 3     | 782.6                 | 835.1                  | +6.7%  |
+
+The direction is positive in all three rounds; individual RSI verdicts are `INCONCLUSIVE`
+because the observed spread exceeds the median delta, so this is a modest improvement rather than
+a throughput claim. Ledger records: `ep-many2-base-r1`/`ep-many2-cand-r1`,
+`ep-many2-base-r2`/`ep-many2-cand-r2`, `ep-many2-base-r3`/`ep-many2-cand-r3`.
+`TestExpertParallelMatchesCPU`, `TestExpertParallelBatchMatchesCPU`,
+`TestExpertParallelPagedCache` and `TestGPUEPGroupedSingleAndBatchMatchCPU` pass.
+
 ### EP and context-parallel status
 
 The data-parallel, pipeline-parallel, tensor-parallel and expert-parallel paths are wired into

@@ -393,7 +393,6 @@ func (g *GPU) DeviceTPTokenNCCL(seq, pos int, x []float32, cos, sin [][]float32)
 		if err := st.ctx.CopyToAsync(fast.stream, st.attn.ropeDev, st.attn.ropePin, ropeBytes); err != nil {
 			return fmt.Errorf("qmat: upload TP rope tables: %w", err)
 		}
-		hiddenArg := int32(cfg.Hidden)
 		reduce := func(buf cuda.DevicePtr) error {
 			if err := st.nccl.AllReduce(uintptr(buf), cfg.Hidden, fast.stream.Handle()); err != nil {
 				return err
@@ -401,12 +400,7 @@ func (g *GPU) DeviceTPTokenNCCL(seq, pos int, x []float32, cos, sin [][]float32)
 			return st.ctx.MakeCurrent()
 		}
 		residual := func(add cuda.DevicePtr) error {
-			xPtr, addPtr := st.attn.xDev.Ptr(), add
-			return st.attn.residualK.LaunchOn(fast.stream,
-				cuda.Dim3{X: uint32((cfg.Hidden + 127) / 128), Y: 1, Z: 1},
-				cuda.Dim3{X: 128, Y: 1, Z: 1},
-				[]unsafe.Pointer{unsafe.Pointer(&xPtr), unsafe.Pointer(&addPtr),
-					unsafe.Pointer(&hiddenArg)})
+			return residualOneRow(st, fast, st.attn.xDev.Ptr(), add, cfg.Hidden)
 		}
 		for l := range cfg.Layers {
 			cosPtr := devOff(st.attn.ropeDev.Ptr(), l*half*4)

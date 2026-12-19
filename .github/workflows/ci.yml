@@ -90,7 +90,7 @@ jobs:
         run: |
           # The recipe prints two lines -- the gate count, then the skip count -- and an
           # unquoted `$(...)` expands all of them into whichever sentence it lands in. That put
-          # "Skipped tests: gates set: 0 of 14" in the summary heading, with the real number on a
+          # "Skipped tests: gates set: 0 of 18" in the summary heading, with the real number on a
           # line below it. Take the count out first and keep the whole output for the log, so a
           # change to the recipe's wording degrades to printing it rather than to an empty
           # summary.

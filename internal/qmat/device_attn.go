@@ -638,11 +638,7 @@ func (g *GPU) DeviceForward(seq, pos int, x []float32, cos, sin [][]float32) ([]
 				uintptr(st.attn.oBuf.Ptr()), cfg.Hidden, qdim); err != nil {
 				return err
 			}
-			xPtr, oPtr := st.attn.xDev.Ptr(), st.attn.oBuf.Ptr()
-			hiddenArg2 := int32(cfg.Hidden)
-			if err := st.attn.residualK.LaunchOn(fast.stream,
-				cuda.Dim3{X: uint32((cfg.Hidden + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
-				[]unsafe.Pointer{unsafe.Pointer(&xPtr), unsafe.Pointer(&oPtr), unsafe.Pointer(&hiddenArg2)}); err != nil {
+			if err := residualOneRow(st, fast, st.attn.xDev.Ptr(), st.attn.oBuf.Ptr(), cfg.Hidden); err != nil {
 				return err
 			}
 			// FFN norm, gate/up, SiLU, down, residual.
@@ -673,10 +669,7 @@ func (g *GPU) DeviceForward(seq, pos int, x []float32, cos, sin [][]float32) ([]
 				uintptr(st.attn.ffnOutBuf.Ptr()), cfg.Hidden, ls.ffn); err != nil {
 				return err
 			}
-			xPtr2, downPtr := st.attn.xDev.Ptr(), st.attn.ffnOutBuf.Ptr()
-			if err := st.attn.residualK.LaunchOn(fast.stream,
-				cuda.Dim3{X: uint32((cfg.Hidden + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
-				[]unsafe.Pointer{unsafe.Pointer(&xPtr2), unsafe.Pointer(&downPtr), unsafe.Pointer(&hiddenArg2)}); err != nil {
+			if err := residualOneRow(st, fast, st.attn.xDev.Ptr(), st.attn.ffnOutBuf.Ptr(), cfg.Hidden); err != nil {
 				return err
 			}
 		}

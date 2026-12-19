@@ -496,6 +496,12 @@ func residualRows(st *gpuState, fast *fastState, x, add cuda.DevicePtr, total in
 		[]unsafe.Pointer{unsafe.Pointer(&xPtr), unsafe.Pointer(&addPtr), unsafe.Pointer(&totalArg)})
 }
 
+// residualOneRow applies x += add for one hidden row. It is the single-row arm of residualRows
+// and keeps the same launch geometry as the prefill and TP paths.
+func residualOneRow(st *gpuState, fast *fastState, x, add cuda.DevicePtr, hidden int) error {
+	return residualRows(st, fast, x, add, hidden)
+}
+
 func (st *gpuState) ensurePrefill(ctx *cuda.Context, cfg DeviceAttentionConfig, rows int) (*prefillState, error) {
 	pf := st.prefill
 	if pf == nil {

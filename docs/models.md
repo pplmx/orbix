@@ -486,8 +486,9 @@ curl -sSL -o /tmp/stories15M-q4_0.gguf \
   https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories15M-q4_0.gguf
 ```
 
-Every gate taken together leaves no test skipped, so a machine holding the checkpoints can
-check every claim the project makes. `go test ./... -v | grep -c '^--- SKIP'` is the count, and
+Every model gate taken together leaves no model test skipped, so a machine holding the
+checkpoints can check every claim the project makes; the four GPU/quantized gates additionally
+need a working CUDA driver. `just skips` is the count, and
 it is worth re-measuring rather than trusting these figures -- adding a gated test raises it.
 
 **No figure in the table below is guarded by a test.** A skip total exists only in the output of
@@ -497,14 +498,17 @@ a fact that drifted from the original. The rows are therefore hand-maintained me
 correct as of the dates in them -- and `just skips` is how you take the current value.
 
 What the table keeps is a shape rather than any one number: at least three rows, descending from
-`none` at the top to `all fourteen` at 0, so that more checkpoints on hand never means more skips.
+`none` at the top to `all fourteen model gates` at 0, so that more checkpoints on hand never means
+more skips.
 That is what makes the ladder readable, but it is a property of how the figures were measured, not
 something a test enforces. Nothing compares these rows to each other or to a run.
 
-`just skips` runs the same count and prints the gate count beside it (`gates set: N of 14` before
+`just skips` runs the same count and prints the gate count beside it (`gates set: N of 18` before
 `skipped: M`), because a skip total without the gate total cannot be read: 13 means one thing on a
-machine with five checkpoints and another on a machine that used to have six. Prefer it to the raw
-grep when quoting a figure.
+machine with five checkpoints and another on a machine that used to have six. The current count
+includes the four GPU/quantized gates (`ORBIX_CUDA_DEVICE`, `ORBIX_PP_DEVICES`, `ORBIX_EP_MODEL`,
+`ORBIX_QUANTIZED`); the historical rows below were measured before those were added. Prefer the
+recipe to the raw grep when quoting a figure.
 
 Measured 2026-11:
 
@@ -514,14 +518,14 @@ Measured 2026-11:
 | three on hand 2026-12-06 (`MODEL`, `QWEN2_MODEL`, `GEMMA3_MODEL`)                                              | 13      |
 | six on hand 2026-11-25 (`MODEL`, `QWEN2_MODEL`, `QWEN3_MODEL`, `GEMMA2_MODEL`, `GEMMA3_MODEL`, `MODEL_KQUANT`) | 10      |
 | six on hand 2026-11-29 (`MODEL`, `QWEN2_MODEL`, `GEMMA2_MODEL`, `GEMMA3_MODEL`, `MODEL_KQUANT`, `MODEL_Q4_1`)  | 9       |
-| all fourteen                                                                                                   | 0       |
+| all fourteen model gates                                                                                       | 0       |
 
 The "none" figure moves every time a gated test is added or un-gated -- it was last measured
 2026-12-03 with `go test -v ./...` and no gate set; the "all fourteen" figure was last measured
 2026-11 with the same command, on a machine holding every checkpoint. Each row between those two
 is one measured set of checkpoints, and the row's own first cell names which ones. To refresh a
 row, set that row's variables, run `just skips`, and write down both numbers it prints; the raw
-equivalent is `go test -v ./... | grep -c '^--- SKIP'`.
+equivalent is `go test -v ./... | grep -Ec '^[[:space:]]*--- SKIP'`.
 
 The ten left by the 2026-11-25 six-gate row are worth naming because they show what the remaining
 gates buy: three are the `ORBIX_*` dump switches (`TestDumpRope`, `TestDumpDequant`,
@@ -541,9 +545,9 @@ vocabulary and layer count, and a substitute is skipped rather than failed -- bu
 `MODEL_Q4_1` pointing at a real Q4_1 file, and skips 9. `TestRealWeightMatrixStats/Q4_1` is the
 difference: with the gate set it runs for 1.71s instead of skipping.
 
-The command's count is the top-level `SKIP` lines, which is why it reads 9 where `go test -v` lists
-16 distinct names. The other 7 are subtests -- `TestRealWeightMatrixStats/Q5_0` and its siblings print
-an indented `SKIP` under a parent that passes, and the recipe does not count those.
+The command's count includes both top-level and indented subtest `SKIP` lines, which is why it reads 9
+where `go test -v` lists 16 distinct names. The other 7 are subtests -- `TestRealWeightMatrixStats/Q5_0`
+and its siblings print an indented `SKIP` under a parent that passes, and both forms count as skipped.
 
 **A skip count says what did not run, not what passed.** Measured 2026-11-29 with the same six gates
 set, `go test ./...` (no `-v`) reports 13 packages ok and none failing, with `internal/llama` taking
@@ -635,8 +639,8 @@ CGO_ENABLED=0 go test ./...
 ```
 
 This block used to set eight variables while the table above listed fourteen, so a reader who ran it
-got a skip and no explanation. The count in the table is what `go test -v ./... | grep -c '^--- SKIP'`
-reports with every one of these set, and it has been re-measured after each gate was added.
+got a skip and no explanation. The count in the table is what `just skips` reports, and it has been
+re-measured after each gate was added.
 
 `MODEL_KQUANT` is the one path that must not be reused casually. Its test skips when the file
 holds no K-quant tensor, so pointing it at an F32 or Q4_0 file reports a skip rather than a

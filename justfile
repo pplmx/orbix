@@ -416,7 +416,7 @@ cuda-ptx:
     perl -0pi -e 's/\n+\z/\n/' internal/cuda/kernels/attention.ptx
     perl -0pi -e 's/\n+\z/\n/' internal/cuda/kernels/mma.ptx
 
-# run the full real-model GPU suite (single, PP, TP, DCP, EP)
+# run the full GPU suite: real-model llama paths plus cuda, cublas and qmat
 gpu-test:
     @# MODEL selects the Qwen checkpoint; ORBIX_EP_MODEL selects the TinyMixtral one and those
     @# tests skip without it. ORBIX_PP_DEVICES selects the parallel card list (default 4,5,6,7
@@ -425,8 +425,9 @@ gpu-test:
     @# -timeout 25m is required in practice: the default 10m fires on the 4k/8k CPU reference
     @# prefills, which is a test-runner timeout, not a failure.
     go test -count=1 -timeout 25m -v \
-        -run 'Test(PipelineParallel|DecodeContextParallel|ExpertParallel|TensorParallel|DevicePrefixCache|GPUFull|GPUDevice|GPUFast)' \
+        -run 'Test(PipelineParallel|DecodeContextParallel|ExpertParallel|TensorParallel|PrefillContextParallel|DevicePrefixCache|GPUFull|GPUDevice|GPUFast|GPUQuantized|QuantizedMatchesWidenedOnRealModel|QuantizedLoadIsSmallerOnRealModel|DecodeStepSingleRowMatchesWidenedOnRealModel)' \
         ./internal/llama
+    go test -count=1 -timeout 25m -v ./internal/cuda ./internal/cublas ./internal/qmat
 
 # run the local experiment ledger (see docs/rsi.md)
 rsi *ARGS:
@@ -652,12 +653,13 @@ skips:
     gates=0
     for v in MODEL QWEN2_MODEL QWEN3_MODEL GEMMA_MODEL GEMMA2_MODEL GEMMA3_MODEL \
              MISTRAL_MODEL MIXTRAL_MODEL MODEL_KQUANT MODEL_Q4_1 MODEL_Q5_0 MODEL_Q5_1 \
-             MODEL_IQ4_NL CODER_MODEL; do
+             MODEL_IQ4_NL CODER_MODEL ORBIX_CUDA_DEVICE ORBIX_PP_DEVICES ORBIX_EP_MODEL \
+             ORBIX_QUANTIZED; do
         if [ -n "${!v:-}" ]; then gates=$((gates + 1)); fi
     done
-    printf 'gates set: %d of 14\n' "$gates"
+    printf 'gates set: %d of 18\n' "$gates"
     go test ./... -count=1 -v >"$log" 2>&1 || status=$?
-    printf 'skipped: %s\n' "$(grep -ac '^--- SKIP' "$log" || true)"
+    printf 'skipped: %s\n' "$(grep -aEc '^[[:space:]]*--- SKIP' "$log" || true)"
     if [ "$status" -ne 0 ]; then
         # A gate set to a relative path fails every test that opens it, because `go test`
         # runs each package with that package's directory as the working directory while this
@@ -668,7 +670,8 @@ skips:
         unresolved=""
         for v in MODEL QWEN2_MODEL QWEN3_MODEL GEMMA_MODEL GEMMA2_MODEL GEMMA3_MODEL \
                  MISTRAL_MODEL MIXTRAL_MODEL MODEL_KQUANT MODEL_Q4_1 MODEL_Q5_0 MODEL_Q5_1 \
-                 MODEL_IQ4_NL CODER_MODEL; do
+                 MODEL_IQ4_NL CODER_MODEL ORBIX_CUDA_DEVICE ORBIX_PP_DEVICES ORBIX_EP_MODEL \
+                 ORBIX_QUANTIZED; do
             val="${!v:-}"
             case "$val" in
                 "") continue ;;

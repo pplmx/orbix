@@ -618,22 +618,7 @@ func TestGPUFullBatchMatchesFast(t *testing.T) {
 // before the PP model is opened so the test measures code, not competing residency.
 func TestPipelineParallelMatchesSingle(t *testing.T) {
 	path := realModelPath(t)
-	spec := os.Getenv("ORBIX_PP_DEVICES")
-	if spec == "" {
-		spec = "4,5,6,7"
-	}
-	fields := strings.Split(spec, ",")
-	all := make([]int, 0, len(fields))
-	for _, f := range fields {
-		n, err := strconv.Atoi(strings.TrimSpace(f))
-		if err != nil || n < 0 {
-			t.Fatalf("ORBIX_PP_DEVICES %q: bad device %q", spec, f)
-		}
-		all = append(all, n)
-	}
-	if len(all) < 4 {
-		t.Fatalf("ORBIX_PP_DEVICES needs four devices, got %v", all)
-	}
+	all := gpuParallelDevices(t, 4)
 	cfgDevice := all[3]
 	cfg := Config{}
 	_ = cfg
@@ -1054,21 +1039,7 @@ func readRSS(t *testing.T) int64 {
 // comes from ORBIX_BENCH_BATCH like the other decode benchmarks.
 func BenchmarkPipelineParallel(b *testing.B) {
 	path := realModelPath(b)
-	spec := os.Getenv("ORBIX_PP_DEVICES")
-	if spec == "" {
-		spec = "4,5,6,7"
-	}
-	var all []int
-	for _, f := range strings.Split(spec, ",") {
-		n, err := strconv.Atoi(strings.TrimSpace(f))
-		if err != nil || n < 0 {
-			b.Fatalf("ORBIX_PP_DEVICES %q: bad device %q", spec, f)
-		}
-		all = append(all, n)
-	}
-	if len(all) < 4 {
-		b.Fatalf("ORBIX_PP_DEVICES needs four devices, got %v", all)
-	}
+	all := gpuParallelDevices(b, 4)
 	batch := decodeBatchSize(b)
 	stageCounts := []int{1, 2, 4}
 	if len(all) >= 8 {
@@ -1155,21 +1126,7 @@ func BenchmarkPipelineParallel(b *testing.B) {
 // the correctness contract is the same.
 func TestPipelineParallelBatchMatchesSingle(t *testing.T) {
 	path := realModelPath(t)
-	spec := os.Getenv("ORBIX_PP_DEVICES")
-	if spec == "" {
-		spec = "4,5,6,7"
-	}
-	var devices []int
-	for _, f := range strings.Split(spec, ",") {
-		n, err := strconv.Atoi(strings.TrimSpace(f))
-		if err != nil || n < 0 {
-			t.Fatalf("ORBIX_PP_DEVICES %q: bad device %q", spec, f)
-		}
-		devices = append(devices, n)
-	}
-	if len(devices) < 4 {
-		t.Fatalf("ORBIX_PP_DEVICES needs four devices, got %v", devices)
-	}
+	devices := gpuParallelDevices(t, 4)
 	const batch, steps = 8, 4
 	ref, err := NewWithOptions(path, Options{Workers: 32, GPUDevice: &devices[3], GPUFast: true, GPUFull: true})
 	if err != nil {
@@ -1658,21 +1615,7 @@ func BenchmarkTensorParallel(b *testing.B) {
 // test's six contexts and nine models manageable.
 func TestTensorParallelBatchMatchesSingle(t *testing.T) {
 	path := realModelPath(t)
-	spec := os.Getenv("ORBIX_PP_DEVICES")
-	if spec == "" {
-		spec = "4,5,6,7"
-	}
-	var devices []int
-	for _, f := range strings.Split(spec, ",") {
-		n, err := strconv.Atoi(strings.TrimSpace(f))
-		if err != nil || n < 0 {
-			t.Fatalf("ORBIX_PP_DEVICES %q: bad device %q", spec, f)
-		}
-		devices = append(devices, n)
-	}
-	if len(devices) < 4 {
-		t.Fatalf("ORBIX_PP_DEVICES needs four devices, got %v", devices)
-	}
+	devices := gpuParallelDevices(t, 4)
 	const batch = 8
 	ref, err := NewWithOptions(path, Options{Workers: 32, GPUDevice: &devices[3], GPUFast: true, GPUFull: true})
 	if err != nil {
@@ -1761,21 +1704,7 @@ func TestTensorParallelBatchMatchesSingle(t *testing.T) {
 // own test because its pipeline is fuller.
 func TestPipelineParallelBatch2And4MatchSingle(t *testing.T) {
 	path := realModelPath(t)
-	spec := os.Getenv("ORBIX_PP_DEVICES")
-	if spec == "" {
-		spec = "4,5,6,7"
-	}
-	var devices []int
-	for _, f := range strings.Split(spec, ",") {
-		n, err := strconv.Atoi(strings.TrimSpace(f))
-		if err != nil || n < 0 {
-			t.Fatalf("ORBIX_PP_DEVICES %q: bad device %q", spec, f)
-		}
-		devices = append(devices, n)
-	}
-	if len(devices) < 4 {
-		t.Fatalf("ORBIX_PP_DEVICES needs four devices, got %v", devices)
-	}
+	devices := gpuParallelDevices(t, 4)
 	for _, batch := range []int{2, 4} {
 		t.Run(fmt.Sprintf("batch=%d", batch), func(t *testing.T) {
 			refDev := devices[3]
@@ -1867,21 +1796,7 @@ func TestPipelineParallelBatch2And4MatchSingle(t *testing.T) {
 // TestTensorParallelBatch2MatchesSingle covers the small-batch NCCL path for TP2 and TP4.
 func TestTensorParallelBatch2MatchesSingle(t *testing.T) {
 	path := realModelPath(t)
-	spec := os.Getenv("ORBIX_PP_DEVICES")
-	if spec == "" {
-		spec = "4,5,6,7"
-	}
-	var devices []int
-	for _, f := range strings.Split(spec, ",") {
-		n, err := strconv.Atoi(strings.TrimSpace(f))
-		if err != nil || n < 0 {
-			t.Fatalf("ORBIX_PP_DEVICES %q: bad device %q", spec, f)
-		}
-		devices = append(devices, n)
-	}
-	if len(devices) < 4 {
-		t.Fatalf("ORBIX_PP_DEVICES needs four devices, got %v", devices)
-	}
+	devices := gpuParallelDevices(t, 4)
 	const batch = 2
 	refDev := devices[3]
 	ref, err := NewWithOptions(path, Options{Workers: 32, GPUDevice: &refDev, GPUFast: true, GPUFull: true})

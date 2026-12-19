@@ -364,57 +364,8 @@ func cmdServe(args []string) error {
 	}
 	fmt.Printf("weights:    %s resident (%s)\n",
 		humanBytes(weightsResidentBytes(eng.Model().W)), weightForm)
-	if dcp := eng.Model().DCPGPUStats(); len(dcp) > 0 {
-		q, kv := eng.Model().DCPHeads()
-		for i, st := range dcp {
-			fmt.Printf("gpu-dcp:    rank %d device %d local q heads %d kv heads %d, %s fast weights\n",
-				i, st.Device, q, kv, humanBytes(st.FastWeightBytes))
-		}
-		fmt.Printf("gpu-full:   decode-context-parallel attention, %d ranks (non-bit-exact)\n", len(dcp))
-	} else if ep := eng.Model().EPGPUStats(); len(ep) > 0 {
-		experts := eng.Model().EPExperts()
-		for i, st := range ep {
-			fmt.Printf("gpu-ep:     rank %d device %d experts %v, %s fast weights\n",
-				i, st.Device, experts[i], humanBytes(st.FastWeightBytes))
-		}
-		fmt.Printf("gpu-full:   expert-parallel FFN, CPU attention/router, %d ranks (non-bit-exact)\n", len(ep))
-	} else if tp := eng.Model().TPGPUStats(); len(tp) > 0 {
-		widths := eng.Model().TPWidths()
-		heads := eng.Model().TPHeads()
-		backend := "host all-reduce"
-		if eng.Model().TPNCCL() {
-			backend = "NCCL"
-		}
-		for i, st := range tp {
-			fmt.Printf("gpu-tp:     rank %d device %d q heads %d FFN width %d, %s fast weights (%s)\n",
-				i, st.Device, heads[i], widths[i], humanBytes(st.FastWeightBytes), backend)
-		}
-		fmt.Printf("gpu-full:   whole-layer device forward, %d TP ranks (non-bit-exact; device prefill, sampling on the host)\n", len(tp))
-	} else if pp := eng.Model().PPGPUStats(); len(pp) > 0 {
-		ranges := eng.Model().PPRanges()
-		for i, st := range pp {
-			fmt.Printf("gpu-pp:     stage %d device %d layers [%d,%d), %s fast weights\n",
-				i, st.Device, ranges[i][0], ranges[i][1], humanBytes(st.FastWeightBytes))
-		}
-		fmt.Printf("gpu-full:   whole-layer device forward, %d PP stages (non-bit-exact; device prefill, sampling on the host)\n", len(pp))
-	} else if st, ok := eng.Model().GPUStats(); ok {
-		fmt.Printf("gpu:        device %d, %s, %s encoded on the device "+
-			"(single-row Q4_0/Q8_0 projections; prefill and batches stay on the CPU)\n",
-			st.Device, matrixCount(st.Matrices), humanBytes(st.WeightBytes))
-		if st.FastMatrices > 0 {
-			if *gpuFull {
-				fmt.Printf("gpu fast:   %s, %s dequantized to FP32 for cuBLAS (non-bit-exact)\n",
-					matrixCount(st.FastMatrices), humanBytes(st.FastWeightBytes))
-			} else {
-				fmt.Printf("gpu fast:   %s, %s dequantized to FP32 for cuBLAS "+
-					"(non-bit-exact; attention, prefill and batches stay on the CPU)\n",
-					matrixCount(st.FastMatrices), humanBytes(st.FastWeightBytes))
-			}
-		}
-		if *gpuFull {
-			fmt.Printf("gpu-full:   whole-layer device forward (RMSNorm/residual + KV/attention + FFN + " +
-				"final norm/lm_head; up to 8 live sequences; non-bit-exact; device prefill, sampling on the host)\n")
-		}
+	for _, line := range gpuBannerLines(gpuBannerInfoFor(eng.Model()), *gpuFull) {
+		fmt.Println(line)
 	}
 	// Beside the weights because the two answer one question together: what this process costs,
 	// and how long it took to cost it. Printed after the listener is up, since the engine is

@@ -140,7 +140,7 @@ func (g *GPU) DeviceTPAttention(seq, layer, pos int, x, cos, sin []float32) (par
 		}
 		partial = append([]float32(nil), st.attn.tpPartialPin.Float32s()[:cfg.Hidden]...)
 		g.calls.Add(1)
-		g.launches.Add(8)
+		g.launches.Add(7)
 		g.rows.Add(uint64(cfg.Hidden))
 		return nil
 	})
@@ -1147,7 +1147,7 @@ func (g *GPU) DeviceDCPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][
 			out[i] = append([]float32(nil), host[i*cfg.VocabSize:(i+1)*cfg.VocabSize]...)
 		}
 		g.calls.Add(1)
-		g.launches.Add(uint64(13*cfg.Layers + 3))
+		g.launches.Add(uint64(13*cfg.Layers + 2))
 		g.rows.Add(uint64(cfg.Hidden * n))
 		return nil
 	})

@@ -93,6 +93,7 @@ func (g *GPU) ExpertFFNBatchMany(layer int, work []EPExpertWork, x []float32) ([
 		}
 		cfg := st.ep.cfg
 		total := 0
+		launches := 0
 		for i, w := range work {
 			if w.Rows <= 0 {
 				return fmt.Errorf("qmat: EP batch entry %d has %d rows", i, w.Rows)
@@ -100,6 +101,11 @@ func (g *GPU) ExpertFFNBatchMany(layer int, work []EPExpertWork, x []float32) ([
 			l := st.ep.layers[layer]
 			if w.Expert < 0 || w.Expert >= len(l.Gate) || w.Expert >= len(l.Up) || w.Expert >= len(l.Down) {
 				return fmt.Errorf("qmat: EP expert %d outside local range", w.Expert)
+			}
+			if w.Expert < len(l.GateUp) && l.GateUp[w.Expert] != nil {
+				launches += 3
+			} else {
+				launches += 2*w.Rows + 2
 			}
 			total += w.Rows
 		}
@@ -129,7 +135,7 @@ func (g *GPU) ExpertFFNBatchMany(layer int, work []EPExpertWork, x []float32) ([
 		}
 		out = append([]float32(nil), st.ep.outPin.Float32s()[:total*cfg.Hidden]...)
 		g.calls.Add(1)
-		g.launches.Add(uint64(3*len(work) + 2))
+		g.launches.Add(uint64(launches))
 		g.rows.Add(uint64(cfg.Hidden * total))
 		return nil
 	})

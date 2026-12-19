@@ -2,10 +2,13 @@ package llama
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/pplmx/orbix/internal/cublas"
 	"github.com/pplmx/orbix/internal/cuda"
+	"github.com/pplmx/orbix/internal/gguf"
 	"github.com/pplmx/orbix/internal/gguftest"
 	"github.com/pplmx/orbix/internal/nccl"
 )
@@ -417,4 +420,133 @@ func TestDecodeContextParallelFixture(t *testing.T) {
 		t.Fatalf("DCP step: %v", err)
 	}
 	compareLogits(t, "DCP2 step", append([]float32(nil), wantStep...), out)
+}
+
+// TestExpertParallelFixture checks EP2 on a synthetic mixture-of-experts fixture with 4 experts
+// and top-2 routing. The expert stacks stay F32 and the dense projections and router are
+// quantized, as in the real TinyMixtral checkpoint, so this keeps the routing split, the host
+// expert dispatch and the dense EP fast path covered on any two CUDA devices without downloading
+// a model. EP's host dispatch needs no NCCL, so the test does not skip when the library is
+// absent. It runs prefill and batch 1, 2, 4 and 8 decode steps against the quantized CPU
+// reference, and checks each EP rank's GPU calls and rows advanced so a silent fallback to CPU
+// experts cannot pass.
+func TestExpertParallelFixture(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !cublas.Available() {
+		t.Skip("EP fast path requires libcublas.so.12")
+	}
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64, experts: 4, used: 2}
+	encodings := denseProjections(c.layers)
+	for i := range c.layers {
+		encodings[fmt.Sprintf("blk.%d.ffn_gate_inp.weight", i)] = gguf.Q4_0
+	}
+	path := writeQuantizedTiny(t, c, encodings)
+	ref, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	if !ref.W.Quantized() {
+		t.Fatal("the reference kept nothing encoded; the comparison would be vacuous")
+	}
+	if ref.W.Layers[0].qRouter == nil {
+		t.Fatal("the router was not kept encoded")
+	}
+	cfg := ref.Config()
+	if cfg.Experts != 4 || cfg.ExpertUsed != 2 {
+		t.Fatalf("fixture loaded Experts=%d ExpertUsed=%d, want 4/2", cfg.Experts, cfg.ExpertUsed)
+	}
+	devices := gpuParallelDevices(t, 2)[:2]
+	ep, err := NewWithOptions(path, Options{Workers: 4, GPUFast: true, GPUDevices: devices, Parallel: "ep"})
+	if err != nil {
+		t.Fatalf("EP load: %v", err)
+	}
+	t.Cleanup(func() { _ = ep.Close() })
+	if got := ep.EPExperts(); len(got) != 2 || !slices.Equal(got[0], []int{0, 1}) || !slices.Equal(got[1], []int{2, 3}) {
+		t.Fatalf("EP expert split = %v, want [[0 1] [2 3]]", got)
+	}
+	// Each subtest prefills its prompts on both models and then drives the same greedy token
+	// schedule through DecodeStep, comparing every logits row.
+	for _, batch := range []int{1, 2, 4, 8} {
+		t.Run(fmt.Sprintf("batch=%d", batch), func(t *testing.T) {
+			const promptLen, steps = 8, 3
+			prompts := make([][]int32, batch)
+			for j := range prompts {
+				prompts[j] = make([]int32, promptLen)
+				for i := range prompts[j] {
+					prompts[j][i] = int32((i*11 + j*7 + 1) % cfg.VocabSize)
+				}
+			}
+			mk := func() []Cache {
+				out := make([]Cache, batch)
+				for j := range out {
+					out[j] = mustCache(t, cfg, c.ctx)
+				}
+				return out
+			}
+			refCaches, epCaches := mk(), mk()
+			beforePrefill := ep.EPGPUStats()
+			wantPrefill := make([][]float32, batch)
+			for j := range batch {
+				out, err := ref.Prefill(refCaches[j], prompts[j], 0)
+				if err != nil {
+					t.Fatalf("reference prefill %d: %v", j, err)
+				}
+				wantPrefill[j] = append([]float32(nil), out...)
+				got, err := ep.Prefill(epCaches[j], prompts[j], 0)
+				if err != nil {
+					t.Fatalf("EP prefill %d: %v", j, err)
+				}
+				compareLogits(t, fmt.Sprintf("EP%d batch%d prefill %d", len(devices), batch, j), wantPrefill[j], got)
+				if argmax(got) != argmax(wantPrefill[j]) {
+					t.Fatalf("EP batch%d prefill %d greedy differs", batch, j)
+				}
+			}
+			beforeDecode := ep.EPGPUStats()
+			for r := range beforeDecode {
+				if beforeDecode[r].Calls-beforePrefill[r].Calls == 0 || beforeDecode[r].Rows-beforePrefill[r].Rows == 0 {
+					t.Fatalf("EP prefill did not run on rank %d: calls before %+v after %+v",
+						r, beforePrefill[r], beforeDecode[r])
+				}
+			}
+			// The replicated dense projections run on rank 0 once per prefill: one grouped q/k/v
+			// call and one o projection per layer, plus one output projection.
+			denseCalls := uint64(batch * (2*cfg.Layers + 1))
+			if got := beforeDecode[0].Calls - beforePrefill[0].Calls; got < denseCalls {
+				t.Fatalf("EP rank 0 made %d prefill calls, want at least %d for the dense projections", got, denseCalls)
+			}
+			tokens := make([]int32, batch)
+			for j := range tokens {
+				tokens[j] = int32((j*13 + 3) % cfg.VocabSize)
+			}
+			for step := range steps {
+				want, err := ref.DecodeStep(refCaches, tokens)
+				if err != nil {
+					t.Fatalf("reference step %d: %v", step, err)
+				}
+				got, err := ep.DecodeStep(epCaches, tokens)
+				if err != nil {
+					t.Fatalf("EP step %d: %v", step, err)
+				}
+				for j := range batch {
+					w := want[j*cfg.VocabSize : (j+1)*cfg.VocabSize]
+					g := got[j*cfg.VocabSize : (j+1)*cfg.VocabSize]
+					compareLogits(t, fmt.Sprintf("EP%d batch%d step %d seq %d", len(devices), batch, step, j), w, g)
+					if argmax(w) != argmax(g) {
+						t.Fatalf("EP batch%d step %d seq %d greedy differs", batch, step, j)
+					}
+					tokens[j] = argmax(w)
+				}
+			}
+			after := ep.EPGPUStats()
+			for r := range after {
+				if after[r].Calls-beforeDecode[r].Calls == 0 || after[r].Rows-beforeDecode[r].Rows == 0 {
+					t.Fatalf("EP decode did not run on rank %d: calls before %+v after %+v",
+						r, beforeDecode[r], after[r])
+				}
+			}
+		})
+	}
 }

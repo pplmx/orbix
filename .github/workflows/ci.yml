@@ -69,7 +69,7 @@ jobs:
         # v9 is the action line that pairs with golangci-lint v2: v7 made v2 support the
         # only mode, and v6 predates it. The version below has to stay on v2 for the same
         # reason.
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v10.0.0
         with:
           # Pinned exactly. A linter that changes its mind between runs turns a green
           # branch red without a code change, which is worse than a missed finding.

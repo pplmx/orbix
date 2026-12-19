@@ -2218,15 +2218,15 @@ func TestPrefillContextParallel2(t *testing.T) {
 	path := realModelPath(t)
 	for _, promptLen := range []int{512, 1024, 4096} {
 		t.Run(fmt.Sprintf("prompt=%d", promptLen), func(t *testing.T) {
-			prompt := make([]int32, promptLen)
-			for i := range prompt {
-				prompt[i] = int32((i*7 + 3) % 32003)
-			}
 			ref, err := NewWithOptions(path, Options{Workers: 32, QuantizedWeights: true})
 			if err != nil {
 				t.Fatalf("reference load: %v", err)
 			}
 			cfg := ref.Config()
+			prompt := make([]int32, promptLen)
+			for i := range prompt {
+				prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+			}
 			rc, err := NewKVCache(cfg, promptLen+16)
 			if err != nil {
 				t.Fatal(err)

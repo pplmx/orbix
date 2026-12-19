@@ -1424,12 +1424,27 @@ func (m *Model) feedForwardMoERows(r ffnRows, l int, layer *layer, cfg Config) e
 	// Route every row first, so the grouping below is a pure rearrangement. The router
 	// is one row per expert, so scoring is cheap next to the experts it selects.
 	var assigned []expertAssignment
-	for row := range n {
-		in := r.xn[row*hidden : (row+1)*hidden]
-		if err := m.matVec(m.routerLogits, layer.router, layer.qRouter, in, cfg.Experts, hidden); err != nil {
+	routeLogits := m.routerLogits
+	if len(m.ep) > 0 {
+		// EP uploads the router to rank 0's fast state, so one batched GEMM scores every
+		// row; the CPU only runs the top-k selection on the downloaded logits.
+		if m.routerBatch == nil || len(m.routerBatch) < n*cfg.Experts {
+			m.routerBatch = make([]float32, n*cfg.Experts)
+		}
+		if err := m.matMulTransposed(m.routerBatch[:n*cfg.Experts], layer.router, layer.qRouter,
+			r.xn[:n*hidden], n, cfg.Experts, hidden); err != nil {
 			return err
 		}
-		selected, weights := selectExperts(m.routerLogits, cfg.ExpertUsed)
+		routeLogits = m.routerBatch[:cfg.Experts]
+	}
+	for row := range n {
+		in := r.xn[row*hidden : (row+1)*hidden]
+		if len(m.ep) > 0 {
+			routeLogits = m.routerBatch[row*cfg.Experts : (row+1)*cfg.Experts]
+		} else if err := m.matVec(m.routerLogits, layer.router, layer.qRouter, in, cfg.Experts, hidden); err != nil {
+			return err
+		}
+		selected, weights := selectExperts(routeLogits, cfg.ExpertUsed)
 		for i, e := range selected {
 			if weights[i] == 0 {
 				continue

@@ -129,6 +129,12 @@ func (m *Model) enableEP(devices []int) error {
 		if layer.qwo != nil {
 			dense = append(dense, layer.qwo)
 		}
+		if layer.qRouter != nil {
+			// The router is a tiny [experts, hidden] projection shared by every rank. Upload
+			// its FP32 copy with the other replicated dense weights so a batch scores every
+			// row in one GEMM instead of one GEMV per row on the CPU.
+			dense = append(dense, layer.qRouter)
+		}
 	}
 	if out := m.outputQuant(); out != nil {
 		dense = append(dense, out)

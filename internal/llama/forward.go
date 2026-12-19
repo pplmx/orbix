@@ -121,8 +121,10 @@ type Model struct {
 
 	// MoE scratch. routerLogits holds one score per expert before selection, and
 	// expertOut accumulates the weighted sum of the chosen experts' outputs; both are
-	// sized from the config and nil for a dense model.
+	// sized from the config and nil for a dense model. routerBatch grows to hold every
+	// row's router scores when expert parallel batches the router projection.
 	routerLogits []float32 // [experts]
+	routerBatch  []float32 // [rows*experts]
 	expertOut    []float32 // [hidden]
 	scores       []float32 // [ctx] attention scores for one head
 	logits       []float32 // [vocab]

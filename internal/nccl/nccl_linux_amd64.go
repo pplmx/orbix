@@ -71,6 +71,8 @@ var (
 	ncclCommInitRankScalable func(*uintptr, int32, int32, int32, *UniqueID, unsafe.Pointer) Status
 	ncclAllReduce            func(uintptr, uintptr, uintptr, int32, int32, uintptr, uintptr) Status
 	ncclAllGather            func(uintptr, uintptr, uintptr, int32, uintptr, uintptr) Status
+	ncclSend                 func(uintptr, uintptr, int32, int32, uintptr, uintptr) Status
+	ncclRecv                 func(uintptr, uintptr, int32, int32, uintptr, uintptr) Status
 	ncclGroupStart           func() Status
 	ncclGroupEnd             func() Status
 	ncclCommDestroy          func(uintptr) Status
@@ -92,6 +94,8 @@ func load() error {
 			{"ncclCommInitRankScalable", &ncclCommInitRankScalable},
 			{"ncclAllReduce", &ncclAllReduce},
 			{"ncclAllGather", &ncclAllGather},
+			{"ncclSend", &ncclSend},
+			{"ncclRecv", &ncclRecv},
 			{"ncclGroupStart", &ncclGroupStart},
 			{"ncclGroupEnd", &ncclGroupEnd},
 			{"ncclCommDestroy", &ncclCommDestroy},
@@ -209,6 +213,36 @@ func (c *Comm) AllGather(send, recv uintptr, count int, stream uintptr) error {
 	}
 	if st := ncclAllGather(send, recv, uintptr(count), Float32, c.handle, stream); st != StatusSuccess {
 		return &Error{Op: "ncclAllGather", Code: st}
+	}
+	return nil
+}
+
+// Send enqueues a float32 send to peer's matching Recv on the rank's stream. Multiple sends and
+// receives between the ranks must be wrapped in GroupStart/GroupEnd, or NCCL may serialize the
+// first call and deadlock on the matching receive.
+func (c *Comm) Send(buf uintptr, count int, peer int, stream uintptr) error {
+	if c.handle == 0 {
+		return fmt.Errorf("nccl: send: communicator is closed")
+	}
+	if count < 0 || peer < 0 {
+		return fmt.Errorf("nccl: send: invalid count %d or peer %d", count, peer)
+	}
+	if st := ncclSend(buf, uintptr(count), Float32, int32(peer), c.handle, stream); st != StatusSuccess {
+		return &Error{Op: "ncclSend", Code: st}
+	}
+	return nil
+}
+
+// Recv enqueues a float32 receive from peer's matching Send on the rank's stream.
+func (c *Comm) Recv(buf uintptr, count int, peer int, stream uintptr) error {
+	if c.handle == 0 {
+		return fmt.Errorf("nccl: recv: communicator is closed")
+	}
+	if count < 0 || peer < 0 {
+		return fmt.Errorf("nccl: recv: invalid count %d or peer %d", count, peer)
+	}
+	if st := ncclRecv(buf, uintptr(count), Float32, int32(peer), c.handle, stream); st != StatusSuccess {
+		return &Error{Op: "ncclRecv", Code: st}
 	}
 	return nil
 }

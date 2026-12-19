@@ -60,5 +60,15 @@ func (c *Comm) AllGather(uintptr, uintptr, int, uintptr) error {
 	return fmt.Errorf("nccl: bindings are linux/amd64 only")
 }
 
+// Send reports the platform is unsupported.
+func (c *Comm) Send(uintptr, int, int, uintptr) error {
+	return fmt.Errorf("nccl: bindings are linux/amd64 only")
+}
+
+// Recv reports the platform is unsupported.
+func (c *Comm) Recv(uintptr, int, int, uintptr) error {
+	return fmt.Errorf("nccl: bindings are linux/amd64 only")
+}
+
 // Close reports the platform is unsupported.
 func (c *Comm) Close() error { return fmt.Errorf("nccl: bindings are linux/amd64 only") }

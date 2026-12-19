@@ -172,7 +172,6 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 		if err := st.ctx.CopyToAsync(fast.stream, pf.rope, pf.ropePin, cfg.Layers*ropeFloats*4); err != nil {
 			return err
 		}
-		hiddenArg, epsArg := int32(cfg.Hidden), cfg.Epsilon
 		kvdim := cfg.KVHeads * cfg.HeadDim
 		group := cfg.Heads / cfg.KVHeads
 		for l := range cfg.Layers {
@@ -191,11 +190,7 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 			}
 			// attention norm and qkv projection
 			mark(l, 0, 0)
-			in, wt, on := pf.x.Ptr(), ls.attnNorm.Ptr(), pf.xn.Ptr()
-			if err := st.attn.rmsK.LaunchOn(fast.stream, cuda.Dim3{X: uint32(rows), Y: 1, Z: 1},
-				cuda.Dim3{X: 256, Y: 1, Z: 1},
-				[]unsafe.Pointer{unsafe.Pointer(&in), unsafe.Pointer(&wt), unsafe.Pointer(&on),
-					unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
+			if err := st.batchRMSNorm(pf.x.Ptr(), ls.attnNorm.Ptr(), pf.xn.Ptr(), rows, cfg.Hidden); err != nil {
 				return err
 			}
 			mark(l, 0, 1)
@@ -292,11 +287,7 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 			mark(l, 6, 1)
 			// FFN
 			mark(l, 7, 0)
-			in, wt, on = pf.x.Ptr(), ls.ffnNorm.Ptr(), pf.xn.Ptr()
-			if err := st.attn.rmsK.LaunchOn(fast.stream, cuda.Dim3{X: uint32(rows), Y: 1, Z: 1},
-				cuda.Dim3{X: 256, Y: 1, Z: 1},
-				[]unsafe.Pointer{unsafe.Pointer(&in), unsafe.Pointer(&wt), unsafe.Pointer(&on),
-					unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
+			if err := st.batchRMSNorm(pf.x.Ptr(), ls.ffnNorm.Ptr(), pf.xn.Ptr(), rows, cfg.Hidden); err != nil {
 				return err
 			}
 			mark(l, 7, 1)
@@ -348,11 +339,7 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 		if final && cfg.VocabShard {
 			markFinal(0)
 			last := devOff(pf.x.Ptr(), (rows-1)*cfg.Hidden*4)
-			on := pf.xn.Ptr()
-			outNorm := st.attn.outputNorm.Ptr()
-			if err := st.attn.rmsK.LaunchOn(fast.stream, cuda.Dim3{X: 1, Y: 1, Z: 1}, cuda.Dim3{X: 256, Y: 1, Z: 1},
-				[]unsafe.Pointer{unsafe.Pointer(&last), unsafe.Pointer(&outNorm), unsafe.Pointer(&on),
-					unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
+			if err := st.rowRMSNorm(last, st.attn.outputNorm.Ptr(), pf.xn.Ptr()); err != nil {
 				return err
 			}
 			lmBuf, ok := fast.mats[cfg.LMHead]
@@ -396,11 +383,7 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 			markFinal(0)
 			// final norm on the last row, then lm_head
 			last := devOff(pf.x.Ptr(), (rows-1)*cfg.Hidden*4)
-			on := pf.xn.Ptr()
-			outNorm := st.attn.outputNorm.Ptr()
-			if err := st.attn.rmsK.LaunchOn(fast.stream, cuda.Dim3{X: 1, Y: 1, Z: 1}, cuda.Dim3{X: 256, Y: 1, Z: 1},
-				[]unsafe.Pointer{unsafe.Pointer(&last), unsafe.Pointer(&outNorm), unsafe.Pointer(&on),
-					unsafe.Pointer(&hiddenArg), unsafe.Pointer(&epsArg)}); err != nil {
+			if err := st.rowRMSNorm(last, st.attn.outputNorm.Ptr(), pf.xn.Ptr()); err != nil {
 				return err
 			}
 			lmBuf, ok := fast.mats[cfg.LMHead]

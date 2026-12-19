@@ -44,6 +44,9 @@ type epState struct {
 // uploaded with UploadFast before this call; the GPU worker owns the resulting fast state.
 func (g *GPU) InitEP(cfg EPConfig, layers []EPLayer) error {
 	return g.dispatch(func(st *gpuState) error {
+		if st.ep != nil {
+			return fmt.Errorf("qmat: EP is already initialized")
+		}
 		if cfg.Hidden <= 0 || cfg.FFN <= 0 || cfg.Experts <= 0 {
 			return fmt.Errorf("qmat: EP config has a non-positive dimension: %+v", cfg)
 		}
@@ -93,17 +96,27 @@ func (g *GPU) ExpertFFN(layer, expert int, x []float32) ([]float32, error) {
 		if len(x) < cfg.Hidden {
 			return fmt.Errorf("qmat: EP input has %d values, need %d", len(x), cfg.Hidden)
 		}
-		gate, ok := st.fast.mats[l.Gate[expert]]
-		if !ok {
-			return fmt.Errorf("qmat: EP gate matrix was not uploaded")
-		}
-		up, ok := st.fast.mats[l.Up[expert]]
-		if !ok {
-			return fmt.Errorf("qmat: EP up matrix was not uploaded")
-		}
 		down, ok := st.fast.mats[l.Down[expert]]
 		if !ok {
 			return fmt.Errorf("qmat: EP down matrix was not uploaded")
+		}
+		grouped := expert < len(l.GateUp) && l.GateUp[expert] != nil
+		var groupBuf cuda.Buffer
+		var gate, up cuda.Buffer
+		if grouped {
+			groupBuf, ok = st.fast.groups[l.GateUp[expert]]
+			if !ok {
+				return fmt.Errorf("qmat: EP gate/up group was not uploaded")
+			}
+		} else {
+			gate, ok = st.fast.mats[l.Gate[expert]]
+			if !ok {
+				return fmt.Errorf("qmat: EP gate matrix was not uploaded")
+			}
+			up, ok = st.fast.mats[l.Up[expert]]
+			if !ok {
+				return fmt.Errorf("qmat: EP up matrix was not uploaded")
+			}
 		}
 		if err := st.fast.ensureX(st.ctx, cfg.Hidden); err != nil {
 			return err
@@ -116,14 +129,21 @@ func (g *GPU) ExpertFFN(layer, expert int, x []float32) ([]float32, error) {
 			return err
 		}
 		gateOut := st.ep.buf.Ptr()
-		upOut := devOff(gateOut, cfg.FFN*4)
-		if err := st.fast.handle.SgemvRowMajor(uintptr(gate.Ptr()), uintptr(st.fast.xBuf.Ptr()),
-			uintptr(gateOut), cfg.FFN, cfg.Hidden); err != nil {
-			return err
-		}
-		if err := st.fast.handle.SgemvRowMajor(uintptr(up.Ptr()), uintptr(st.fast.xBuf.Ptr()),
-			uintptr(upOut), cfg.FFN, cfg.Hidden); err != nil {
-			return err
+		if grouped {
+			if err := st.fast.handle.SgemvRowMajor(uintptr(groupBuf.Ptr()), uintptr(st.fast.xBuf.Ptr()),
+				uintptr(gateOut), 2*cfg.FFN, cfg.Hidden); err != nil {
+				return err
+			}
+		} else {
+			upOut := devOff(gateOut, cfg.FFN*4)
+			if err := st.fast.handle.SgemvRowMajor(uintptr(gate.Ptr()), uintptr(st.fast.xBuf.Ptr()),
+				uintptr(gateOut), cfg.FFN, cfg.Hidden); err != nil {
+				return err
+			}
+			if err := st.fast.handle.SgemvRowMajor(uintptr(up.Ptr()), uintptr(st.fast.xBuf.Ptr()),
+				uintptr(upOut), cfg.FFN, cfg.Hidden); err != nil {
+				return err
+			}
 		}
 		ffnArg := int32(cfg.FFN)
 		gatePtr := gateOut
@@ -144,7 +164,11 @@ func (g *GPU) ExpertFFN(layer, expert int, x []float32) ([]float32, error) {
 		}
 		out = append([]float32(nil), st.fast.outPin.Float32s()[:cfg.Hidden]...)
 		g.calls.Add(1)
-		g.launches.Add(5)
+		if grouped {
+			g.launches.Add(4)
+		} else {
+			g.launches.Add(5)
+		}
 		g.rows.Add(uint64(cfg.Hidden))
 		return nil
 	})
@@ -313,17 +337,19 @@ func (e *epState) close(ctx *cuda.Context) error {
 	if e == nil {
 		return nil
 	}
-	var err error
+	var errs []error
 	if e.buf.Size() > 0 {
-		err = ctx.Free(e.buf)
-	}
-	if e2 := e.freeRows(ctx); e2 != nil && err == nil {
-		err = e2
-	}
-	if e.module != nil {
-		if e2 := e.module.Close(); e2 != nil && err == nil {
-			err = e2
+		if err := ctx.Free(e.buf); err != nil {
+			errs = append(errs, err)
 		}
 	}
-	return err
+	if err := e.freeRows(ctx); err != nil {
+		errs = append(errs, err)
+	}
+	if e.module != nil {
+		if err := e.module.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }

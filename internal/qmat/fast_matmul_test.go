@@ -111,3 +111,79 @@ func TestGPUFastGroupMatMulMatchesCPU(t *testing.T) {
 		})
 	}
 }
+
+// TestGPUEPGroupedSingleAndBatchMatchCPU covers the EP path's grouped upload: the single-row
+// ExpertFFN must use the gate/up group, and ExpertFFNBatch must agree with the same CPU math.
+func TestGPUEPGroupedSingleAndBatchMatchCPU(t *testing.T) {
+	gpu := openTestGPU(t)
+	const hidden, ffn = 64, 128
+	gate := newMatrix(t, ffn, hidden, gguf.Q8_0, q8_0Raw(ffn, hidden, 41))
+	up := newMatrix(t, ffn, hidden, gguf.Q8_0, q8_0Raw(ffn, hidden, 42))
+	down := newMatrix(t, hidden, ffn, gguf.Q8_0, q8_0Raw(hidden, ffn, 43))
+	if err := gpu.UploadFast([]*qmat.Matrix{down}); err != nil {
+		t.Fatalf("upload down: %v", err)
+	}
+	grp, err := gpu.UploadFastGroup([]*qmat.Matrix{gate, up})
+	if err != nil {
+		t.Fatalf("upload gate/up group: %v", err)
+	}
+	if err := gpu.InitEP(qmat.EPConfig{Hidden: hidden, FFN: ffn, Experts: 1}, []qmat.EPLayer{{
+		Gate: []*qmat.Matrix{gate}, Up: []*qmat.Matrix{up}, Down: []*qmat.Matrix{down},
+		GateUp: []*qmat.FastGroup{grp},
+	}}); err != nil {
+		t.Fatalf("InitEP: %v", err)
+	}
+	t.Cleanup(func() { _ = gpu.Close() })
+	x := make([]float32, 3*hidden)
+	for i := range x {
+		x[i] = float32(math.Cos(float64(i)*0.21)) * 0.3
+	}
+	// CPU reference: one row expert math.
+	wideGate := make([]float32, ffn*hidden)
+	wideUp := make([]float32, ffn*hidden)
+	wideDown := make([]float32, hidden*ffn)
+	for _, pair := range []struct {
+		m *qmat.Matrix
+		d []float32
+	}{{gate, wideGate}, {up, wideUp}, {down, wideDown}} {
+		if err := pair.m.Dequantize(pair.d); err != nil {
+			t.Fatalf("dequantize: %v", err)
+		}
+	}
+	rowRef := func(row []float32) []float32 {
+		gateOut := make([]float32, ffn)
+		upOut := make([]float32, ffn)
+		if err := kernel.MatVec(gateOut, wideGate, row, ffn, hidden); err != nil {
+			t.Fatal(err)
+		}
+		if err := kernel.MatVec(upOut, wideUp, row, ffn, hidden); err != nil {
+			t.Fatal(err)
+		}
+		for i := range gateOut {
+			g := gateOut[i]
+			gateOut[i] = (g / (1 + float32(math.Exp(-float64(g))))) * upOut[i]
+		}
+		out := make([]float32, hidden)
+		if err := kernel.MatVec(out, wideDown, gateOut, hidden, ffn); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	for i := range 3 {
+		row := x[i*hidden : (i+1)*hidden]
+		want := rowRef(row)
+		got, err := gpu.ExpertFFN(0, 0, row)
+		if err != nil {
+			t.Fatalf("ExpertFFN row %d: %v", i, err)
+		}
+		closeEnough(t, fmt.Sprintf("ExpertFFN row %d", i), want, got)
+	}
+	outs, err := gpu.ExpertFFNBatch(0, 0, x, 3)
+	if err != nil {
+		t.Fatalf("ExpertFFNBatch: %v", err)
+	}
+	for i := range 3 {
+		want := rowRef(x[i*hidden : (i+1)*hidden])
+		closeEnough(t, fmt.Sprintf("ExpertFFNBatch row %d", i), want, outs[i])
+	}
+}

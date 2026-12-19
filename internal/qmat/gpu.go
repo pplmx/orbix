@@ -59,9 +59,10 @@ type GPUStats struct {
 // one place instead of relying on the caller, and it serialises the device, which is what the
 // engine wants anyway -- it drives one forward pass at a time.
 //
-// The backend is optional and additive. A matrix that was never uploaded, a call with more than
-// one activation row, and every non-Q4_0/Q8_0 matrix are left to the CPU: the methods report
-// handled == false and the caller runs its existing path. A device error is returned instead of
+// The backend is optional and additive. A matrix that was never uploaded and every
+// non-Q4_0/Q8_0 matrix are left to the CPU: the methods report handled == false and the caller
+// runs its existing path. The fast and device-attention modes upload FP32 copies and cover
+// multi-row projections and whole-layer execution separately. A device error is returned instead of
 // falling back, because falling back after a failed upload or launch would hide the failure that
 // the caller asked for by enabling the device.
 type GPU struct {
@@ -339,6 +340,9 @@ func (g *GPU) MatVecMany(v []float32, targets []MatVecTarget) (bool, error) {
 	if len(targets) == 0 {
 		return false, nil
 	}
+	if targets[0].Matrix == nil {
+		return false, fmt.Errorf("qmat: MatVecMany target 0 has no matrix")
+	}
 	cols := targets[0].Matrix.cols
 	for i, t := range targets {
 		if t.Matrix == nil {
@@ -539,6 +543,11 @@ func (st *gpuState) ensureOut(rows int) error {
 // close frees the device state in the order the driver requires: module, buffers, context.
 func (st *gpuState) close() (err error) {
 	var errs []error
+	if st.fast != nil && st.fast.stream != nil {
+		if e := st.fast.stream.Sync(); e != nil {
+			errs = append(errs, e)
+		}
+	}
 	if st.prefill != nil {
 		st.prefill.free(st.ctx)
 		st.prefill = nil

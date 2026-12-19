@@ -113,9 +113,10 @@
 //
 // # Optional device backend
 //
-// GPU runs one encoded matrix's row dot on a CUDA device. It is additive: only a matrix the
-// caller uploaded is handled, every other matrix and every call with more than one activation
-// row reports handled == false, and the caller runs the CPU arm it already had. The context is
+// GPU runs encoded matrices on a CUDA device, through row-dot kernels, cuBLAS projections or
+// the whole-layer device attention paths. It is additive: a matrix the caller did not upload
+// reports handled == false and the caller runs the CPU arm it already had; formats the device
+// does not implement stay on the CPU. The context is
 // owned by one worker goroutine -- cuda.Context is bound to an OS thread -- so calls are jobs
 // over a channel, and the upload happens once at load. No inference path in this package
 // requires it; a Matrix that never sees a device behaves exactly as before. The dispatch cost is

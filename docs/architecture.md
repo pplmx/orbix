@@ -158,24 +158,26 @@ reports a leaking package as clean.
 
 [`internal/cuda`](../internal/cuda/doc.go) is not another layer: it binds the CUDA driver API
 through purego's `dlopen` and carries the PTX for Q4_0/Q8_0 row dot products that is
-bit-identical to `quant.BlockCodec.DotRow`. `internal/qmat` owns the device worker goroutine and
-the uploaded matrices, and `internal/llama` chooses it only for a single activation row when
-`Options.GPUDevice` is set; prefill, batches of two or more and every other format stay on the
-CPU. The seam is deliberately inside the existing matvec helpers rather than a `Backend`
-interface, for the reason the diagram gives: one path exists, and the opt-in is a measurement,
-not a second engine.
+bit-identical to `quant.BlockCodec.DotRow`, plus the attention kernels used by the batched
+device paths. `internal/qmat` owns the device worker goroutine and the uploaded matrices.
+`internal/llama` chooses it through one of the GPU modes: the exact row-dot path
+(`Options.GPUDevice`), cuBLAS projections (`Options.GPUFast`), or the whole-layer and parallel
+paths PP/TP/EP/DCP. `--gpu-full` and PP/TP/DCP run prefill and batches on the device; the exact
+row-dot path keeps them on the CPU. The seam is deliberately inside the existing matvec helpers
+rather than a `Backend` interface, for the reason the diagram gives: one path exists, and the
+opt-in is a measurement, not a second engine.
 
 [`internal/cublas`](../internal/cublas/doc.go) is the second device mode: a purego binding to the
 vendor GEMM library. With `Options.GPUFast`/`--gpu-fast`, qmat keeps FP32 dequantized copies of
-every encoded matrix and routes each single-row projection through cuBLAS, grouped so q/k/v and
-gate/up share one activation upload. The attention, normalization and sampling still run on the
-CPU, and prefill and batches stay there too. This mode is deliberately **not bit-exact** and is
-compared with a tolerance; the row-dot path above remains the exact default. Both modes share the
-same worker, context and Close lifecycle, and [Performance](performance.md) records the measured
+every encoded matrix and routes projections through cuBLAS, with SGEMV for single rows and GEMM
+for batches, grouped so q/k/v and gate/up share one activation upload. In the projection-only
+mode attention, normalization and sampling still run on the CPU; `--gpu-full` and the parallel
+modes add device attention and FFN. This mode is deliberately **not bit-exact** and is compared
+with a tolerance; the row-dot path above remains the exact default. Both modes share the same
+worker, context and Close lifecycle, and [Performance](performance.md) records the measured
 ceiling of each.
 
-[`internal/parallel`](../internal/parallel/doc.go) is an off-path planner, not a backend: it
-computes contiguous expert shards and prefill/KV context chunks for the EP/PCP/DCP strategies
-and is tested without a CUDA context. PP and TP have their own serving paths in `internal/llama`;
-the EP and context-parallel planners are the skeletons those paths will consume once a MoE or
-long-context checkpoint is available.
+[`internal/parallel`](../internal/parallel/doc.go) is a planner, not a backend: it computes
+contiguous expert shards and prefill/KV context chunks and is tested without a CUDA context.
+`internal/llama` consumes PlanExperts in EP and PlanKVHeads in DCP; PP, TP and DCP's serving
+paths stay in `internal/llama`, and PCP remains a sequential CPU prototype.

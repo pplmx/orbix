@@ -18,8 +18,8 @@ import (
 // End to end, on the Qwen2.5-0.5B Q4_0 single-stream decode benchmark, the spawn path measures
 // 23.2-23.5 tok/s and a session measures 39-42, at about twice the CPU time per token: the
 // session's idle participants spin on their CPUs for its lifetime. The command is in
-// sessionParticipants' comment. Only the single-stream quantized DecodeStep installs a session
-// today; every other caller, and every batched pass, keeps the spawn path.
+// sessionParticipants' comment. The single-stream quantized DecodeStep and EP batch decode
+// install a session; every other caller and plain CPU batched pass keeps the spawn path.
 //
 // The design is deliberately narrow. A session is created by RunSession, holds a fixed number
 // of participants for its whole lifetime (the caller plus half of GOMAXPROCS, less one

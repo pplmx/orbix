@@ -197,78 +197,33 @@ func (m *Model) gpuHas(q *qmat.Matrix) bool {
 // It is the reading a banner or a benchmark uses to prove the device path ran: a call count
 // alone would not distinguish a loaded backend from one that fell back on every projection.
 func (m *Model) GPUStats() (qmat.GPUStats, bool) {
-	if len(m.dcp) > 0 {
-		var total qmat.GPUStats
-		for i, g := range m.dcp {
-			st := g.Stats()
-			if i == 0 {
-				total.Device = st.Device
-			}
-			total.FastMatrices += st.FastMatrices
-			total.FastWeightBytes += st.FastWeightBytes
-			total.Calls += st.Calls
-			total.Launches += st.Launches
-			total.Rows += st.Rows
-			total.DeviceNanos += st.DeviceNanos
-		}
-		return total, true
-	}
-	if len(m.ep) > 0 {
-		var total qmat.GPUStats
-		for i, g := range m.ep {
-			st := g.Stats()
-			if i == 0 {
-				total.Device = st.Device
-			}
-			total.FastMatrices += st.FastMatrices
-			total.FastWeightBytes += st.FastWeightBytes
-			total.Calls += st.Calls
-			total.Launches += st.Launches
-			total.Rows += st.Rows
-			total.DeviceNanos += st.DeviceNanos
-		}
-		return total, true
-	}
-	if len(m.tp) > 0 {
-		var total qmat.GPUStats
-		for i, g := range m.tp {
-			st := g.Stats()
-			if i == 0 {
-				total.Device = st.Device
-			}
-			total.Matrices += st.Matrices
-			total.WeightBytes += st.WeightBytes
-			total.FastMatrices += st.FastMatrices
-			total.FastWeightBytes += st.FastWeightBytes
-			total.Calls += st.Calls
-			total.Launches += st.Launches
-			total.Rows += st.Rows
-			total.DeviceNanos += st.DeviceNanos
-		}
-		return total, true
-	}
-	if len(m.pp) > 0 {
-		var total qmat.GPUStats
-		for i, g := range m.pp {
-			st := g.Stats()
-			if i == 0 {
-				total.Device = st.Device
-			}
-			total.Matrices += st.Matrices
-			total.WeightBytes += st.WeightBytes
-			total.FastMatrices += st.FastMatrices
-			total.FastWeightBytes += st.FastWeightBytes
-			total.Calls += st.Calls
-			total.Launches += st.Launches
-			total.Rows += st.Rows
-			total.DeviceNanos += st.DeviceNanos
-		}
-		return total, true
-	}
-	if m.gpu == nil {
+	ranks := m.GPURanks()
+	if len(ranks) == 0 {
 		return qmat.GPUStats{}, false
 	}
-	return m.gpu.Stats(), true
+	total := ranks[0]
+	if len(ranks) == 1 {
+		return total, true
+	}
+	total.Matrices = 0
+	total.WeightBytes = 0
+	total.FastMatrices = 0
+	total.FastWeightBytes = 0
+	total.Calls = 0
+	total.Launches = 0
+	total.Rows = 0
+	total.DeviceNanos = 0
+	for _, st := range ranks {
+		total.Matrices += st.Matrices
+		total.WeightBytes += st.WeightBytes
+		total.FastMatrices += st.FastMatrices
+		total.FastWeightBytes += st.FastWeightBytes
+		total.Calls += st.Calls
+		total.Launches += st.Launches
+		total.Rows += st.Rows
+		total.DeviceNanos += st.DeviceNanos
+	}
+	return total, true
 }
 
 // gpuMinElems is the smallest matrix the device path dispatches, in weights. The selection is
@@ -365,27 +320,37 @@ func (w *Weights) quantizedMatrices() []*qmat.Matrix {
 	return out
 }
 
+// validateDeviceAttentionModel rejects model features the whole-layer device kernels do not
+// implement. Every device mode calls it, not just the single-device one: PP, TP and DCP run the
+// same kernels over a layer subset and would silently ignore these features otherwise.
+func validateDeviceAttentionModel(cfg Config, mode string) error {
+	if cfg.QKNorm {
+		return fmt.Errorf("llama: %s does not implement QK normalization", mode)
+	}
+	if cfg.AttnSoftcap != 0 {
+		return fmt.Errorf("llama: %s does not implement attention softcap %g", mode, cfg.AttnSoftcap)
+	}
+	if cfg.Experts > 0 {
+		return fmt.Errorf("llama: %s does not implement the mixed-expert feed-forward", mode)
+	}
+	if cfg.PostNorms {
+		return fmt.Errorf("llama: %s whole-layer path does not implement post-layer normalization", mode)
+	}
+	for l := range cfg.Layers {
+		if w := windowFor(cfg, l); w > 0 {
+			return fmt.Errorf("llama: %s layer %d has a sliding window (%d), unsupported", mode, l, w)
+		}
+	}
+	return nil
+}
+
 // enableDeviceAttention configures the qkv/attention/o device path. It uses the already
 // uploaded fast weights: each layer's qkv group and output matrix must be present. The CPU
 // prefill path still writes the cache, which is uploaded once before the first decode step.
 func (m *Model) enableDeviceAttention() error {
 	cfg := m.W.Config
-	if cfg.QKNorm {
-		return fmt.Errorf("llama: deviceAttention does not implement QK normalization")
-	}
-	if cfg.AttnSoftcap != 0 {
-		return fmt.Errorf("llama: deviceAttention does not implement attention softcap %g", cfg.AttnSoftcap)
-	}
-	if cfg.Experts > 0 {
-		return fmt.Errorf("llama: deviceAttention does not implement the mixed-expert feed-forward")
-	}
-	if cfg.PostNorms {
-		return fmt.Errorf("llama: deviceAttention whole-layer path does not implement post-layer normalization")
-	}
-	for l := range cfg.Layers {
-		if w := windowFor(cfg, l); w > 0 {
-			return fmt.Errorf("llama: deviceAttention layer %d has a sliding window (%d), unsupported", l, w)
-		}
+	if err := validateDeviceAttentionModel(cfg, "deviceAttention"); err != nil {
+		return err
 	}
 	layers := make([]qmat.DeviceAttentionLayer, cfg.Layers)
 	for l := range cfg.Layers {
@@ -498,28 +463,11 @@ func (m *Model) uploadDeviceKV(cache Cache) error {
 	if err != nil {
 		return err
 	}
-	headDim := cfg.HeadDim
 	for l := range cfg.Layers {
 		for kv := range cfg.KVHeads {
-			keys, values, err := cache.spans(l, kv, n)
+			kHost, vHost, err := gatherHeadKV(cache, l, kv, n, cfg.HeadDim)
 			if err != nil {
-				return fmt.Errorf("llama: device KV layer %d head %d: %w", l, kv, err)
-			}
-			kHost := make([]float32, n*headDim)
-			vHost := make([]float32, n*headDim)
-			off := 0
-			for _, sp := range keys {
-				for i := range sp.rows {
-					copy(kHost[off:off+headDim], sp.row(i))
-					off += headDim
-				}
-			}
-			off = 0
-			for _, sp := range values {
-				for i := range sp.rows {
-					copy(vHost[off:off+headDim], sp.row(i))
-					off += headDim
-				}
+				return err
 			}
 			if err := m.gpu.UploadDeviceKV(seq, l, kv, kHost, vHost, n); err != nil {
 				return err
@@ -533,6 +481,9 @@ func (m *Model) uploadDeviceKV(cache Cache) error {
 // each stage its own device-KV slots. The CPU weights stay loaded for the CPU fallback.
 func (m *Model) enablePP(devices []int) error {
 	cfg := m.W.Config
+	if err := validateDeviceAttentionModel(cfg, "pipeline parallel"); err != nil {
+		return err
+	}
 	if len(devices) < 2 {
 		return fmt.Errorf("llama: pipeline parallel needs at least two devices")
 	}

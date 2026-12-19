@@ -750,8 +750,9 @@ final 1–8 sweep).
 
 That last change is a latency-for-CPU trade, not a free win: the session keeps about half the
 Ps spinning for the duration of a single-sequence decode and measured about **twice the CPU
-time per token**, against a 1.8x reduction in wall time. Batches of two or more, and the
-float32 path, do not use a session and keep their previous CPU behaviour. `--workers` caps the
+time per token**, against a 1.8x reduction in wall time. Plain CPU batches of two or more, and the
+float32 path, do not use a session; EP batch decode does. CPU batches keep their previous CPU
+behaviour. `--workers` caps the
 participants (`min(workers, GOMAXPROCS/2)`), so a CPU-limited pod can bound them; retest on a
 different machine class, because the half-of-Ps rule is a measured plateau on this 128-Ps host,
 not a portable constant.
@@ -844,7 +845,7 @@ A device model uploads encoded matrices at load and dispatches only matrices at 
 `gpuMinElems` (64M weights) in the output/feed-forward roles. On Qwen2.5-0.5B Q4_0 that selects
 only the 151936 x 896 output projection; every other projection stays on the CPU, and a
 one-sequence quantized decode keeps its spin session because those CPU projections still use it.
-Prefill and batches of two or more stay on the CPU. The activation is uploaded, one kernel is
+In the projection-only mode prefill and batches of two or more stay on the CPU; `--gpu-full` and PP/TP/DCP run prefill and batches on the device. The activation is uploaded, one kernel is
 launched and one output copy is downloaded per decode step.
 
 Measured 2026-12-12 on the same host and device, host load average 9.3, driver and Go as above,
@@ -1210,7 +1211,7 @@ The fast path's Phase B left ~8.5 ms/token of CPU work around the projections; t
 independent piece is the per-head attention loop, which ran one head after another. A decode step
 has one position but 14 heads on Qwen2.5-0.5B, and each head reads the same q row and
 keys/values, writes a disjoint output slice, and needs only its own score buffer. The head loop
-is now parallel for `n == 1`; batches of two or more keep the serial per-sequence loop.
+is now parallel for `n == 1`; the CPU batches of two or more keep the serial per-sequence loop.
 
 The buffers are allocated once per decode batch, not per layer: `decodeBatch.headScores` holds one
 `ContextLen` vector per head. `ensureHeadScores` also covers a batch that was first used for n > 1
@@ -1345,8 +1346,7 @@ The device path is exposed as `--gpu-full` on `serve` and `bench`, with the expo
 `llama.Options.GPUFull` / `engine.Options.GPUFull` underneath. It requires `--gpu-fast` and
 `--gpu-device`. It refuses QK normalization, attention softcap and sliding
 windows, and it supports up to eight live sequences: each cache gets a device KV slot, the CPU
-prefill cache is uploaded once per slot, and the device cache appends during decode. qmat exposes `InitDeviceAttention`, `UploadDeviceKV` and
-`DeviceAttention` on its worker; the backend reuses the projection fast stream and cuBLAS handle.
+prefill cache is uploaded once per slot, and the device cache appends during decode. qmat exposes `InitDeviceAttention` and `UploadDeviceKV` on its worker; the whole-layer path drives the attention kernels inside it. (The earlier single-layer `DeviceAttention` helper was removed; the batch and prefill entries replace it.)
 Attention output is downloaded once per layer, then the existing CPU post-norm/residual runs.
 
 Correctness: `TestGPUDeviceAttentionMatchesFast` loads the same Qwen2.5-0.5B checkpoint twice --
@@ -1390,11 +1390,12 @@ the down output is downloaded. The caller still performs the per-layer RMSNorm, 
 norm on the CPU; that is deliberate -- this stage removes the two FFN host round-trips and the
 CPU activation, not the remaining normalizations.
 
-`qmat.DeviceFFN` reuses the same fast stream, pinned input, device output buffer and cuBLAS
-handle as `DeviceAttention`; `DeviceAttentionLayer` gained `GateUp` and `Down`, and
-`DeviceAttentionConfig` gained `FFN`. The llama branch runs after `ffnNorm` (CPU) and before the
-existing post-norm/residual, so a numerical difference can only come from the device SiLU/down
-segment.
+The device FFN segment historically used a single-layer `qmat.DeviceFFN` helper sharing the fast
+stream, pinned input, device output buffer and cuBLAS handle; `DeviceAttentionLayer` carries
+`GateUp` and `Down`, and `DeviceAttentionConfig` carries `FFN`. That helper has since been
+removed in favour of the whole-layer/batch entries; the llama branch still runs the FFN after
+`ffnNorm` and before the post-norm/residual, so a numerical difference can only come from the
+device SiLU/down segment.
 
 ### Measurements
 
@@ -2239,18 +2240,16 @@ Ledger records: `ep-sess-base-r1`/`ep-sess-cand-r1`, `ep-sess-base-r2`/`ep-sess-
 
 The data-parallel, pipeline-parallel, tensor-parallel and expert-parallel paths are wired into
 the engine and measured (Expert parallel below uses TinyMixtral). Decode context parallel (DCP)
-has a wired two-rank prototype below; prefill context parallel (PCP) still has only planners and
-synthetic tests.
+has a wired two-rank prototype below; PCP is a sequential CPU prototype without CLI wiring.
 
 [`internal/parallel`](../internal/parallel/plan.go) computes contiguous expert ranges
 (`PlanExperts`), routes expert ids to their owner (`Route`), and splits prefill positions or KV
-heads into contiguous context chunks (`PlanContext`, `PlanKVHeads`). The planners reject empty
-ranges, duplicate expert ids and out-of-range experts, and their tests cover completeness and
-remainders without a CUDA context.
+heads into contiguous context chunks (`PlanContext`, `PlanKVHeads`). EP uses `PlanExperts` and
+DCP uses `PlanKVHeads`; the planners reject empty ranges, duplicate expert ids and out-of-range
+experts, and their tests cover completeness and remainders without a CUDA context.
 
-PCP needs a position-split prefill with an all-gather of the remote K/V; that path is not written
-yet. DCP's measurements are in the section below; the planner tests alone are not an inference
-speed result.
+PCP is a sequential CPU prototype (`PrefillContextParallel2`, not CLI-wired). DCP's measurements
+are in the section below; the planner tests alone are not an inference speed result.
 
 ## Expert parallel
 
@@ -2258,14 +2257,16 @@ The TinyMixtral-4x248M-MoE Q8_0 checkpoint loads on the CPU as a 12-layer, hidde
 FFN-4096 model with **4 experts and top-2 routing**; its 3-D expert stacks are widened to F32 by
 the loader (Orbix does not keep 3-D Q8_0 encoded), which is sufficient for this EP prototype.
 `--gpu-devices 4,5 --parallel ep --gpu-fast` puts experts 0/1 on GPU4 and 2/3 on GPU5. Attention,
-the router, the residual and the sampling stay on the CPU; each rank owns only its two experts'
-gate/up/down F32 matrices and the expert FFN runs with cuBLAS.
+the router, the residual and the sampling stay on the CPU; each rank owns its expert F32
+matrices, grouped gate/up runs with cuBLAS, and the initial prototype's two-expert shape is
+recorded in the historical numbers below.
 
-A decode step computes the router on the CPU, dispatches each selected expert's input to its
-owner rank, and sums the returned hidden rows with the routing weight on the host. This is the
-host all-to-all prototype: there is no NCCL, no grouped expert GEMM, and the CPU attention/router
-is replicated logically (one host copy). Batch rows are processed one at a time, so a batch of
-eight issues eight times the per-token expert dispatches.
+A decode step computes the router and attention on the CPU, batches rows by owner rank into
+grouped expert GEMMs, and sums the returned hidden rows with the routing weight on the host.
+The host dispatch is still the all-to-all transport: there is no NCCL all-to-all and the dense
+projections are replicated or rank-0 uploaded rather than expert-sharded. The initial prototype
+processed batch rows one at a time; later sections record the grouped batch path and its
+measurements.
 
 ### Correctness
 
@@ -2295,9 +2296,9 @@ CLI smoke: EP2 serve answered a completion with 200 and shut down cleanly; the b
 rank's devices and expert ids. Errors are explicit: EP refuses a dense model, a repeated device,
 or a rank count outside 2..Experts.
 
-Limitations and next steps: route tokens into per-expert groups so one batched GEMM serves all
-rows of an expert, replace the host dispatch with NCCL all-to-all, move attention/router to the
-GPU, and measure again. This prototype proves the sharding and routing arithmetic; it is not a
+Limitations and next steps: replace the host dispatch with NCCL all-to-all, move attention and
+the router to the GPU, and measure again. This prototype proves the sharding and routing
+arithmetic; it is not a
 throughput claim.
 
 ## Decode context parallel
@@ -2326,18 +2327,18 @@ after each case.
 
 ### Performance and bottleneck
 
-The measured prefill times are CPU-bound because prefill is not parallelised:
+The initial prototype's measured prefill was CPU-bound because prefill was not parallelised:
 
 | prompt | CPU reference prefill | DCP2 prefill (CPU + KV upload) |
 | ------ | --------------------- | ------------------------------ |
 | 4,096  | 66.7 s                | 65.9 s                         |
 | 8,192  | 210.8 s               | 216.6 s                        |
 
-With eight decode steps, 4,096 tokens measured **51.7 ms/step** (414 ms total) and 8,192 tokens
-measured **75.1 ms/step** (600 ms total). The decode path uses one NCCL collective per layer: for
-eight steps that is 192 collectives and 688,128 bytes per rank (86,016 B/token/rank). The
-collective latency and stream synchronisation dominate the decode; prefill is still 65-216 s and
-dominates end to end.
+Those figures are historical; the later device-prefill path is recorded in
+[DCP prefill with FlashAttention](#dcp-prefill-with-flashattention). With eight decode steps, early
+4,096-token runs measured **51.7 ms/step** and 8,192-token runs **75.1 ms/step**. The decode path
+uses one NCCL collective per layer: for eight steps that is 192 collectives and 688,128 bytes per
+rank (86,016 B/token/rank).
 
 Per-rank KV is half the single-device cache (one KV head instead of two); at the fixed eight-slot
 allocation that is about 3.2 GiB versus 6.4 GiB. Per-rank fast weights on Qwen2.5-0.5B are
@@ -2346,10 +2347,9 @@ duplicated norm/residual work on both ranks. Decode is much slower than one devi
 contexts: 51.7 ms/step at 4k and 75.1 ms/step at 8k, so the per-layer 3.5 KiB collective latency
 and stream synchronisation dominate; this prototype is about correctness and memory, not speed.
 
-Limitations: CPU prefill is whole-model (no PCP), FFN/norm are replicated, the prototype is fixed
-to two ranks and an even q/KV split, and long-context decode was not benchmarked cleanly while the
-GPU was shared. The next step is PCP position splitting with host all-gather, then moving prefill
-attention onto the DCP ranks.
+Limitations: the prototype is fixed to two ranks and an even q/KV split, FFN/norm are replicated,
+and long-context decode was not benchmarked cleanly while the GPU was shared. PP and DCP have
+device-prefill entry points; PCP is a sequential CPU prototype and is not CLI-wired.
 
 ## Prefill context parallel
 

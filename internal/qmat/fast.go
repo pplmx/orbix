@@ -101,6 +101,9 @@ func (g *GPU) FastMatVecMany(v []float32, targets []MatVecTarget) (bool, error) 
 	if len(targets) == 0 {
 		return false, nil
 	}
+	if targets[0].Matrix == nil {
+		return false, fmt.Errorf("qmat: FastMatVecMany target 0 has no matrix")
+	}
 	cols := targets[0].Matrix.cols
 	total := 0
 	for i, t := range targets {
@@ -575,12 +578,14 @@ func (st *fastState) ensureX(ctx *cuda.Context, cols int) error {
 		return nil
 	}
 	if st.xBuf.Size() > 0 {
-		if err := ctx.Free(st.xBuf); err != nil {
-			return err
-		}
+		freeErr := ctx.Free(st.xBuf)
+		hostErr := ctx.FreeHost(st.xPin)
 		st.xBuf = cuda.Buffer{}
 		st.xPin = cuda.HostBuffer{}
 		st.xCap = 0
+		if err := errors.Join(freeErr, hostErr); err != nil {
+			return err
+		}
 	}
 	buf, err := ctx.Alloc(cols * 4)
 	if err != nil {
@@ -600,12 +605,14 @@ func (st *fastState) ensureOut(ctx *cuda.Context, rows int) error {
 		return nil
 	}
 	if st.outBuf.Size() > 0 {
-		if err := ctx.Free(st.outBuf); err != nil {
-			return err
-		}
+		freeErr := ctx.Free(st.outBuf)
+		hostErr := ctx.FreeHost(st.outPin)
 		st.outBuf = cuda.Buffer{}
 		st.outPin = cuda.HostBuffer{}
 		st.outCap = 0
+		if err := errors.Join(freeErr, hostErr); err != nil {
+			return err
+		}
 	}
 	buf, err := ctx.Alloc(rows * 4)
 	if err != nil {

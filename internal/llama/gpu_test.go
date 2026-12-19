@@ -221,3 +221,65 @@ func TestTensorParallelBatchPositions(t *testing.T) {
 		})
 	}
 }
+
+// TestNewWithOptionsRejectsInvalidParallelCombinations pins the pre-load validation matrix. These
+// errors must be raised before a checkpoint is opened, so a nonexistent path is enough to prove
+// the combination was refused for the right reason.
+func TestNewWithOptionsRejectsInvalidParallelCombinations(t *testing.T) {
+	const missing = "/nonexistent/orbix-validation.gguf"
+	dev := 0
+	tests := []struct {
+		name string
+		opts Options
+		want string
+	}{
+		{"fast without device", Options{GPUFast: true}, "GPUFast requires GPUDevice or GPUDevices"},
+		{"full without fast", Options{GPUFull: true, GPUDevice: &dev}, "GPUFull requires GPUFast"},
+		{"devices and device", Options{GPUDevice: &dev, GPUDevices: []int{0, 1}, Parallel: "pp", GPUFast: true, GPUFull: true}, "mutually exclusive"},
+		{"unsupported parallel", Options{GPUDevices: []int{0, 1}, Parallel: "bogus", GPUFast: true, GPUFull: true}, "pp, tp, ep or dcp"},
+		{"devices without fast", Options{GPUDevices: []int{0, 1}, Parallel: "pp"}, "GPUDevices requires GPUFast"},
+		{"pp without full", Options{GPUDevices: []int{0, 1}, Parallel: "pp", GPUFast: true}, "PP/TP/DCP requires GPUFull"},
+		{"ep with full", Options{GPUDevices: []int{0, 1}, Parallel: "ep", GPUFast: true, GPUFull: true}, "does not support GPUFull"},
+		{"one device", Options{GPUDevices: []int{0}, Parallel: "tp", GPUFast: true, GPUFull: true}, "needs at least two devices"},
+		{"parallel without devices", Options{GPUDevice: &dev, GPUFast: true, Parallel: "tp"}, "requires GPUDevices"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := NewWithOptions(missing, tt.opts)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %v, want substring %q", err, tt.want)
+			}
+			if strings.Contains(err.Error(), "no such file") {
+				t.Fatalf("validation happened after opening the checkpoint: %v", err)
+			}
+		})
+	}
+}
+
+// TestValidateDeviceAttentionModelNamesEveryUnsupportedFeature keeps each refusal distinct so a
+// future mode cannot silently inherit a check that no longer names what it rejects.
+func TestValidateDeviceAttentionModelNamesEveryUnsupportedFeature(t *testing.T) {
+	base := Config{Layers: 2, Hidden: 4, Heads: 2, KVHeads: 1, HeadDim: 2, VocabSize: 8}
+	tests := []struct {
+		name string
+		cfg  Config
+		want string
+	}{
+		{"qk norm", func() Config { c := base; c.QKNorm = true; return c }(), "QK normalization"},
+		{"attention softcap", func() Config { c := base; c.AttnSoftcap = 50; return c }(), "attention softcap 50"},
+		{"experts", func() Config { c := base; c.Experts = 4; return c }(), "mixed-expert"},
+		{"post norms", func() Config { c := base; c.PostNorms = true; return c }(), "post-layer normalization"},
+		{"sliding window", func() Config { c := base; c.WindowLen = 16; return c }(), "layer 0 has a sliding window"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateDeviceAttentionModel(tt.cfg, "testmode")
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %v, want substring %q", err, tt.want)
+			}
+		})
+	}
+	if err := validateDeviceAttentionModel(base, "testmode"); err != nil {
+		t.Fatalf("plain config rejected: %v", err)
+	}
+}

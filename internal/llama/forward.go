@@ -1,6 +1,7 @@
 package llama
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"runtime"
@@ -263,6 +264,9 @@ func NewWithOptions(path string, opts Options) (*Model, error) {
 	if opts.GPUFull && !opts.GPUFast {
 		return nil, fmt.Errorf("llama: GPUFull requires GPUFast")
 	}
+	if opts.Parallel != "" && len(opts.GPUDevices) == 0 {
+		return nil, fmt.Errorf("llama: Parallel=%q requires GPUDevices", opts.Parallel)
+	}
 	if len(opts.GPUDevices) > 0 {
 		if opts.GPUDevice != nil {
 			return nil, fmt.Errorf("llama: GPUDevices and GPUDevice are mutually exclusive")
@@ -273,11 +277,14 @@ func NewWithOptions(path string, opts Options) (*Model, error) {
 		if !opts.GPUFast {
 			return nil, fmt.Errorf("llama: GPUDevices requires GPUFast")
 		}
+		if opts.Parallel == "ep" && opts.GPUFull {
+			return nil, fmt.Errorf("llama: EP keeps attention and lm_head on the CPU and does not support GPUFull")
+		}
 		if opts.Parallel != "ep" && !opts.GPUFull {
 			return nil, fmt.Errorf("llama: PP/TP/DCP requires GPUFull")
 		}
 		if len(opts.GPUDevices) < 2 {
-			return nil, fmt.Errorf("llama: pipeline parallel needs at least two devices, got %d", len(opts.GPUDevices))
+			return nil, fmt.Errorf("llama: %s parallel needs at least two devices, got %d", opts.Parallel, len(opts.GPUDevices))
 		}
 	}
 	quantized := opts.QuantizedWeights || opts.GPUDevice != nil || len(opts.GPUDevices) > 0
@@ -321,19 +328,19 @@ func NewWithOptions(path string, opts Options) (*Model, error) {
 		switch opts.Parallel {
 		case "pp":
 			if err := m.enablePP(opts.GPUDevices); err != nil {
-				return nil, err
+				return nil, errors.Join(err, m.Close())
 			}
 		case "tp":
 			if err := m.enableTP(opts.GPUDevices); err != nil {
-				return nil, err
+				return nil, errors.Join(err, m.Close())
 			}
 		case "ep":
 			if err := m.enableEP(opts.GPUDevices); err != nil {
-				return nil, err
+				return nil, errors.Join(err, m.Close())
 			}
 		case "dcp":
 			if err := m.enableDCP(opts.GPUDevices); err != nil {
-				return nil, err
+				return nil, errors.Join(err, m.Close())
 			}
 		default:
 			return nil, fmt.Errorf("llama: unsupported parallel mode %q", opts.Parallel)
@@ -347,12 +354,12 @@ func NewWithOptions(path string, opts Options) (*Model, error) {
 	}
 	if opts.GPUFast {
 		if err := m.enableGPUFast(); err != nil {
-			return nil, err
+			return nil, errors.Join(err, m.Close())
 		}
 	}
 	if opts.GPUFull {
 		if err := m.enableDeviceAttention(); err != nil {
-			return nil, err
+			return nil, errors.Join(err, m.Close())
 		}
 	}
 	return m, nil

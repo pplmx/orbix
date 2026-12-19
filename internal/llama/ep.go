@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/pplmx/orbix/internal/kernel"
+	"github.com/pplmx/orbix/internal/parallel"
 	"github.com/pplmx/orbix/internal/qmat"
 )
 
@@ -27,17 +27,14 @@ func (m *Model) enableEP(devices []int) error {
 		}
 		seen[d] = true
 	}
+	shards, err := parallel.PlanExperts(cfg.Experts, len(devices))
+	if err != nil {
+		return fmt.Errorf("llama: EP experts: %w", err)
+	}
 	widths := make([]int, len(devices))
 	starts := make([]int, len(devices))
-	base, rem := cfg.Experts/len(devices), cfg.Experts%len(devices)
-	start := 0
-	for i := range devices {
-		w := base
-		if i < rem {
-			w++
-		}
-		starts[i], widths[i] = start, w
-		start += w
+	for i, shard := range shards {
+		starts[i], widths[i] = shard.Start, shard.End-shard.Start
 	}
 	owner := make([]int, cfg.Experts)
 	local := make([]int, cfg.Experts)
@@ -48,7 +45,6 @@ func (m *Model) enableEP(devices []int) error {
 		}
 	}
 	ranks := make([]*qmat.GPU, 0, len(devices))
-	experts := make([][]int, len(devices))
 	dense := make([]*qmat.Matrix, 0, cfg.Layers*4+1)
 	fail := func(err error) error {
 		for _, g := range ranks {
@@ -91,7 +87,7 @@ func (m *Model) enableEP(devices []int) error {
 				if err != nil {
 					return fail(fmt.Errorf("llama: EP rank %d layer %d expert %d down: %w", r, l, e, err))
 				}
-				if err := g.UploadFast([]*qmat.Matrix{gate, up, down}); err != nil {
+				if err := g.UploadFast([]*qmat.Matrix{down}); err != nil {
 					return fail(fmt.Errorf("llama: EP rank %d layer %d expert %d upload: %w", r, l, e, err))
 				}
 				grp, err := g.UploadFastGroup([]*qmat.Matrix{gate, up})
@@ -104,7 +100,6 @@ func (m *Model) enableEP(devices []int) error {
 				el.GateUp = append(el.GateUp, grp)
 			}
 			epLayers = append(epLayers, el)
-			experts[r] = append(experts[r], starts[r])
 		}
 		if err := g.InitEP(qmat.EPConfig{Hidden: cfg.Hidden, FFN: cfg.FFN, Experts: widths[r]}, epLayers); err != nil {
 			return fail(fmt.Errorf("llama: EP rank %d init: %w", r, err))
@@ -266,105 +261,6 @@ func (m *Model) runEPGroups(l int, work []epGroupWork) ([][][]float32, error) {
 		return nil, err
 	}
 	return res, nil
-}
-
-// feedForwardEP runs one MoE layer with the expert FFNs on their owner GPUs. The CPU performs
-// the norm, router and weighted sum; only the expert inputs/outputs cross to the devices.
-func (m *Model) feedForwardEP(b *decodeBatch, l int) error {
-	cfg := m.W.Config
-	layer := &m.W.Layers[l]
-	if err := m.normRowWise(rowsFromDecode(b, cfg), layer.ffnNorm); err != nil {
-		return err
-	}
-	if b.n > 1 {
-		var assigned []expertAssignment
-		for row := range b.n {
-			in := b.xn[row*cfg.Hidden : (row+1)*cfg.Hidden]
-			if err := m.matVec(m.routerLogits, layer.router, layer.qRouter, in, cfg.Experts, cfg.Hidden); err != nil {
-				return err
-			}
-			selected, weights := selectExperts(m.routerLogits, cfg.ExpertUsed)
-			for i, e := range selected {
-				if weights[i] != 0 {
-					assigned = append(assigned, expertAssignment{expert: e, row: row, weight: weights[i]})
-				}
-			}
-		}
-		clear(b.attnOut[:b.n*cfg.Hidden])
-		var work []epGroupWork
-		var rowsList [][]int
-		var weightsList [][]float32
-		for _, e := range distinctExperts(assigned) {
-			var rows []int
-			var weights []float32
-			for _, a := range assigned {
-				if a.expert == e {
-					rows = append(rows, a.row)
-					weights = append(weights, a.weight)
-				}
-			}
-			if len(rows) == 0 {
-				continue
-			}
-			gathered := make([]float32, len(rows)*cfg.Hidden)
-			for i, row := range rows {
-				copy(gathered[i*cfg.Hidden:(i+1)*cfg.Hidden], b.xn[row*cfg.Hidden:(row+1)*cfg.Hidden])
-			}
-			work = append(work, epGroupWork{expert: e, x: gathered, n: len(rows)})
-			rowsList = append(rowsList, rows)
-			weightsList = append(weightsList, weights)
-		}
-		outs, err := m.runEPGroups(l, work)
-		if err != nil {
-			return err
-		}
-		for i, outsForExpert := range outs {
-			rows, weights := rowsList[i], weightsList[i]
-			for k, out := range outsForExpert {
-				row := rows[k]
-				w := weights[k]
-				for j := range out {
-					b.attnOut[row*cfg.Hidden+j] += w * out[j]
-				}
-			}
-		}
-		if err := kernel.AddInPlace(b.x[:b.n*cfg.Hidden], b.attnOut[:b.n*cfg.Hidden]); err != nil {
-			return err
-		}
-		return nil
-	}
-	for row := range b.n {
-		in := b.xn[row*cfg.Hidden : (row+1)*cfg.Hidden]
-		if err := m.matVec(m.routerLogits, layer.router, layer.qRouter, in, cfg.Experts, cfg.Hidden); err != nil {
-			return err
-		}
-		selected, weights := selectExperts(m.routerLogits, cfg.ExpertUsed)
-		clear(m.expertOut)
-		var work []epGroupWork
-		var weightList []float32
-		for i, e := range selected {
-			if weights[i] == 0 {
-				continue
-			}
-			work = append(work, epGroupWork{expert: e, x: in, n: 1})
-			weightList = append(weightList, weights[i])
-		}
-		outs, err := m.runEPGroups(l, work)
-		if err != nil {
-			return err
-		}
-		for i, outsForExpert := range outs {
-			w := weightList[i]
-			out := outsForExpert[0]
-			for j := range m.expertOut {
-				m.expertOut[j] += w * out[j]
-			}
-		}
-		if err := kernel.AddInPlace(b.x[row*cfg.Hidden:(row+1)*cfg.Hidden], m.expertOut); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // EPGPUStats returns one counter snapshot per EP rank.

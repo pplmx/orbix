@@ -274,3 +274,20 @@ func TestGPUFullMaxActiveRejected(t *testing.T) {
 		t.Fatalf("the checkpoint was opened before the limit was checked: %v", err)
 	}
 }
+
+// TestExpertParallelRejectsGPUFull pins the combination that used to be accepted and then
+// silently ignored GPUFull: EP keeps attention and lm_head on the CPU.
+func TestExpertParallelRejectsGPUFull(t *testing.T) {
+	for _, command := range []string{"serve", "bench"} {
+		t.Run(command, func(t *testing.T) {
+			err := run([]string{command, "--model", "/nonexistent/ep-full-check.gguf",
+				"--gpu-devices", "4,5", "--parallel", "ep", "--gpu-fast", "--gpu-full"})
+			if err == nil || !strings.Contains(err.Error(), "does not support --gpu-full") {
+				t.Fatalf("error = %v, want the EP/GPUFull rejection", err)
+			}
+			if strings.Contains(err.Error(), "no such file") {
+				t.Fatalf("the checkpoint was opened before flags were validated: %v", err)
+			}
+		})
+	}
+}

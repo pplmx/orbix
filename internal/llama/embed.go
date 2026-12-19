@@ -81,10 +81,11 @@ func (m *Model) Embed(caches []Cache, sequences [][]int32) ([][]float32, error) 
 			return nil, fmt.Errorf("llama: embed sequence %d: %w", i, err)
 		}
 		// GPUFull's Prefill uploads the CPU KV into a device slot. Embedding
-		// has no sequence finish path to release it, so do it here or the
-		// fixed slot table fills after a few embedding requests.
+		// has no sequence finish path to release it, so release it as soon as
+		// this sequence is consumed; a defer here held every slot in the batch
+		// until the whole call returned and failed after eight sequences.
 		if m.deviceAttention {
-			defer m.ReleaseDeviceKV(cache)
+			m.ReleaseDeviceKV(cache)
 		}
 
 		// Prefill has just run the whole batch, and b.x holds one row of last-layer residual

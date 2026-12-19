@@ -87,6 +87,9 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 		if st.attn == nil {
 			return fmt.Errorf("qmat: device prefill is not initialized")
 		}
+		if st.fast != nil && st.fast.stream != nil {
+			defer func() { _ = st.fast.stream.Sync() }()
+		}
 		cfg := st.attn.cfg
 		if final && !cfg.Final && !cfg.VocabShard {
 			return fmt.Errorf("qmat: device prefill needs the final or a sharded rank")
@@ -157,6 +160,18 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 		if err := st.ctx.CopyToAsync(fast.stream, pf.x, pf.xPin, rows*cfg.Hidden*4); err != nil {
 			return err
 		}
+		// Stage every layer's rope table in one pinned buffer and upload it once. Reusing one
+		// per-layer pinned slice lets the next layer's CPU copy race the previous async H2D copy.
+		ropeFloats := 2 * rows * half
+		ropePin := pf.ropePin.Float32s()
+		for l := range cfg.Layers {
+			base := l * ropeFloats
+			copy(ropePin[base:base+rows*half], cos[l][:rows*half])
+			copy(ropePin[base+rows*half:base+2*rows*half], sin[l][:rows*half])
+		}
+		if err := st.ctx.CopyToAsync(fast.stream, pf.rope, pf.ropePin, cfg.Layers*ropeFloats*4); err != nil {
+			return err
+		}
 		hiddenArg, epsArg := int32(cfg.Hidden), cfg.Epsilon
 		kvdim := cfg.KVHeads * cfg.HeadDim
 		group := cfg.Heads / cfg.KVHeads
@@ -203,12 +218,7 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 					unsafe.Pointer(&rowsArg), unsafe.Pointer(&qdimArg), unsafe.Pointer(&kvdimArg)}); err != nil {
 				return err
 			}
-			copy(pf.ropePin.Float32s()[:rows*half], cos[l][:rows*half])
-			copy(pf.ropePin.Float32s()[rows*half:2*rows*half], sin[l][:rows*half])
-			if err := st.ctx.CopyToAsync(fast.stream, pf.rope, pf.ropePin, 2*rows*half*4); err != nil {
-				return err
-			}
-			cosPtr := pf.rope.Ptr()
+			cosPtr := devOff(pf.rope.Ptr(), l*ropeFloats*4)
 			sinPtr := devOff(cosPtr, rows*half*4)
 			headsArg, kvHeadsArg := int32(qHeads), int32(cfg.KVHeads)
 			headDimArg, ropeDimArg, strideArg := int32(cfg.HeadDim), int32(cfg.RopeDim), int32(qkvStride)
@@ -455,7 +465,11 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 			}
 		}
 		g.calls.Add(1)
-		g.launches.Add(uint64(cfg.Layers*11 + 4))
+		launches := cfg.Layers * 13
+		if final {
+			launches += 2
+		}
+		g.launches.Add(uint64(launches))
 		g.rows.Add(uint64(rows * cfg.Layers))
 		return nil
 	})
@@ -533,7 +547,7 @@ func (st *gpuState) ensurePrefill(ctx *cuda.Context, cfg DeviceAttentionConfig, 
 		{&pf.x, rows * cfg.Hidden}, {&pf.xn, rows * cfg.Hidden},
 		{&pf.qkv, rows * (qdim + 2*kvdim)}, {&pf.attn, rows * qdim},
 		{&pf.o, rows * cfg.Hidden}, {&pf.gateUp, rows * 2 * ffn},
-		{&pf.gate, rows * ffn}, {&pf.rope, 2 * rows * half},
+		{&pf.gate, rows * ffn}, {&pf.rope, cfg.Layers * 2 * rows * half},
 	}
 	for _, a := range allocs {
 		buf, err := ctx.Alloc(a.n * 4)
@@ -548,7 +562,7 @@ func (st *gpuState) ensurePrefill(ctx *cuda.Context, cfg DeviceAttentionConfig, 
 		pf.free(ctx)
 		return nil, fmt.Errorf("qmat: prefill input pin: %w", err)
 	}
-	if pf.ropePin, err = ctx.AllocHost(2 * rows * half * 4); err != nil {
+	if pf.ropePin, err = ctx.AllocHost(cfg.Layers * 2 * rows * half * 4); err != nil {
 		pf.free(ctx)
 		return nil, fmt.Errorf("qmat: prefill rope pin: %w", err)
 	}

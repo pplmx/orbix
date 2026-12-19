@@ -19,6 +19,9 @@ import (
 // the partials.
 func (m *Model) enableTP(devices []int) error {
 	cfg := m.W.Config
+	if err := validateDeviceAttentionModel(cfg, "tensor parallel"); err != nil {
+		return err
+	}
 	if len(devices) < 2 || len(devices) > cfg.FFN {
 		return fmt.Errorf("llama: tensor parallel needs 2..%d ranks, got %d", cfg.FFN, len(devices))
 	}
@@ -438,18 +441,7 @@ func (m *Model) TPAllReduce() (calls, bytes uint64) { return m.tpAllReduceCalls,
 // tpRanks runs fn on every rank concurrently and waits. It is used for NCCL collectives, which
 // block until every rank has entered them.
 func (m *Model) tpRanks(fn func(rank int, g *qmat.GPU) error) error {
-	errs := make(chan error, len(m.tp))
-	var wg sync.WaitGroup
-	for r, g := range m.tp {
-		wg.Go(func() {
-			if err := fn(r, g); err != nil {
-				errs <- fmt.Errorf("llama: TP rank %d: %w", r, err)
-			}
-		})
-	}
-	wg.Wait()
-	close(errs)
-	return <-errs
+	return m.tpRanksOn(m.tp, fn)
 }
 
 // TPNCCL reports whether the TP path is using NCCL rather than the host all-reduce.

@@ -414,6 +414,9 @@ func validateBenchFlags(v benchFlags) error {
 			if !v.gpuFast {
 				return fmt.Errorf("bench: --parallel ep requires --gpu-fast")
 			}
+			if v.gpuFull {
+				return fmt.Errorf("bench: --parallel ep does not support --gpu-full")
+			}
 		} else if !v.gpuFast || !v.gpuFull {
 			return fmt.Errorf("bench: --gpu-devices requires --gpu-fast and --gpu-full")
 		}

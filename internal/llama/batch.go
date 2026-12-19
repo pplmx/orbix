@@ -155,7 +155,10 @@ func (m *Model) uploadDeviceCache(cache Cache) error {
 		return m.uploadDCPKV(cache)
 	case len(m.tp) > 0:
 		return m.uploadTPKV(cache)
-	case m.pp != nil:
+	case len(m.ep) > 0:
+		// EP attention runs on the CPU, so EP never owns a device KV slot.
+		return nil
+	case len(m.pp) > 0:
 		return m.uploadPPKV(cache)
 	case m.gpu != nil:
 		return m.uploadDeviceKV(cache)
@@ -316,6 +319,7 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 			return nil, fmt.Errorf("llama: DCP prefill returned no logits")
 		}
 		cache.setLen(startPos + n)
+		m.capLogits(logits)
 		return logits, nil
 	}
 	if m.deviceAttention && len(m.tp) > 0 && m.tpNCCL && !hostPrefillKV(cache) {
@@ -345,6 +349,7 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 			return nil, fmt.Errorf("llama: TP prefill returned no logits")
 		}
 		cache.setLen(startPos + n)
+		m.capLogits(logits)
 		return logits, nil
 	}
 	if m.deviceAttention && len(m.pp) > 0 && !hostPrefillKV(cache) {
@@ -370,6 +375,7 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 					return nil, fmt.Errorf("llama: PP prefill final stage %d (local %d hidden): %w", s, len(hidden), err)
 				}
 				cache.setLen(startPos + n)
+				m.capLogits(logits)
 				return logits, nil
 			}
 		}
@@ -389,6 +395,7 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 			return nil, err
 		}
 		cache.setLen(startPos + n)
+		m.capLogits(out)
 		return out, nil
 	}
 	for l := range cfg.Layers {
@@ -584,6 +591,19 @@ func (m *Model) finishBatch(b *batch) error {
 	return nil
 }
 
+// finishDeviceLogits returns the batch's logit rows after applying the final softcap to each
+// row. Device paths write directly into b.logits, which may be larger than this batch because the
+// decode buffer only grows; slicing and capping here keeps every device exit on the same contract
+// as the CPU path.
+func (b *decodeBatch) finishDeviceLogits(n int) []float32 {
+	cfg := b.cfg
+	logits := b.logits[:n*cfg.VocabSize]
+	for r := range n {
+		kernel.Softcap(logits[r*cfg.VocabSize:(r+1)*cfg.VocabSize], cfg.FinalSoftcap)
+	}
+	return logits
+}
+
 // DecodeStep advances several sequences by one token each in a single pass.
 //
 // This is the batched form of Forward. Each request decodes one token at its own
@@ -702,7 +722,7 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 			for _, c := range caches {
 				c.setLen(c.Len() + 1)
 			}
-			return b.logits, nil
+			return b.finishDeviceLogits(n), nil
 		}
 		if len(m.tp) > 0 {
 			cfg := m.W.Config
@@ -774,7 +794,7 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 				for _, c := range caches {
 					c.setLen(c.Len() + 1)
 				}
-				return b.logits, nil
+				return b.finishDeviceLogits(n), nil
 			}
 			for i := range tokens {
 				cache := caches[i]
@@ -830,7 +850,7 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 			for _, c := range caches {
 				c.setLen(c.Len() + 1)
 			}
-			return b.logits, nil
+			return b.finishDeviceLogits(n), nil
 		}
 		if m.pp != nil {
 			if n > 1 {
@@ -877,7 +897,7 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 				for _, c := range caches {
 					c.setLen(c.Len() + 1)
 				}
-				return b.logits, nil
+				return b.finishDeviceLogits(n), nil
 			}
 			// One goroutine per sequence keeps all stages busy: while stage 0 works on
 			// sequence i+1, stage 1 can process sequence i. Each stage's qmat worker still
@@ -937,7 +957,7 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 			for _, c := range caches {
 				c.setLen(c.Len() + 1)
 			}
-			return b.logits, nil
+			return b.finishDeviceLogits(n), nil
 		}
 		if n > 1 {
 			seqs := make([]int, n)
@@ -970,7 +990,7 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 			for _, c := range caches {
 				c.setLen(c.Len() + 1)
 			}
-			return b.logits, nil
+			return b.finishDeviceLogits(n), nil
 		}
 		for i := range tokens {
 			cache := caches[i]
@@ -997,7 +1017,7 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 		for _, c := range caches {
 			c.setLen(c.Len() + 1)
 		}
-		return b.logits, nil
+		return b.finishDeviceLogits(n), nil
 	}
 
 	// The pass itself, so the single-stream quantized shape can run it inside a kernel session
@@ -1201,35 +1221,6 @@ func (b *decodeBatch) attention(m *Model, caches []Cache, l int) error {
 	if err := m.normRowWise(rowsFromDecode(b, cfg), layer.attnNorm); err != nil {
 		return err
 	}
-	if m.deviceAttention {
-		rot := m.ropeFor(l)
-		for r := range n {
-			cache := caches[r]
-			pos := cache.Len()
-			if pos >= len(rot.cos) {
-				return fmt.Errorf("llama: device attention position %d outside the rope table (%d)", pos, len(rot.cos))
-			}
-			seq, err := m.deviceSlotFor(cache)
-			if err != nil {
-				return err
-			}
-			row := b.xn[r*cfg.Hidden : (r+1)*cfg.Hidden]
-			out, kRot, vRot, err := m.gpu.DeviceAttention(seq, l, pos, row, rot.cos[pos], rot.sin[pos])
-			if err != nil {
-				return err
-			}
-			// Keep the CPU cache complete even while the device owns the attention math: a
-			// later batch that falls back to the CPU path must see these positions.
-			if _, _, err := cache.appendKV(l, kRot, vRot, pos); err != nil {
-				return err
-			}
-			copy(b.attnOut[r*cfg.Hidden:(r+1)*cfg.Hidden], out)
-		}
-		if err := m.postNormRows(b.attnOut, layer.attnPostNorm, n); err != nil {
-			return err
-		}
-		return kernel.AddInPlace(b.x[:n*cfg.Hidden], b.attnOut[:n*cfg.Hidden])
-	}
 	// The projections are the batched part: [n, hidden] x [hidden, out]. A single-row batch is
 	// the one-sequence decode shape and takes the fused q/k/v dispatch; more rows keep the
 	// batched multiply, whose per-row dot products are interleaved.
@@ -1393,25 +1384,6 @@ func (b *decodeBatch) attention(m *Model, caches []Cache, l int) error {
 func (b *decodeBatch) feedForward(m *Model, l int) error {
 	cfg := m.W.Config
 	layer := &m.W.Layers[l]
-	if len(m.ep) > 0 {
-		return m.feedForwardEP(b, l)
-	}
-	if m.deviceAttention {
-		if err := m.normRowWise(rowsFromDecode(b, cfg), layer.ffnNorm); err != nil {
-			return err
-		}
-		for r := range b.n {
-			out, err := m.gpu.DeviceFFN(l, b.xn[r*cfg.Hidden:(r+1)*cfg.Hidden])
-			if err != nil {
-				return err
-			}
-			copy(b.attnOut[r*cfg.Hidden:(r+1)*cfg.Hidden], out)
-		}
-		if err := m.postNormRows(b.attnOut, layer.ffnPostNorm, b.n); err != nil {
-			return err
-		}
-		return kernel.AddInPlace(b.x[:b.n*cfg.Hidden], b.attnOut[:b.n*cfg.Hidden])
-	}
 	return m.feedForwardRows(rowsFromDecode(b, cfg), l, layer, cfg)
 }
 

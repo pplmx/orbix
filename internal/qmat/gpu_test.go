@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -346,5 +347,18 @@ func BenchmarkGPUMatVec(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// TestGPUMatVecManyRejectsNilFirstTarget covers the guard before accessing targets[0].Matrix.cols.
+// The CPU fused path already validated it; the GPU and fast wrappers dereferenced first.
+func TestGPUMatVecManyRejectsNilFirstTarget(t *testing.T) {
+	gpu := openTestGPU(t)
+	targets := []qmat.MatVecTarget{{Dst: make([]float32, 4), Matrix: nil}}
+	if _, err := gpu.MatVecMany(make([]float32, 8), targets); err == nil || !strings.Contains(err.Error(), "target 0") {
+		t.Fatalf("GPU MatVecMany error = %v, want target 0", err)
+	}
+	if _, err := gpu.FastMatVecMany(make([]float32, 8), targets); err == nil || !strings.Contains(err.Error(), "target 0") {
+		t.Fatalf("FastMatVecMany error = %v, want target 0", err)
 	}
 }

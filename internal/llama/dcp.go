@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/pplmx/orbix/internal/nccl"
+	"github.com/pplmx/orbix/internal/parallel"
 	"github.com/pplmx/orbix/internal/qmat"
 )
 
@@ -15,6 +16,9 @@ import (
 // path with the o all-reduce; a CPU fallback uploads its KV split by KV head.
 func (m *Model) enableDCP(devices []int) error {
 	cfg := m.W.Config
+	if err := validateDeviceAttentionModel(cfg, "decode context parallel"); err != nil {
+		return err
+	}
 	if len(devices) != 2 {
 		return fmt.Errorf("llama: DCP prototype needs exactly two devices, got %d", len(devices))
 	}
@@ -31,8 +35,16 @@ func (m *Model) enableDCP(devices []int) error {
 		}
 		seen[d] = true
 	}
-	qPer := cfg.Heads / 2
-	kvPer := cfg.KVHeads / 2
+	headShards, err := parallel.PlanKVHeads(cfg.Heads, 2)
+	if err != nil {
+		return fmt.Errorf("llama: DCP q heads: %w", err)
+	}
+	kvShards, err := parallel.PlanKVHeads(cfg.KVHeads, 2)
+	if err != nil {
+		return fmt.Errorf("llama: DCP kv heads: %w", err)
+	}
+	qPer := headShards[0].End - headShards[0].Start
+	kvPer := kvShards[0].End - kvShards[0].Start
 	ranks := make([]*qmat.GPU, 0, 2)
 	fail := func(err error) error {
 		for _, g := range ranks {
@@ -46,8 +58,8 @@ func (m *Model) enableDCP(devices []int) error {
 			return fail(fmt.Errorf("llama: DCP rank %d: %w", r, err))
 		}
 		ranks = append(ranks, g)
-		qStart := r * qPer
-		kvStart := r * kvPer
+		qStart := headShards[r].Start
+		kvStart := kvShards[r].Start
 		layers := make([]qmat.DeviceAttentionLayer, 0, cfg.Layers)
 		for l := range cfg.Layers {
 			layer := &m.W.Layers[l]

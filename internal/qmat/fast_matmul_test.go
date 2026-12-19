@@ -112,8 +112,9 @@ func TestGPUFastGroupMatMulMatchesCPU(t *testing.T) {
 	}
 }
 
-// TestGPUEPGroupedSingleAndBatchMatchCPU covers the EP path's grouped upload: the single-row
-// ExpertFFN must use the gate/up group, and ExpertFFNBatch must agree with the same CPU math.
+// TestGPUEPGroupedSingleAndBatchMatchCPU covers the EP path's grouped upload: ExpertFFNBatchMany
+// must use the gate/up group for both a single row and a multi-row batch, and agree with the
+// same CPU math.
 func TestGPUEPGroupedSingleAndBatchMatchCPU(t *testing.T) {
 	gpu := openTestGPU(t)
 	const hidden, ffn = 64, 128
@@ -172,11 +173,14 @@ func TestGPUEPGroupedSingleAndBatchMatchCPU(t *testing.T) {
 	for i := range 3 {
 		row := x[i*hidden : (i+1)*hidden]
 		want := rowRef(row)
-		got, err := gpu.ExpertFFN(0, 0, row)
+		got, err := gpu.ExpertFFNBatchMany(0, []qmat.EPExpertWork{{Expert: 0, Rows: 1}}, row)
 		if err != nil {
-			t.Fatalf("ExpertFFN row %d: %v", i, err)
+			t.Fatalf("ExpertFFNBatchMany single row %d: %v", i, err)
 		}
-		closeEnough(t, fmt.Sprintf("ExpertFFN row %d", i), want, got)
+		if len(got) != len(want) {
+			t.Fatalf("ExpertFFNBatchMany single row %d returned %d values, want %d", i, len(got), len(want))
+		}
+		closeEnough(t, fmt.Sprintf("ExpertFFNBatchMany single row %d", i), want, got)
 	}
 	flat, err := gpu.ExpertFFNBatchMany(0, []qmat.EPExpertWork{{Expert: 0, Rows: 3}}, x)
 	if err != nil {

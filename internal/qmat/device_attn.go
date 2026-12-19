@@ -876,7 +876,7 @@ func (g *GPU) DeviceForwardBatch(seqs, poses []int, x []float32, cos, sin [][][]
 			out[i] = append([]float32(nil), host[i*cfg.VocabSize:(i+1)*cfg.VocabSize]...)
 		}
 		g.calls.Add(1)
-		g.launches.Add(uint64(13*cfg.Layers + 3))
+		g.launches.Add(uint64(13*cfg.Layers + 2))
 		g.rows.Add(uint64(cfg.Hidden * n))
 		return nil
 	})

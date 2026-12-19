@@ -1344,7 +1344,7 @@ Layouts and kernels:
 
 The device path is exposed as `--gpu-full` on `serve` and `bench`, with the exported
 `llama.Options.GPUFull` / `engine.Options.GPUFull` underneath. It requires `--gpu-fast` and
-`--gpu-device`. It refuses QK normalization, attention softcap and sliding
+`--gpu-device`. It refuses QK normalization, attention softcap, post-norms and sliding
 windows, and it supports up to eight live sequences: each cache gets a device KV slot, the CPU
 prefill cache is uploaded once per slot, and the device cache appends during decode. qmat exposes `InitDeviceAttention` and `UploadDeviceKV` on its worker; the whole-layer path drives the attention kernels inside it. (The earlier single-layer `DeviceAttention` helper was removed; the batch and prefill entries replace it.)
 Attention output is downloaded once per layer, then the existing CPU post-norm/residual runs.
@@ -1420,9 +1420,9 @@ and CPU paths are unchanged.
 
 The device path is available to users as `serve --gpu-fast --gpu-full --gpu-device N` and the same
 flags on `bench`; both print a `gpu-full:` banner line after the `gpu fast:` weights line. It
-remains non-bit-exact and refuses QK normalization, softcap, sliding windows and mixture-of-experts
-models. The measured 167.9 tok/s median is the whole user-visible path, not the unexported test
-hook.
+remains non-bit-exact and refuses QK normalization, softcap, post-norms, sliding windows and
+mixture-of-experts models. The measured 167.9 tok/s median is the whole user-visible path, not
+the unexported test hook.
 
 The next step, if the target moves again, is the whole-layer device path: keep the hidden row on
 the device across attention and FFN, add RMSNorm and residual kernels, and download only logits.

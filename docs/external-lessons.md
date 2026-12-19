@@ -31,7 +31,8 @@ kernel list:
   them on prompt length, documents the numeric divergence and has tests for start-offset and
   reused-KV provenance. Orbix's device prefill uses the same FP32 fast path as decode and shares
   its 1e-3 tolerance; a prefix-indexed cache keeps the CPU prefill, where reused-KV provenance is
-  tested. The expert-parallel path still prefills on the CPU.
+  tested. The expert-parallel path now routes prefill expert groups to the owner GPUs too;
+  attention and the router remain on the CPU.
 - **Parity gates are per family and counted honestly.** goinfer runs each model family through a
   logit-parity gate and reports ran/skipped/failed counts; a missing fixture skips. Orbix has
   real-checkpoint tests for Qwen and TinyMixtral but no family-wide matrix.

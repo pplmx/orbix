@@ -976,11 +976,13 @@ flags and pod-level fields below, so a changed matrix fails the gate rather than
 
 The flag rules are the server's, not the manifest's: `--gpu-devices` is exclusive with
 `--gpu-device`, every parallel mode needs `--gpu-fast`, and all but EP also need `--gpu-full`.
-EP is the exception in the other direction -- attention and the router stay on the CPU and the
-engine ignores `--gpu-full`, so passing it would select nothing. The model restrictions come
-from the load path: `--gpu-full` refuses QK normalization, attention softcap, sliding windows and
-mixture-of-experts layers; EP refuses a dense model (`llama: EP requires a mixture-of-experts
-model`); DCP is hard-wired to two ranks with an even q/KV head split and requires NCCL.
+EP is the exception in the other direction -- attention and lm_head stay on the CPU, so the
+engine rejects `--gpu-full` rather than silently ignoring it. The model restrictions come from
+the load path: PP/TP/DCP/single-device GPUFull refuses QK normalization, attention softcap,
+post-norms, sliding windows and mixture-of-experts layers; EP refuses a dense model
+(`llama: EP requires a mixture-of-experts model`); DCP is hard-wired to two ranks with an even
+q/KV head split and requires NCCL. TP device prefill requires NCCL; without NCCL TP prefills on
+the CPU and uploads KV.
 [Performance](performance.md#pipeline-parallel) has the measured throughput and per-card memory
 for each path. The shapes are Qwen2.5-0.5B Q4_0 (EP: TinyMixtral Q8_0) on A100-SXM4-80GB, so
 they size a deployment; they do not promise it.

@@ -153,31 +153,46 @@ type tinyConfig struct {
 	// softcap, when positive, writes llama.attn_logit_softcapping so a fixture can exercise the
 	// device attention score cap on an architecture whose archSpec does not default it.
 	softcap float32
+	// postNorms makes the fixture a gemma2 model (the architecture whose archSpec sets
+	// PostNorms) and writes the two post-norm weights per layer. The llama archSpec never sets
+	// PostNorms, so a llama file cannot exercise the device post-norm path.
+	postNorms bool
+	// arch overrides general.architecture; empty keeps "llama". It lets a device fixture pick
+	// an architecture whose archSpec carries a feature (for example gemma2's PostNorms).
+	arch string
 }
 
 func (c tinyConfig) headDim() int { return c.hidden / c.heads }
 
 func (c tinyConfig) kvs() []kv {
+	arch := c.arch
+	if arch == "" {
+		if c.postNorms {
+			arch = "gemma2"
+		} else {
+			arch = "llama"
+		}
+	}
 	out := []kv{
-		{"general.architecture", strVal("llama")},
+		{"general.architecture", strVal(arch)},
 		{"general.name", strVal("tiny")},
-		{"llama.embedding_length", u32Val(uint32(c.hidden))},
-		{"llama.block_count", u32Val(uint32(c.layers))},
-		{"llama.attention.head_count", u32Val(uint32(c.heads))},
-		{"llama.attention.head_count_kv", u32Val(uint32(c.kvHeads))},
-		{"llama.feed_forward_length", u32Val(uint32(c.ffn))},
-		{"llama.context_length", u32Val(uint32(c.ctx))},
-		{"llama.rope.dimension_count", u32Val(uint32(c.headDim()))},
-		{"llama.attention.layer_norm_rms_epsilon", f32Val(1e-5)},
+		{arch + ".embedding_length", u32Val(uint32(c.hidden))},
+		{arch + ".block_count", u32Val(uint32(c.layers))},
+		{arch + ".attention.head_count", u32Val(uint32(c.heads))},
+		{arch + ".attention.head_count_kv", u32Val(uint32(c.kvHeads))},
+		{arch + ".feed_forward_length", u32Val(uint32(c.ffn))},
+		{arch + ".context_length", u32Val(uint32(c.ctx))},
+		{arch + ".rope.dimension_count", u32Val(uint32(c.headDim()))},
+		{arch + ".attention.layer_norm_rms_epsilon", f32Val(1e-5)},
 	}
 	if c.experts > 0 {
 		out = append(out,
-			kv{"llama.expert_count", u32Val(uint32(c.experts))},
-			kv{"llama.expert_used_count", u32Val(uint32(c.used))},
+			kv{arch + ".expert_count", u32Val(uint32(c.experts))},
+			kv{arch + ".expert_used_count", u32Val(uint32(c.used))},
 		)
 	}
 	if c.softcap > 0 {
-		out = append(out, kv{"llama.attn_logit_softcapping", f32Val(c.softcap)})
+		out = append(out, kv{arch + ".attn_logit_softcapping", f32Val(c.softcap)})
 	}
 	return out
 }
@@ -357,6 +372,14 @@ func (c tinyConfig) tensors() []gguf.TensorInfo {
 			gguf.TensorInfo{Name: p + "attn_output.weight", Dims: []uint64{h, h}, Type: gguf.F32},
 			gguf.TensorInfo{Name: p + "ffn_norm.weight", Dims: []uint64{h}, Type: gguf.F32},
 		)
+		// Post-norm tensors belong to both dense and MoE layers; add them before the expert
+		// branch so a post-norm MoE fixture does not skip them.
+		if c.postNorms {
+			out = append(out,
+				gguf.TensorInfo{Name: p + "post_attention_norm.weight", Dims: []uint64{h}, Type: gguf.F32},
+				gguf.TensorInfo{Name: p + "post_ffw_norm.weight", Dims: []uint64{h}, Type: gguf.F32},
+			)
+		}
 		if c.experts > 0 {
 			e := uint64(c.experts)
 			out = append(out,

@@ -47,6 +47,13 @@ type DeviceAttentionConfig struct {
 	// attention projections on rank 0 but runs each selected expert on its owner rank, so its
 	// device-attention state needs the attention kernels and KV cache without a dense FFN.
 	SkipFFN bool
+	// PostNorms makes every attention/FFN output pass through the layer's post-norm weights
+	// before the residual add (Gemma 2/3 "sandwich" norms). The CPU path does the same in
+	// postNormRows; a device mode that ignored the flag would compute a different model.
+	PostNorms bool
+	// GELU selects Gemma's tanh-approximated GELU feed-forward gate instead of SiLU. The CPU
+	// path activates through Config.activateGate, so a device mode must use the same curve.
+	GELU bool
 }
 
 // DeviceAttentionLayer is one layer's weights and biases for the device attention path. QKV must
@@ -65,9 +72,16 @@ type DeviceAttentionLayer struct {
 	QStart   int
 	AttnNorm []float32
 	FFNNorm  []float32
-	QBias    []float32
-	KBias    []float32
-	VBias    []float32
+	// AttnPostNorm and FFNPostNorm are the sub-layer output norms; nil unless PostNorms is set.
+	AttnPostNorm []float32
+	FFNPostNorm  []float32
+	// Window is this layer's sliding-window reach (declared window + 1), or 0 for full
+	// attention. The CPU path tracks the same number in llama.windowFor; a device mode that
+	// ignored it would attend over more keys than the model allows.
+	Window int
+	QBias  []float32
+	KBias  []float32
+	VBias  []float32
 }
 
 type deviceAttentionState struct {
@@ -84,6 +98,8 @@ type deviceAttentionState struct {
 	attnBatchK   *cuda.Kernel
 	siluK        *cuda.Kernel
 	siluRowsK    *cuda.Kernel
+	geluK        *cuda.Kernel
+	geluRowsK    *cuda.Kernel
 	rmsK         *cuda.Kernel
 	residualK    *cuda.Kernel
 
@@ -117,20 +133,23 @@ type deviceAttentionState struct {
 }
 
 type deviceAttentionLayerState struct {
-	qkv      *FastGroup
-	o        *Matrix
-	gateUp   *FastGroup
-	down     *Matrix
-	ffn      int
-	qHeads   int
-	qStart   int
-	attnNorm cuda.Buffer
-	ffnNorm  cuda.Buffer
-	qb       cuda.Buffer
-	kb       cuda.Buffer
-	vb       cuda.Buffer
-	kKV      cuda.Buffer
-	vKV      cuda.Buffer
+	qkv          *FastGroup
+	o            *Matrix
+	gateUp       *FastGroup
+	down         *Matrix
+	ffn          int
+	qHeads       int
+	qStart       int
+	attnNorm     cuda.Buffer
+	ffnNorm      cuda.Buffer
+	attnPostNorm cuda.Buffer
+	ffnPostNorm  cuda.Buffer
+	window       int
+	qb           cuda.Buffer
+	kb           cuda.Buffer
+	vb           cuda.Buffer
+	kKV          cuda.Buffer
+	vKV          cuda.Buffer
 }
 
 // InitDeviceAttention loads the attention PTX and allocates the device KV cache for a single
@@ -191,6 +210,8 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 			{"attention_decode_batch", &state.attnBatchK},
 			{"silu_mul", &state.siluK},
 			{"silu_mul_rows", &state.siluRowsK},
+			{"gelu_mul", &state.geluK},
+			{"gelu_mul_rows", &state.geluRowsK},
 			{"rmsnorm", &state.rmsK},
 			{"residual_add", &state.residualK},
 		}
@@ -349,8 +370,12 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 				return fmt.Errorf("qmat: device layer %d q heads [%d,%d) outside [0,%d)",
 					i, layer.QStart, layer.QStart+qHeads, cfg.Heads)
 			}
+			if layer.Window < 0 {
+				return fmt.Errorf("qmat: device layer %d window %d must be non-negative", i, layer.Window)
+			}
 			ls := deviceAttentionLayerState{qkv: layer.QKV, o: layer.O, gateUp: layer.GateUp,
-				down: layer.Down, ffn: ffn, qHeads: qHeads, qStart: layer.QStart}
+				down: layer.Down, ffn: ffn, qHeads: qHeads, qStart: layer.QStart,
+				window: layer.Window}
 			uploadBias := func(v []float32, n int, what string) (cuda.Buffer, error) {
 				if v == nil {
 					v = zeros(n)
@@ -382,6 +407,21 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 			if !cfg.SkipFFN {
 				if ls.ffnNorm, err = st.ctx.Upload(float32Bytes(layer.FFNNorm[:cfg.Hidden])); err != nil {
 					return fmt.Errorf("qmat: upload layer %d FFN norm: %w", i, err)
+				}
+			}
+			if cfg.PostNorms {
+				// SkipFFN leaves the whole FFN (including its post-norm) to the caller, so only
+				// the attention post-norm belongs to this device state.
+				if len(layer.AttnPostNorm) < cfg.Hidden || (!cfg.SkipFFN && len(layer.FFNPostNorm) < cfg.Hidden) {
+					return fmt.Errorf("qmat: device layer %d post-norm weights are short", i)
+				}
+				if ls.attnPostNorm, err = st.ctx.Upload(float32Bytes(layer.AttnPostNorm[:cfg.Hidden])); err != nil {
+					return fmt.Errorf("qmat: upload layer %d attention post-norm: %w", i, err)
+				}
+				if !cfg.SkipFFN {
+					if ls.ffnPostNorm, err = st.ctx.Upload(float32Bytes(layer.FFNPostNorm[:cfg.Hidden])); err != nil {
+						return fmt.Errorf("qmat: upload layer %d FFN post-norm: %w", i, err)
+					}
 				}
 			}
 			kvBytes := cfg.MaxSeqs * cfg.KVHeads * cfg.MaxPos * cfg.HeadDim * 4
@@ -506,6 +546,27 @@ func deviceAttentionBytes(cfg DeviceAttentionConfig, layers []DeviceAttentionLay
 	return need
 }
 
+// gateActivation returns the FFN gate activation kernel the config asks for.
+func (st *gpuState) gateActivation() (*cuda.Kernel, *cuda.Kernel) {
+	if st.attn.cfg.GELU {
+		return st.attn.geluK, st.attn.geluRowsK
+	}
+	return st.attn.siluK, st.attn.siluRowsK
+}
+
+// postNormRows applies the layer's post-norm weight to every row of a sub-layer output before
+// the residual add (rows=1 is the single-row case). It is a no-op when PostNorms is off, matching
+// llama.postNorm's flag contract.
+func (st *gpuState) postNormRows(v cuda.DevicePtr, weight *cuda.Buffer, rows int) error {
+	if !st.attn.cfg.PostNorms {
+		return nil
+	}
+	if weight == nil || weight.Size() == 0 {
+		return fmt.Errorf("qmat: post-norm is enabled but the layer has no post-norm weight")
+	}
+	return st.batchRMSNorm(v, weight.Ptr(), v, rows, st.attn.cfg.Hidden)
+}
+
 // DeviceForward runs a complete token through every layer on the device and returns logits.
 // The hidden row stays resident between attention and FFN, the two RMSNorms and both residual
 // adds are device kernels, and the CPU only supplies the embedding row and receives logits.
@@ -605,11 +666,14 @@ func (g *GPU) DeviceForward(seq, pos int, x []float32, cos, sin [][]float32) ([]
 			if err := st.rowAttention(qkvPtr, kCachePtr, vCachePtr,
 				st.attn.scoresBuf.Ptr(), st.attn.attnBuf.Ptr(),
 				cfg.Heads, cfg.KVHeads, cfg.HeadDim, cfg.MaxPos, pos,
-				cfg.Heads/cfg.KVHeads, 0); err != nil {
+				cfg.Heads/cfg.KVHeads, 0, ls.window); err != nil {
 				return err
 			}
 			if err := fast.handle.SgemvRowMajor(uintptr(oBuf.Ptr()), uintptr(st.attn.attnBuf.Ptr()),
 				uintptr(st.attn.oBuf.Ptr()), cfg.Hidden, qdim); err != nil {
+				return err
+			}
+			if err := st.postNormRows(st.attn.oBuf.Ptr(), &ls.attnPostNorm, 1); err != nil {
 				return err
 			}
 			if err := residualOneRow(st, fast, st.attn.xDev.Ptr(), st.attn.oBuf.Ptr(), cfg.Hidden); err != nil {
@@ -632,14 +696,18 @@ func (g *GPU) DeviceForward(seq, pos int, x []float32, cos, sin [][]float32) ([]
 					uintptr(st.attn.ffnBuf.Ptr()), 2*ls.ffn, cfg.Hidden); err != nil {
 					return err
 				}
+				gateK, _ := st.gateActivation()
 				siluPtr, ffnArg := st.attn.ffnBuf.Ptr(), int32(ls.ffn)
-				if err := st.attn.siluK.LaunchOn(fast.stream,
+				if err := gateK.LaunchOn(fast.stream,
 					cuda.Dim3{X: uint32((ls.ffn + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
 					[]unsafe.Pointer{unsafe.Pointer(&siluPtr), unsafe.Pointer(&ffnArg)}); err != nil {
 					return err
 				}
 				if err := fast.handle.SgemvRowMajor(uintptr(downBuf.Ptr()), uintptr(st.attn.ffnBuf.Ptr()),
 					uintptr(st.attn.ffnOutBuf.Ptr()), cfg.Hidden, ls.ffn); err != nil {
+					return err
+				}
+				if err := st.postNormRows(st.attn.ffnOutBuf.Ptr(), &ls.ffnPostNorm, 1); err != nil {
 					return err
 				}
 				if err := residualOneRow(st, fast, st.attn.xDev.Ptr(), st.attn.ffnOutBuf.Ptr(), cfg.Hidden); err != nil {
@@ -815,10 +883,13 @@ func (g *GPU) DeviceForwardBatch(seqs, poses []int, x []float32, cos, sin [][][]
 			}
 			if err := st.batchAttention(qkvPtr, kCacheBase, vCacheBase, b.scores.Ptr(), b.attn.Ptr(),
 				seqsPtr, nposPtr, n, qkvStride, cfg.Heads, cfg.KVHeads, cfg.HeadDim, cfg.MaxPos,
-				cfg.Heads/cfg.KVHeads, 0); err != nil {
+				cfg.Heads/cfg.KVHeads, 0, ls.window); err != nil {
 				return err
 			}
 			if err := gemmRows(fast.handle, oBuf.Ptr(), b.attn.Ptr(), b.partial.Ptr(), n, cfg.Hidden, qdim); err != nil {
+				return err
+			}
+			if err := st.postNormRows(b.partial.Ptr(), &ls.attnPostNorm, n); err != nil {
 				return err
 			}
 			if err := residualRows(st, fast, b.x.Ptr(), b.partial.Ptr(), n*cfg.Hidden); err != nil {
@@ -842,13 +913,17 @@ func (g *GPU) DeviceForwardBatch(seqs, poses []int, x []float32, cos, sin [][][]
 				rowsArg := int32(n)
 				gateUpPtr, gatePtr := b.gateUp.Ptr(), b.gate.Ptr()
 				ffnArg := int32(ls.ffn)
-				if err := st.attn.siluRowsK.LaunchOn(fast.stream,
+				_, gateRowsK := st.gateActivation()
+				if err := gateRowsK.LaunchOn(fast.stream,
 					cuda.Dim3{X: uint32((n*ls.ffn + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
 					[]unsafe.Pointer{unsafe.Pointer(&gateUpPtr), unsafe.Pointer(&gatePtr),
 						unsafe.Pointer(&rowsArg), unsafe.Pointer(&ffnArg)}); err != nil {
 					return err
 				}
 				if err := gemmRows(fast.handle, downBuf.Ptr(), b.gate.Ptr(), b.partial.Ptr(), n, cfg.Hidden, ls.ffn); err != nil {
+					return err
+				}
+				if err := st.postNormRows(b.partial.Ptr(), &ls.ffnPostNorm, n); err != nil {
 					return err
 				}
 				if err := residualRows(st, fast, b.x.Ptr(), b.partial.Ptr(), n*cfg.Hidden); err != nil {
@@ -969,7 +1044,7 @@ func (st *deviceAttentionState) close(ctx *cuda.Context) error {
 		}
 	}
 	for _, ls := range st.layers {
-		for _, buf := range []cuda.Buffer{ls.qb, ls.kb, ls.vb, ls.attnNorm, ls.ffnNorm, ls.kKV, ls.vKV} {
+		for _, buf := range []cuda.Buffer{ls.qb, ls.kb, ls.vb, ls.attnNorm, ls.ffnNorm, ls.attnPostNorm, ls.ffnPostNorm, ls.kKV, ls.vKV} {
 			if buf.Size() > 0 {
 				if err := ctx.Free(buf); err != nil {
 					errs = append(errs, err)

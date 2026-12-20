@@ -248,6 +248,7 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 			attnOut := pf.attn.Ptr()
 			scaleArg := cfg.Scale
 			softcapArg := cfg.Softcap
+			windowArg := int32(ls.window)
 			groupArg := int32(group)
 			qStartArg := int32(ls.qStart)
 			nArg := int32(rows)
@@ -258,7 +259,7 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 					unsafe.Pointer(&headDimArg), unsafe.Pointer(&maxPosArg), unsafe.Pointer(&nArg),
 					unsafe.Pointer(&startArg), unsafe.Pointer(&groupArg), unsafe.Pointer(&scaleArg),
 					unsafe.Pointer(&strideArg), unsafe.Pointer(&qStartArg),
-					unsafe.Pointer(&softcapArg)}); err != nil {
+					unsafe.Pointer(&softcapArg), unsafe.Pointer(&windowArg)}); err != nil {
 				return err
 			}
 			mark(l, 4, 1)
@@ -283,6 +284,9 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 				}
 			}
 			mark(l, 6, 0)
+			if err := st.postNormRows(pf.o.Ptr(), &ls.attnPostNorm, rows); err != nil {
+				return err
+			}
 			if err := residualRows(st, fast, pf.x.Ptr(), pf.o.Ptr(), rows*cfg.Hidden); err != nil {
 				return err
 			}
@@ -306,7 +310,8 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 				mark(l, 9, 0)
 				gateUpPtr, gatePtr := pf.gateUp.Ptr(), pf.gate.Ptr()
 				ffnArg := int32(ffn)
-				if err := pf.siluRows.LaunchOn(fast.stream,
+				_, gateRowsK := st.gateActivation()
+				if err := gateRowsK.LaunchOn(fast.stream,
 					cuda.Dim3{X: uint32((rows*ffn + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
 					[]unsafe.Pointer{unsafe.Pointer(&gateUpPtr), unsafe.Pointer(&gatePtr),
 						unsafe.Pointer(&rowsArg), unsafe.Pointer(&ffnArg)}); err != nil {
@@ -334,6 +339,9 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 					}
 				}
 				mark(l, 11, 0)
+				if err := st.postNormRows(pf.o.Ptr(), &ls.ffnPostNorm, rows); err != nil {
+					return err
+				}
 				if err := residualRows(st, fast, pf.x.Ptr(), pf.o.Ptr(), rows*cfg.Hidden); err != nil {
 					return err
 				}

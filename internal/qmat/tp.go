@@ -87,8 +87,9 @@ func (st *gpuState) tpFFNRow(layer int, x, xn, out cuda.DevicePtr) error {
 		uintptr(st.attn.ffnBuf.Ptr()), 2*ls.ffn, cfg.Hidden); err != nil {
 		return err
 	}
+	gateK, _ := st.gateActivation()
 	siluPtr, ffnArg := st.attn.ffnBuf.Ptr(), int32(ls.ffn)
-	if err := st.attn.siluK.LaunchOn(fast.stream,
+	if err := gateK.LaunchOn(fast.stream,
 		cuda.Dim3{X: uint32((ls.ffn + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
 		[]unsafe.Pointer{unsafe.Pointer(&siluPtr), unsafe.Pointer(&ffnArg)}); err != nil {
 		return err
@@ -263,7 +264,7 @@ func (st *gpuState) tpAttentionRow(seq, layer, pos int, x, xn, out, cosPtr, sinP
 	if err := st.rowAttention(qkvPtr, kCachePtr, vCachePtr,
 		st.attn.scoresBuf.Ptr(), st.attn.attnBuf.Ptr(),
 		ls.qHeads, cfg.KVHeads, cfg.HeadDim, cfg.MaxPos, pos,
-		cfg.Heads/cfg.KVHeads, ls.qStart); err != nil {
+		cfg.Heads/cfg.KVHeads, ls.qStart, ls.window); err != nil {
 		return err
 	}
 	if err := fast.handle.SgemvRowMajor(uintptr(oBuf.Ptr()), uintptr(st.attn.attnBuf.Ptr()),
@@ -356,7 +357,10 @@ func (g *GPU) DeviceTPTokenNCCL(seq, pos int, x []float32, cos, sin [][]float32)
 			}
 			return st.ctx.MakeCurrent()
 		}
-		residual := func(add cuda.DevicePtr) error {
+		residual := func(add cuda.DevicePtr, postNorm *cuda.Buffer) error {
+			if err := st.postNormRows(add, postNorm, 1); err != nil {
+				return err
+			}
 			return residualOneRow(st, fast, st.attn.xDev.Ptr(), add, cfg.Hidden)
 		}
 		for l := range cfg.Layers {
@@ -368,7 +372,7 @@ func (g *GPU) DeviceTPTokenNCCL(seq, pos int, x []float32, cos, sin [][]float32)
 			if err := reduce(st.attn.oBuf.Ptr()); err != nil {
 				return err
 			}
-			if err := residual(st.attn.oBuf.Ptr()); err != nil {
+			if err := residual(st.attn.oBuf.Ptr(), &st.attn.layers[l].attnPostNorm); err != nil {
 				return err
 			}
 			if err := st.tpFFN(l); err != nil {
@@ -377,7 +381,7 @@ func (g *GPU) DeviceTPTokenNCCL(seq, pos int, x []float32, cos, sin [][]float32)
 			if err := reduce(st.attn.ffnOutBuf.Ptr()); err != nil {
 				return err
 			}
-			if err := residual(st.attn.ffnOutBuf.Ptr()); err != nil {
+			if err := residual(st.attn.ffnOutBuf.Ptr(), &st.attn.layers[l].ffnPostNorm); err != nil {
 				return err
 			}
 		}
@@ -729,7 +733,7 @@ func (g *GPU) DeviceTPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][]
 			}
 			if err := st.batchAttention(qkvPtr, kCacheBase, vCacheBase, b.scores.Ptr(), b.attn.Ptr(),
 				seqsPtr, nposPtr, n, qkvStride, ls.qHeads, cfg.KVHeads, cfg.HeadDim, cfg.MaxPos,
-				cfg.Heads/cfg.KVHeads, ls.qStart); err != nil {
+				cfg.Heads/cfg.KVHeads, ls.qStart, ls.window); err != nil {
 				return err
 			}
 			rowsArg := int32(n)
@@ -748,6 +752,9 @@ func (g *GPU) DeviceTPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][]
 			}
 			// One kernel over every row instead of n launches: the rows are contiguous and the
 			// residual element index is independent of the sequence.
+			if err := st.postNormRows(b.partial.Ptr(), &ls.attnPostNorm, n); err != nil {
+				return err
+			}
 			if err := residualRows(st, fast, b.x.Ptr(), b.partial.Ptr(), n*cfg.Hidden); err != nil {
 				return err
 			}
@@ -761,7 +768,8 @@ func (g *GPU) DeviceTPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][]
 			}
 			gateUpPtr, gatePtr := b.gateUp.Ptr(), b.gate.Ptr()
 			ffnArg := int32(ffn)
-			if err := st.attn.siluRowsK.LaunchOn(fast.stream,
+			_, gateRowsK := st.gateActivation()
+			if err := gateRowsK.LaunchOn(fast.stream,
 				cuda.Dim3{X: uint32((n*ffn + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
 				[]unsafe.Pointer{unsafe.Pointer(&gateUpPtr), unsafe.Pointer(&gatePtr),
 					unsafe.Pointer(&rowsArg), unsafe.Pointer(&ffnArg)}); err != nil {
@@ -778,6 +786,9 @@ func (g *GPU) DeviceTPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][]
 				return err
 			}
 			if err := record(5 + 4*l); err != nil {
+				return err
+			}
+			if err := st.postNormRows(b.partial.Ptr(), &ls.ffnPostNorm, n); err != nil {
 				return err
 			}
 			if err := residualRows(st, fast, b.x.Ptr(), b.partial.Ptr(), n*cfg.Hidden); err != nil {
@@ -1088,7 +1099,7 @@ func (g *GPU) DeviceDCPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][
 			}
 			if err := st.batchAttention(qkvPtr, kCacheBase, vCacheBase, b.scores.Ptr(), b.attn.Ptr(),
 				seqsPtr, nposPtr, n, qkvStride, ls.qHeads, cfg.KVHeads, cfg.HeadDim, cfg.MaxPos,
-				cfg.Heads/cfg.KVHeads, ls.qStart); err != nil {
+				cfg.Heads/cfg.KVHeads, ls.qStart, ls.window); err != nil {
 				return err
 			}
 			rowsArg := int32(n)
@@ -1100,6 +1111,9 @@ func (g *GPU) DeviceDCPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][
 				return err
 			}
 			if err := st.ctx.MakeCurrent(); err != nil {
+				return err
+			}
+			if err := st.postNormRows(b.partial.Ptr(), &ls.attnPostNorm, n); err != nil {
 				return err
 			}
 			if err := residualRows(st, fast, b.x.Ptr(), b.partial.Ptr(), n*cfg.Hidden); err != nil {
@@ -1115,7 +1129,8 @@ func (g *GPU) DeviceDCPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][
 			}
 			gateUpPtr, gatePtr := b.gateUp.Ptr(), b.gate.Ptr()
 			ffnArg := int32(ffn)
-			if err := st.attn.siluRowsK.LaunchOn(fast.stream,
+			_, gateRowsK := st.gateActivation()
+			if err := gateRowsK.LaunchOn(fast.stream,
 				cuda.Dim3{X: uint32((n*ffn + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
 				[]unsafe.Pointer{unsafe.Pointer(&gateUpPtr), unsafe.Pointer(&gatePtr),
 					unsafe.Pointer(&rowsArg), unsafe.Pointer(&ffnArg)}); err != nil {
@@ -1123,6 +1138,9 @@ func (g *GPU) DeviceDCPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][
 			}
 			if err := gemmRows(fast.handle, downBuf.Ptr(), b.gate.Ptr(), b.partial.Ptr(),
 				n, cfg.Hidden, ffn); err != nil {
+				return err
+			}
+			if err := st.postNormRows(b.partial.Ptr(), &ls.ffnPostNorm, n); err != nil {
 				return err
 			}
 			if err := residualRows(st, fast, b.x.Ptr(), b.partial.Ptr(), n*cfg.Hidden); err != nil {

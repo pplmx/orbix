@@ -273,8 +273,6 @@ func TestValidateDeviceAttentionModelNamesEveryUnsupportedFeature(t *testing.T) 
 	}{
 		{"qk norm", func() Config { c := base; c.QKNorm = true; return c }(), "QK normalization"},
 		{"experts", func() Config { c := base; c.Experts = 4; return c }(), "mixed-expert"},
-		{"post norms", func() Config { c := base; c.PostNorms = true; return c }(), "post-layer normalization"},
-		{"sliding window", func() Config { c := base; c.WindowLen = 16; return c }(), "layer 0 has a sliding window"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -302,9 +300,7 @@ func TestValidateDeviceAttentionLayersForEP(t *testing.T) {
 		t.Fatalf("dense whole-layer validation = %v, want the mixed-expert refusal", err)
 	}
 	for name, mutate := range map[string]func(*Config){
-		"qk norm":        func(c *Config) { c.QKNorm = true },
-		"post norms":     func(c *Config) { c.PostNorms = true },
-		"sliding window": func(c *Config) { c.WindowLen = 16 },
+		"qk norm": func(c *Config) { c.QKNorm = true },
 	} {
 		cfg := base
 		mutate(&cfg)
@@ -1020,4 +1016,224 @@ func TestExpertParallelGPUFullSoftcapFixture(t *testing.T) {
 		t.Fatalf("EP GPUFull softcap step: %v", err)
 	}
 	compareLogits(t, "EP GPUFull attention softcap step", append([]float32(nil), wantStep...), out)
+}
+
+// TestGPUFullPostNormsFixture runs the whole-layer device path on a synthetic gemma2 fixture,
+// whose architecture sets PostNorms. The CPU reference and GPUFull must agree on prefill and
+// decode, which pins the attention and FFN post-norms the CPU path applies before the residual.
+func TestGPUFullPostNormsFixture(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !cublas.Available() {
+		t.Skip("GPUFull requires libcublas.so.12")
+	}
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64, postNorms: true}
+	path := writeQuantizedTiny(t, c, denseProjections(c.layers))
+	ref, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	if !ref.Config().PostNorms {
+		t.Fatalf("fixture did not load as a post-norm model: %+v", ref.Config())
+	}
+	cfg := ref.Config()
+	prompt := make([]int32, 8)
+	for i := range prompt {
+		prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+	refCache, err := NewKVCache(cfg, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := ref.Prefill(refCache, prompt, 0)
+	if err != nil {
+		t.Fatalf("reference prefill: %v", err)
+	}
+	dev := gpuTestDevice(t)
+	m, err := NewWithOptions(path, Options{Workers: 4, GPUDevice: &dev, GPUFast: true, GPUFull: true, gpuAll: true})
+	if err != nil {
+		t.Fatalf("GPUFull post-norm load: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	cache, err := NewKVCache(cfg, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := m.Prefill(cache, prompt, 0)
+	if err != nil {
+		t.Fatalf("GPUFull post-norm prefill: %v", err)
+	}
+	compareLogits(t, "GPUFull post-norm prefill", want, got)
+	token := argmax(want)
+	wantStep, err := ref.DecodeStep([]Cache{refCache}, []int32{token})
+	if err != nil {
+		t.Fatalf("reference step: %v", err)
+	}
+	out, err := m.DecodeStep([]Cache{cache}, []int32{token})
+	if err != nil {
+		t.Fatalf("GPUFull post-norm step: %v", err)
+	}
+	compareLogits(t, "GPUFull post-norm step", append([]float32(nil), wantStep...), out)
+
+	// Two sequences in one DecodeStep exercise the batch path's post-norm residuals.
+	prompts := [][]int32{prompt, make([]int32, 8)}
+	for i := range prompts[1] {
+		prompts[1][i] = int32((i*5 + 1) % cfg.VocabSize)
+	}
+	refPair, devPair := make([]Cache, 2), make([]Cache, 2)
+	for i := range 2 {
+		refPair[i], _ = NewKVCache(cfg, 128)
+		devPair[i], _ = NewKVCache(cfg, 128)
+		if _, err := ref.Prefill(refPair[i], prompts[i], 0); err != nil {
+			t.Fatalf("reference pair prefill %d: %v", i, err)
+		}
+		if _, err := m.Prefill(devPair[i], prompts[i], 0); err != nil {
+			t.Fatalf("GPUFull pair prefill %d: %v", i, err)
+		}
+	}
+	pairTokens := []int32{argmax(want), int32(cfg.VocabSize - 1)}
+	wantPair, err := ref.DecodeStep(refPair, append([]int32(nil), pairTokens...))
+	if err != nil {
+		t.Fatalf("reference batch step: %v", err)
+	}
+	gotPair, err := m.DecodeStep(devPair, append([]int32(nil), pairTokens...))
+	if err != nil {
+		t.Fatalf("GPUFull post-norm batch step: %v", err)
+	}
+	compareLogits(t, "GPUFull post-norm batch step", append([]float32(nil), wantPair...), gotPair)
+}
+
+// TestExpertParallelGPUFullPostNormsFixture runs the EP GPUFull attention path on the same
+// post-norm fixture, covering the per-layer attention post-norm before the CPU MoE FFN.
+func TestExpertParallelGPUFullPostNormsFixture(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !cublas.Available() {
+		t.Skip("EP fast path requires libcublas.so.12")
+	}
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64,
+		experts: 4, used: 2, postNorms: true}
+	encodings := denseProjections(c.layers)
+	for i := range c.layers {
+		encodings[fmt.Sprintf("blk.%d.ffn_gate_inp.weight", i)] = gguf.Q4_0
+	}
+	path := writeQuantizedTiny(t, c, encodings)
+	ref, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	if !ref.Config().PostNorms {
+		t.Fatalf("fixture did not load as a post-norm model")
+	}
+	cfg := ref.Config()
+	prompt := make([]int32, 8)
+	for i := range prompt {
+		prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+	refCache, err := NewKVCache(cfg, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := ref.Prefill(refCache, prompt, 0)
+	if err != nil {
+		t.Fatalf("reference prefill: %v", err)
+	}
+	devices := gpuParallelDevices(t, 2)[:2]
+	ep, err := NewWithOptions(path, Options{Workers: 4, GPUFast: true, GPUDevices: devices, Parallel: "ep", GPUFull: true})
+	if err != nil {
+		t.Fatalf("EP GPUFull post-norm load: %v", err)
+	}
+	t.Cleanup(func() { _ = ep.Close() })
+	cache, err := NewKVCache(cfg, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ep.ReleaseDeviceKV(cache)
+	got, err := ep.Prefill(cache, prompt, 0)
+	if err != nil {
+		t.Fatalf("EP GPUFull post-norm prefill: %v", err)
+	}
+	compareLogits(t, "EP GPUFull post-norm prefill", want, got)
+	token := argmax(want)
+	wantStep, err := ref.DecodeStep([]Cache{refCache}, []int32{token})
+	if err != nil {
+		t.Fatalf("reference step: %v", err)
+	}
+	out, err := ep.DecodeStep([]Cache{cache}, []int32{token})
+	if err != nil {
+		t.Fatalf("EP GPUFull post-norm step: %v", err)
+	}
+	compareLogits(t, "EP GPUFull post-norm step", append([]float32(nil), wantStep...), out)
+}
+
+// TestParallelPostNormsFixtures runs the tensor-parallel and pipeline-parallel device paths on
+// the gemma2 post-norm fixture, so the shared post-norm, sliding-window and GELU wiring is
+// exercised beyond single-device GPUFull and EP.
+func TestParallelPostNormsFixtures(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !cublas.Available() {
+		t.Skip("GPUFull requires libcublas.so.12")
+	}
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64, postNorms: true}
+	path := writeQuantizedTiny(t, c, denseProjections(c.layers))
+	ref, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	cfg := ref.Config()
+	if !cfg.PostNorms {
+		t.Fatal("fixture did not load as a post-norm model")
+	}
+	prompt := make([]int32, 8)
+	for i := range prompt {
+		prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+	devices := gpuParallelDevices(t, 2)[:2]
+	for _, mode := range []string{"pp", "tp"} {
+		t.Run(mode, func(t *testing.T) {
+			// A fresh reference cache per mode: the reference model advances its cache on
+			// every DecodeStep, so a shared cache would make the second mode compare steps
+			// at different positions.
+			refCache, err := NewKVCache(cfg, 128)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := ref.Prefill(refCache, prompt, 0)
+			if err != nil {
+				t.Fatalf("reference prefill: %v", err)
+			}
+			m, err := NewWithOptions(path, Options{Workers: 4, GPUFast: true, GPUFull: true,
+				GPUDevices: devices, Parallel: mode})
+			if err != nil {
+				t.Fatalf("%s post-norm load: %v", mode, err)
+			}
+			t.Cleanup(func() { _ = m.Close() })
+			cache, err := NewKVCache(cfg, 128)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := m.Prefill(cache, prompt, 0)
+			if err != nil {
+				t.Fatalf("%s post-norm prefill: %v", mode, err)
+			}
+			compareLogits(t, mode+" post-norm prefill", want, got)
+			token := argmax(want)
+			wantStep, err := ref.DecodeStep([]Cache{refCache}, []int32{token})
+			if err != nil {
+				t.Fatalf("reference step: %v", err)
+			}
+			out, err := m.DecodeStep([]Cache{cache}, []int32{token})
+			if err != nil {
+				t.Fatalf("%s post-norm step: %v", mode, err)
+			}
+			compareLogits(t, mode+" post-norm step", append([]float32(nil), wantStep...), out)
+		})
+	}
 }

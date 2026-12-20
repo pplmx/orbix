@@ -108,8 +108,9 @@ func (m *Model) enableDCP(devices []int) error {
 			}
 			layers = append(layers, qmat.DeviceAttentionLayer{
 				QKV: qkv, O: oShard, GateUp: gateUp, Down: layer.qDown,
-				FFN: cfg.FFN, QHeads: qPer, QStart: 0,
+				FFN: cfg.FFN, QHeads: qPer, QStart: 0, Window: windowFor(cfg, l),
 				AttnNorm: layer.attnNorm, FFNNorm: layer.ffnNorm,
+				AttnPostNorm: layer.attnPostNorm, FFNPostNorm: layer.ffnPostNorm,
 				QBias: qb, KBias: kb, VBias: vb,
 			})
 		}
@@ -119,8 +120,10 @@ func (m *Model) enableDCP(devices []int) error {
 			Heads: qPer, KVHeads: kvPer, HeadDim: cfg.HeadDim, RopeDim: cfg.RopeDim,
 			FFN: cfg.FFN, MaxPos: cfg.ContextLen, MaxSeqs: deviceMaxSeqs,
 			Final: final, Scale: float32(1 / math.Sqrt(float64(cfg.HeadDim))),
-			Softcap: cfg.AttnSoftcap,
-			Epsilon: cfg.RMSNormEps, NeoX: m.rope.layout == RopeNeox,
+			Softcap:   cfg.AttnSoftcap,
+			PostNorms: cfg.PostNorms,
+			GELU:      cfg.FFNAct == ffnGELU,
+			Epsilon:   cfg.RMSNormEps, NeoX: m.rope.layout == RopeNeox,
 		}
 		if final {
 			lmHead := m.outputQuant()

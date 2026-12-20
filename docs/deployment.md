@@ -980,8 +980,8 @@ The flag rules are the server's, not the manifest's: `--gpu-devices` is exclusiv
 `--gpu-device` and every parallel mode needs `--gpu-fast`; pp/tp/dcp also require `--gpu-full`,
 and ep accepts it to keep attention and its KV on rank 0's device (without it they stay on the
 CPU). The model restrictions come from the load path: GPUFull refuses QK normalization,
-post-norms and sliding windows (attention softcap is implemented), and a dense model with
-mixture-of-experts layers outside EP; EP refuses a dense model (`llama: EP requires a
+and a dense model with mixture-of-experts layers outside EP (attention softcap, post-norms,
+per-layer sliding windows and GELU are implemented); EP refuses a dense model (`llama: EP requires a
 mixture-of-experts model`);
 DCP is hard-wired to two ranks with an even q/KV head split and requires NCCL. TP device prefill
 requires NCCL; without NCCL TP prefills on the CPU and uploads KV. EP exchanges rows between

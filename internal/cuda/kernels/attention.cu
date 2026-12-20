@@ -72,7 +72,7 @@ extern "C" __global__ void attention_decode(const float* q,
                                             float* out,
                                             int heads, int kvHeads, int headDim,
                                             int maxPos, int npos, int group, float scale,
-                                            int qHeadStart, float softcap) {
+                                            int qHeadStart, float softcap, int window) {
     int h = blockIdx.x;
     if (h >= heads) {
         return;
@@ -84,9 +84,11 @@ extern "C" __global__ void attention_decode(const float* q,
     const float* kh = kcache + (long long)kv * maxPos * headDim;
     const float* vh = vcache + (long long)kv * maxPos * headDim;
     float* sh = scores + (long long)h * maxPos;
+    // A positive window keeps only the most recent positions; 0 means the full context.
+    int first = (window > 0 && npos > window) ? npos - window : 0;
 
     float localMax = -INFINITY;
-    for (int p = tid; p < npos; p += nthreads) {
+    for (int p = first + tid; p < npos; p += nthreads) {
         const float* kp = kh + (long long)p * headDim;
         float dot = 0.0f;
         for (int d = 0; d < headDim; ++d) {
@@ -113,7 +115,7 @@ extern "C" __global__ void attention_decode(const float* q,
     float maxv = red[0];
 
     float localSum = 0.0f;
-    for (int p = tid; p < npos; p += nthreads) {
+    for (int p = first + tid; p < npos; p += nthreads) {
         float e = __expf(sh[p] - maxv);
         sh[p] = e;
         localSum += e;
@@ -130,7 +132,7 @@ extern "C" __global__ void attention_decode(const float* q,
     __syncthreads();
     if (tid < headDim) {
         float acc = 0.0f;
-        for (int p = 0; p < npos; ++p) {
+        for (int p = first; p < npos; ++p) {
             acc += sh[p] * invSum * vh[(long long)p * headDim + tid];
         }
         out[h * headDim + tid] = acc;
@@ -177,7 +179,7 @@ extern "C" __global__ void attention_decode_batch(const float* q,
                                                   int n, int qStride,
                                                   int heads, int kvHeads, int headDim,
                                                   int maxPos, int group, float scale,
-                                                  int qHeadStart, float softcap) {
+                                                  int qHeadStart, float softcap, int window) {
     int si = blockIdx.y;
     int h = blockIdx.x;
     if (si >= n || h >= heads) {
@@ -193,9 +195,10 @@ extern "C" __global__ void attention_decode_batch(const float* q,
     const float* kh = kcache + seqOff + (long long)kv * maxPos * headDim;
     const float* vh = vcache + seqOff + (long long)kv * maxPos * headDim;
     float* sh = scores + ((long long)si * heads + h) * maxPos;
+    int first = (window > 0 && npos > window) ? npos - window : 0;
 
     float localMax = -INFINITY;
-    for (int p = tid; p < npos; p += nthreads) {
+    for (int p = first + tid; p < npos; p += nthreads) {
         const float* kp = kh + (long long)p * headDim;
         float dot = 0.0f;
         for (int d = 0; d < headDim; ++d) {
@@ -222,7 +225,7 @@ extern "C" __global__ void attention_decode_batch(const float* q,
     float maxv = red[0];
 
     float localSum = 0.0f;
-    for (int p = tid; p < npos; p += nthreads) {
+    for (int p = first + tid; p < npos; p += nthreads) {
         float e = __expf(sh[p] - maxv);
         sh[p] = e;
         localSum += e;
@@ -239,7 +242,7 @@ extern "C" __global__ void attention_decode_batch(const float* q,
     __syncthreads();
     if (tid < headDim) {
         float acc = 0.0f;
-        for (int p = 0; p < npos; ++p) {
+        for (int p = first; p < npos; ++p) {
             acc += sh[p] * invSum * vh[(long long)p * headDim + tid];
         }
         out[((long long)si * heads + h) * headDim + tid] = acc;
@@ -257,6 +260,36 @@ extern "C" __global__ void silu_mul(float* gate_up, int ffn) {
     float g = gate_up[i];
     float silu = g / (1.0f + __expf(-g));
     gate_up[i] = silu * gate_up[ffn + i];
+}
+
+// gelu_mul is silu_mul with Gemma's tanh-approximated GELU: the gate half of [gate | up]
+// becomes gelu(gate) * up. The constants match kernel.GELU (sqrt(2/pi), 0.044715).
+extern "C" __global__ void gelu_mul(float* gate_up, int ffn) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ffn) {
+        return;
+    }
+    float g = gate_up[i];
+    float f = (float)g;
+    float gelu = 0.5f * g * (1.0f + tanhf(0.7978845608028654f * (f + 0.044715f * f * f * f)));
+    gate_up[i] = gelu * gate_up[ffn + i];
+}
+
+// gelu_mul_rows is gelu_mul for a batch of rows: input [gateUp] is [rows, 2*ffn] and the
+// result [rows, ffn] is written to gateOut.
+extern "C" __global__ void gelu_mul_rows(const float* gateUp, float* gateOut, int rows, int ffn) {
+    long long total = (long long)rows * ffn;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    int r = (int)(idx / ffn);
+    int j = (int)(idx % ffn);
+    float g = gateUp[(long long)r * 2 * ffn + j];
+    float u = gateUp[(long long)r * 2 * ffn + ffn + j];
+    float f = (float)g;
+    float gelu = 0.5f * g * (1.0f + tanhf(0.7978845608028654f * (f + 0.044715f * f * f * f)));
+    gateOut[idx] = gelu * u;
 }
 
 // rmsnorm computes one row's RMS normalisation with the same maths as kernel.RMSNorm:
@@ -389,7 +422,7 @@ extern "C" __global__ void attention_prefill(const float* q, const float* kcache
                                              const float* vcache, float* out,
                                              int heads, int kvHeads, int headDim, int maxPos,
                                              int nQueries, int startPos, int group, float scale,
-                                             int qStride, int qHeadStart, float softcap) {
+                                             int qStride, int qHeadStart, float softcap, int window) {
     const int Q_TILE = 16;
     const int TILE = 32;
     // 128 dims is the widest head the prefill tile supports: the shared K/V tiles are 32 x 128
@@ -413,6 +446,9 @@ extern "C" __global__ void attention_prefill(const float* q, const float* kcache
     }
     int lastRow = min(baseRow + Q_TILE - 1, nQueries - 1);
     int maxNpos = startPos + lastRow + 1;
+    // A positive window limits how far back each query reads. The key loop below masks
+    // entries outside [qPos+1-window, qPos] so every query in this tile sees its own last
+    // `window` positions, matching the CPU trimSpans reach (window is already reach+1).
     int kv = (qHeadStart + h) / group;
     const float* kh = kcache + (long long)kv * maxPos * headDim;
     const float* vh = vcache + (long long)kv * maxPos * headDim;
@@ -442,7 +478,7 @@ extern "C" __global__ void attention_prefill(const float* q, const float* kcache
             int qRow = min(baseRow + qi, nQueries - 1);
             int qPos = startPos + qRow + 1;
             float4 dot4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if (r < count && base + r < qPos) {
+            if (r < count && base + r < qPos && (window <= 0 || base + r >= qPos - window)) {
                 const float* qRowPtr = q + (long long)qRow * qStride + (long long)h * headDim;
                 const float4* q4 = (const float4*)qRowPtr;
                 const float4* k4 = (const float4*)(kTile + r * headDim);

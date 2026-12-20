@@ -195,6 +195,7 @@ func TestAttentionKernels(t *testing.T) {
 		scaleArg := 1 / float32(math.Sqrt(float64(headDim)))
 		qStartArg := int32(0)
 		softcapArg := float32(0)
+		windowArg := int32(0)
 		if err := ks["attention_decode"].Launch(
 			cuda.Dim3{X: uint32(hd), Y: 1, Z: 1},
 			cuda.Dim3{X: 128, Y: 1, Z: 1},
@@ -203,7 +204,7 @@ func TestAttentionKernels(t *testing.T) {
 				unsafe.Pointer(&scp), unsafe.Pointer(&op),
 				unsafe.Pointer(&hd), unsafe.Pointer(&kvd), unsafe.Pointer(&hdim), unsafe.Pointer(&mp),
 				unsafe.Pointer(&np), unsafe.Pointer(&grp), unsafe.Pointer(&scaleArg), unsafe.Pointer(&qStartArg),
-				unsafe.Pointer(&softcapArg),
+				unsafe.Pointer(&softcapArg), unsafe.Pointer(&windowArg),
 			}); err != nil {
 			t.Fatalf("attention_decode: %v", err)
 		}
@@ -504,6 +505,7 @@ func TestAttentionBatchKernels(t *testing.T) {
 	scaleArg := float32(1 / math.Sqrt(float64(headDim)))
 	qStartArg := int32(0)
 	softcapArg := float32(0)
+	windowArg := int32(0)
 	if err := batchAttn.Launch(cuda.Dim3{X: uint32(heads), Y: uint32(n), Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
 		[]unsafe.Pointer{unsafe.Pointer(&qkvPtr), unsafe.Pointer(&kcPtr), unsafe.Pointer(&vcPtr),
 			unsafe.Pointer(&scoresPtr), unsafe.Pointer(&outPtr),
@@ -512,7 +514,7 @@ func TestAttentionBatchKernels(t *testing.T) {
 			unsafe.Pointer(&headsArg), unsafe.Pointer(&kvHeadsArg), unsafe.Pointer(&headDimArg),
 			unsafe.Pointer(&mpArg), unsafe.Pointer(&groupArg),
 			unsafe.Pointer(&scaleArg), unsafe.Pointer(&qStartArg),
-			unsafe.Pointer(&softcapArg)}); err != nil {
+			unsafe.Pointer(&softcapArg), unsafe.Pointer(&windowArg)}); err != nil {
 		t.Fatalf("attention_decode_batch: %v", err)
 	}
 	if err := ctx.Sync(); err != nil {
@@ -577,7 +579,7 @@ func TestAttentionBatchKernels(t *testing.T) {
 				unsafe.Pointer(&headsArg), unsafe.Pointer(&kvHeadsArg), unsafe.Pointer(&headDimArg),
 				unsafe.Pointer(&mpArg), unsafe.Pointer(&nposArg), unsafe.Pointer(&groupArg),
 				unsafe.Pointer(&scaleArg), unsafe.Pointer(&qStartArg),
-				unsafe.Pointer(&softcapArg)}); err != nil {
+				unsafe.Pointer(&softcapArg), unsafe.Pointer(&windowArg)}); err != nil {
 			t.Fatalf("attention_decode row %d: %v", i, err)
 		}
 	}
@@ -704,6 +706,7 @@ func TestAttentionPrefillKernel(t *testing.T) {
 		groupArg, scaleArg, strideArg := int32(heads/kvHeads), scale, int32(qStride)
 		qStartArg := int32(0)
 		softcapArg := float32(0)
+		windowArg := int32(0)
 		if err := kernel.Launch(cuda.Dim3{X: uint32((nQueries + 15) / 16), Y: uint32(heads), Z: 1},
 			cuda.Dim3{X: 256, Y: 1, Z: 1},
 			[]unsafe.Pointer{unsafe.Pointer(&qkvPtr), unsafe.Pointer(&kPtr), unsafe.Pointer(&vPtr),
@@ -711,7 +714,7 @@ func TestAttentionPrefillKernel(t *testing.T) {
 				unsafe.Pointer(&headDimArg), unsafe.Pointer(&maxPosArg), unsafe.Pointer(&nArg),
 				unsafe.Pointer(&startArg), unsafe.Pointer(&groupArg), unsafe.Pointer(&scaleArg),
 				unsafe.Pointer(&strideArg), unsafe.Pointer(&qStartArg),
-				unsafe.Pointer(&softcapArg)}); err != nil {
+				unsafe.Pointer(&softcapArg), unsafe.Pointer(&windowArg)}); err != nil {
 			t.Fatalf("attention_prefill: %v", err)
 		}
 		if err := ctx.Sync(); err != nil {
@@ -815,12 +818,14 @@ func TestAttentionSoftcapKernel(t *testing.T) {
 	headsArg, kvHeadsArg, headDimArg := int32(heads), int32(kvHeads), int32(headDim)
 	maxPosArg, nposArg, groupArg := int32(maxPos), int32(npos), int32(group)
 	scaleArg, qStartArg, softcapArg := float32(scaleVal), int32(0), float32(softcap)
+	windowArg := int32(0)
 	if err := decode.Launch(cuda.Dim3{X: uint32(heads), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
 		[]unsafe.Pointer{unsafe.Pointer(&qPtr), unsafe.Pointer(&kPtr), unsafe.Pointer(&vPtr),
 			unsafe.Pointer(&sPtr), unsafe.Pointer(&oPtr),
 			unsafe.Pointer(&headsArg), unsafe.Pointer(&kvHeadsArg), unsafe.Pointer(&headDimArg),
 			unsafe.Pointer(&maxPosArg), unsafe.Pointer(&nposArg), unsafe.Pointer(&groupArg),
-			unsafe.Pointer(&scaleArg), unsafe.Pointer(&qStartArg), unsafe.Pointer(&softcapArg)}); err != nil {
+			unsafe.Pointer(&scaleArg), unsafe.Pointer(&qStartArg), unsafe.Pointer(&softcapArg),
+			unsafe.Pointer(&windowArg)}); err != nil {
 		t.Fatalf("attention_decode: %v", err)
 	}
 	if err := ctx.Sync(); err != nil {
@@ -835,5 +840,92 @@ func TestAttentionSoftcapKernel(t *testing.T) {
 		if diff := math.Abs(float64(got[i] - want[i])); diff > 1e-4 {
 			t.Fatalf("out[%d] = %v, want %v (diff %g)", i, got[i], want[i], diff)
 		}
+	}
+}
+
+// TestAttentionWindowKernel checks the sliding window trims old keys after the causal mask in
+// attention_decode. Two positions are visible without a window but only the recent one is kept
+// with window=2; the CPU reference applies the same first-position rule.
+func TestAttentionWindowKernel(t *testing.T) {
+	ctx := openTestContext(t)
+	module, err := ctx.LoadPTX(cuda.AttentionPTX())
+	if err != nil {
+		t.Fatalf("LoadPTX(AttentionPTX): %v", err)
+	}
+	t.Cleanup(func() { _ = module.Close() })
+	decode, err := module.Kernel("attention_decode")
+	if err != nil {
+		t.Fatalf("Kernel(attention_decode): %v", err)
+	}
+	const (
+		heads, kvHeads, headDim, maxPos, npos, group = 1, 1, 4, 8, 5, 1
+		window                                       = 3
+	)
+	q := []float32{1, 0, 0, 0}
+	kCache := make([]float32, kvHeads*maxPos*headDim)
+	vCache := make([]float32, kvHeads*maxPos*headDim)
+	for p := range maxPos {
+		// Distinct scores per key so the softmax is not uniform: a wrong window membership
+		// changes the weighted average, not just the number of terms.
+		kCache[p*headDim] = float32(p+1) * 0.5
+		vCache[p*headDim] = float32(p + 1)
+	}
+	// With npos=5 and window=3, keys 2,3,4 are visible and key 0,1 are masked. Scores are
+	// q*k = 0.5*(p+1), so the softmax weights are not uniform.
+	first := npos - window
+	wantVal := float32(0)
+	var maxScore float32 = -math.MaxFloat32
+	for p := first; p < npos; p++ {
+		if sc := q[0] * kCache[p*headDim]; sc > maxScore {
+			maxScore = sc
+		}
+	}
+	var sum float32
+	for p := first; p < npos; p++ {
+		e := float32(math.Exp(float64(q[0]*kCache[p*headDim] - maxScore)))
+		wantVal += e * vCache[p*headDim]
+		sum += e
+	}
+	wantVal /= sum
+	upload := func(v []float32) cuda.Buffer {
+		b, err := ctx.Upload(float32sToBytes(v))
+		if err != nil {
+			t.Fatalf("upload: %v", err)
+		}
+		t.Cleanup(func() { _ = ctx.Free(b) })
+		return b
+	}
+	qBuf, kBuf, vBuf := upload(q), upload(kCache), upload(vCache)
+	scoresBuf := upload(make([]float32, heads*maxPos))
+	outBuf := upload(make([]float32, heads*headDim))
+	qPtr, kPtr, vPtr := qBuf.Ptr(), kBuf.Ptr(), vBuf.Ptr()
+	sPtr, oPtr := scoresBuf.Ptr(), outBuf.Ptr()
+	headsArg, kvHeadsArg, headDimArg := int32(heads), int32(kvHeads), int32(headDim)
+	maxPosArg, nposArg, groupArg := int32(maxPos), int32(npos), int32(group)
+	scaleArg, qStartArg, softcapArg, windowArg := float32(1), int32(0), float32(0), int32(window)
+	if err := decode.Launch(cuda.Dim3{X: uint32(heads), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+		[]unsafe.Pointer{unsafe.Pointer(&qPtr), unsafe.Pointer(&kPtr), unsafe.Pointer(&vPtr),
+			unsafe.Pointer(&sPtr), unsafe.Pointer(&oPtr),
+			unsafe.Pointer(&headsArg), unsafe.Pointer(&kvHeadsArg), unsafe.Pointer(&headDimArg),
+			unsafe.Pointer(&maxPosArg), unsafe.Pointer(&nposArg), unsafe.Pointer(&groupArg),
+			unsafe.Pointer(&scaleArg), unsafe.Pointer(&qStartArg), unsafe.Pointer(&softcapArg),
+			unsafe.Pointer(&windowArg)}); err != nil {
+		t.Fatalf("attention_decode: %v", err)
+	}
+	if err := ctx.Sync(); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	raw := make([]byte, heads*headDim*4)
+	if err := ctx.CopyFrom(outBuf, raw); err != nil {
+		t.Fatalf("download: %v", err)
+	}
+	got := decodeFloat32s(raw)
+	if diff := math.Abs(float64(got[0] - wantVal)); diff > 1e-5 {
+		t.Fatalf("windowed out[0] = %v, want %v (diff %g)", got[0], wantVal, diff)
+	}
+	// The visible positions must be the last `window`, not the first: a shifted window that
+	// kept 0..2 would output 2 instead of 4.
+	if math.Abs(float64(got[0]-2)) < 1e-5 {
+		t.Fatal("window kept the oldest positions instead of the newest")
 	}
 }

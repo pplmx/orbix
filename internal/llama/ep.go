@@ -487,12 +487,14 @@ func (m *Model) initEPAttention(ranks []*qmat.GPU) error {
 			return fmt.Errorf("llama: EP GPUFull layer %d output projection was not uploaded", l)
 		}
 		layers[l] = qmat.DeviceAttentionLayer{
-			QKV:      grp,
-			O:        layer.qwo,
-			AttnNorm: layer.attnNorm,
-			QBias:    layer.qBias,
-			KBias:    layer.kBias,
-			VBias:    layer.vBias,
+			QKV:          grp,
+			O:            layer.qwo,
+			Window:       windowFor(cfg, l),
+			AttnNorm:     layer.attnNorm,
+			AttnPostNorm: layer.attnPostNorm,
+			QBias:        layer.qBias,
+			KBias:        layer.kBias,
+			VBias:        layer.vBias,
 		}
 	}
 	if err := ranks[0].InitDeviceAttention(qmat.DeviceAttentionConfig{
@@ -508,6 +510,7 @@ func (m *Model) initEPAttention(ranks []*qmat.GPU) error {
 		MaxSeqs:   deviceMaxSeqs,
 		Scale:     float32(1 / math.Sqrt(float64(cfg.HeadDim))),
 		Softcap:   cfg.AttnSoftcap,
+		PostNorms: cfg.PostNorms,
 		Epsilon:   cfg.RMSNormEps,
 		NeoX:      m.rope.layout == RopeNeox,
 		SkipFFN:   true,

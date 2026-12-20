@@ -14,8 +14,8 @@ kernel list:
 - **A capability matrix decides admission.** `ResidentBackendFeatures` is compared with the
   features an architecture needs; a backend that lacks a kernel declines at load instead of
   dropping a feature silently. Orbix's GPUFull path refuses QK norm, sliding windows and MoE
-  rather than approximating them (attention softcap is implemented), and its mode validators run
-  before the checkpoint is opened. The difference is that Orbix does not publish the matrix as a report; a
+  rather than approximating them (attention softcap, post-norms, per-layer sliding windows and
+  GELU are implemented), and its mode validators run before the checkpoint is opened. The difference is that Orbix does not publish the matrix as a report; a
   reader has to infer it from errors.
 - **VRAM is checked before the model is half loaded.** goinfer computes KV bytes per position,
   compares them with the free memory at load, and fails an explicit `-ctx` that cannot fit with

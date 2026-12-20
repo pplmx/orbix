@@ -211,18 +211,21 @@ func (m *Model) enableTP(devices []int) error {
 				}
 			}
 			layers = append(layers, qmat.DeviceAttentionLayer{
-				QKV:      qkv,
-				O:        oLocal,
-				GateUp:   gateUp,
-				Down:     down,
-				FFN:      local,
-				QHeads:   qHeads,
-				QStart:   qStartLocal,
-				AttnNorm: layer.attnNorm,
-				FFNNorm:  layer.ffnNorm,
-				QBias:    qb,
-				KBias:    kb,
-				VBias:    vb,
+				QKV:          qkv,
+				O:            oLocal,
+				GateUp:       gateUp,
+				Down:         down,
+				FFN:          local,
+				Window:       windowFor(cfg, l),
+				QHeads:       qHeads,
+				QStart:       qStartLocal,
+				AttnNorm:     layer.attnNorm,
+				FFNNorm:      layer.ffnNorm,
+				AttnPostNorm: layer.attnPostNorm,
+				FFNPostNorm:  layer.ffnPostNorm,
+				QBias:        qb,
+				KBias:        kb,
+				VBias:        vb,
 			})
 		}
 		final := r == 0
@@ -231,20 +234,22 @@ func (m *Model) enableTP(devices []int) error {
 			stageHeads, stageKVHeads = qHeads, kvCount
 		}
 		stageCfg := qmat.DeviceAttentionConfig{
-			Layers:  cfg.Layers,
-			Hidden:  cfg.Hidden,
-			Heads:   stageHeads,
-			KVHeads: stageKVHeads,
-			HeadDim: cfg.HeadDim,
-			RopeDim: cfg.RopeDim,
-			FFN:     cfg.FFN,
-			MaxPos:  cfg.ContextLen,
-			MaxSeqs: deviceMaxSeqs,
-			Final:   final,
-			Scale:   float32(1 / math.Sqrt(float64(cfg.HeadDim))),
-			Softcap: cfg.AttnSoftcap,
-			Epsilon: cfg.RMSNormEps,
-			NeoX:    m.rope.layout == RopeNeox,
+			Layers:    cfg.Layers,
+			Hidden:    cfg.Hidden,
+			Heads:     stageHeads,
+			KVHeads:   stageKVHeads,
+			HeadDim:   cfg.HeadDim,
+			RopeDim:   cfg.RopeDim,
+			FFN:       cfg.FFN,
+			MaxPos:    cfg.ContextLen,
+			MaxSeqs:   deviceMaxSeqs,
+			Final:     final,
+			Scale:     float32(1 / math.Sqrt(float64(cfg.HeadDim))),
+			Softcap:   cfg.AttnSoftcap,
+			PostNorms: cfg.PostNorms,
+			GELU:      cfg.FFNAct == ffnGELU,
+			Epsilon:   cfg.RMSNormEps,
+			NeoX:      m.rope.layout == RopeNeox,
 		}
 		switch {
 		case shardFinal:

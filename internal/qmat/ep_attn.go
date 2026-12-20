@@ -126,6 +126,7 @@ func (g *GPU) DeviceAttentionPrefillLayer(seq, start, layer, rows int, x []float
 		attnOut := pf.attn.Ptr()
 		scaleArg := cfg.Scale
 		softcapArg := cfg.Softcap
+		windowArg := int32(ls.window)
 		groupArg := int32(cfg.Heads / cfg.KVHeads)
 		qStartArg := int32(ls.qStart)
 		if err := pf.attnPrefill.LaunchOn(fast.stream,
@@ -135,10 +136,13 @@ func (g *GPU) DeviceAttentionPrefillLayer(seq, start, layer, rows int, x []float
 				unsafe.Pointer(&headDimArg), unsafe.Pointer(&maxPosArg), unsafe.Pointer(&rowsArg),
 				unsafe.Pointer(&startArg), unsafe.Pointer(&groupArg), unsafe.Pointer(&scaleArg),
 				unsafe.Pointer(&strideArg), unsafe.Pointer(&qStartArg),
-				unsafe.Pointer(&softcapArg)}); err != nil {
+				unsafe.Pointer(&softcapArg), unsafe.Pointer(&windowArg)}); err != nil {
 			return err
 		}
 		if err := gemmRows(fast.handle, oBuf.Ptr(), pf.attn.Ptr(), pf.o.Ptr(), rows, cfg.Hidden, qdim); err != nil {
+			return err
+		}
+		if err := st.postNormRows(pf.o.Ptr(), &ls.attnPostNorm, rows); err != nil {
 			return err
 		}
 		if err := residualRows(st, fast, pf.x.Ptr(), pf.o.Ptr(), rows*cfg.Hidden); err != nil {
@@ -256,11 +260,14 @@ func (g *GPU) DeviceAttentionForwardLayer(seq, pos, layer int, x, cos, sin []flo
 		if err := st.rowAttention(qkvPtr, kCache, vCache,
 			st.attn.scoresBuf.Ptr(), st.attn.attnBuf.Ptr(),
 			qHeads, cfg.KVHeads, cfg.HeadDim, cfg.MaxPos, pos,
-			cfg.Heads/cfg.KVHeads, ls.qStart); err != nil {
+			cfg.Heads/cfg.KVHeads, ls.qStart, ls.window); err != nil {
 			return err
 		}
 		if err := fast.handle.SgemvRowMajor(uintptr(oBuf.Ptr()), uintptr(st.attn.attnBuf.Ptr()),
 			uintptr(st.attn.oBuf.Ptr()), cfg.Hidden, qdim); err != nil {
+			return err
+		}
+		if err := st.postNormRows(st.attn.oBuf.Ptr(), &ls.attnPostNorm, 1); err != nil {
 			return err
 		}
 		if err := residualOneRow(st, fast, st.attn.xDev.Ptr(), st.attn.oBuf.Ptr(), cfg.Hidden); err != nil {
@@ -411,10 +418,13 @@ func (g *GPU) DeviceAttentionForwardBatchLayer(seqs, poses []int, layer int, x [
 		}
 		if err := st.batchAttention(qkvPtr, kCacheBase, vCacheBase, b.scores.Ptr(), b.attn.Ptr(),
 			seqsPtr, nposPtr, n, qkvStride, qHeads, cfg.KVHeads, cfg.HeadDim, cfg.MaxPos,
-			cfg.Heads/cfg.KVHeads, ls.qStart); err != nil {
+			cfg.Heads/cfg.KVHeads, ls.qStart, ls.window); err != nil {
 			return err
 		}
 		if err := gemmRows(fast.handle, oBuf.Ptr(), b.attn.Ptr(), b.partial.Ptr(), n, cfg.Hidden, qdim); err != nil {
+			return err
+		}
+		if err := st.postNormRows(b.partial.Ptr(), &ls.attnPostNorm, n); err != nil {
 			return err
 		}
 		if err := residualRows(st, fast, b.x.Ptr(), b.partial.Ptr(), n*cfg.Hidden); err != nil {

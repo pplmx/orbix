@@ -345,14 +345,6 @@ func validateDeviceAttentionLayers(cfg Config, mode string) error {
 	if cfg.QKNorm {
 		return fmt.Errorf("llama: %s does not implement QK normalization", mode)
 	}
-	if cfg.PostNorms {
-		return fmt.Errorf("llama: %s does not implement post-layer normalization", mode)
-	}
-	for l := range cfg.Layers {
-		if w := windowFor(cfg, l); w > 0 {
-			return fmt.Errorf("llama: %s layer %d has a sliding window (%d), unsupported", mode, l, w)
-		}
-	}
 	return nil
 }
 
@@ -380,15 +372,18 @@ func (m *Model) enableDeviceAttention() error {
 			return fmt.Errorf("llama: deviceAttention layer %d has no encoded down projection", l)
 		}
 		layers[l] = qmat.DeviceAttentionLayer{
-			QKV:      layer.fastQKV,
-			O:        layer.qwo,
-			GateUp:   layer.fastGateUp,
-			Down:     layer.qDown,
-			AttnNorm: layer.attnNorm,
-			FFNNorm:  layer.ffnNorm,
-			QBias:    layer.qBias,
-			KBias:    layer.kBias,
-			VBias:    layer.vBias,
+			QKV:          layer.fastQKV,
+			O:            layer.qwo,
+			GateUp:       layer.fastGateUp,
+			Down:         layer.qDown,
+			Window:       windowFor(cfg, l),
+			AttnNorm:     layer.attnNorm,
+			FFNNorm:      layer.ffnNorm,
+			AttnPostNorm: layer.attnPostNorm,
+			FFNPostNorm:  layer.ffnPostNorm,
+			QBias:        layer.qBias,
+			KBias:        layer.kBias,
+			VBias:        layer.vBias,
 		}
 	}
 	lmHead := m.outputQuant()
@@ -413,6 +408,8 @@ func (m *Model) enableDeviceAttention() error {
 		Final:      true,
 		Scale:      float32(1 / math.Sqrt(float64(cfg.HeadDim))),
 		Softcap:    cfg.AttnSoftcap,
+		PostNorms:  cfg.PostNorms,
+		GELU:       cfg.FFNAct == ffnGELU,
 		NeoX:       neoX,
 	}, layers); err != nil {
 		return fmt.Errorf("llama: %w", err)
@@ -555,33 +552,38 @@ func (m *Model) enablePP(devices []int) error {
 				return fail(fmt.Errorf("llama: pipeline stage %d layer %d o/down: %w", s, global, err))
 			}
 			layers = append(layers, qmat.DeviceAttentionLayer{
-				QKV:      qkv,
-				O:        layer.qwo,
-				GateUp:   gateUp,
-				Down:     layer.qDown,
-				AttnNorm: layer.attnNorm,
-				FFNNorm:  layer.ffnNorm,
-				QBias:    layer.qBias,
-				KBias:    layer.kBias,
-				VBias:    layer.vBias,
+				QKV:          qkv,
+				O:            layer.qwo,
+				GateUp:       gateUp,
+				Down:         layer.qDown,
+				Window:       windowFor(cfg, global),
+				AttnNorm:     layer.attnNorm,
+				FFNNorm:      layer.ffnNorm,
+				AttnPostNorm: layer.attnPostNorm,
+				FFNPostNorm:  layer.ffnPostNorm,
+				QBias:        layer.qBias,
+				KBias:        layer.kBias,
+				VBias:        layer.vBias,
 			})
 		}
 		final := s == len(devices)-1
 		stageCfg := qmat.DeviceAttentionConfig{
-			Layers:  count,
-			Hidden:  cfg.Hidden,
-			Heads:   cfg.Heads,
-			KVHeads: cfg.KVHeads,
-			HeadDim: cfg.HeadDim,
-			RopeDim: cfg.RopeDim,
-			FFN:     cfg.FFN,
-			MaxPos:  cfg.ContextLen,
-			MaxSeqs: deviceMaxSeqs,
-			Final:   final,
-			Scale:   float32(1 / math.Sqrt(float64(cfg.HeadDim))),
-			Softcap: cfg.AttnSoftcap,
-			Epsilon: cfg.RMSNormEps,
-			NeoX:    m.rope.layout == RopeNeox,
+			Layers:    count,
+			Hidden:    cfg.Hidden,
+			Heads:     cfg.Heads,
+			KVHeads:   cfg.KVHeads,
+			HeadDim:   cfg.HeadDim,
+			RopeDim:   cfg.RopeDim,
+			FFN:       cfg.FFN,
+			MaxPos:    cfg.ContextLen,
+			MaxSeqs:   deviceMaxSeqs,
+			Final:     final,
+			Scale:     float32(1 / math.Sqrt(float64(cfg.HeadDim))),
+			Softcap:   cfg.AttnSoftcap,
+			PostNorms: cfg.PostNorms,
+			GELU:      cfg.FFNAct == ffnGELU,
+			Epsilon:   cfg.RMSNormEps,
+			NeoX:      m.rope.layout == RopeNeox,
 		}
 		if final {
 			lmHead := m.outputQuant()

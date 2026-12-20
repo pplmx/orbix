@@ -2402,3 +2402,29 @@ func TestGPUFullPrefixResumeAfterSlotRelease(t *testing.T) {
 	compareLogits(t, "resumed prefix step", wantStep, step)
 	m.ReleaseDeviceKV(cache)
 }
+
+// TestEPRankCountParsesEnv pins the benchmark-only ORBIX_EP_RANKS parser: the default stays 2,
+// 2..4 are accepted, and a bad or out-of-range value fails with the accepted range instead of
+// silently running one rank count. The names keep ep2/ep2-full for two ranks.
+func TestEPRankCountParsesEnv(t *testing.T) {
+	got, err := parseEPRanks("")
+	if err != nil || got != 2 {
+		t.Fatalf("empty ORBIX_EP_RANKS: got %d, %v; want 2, nil", got, err)
+	}
+	for _, want := range []int{2, 3, 4} {
+		got, err := parseEPRanks(fmt.Sprint(want))
+		if err != nil || got != want {
+			t.Fatalf("ORBIX_EP_RANKS=%d: got %d, %v", want, got, err)
+		}
+	}
+	for _, bad := range []string{"1", "5", "x"} {
+		if _, err := parseEPRanks(bad); err == nil || !strings.Contains(err.Error(), "want 2..4") {
+			t.Fatalf("ORBIX_EP_RANKS=%q: got %v, want the 2..4 range error", bad, err)
+		}
+	}
+	if epBenchName(2, false) != "ep2" || epBenchName(2, true) != "ep2-full" ||
+		epBenchName(4, false) != "ep4" || epBenchName(4, true) != "ep4-full" {
+		t.Fatalf("unexpected EP benchmark names: %q %q %q %q",
+			epBenchName(2, false), epBenchName(2, true), epBenchName(4, false), epBenchName(4, true))
+	}
+}

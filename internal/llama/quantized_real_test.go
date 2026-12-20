@@ -1021,6 +1021,39 @@ func decodeBatchSize(b *testing.B) int {
 	return n
 }
 
+// parseEPRanks parses ORBIX_EP_RANKS: empty means two (the historical ep2 names), and a value
+// outside 2..4 is rejected rather than failing at model load with a less specific message.
+func parseEPRanks(spec string) (int, error) {
+	if spec == "" {
+		return 2, nil
+	}
+	n, err := strconv.Atoi(spec)
+	if err != nil || n < 2 || n > 4 {
+		return 0, fmt.Errorf("ORBIX_EP_RANKS: want 2..4, got %q", spec)
+	}
+	return n, nil
+}
+
+// epRankCount reads ORBIX_EP_RANKS for the expert-parallel benchmarks and stops the benchmark
+// on a bad value.
+func epRankCount(b *testing.B) int {
+	n, err := parseEPRanks(os.Getenv("ORBIX_EP_RANKS"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	return n
+}
+
+// epBenchName returns the benchmark arm name for a rank count and whether GPUFull is on. The
+// two-rank names stay ep2/ep2-full so existing RSI commands keep working.
+func epBenchName(ranks int, full bool) string {
+	name := fmt.Sprintf("ep%d", ranks)
+	if full {
+		name += "-full"
+	}
+	return name
+}
+
 // readRSS returns this process's resident set size in bytes, or 0 when the file is unavailable.
 //
 // /proc is Linux-specific and this file only runs on a Linux host with a real checkpoint; the
@@ -2065,10 +2098,11 @@ func TestExpertParallelBatchMatchesCPU(t *testing.T) {
 	}
 }
 
-// BenchmarkExpertParallel compares the quantized CPU reference with EP2 across the two batch
-// shapes the task asks for. The numbers are a measurement record, not a speed claim: attention
-// and its KV stay on the CPU, router selection and sampling remain on the CPU, and the expert
-// exchange is point-to-point rank 0 links.
+// BenchmarkExpertParallel compares the quantized CPU reference with EP across the two batch
+// shapes the task asks for. ORBIX_EP_RANKS selects the rank count (default 2, arms ep2 and
+// ep2-full; 4 gives ep4 and ep4-full). The numbers are a measurement record, not a speed claim:
+// attention and its KV stay on the CPU without GPUFull, router selection and sampling remain on
+// the CPU, and the expert exchange is point-to-point rank 0 links.
 func BenchmarkExpertParallel(b *testing.B) {
 	path := os.Getenv("ORBIX_EP_MODEL")
 	if path == "" {
@@ -2077,16 +2111,19 @@ func BenchmarkExpertParallel(b *testing.B) {
 	if _, err := os.Stat(path); err != nil {
 		b.Skipf("TinyMixtral checkpoint %s is not present: %v", path, err)
 	}
-	devices := gpuParallelDevices(b, 2)[:2]
+	ranks := epRankCount(b)
+	devices := gpuParallelDevices(b, ranks)[:ranks]
 	batch := decodeBatchSize(b)
-	for _, mode := range []string{"cpu", "ep2", "ep2-full"} {
+	epName := epBenchName(ranks, false)
+	epFullName := epBenchName(ranks, true)
+	for _, mode := range []string{"cpu", epName, epFullName} {
 		b.Run(fmt.Sprintf("%s/batch=%d", mode, batch), func(b *testing.B) {
 			opts := Options{Workers: 32, QuantizedWeights: true}
 			if mode != "cpu" {
 				opts.GPUFast = true
 				opts.GPUDevices = devices
 				opts.Parallel = "ep"
-				opts.GPUFull = mode == "ep2-full"
+				opts.GPUFull = mode == epFullName
 			}
 			m, err := NewWithOptions(path, opts)
 			if err != nil {
@@ -2703,9 +2740,10 @@ func BenchmarkDecodeContextParallel(b *testing.B) {
 	}
 }
 
-// BenchmarkExpertParallelPrefill compares CPU prefill with EP2 prefill on the same TinyMixtral
-// prompt. Both arms route every row through the same group order; the EP arm runs each expert
-// group on its owner GPU.
+// BenchmarkExpertParallelPrefill compares CPU prefill with EP prefill on the same TinyMixtral
+// prompt. ORBIX_EP_RANKS selects the rank count (default 2, arms ep2 and ep2-full; 4 gives ep4
+// and ep4-full). Both arms route every row through the same group order; the EP arm runs each
+// expert group on its owner GPU.
 func BenchmarkExpertParallelPrefill(b *testing.B) {
 	path := os.Getenv("ORBIX_EP_MODEL")
 	if path == "" {
@@ -2714,16 +2752,19 @@ func BenchmarkExpertParallelPrefill(b *testing.B) {
 	if _, err := os.Stat(path); err != nil {
 		b.Skipf("TinyMixtral checkpoint %s is not present: %v", path, err)
 	}
-	devices := gpuParallelDevices(b, 2)[:2]
+	ranks := epRankCount(b)
+	devices := gpuParallelDevices(b, ranks)[:ranks]
 	const promptLen = 64
-	for _, mode := range []string{"cpu", "ep2", "ep2-full"} {
+	epName := epBenchName(ranks, false)
+	epFullName := epBenchName(ranks, true)
+	for _, mode := range []string{"cpu", epName, epFullName} {
 		b.Run(mode, func(b *testing.B) {
 			opts := Options{Workers: 32, QuantizedWeights: true}
 			if mode != "cpu" {
 				opts.GPUFast = true
 				opts.GPUDevices = devices
 				opts.Parallel = "ep"
-				opts.GPUFull = mode == "ep2-full"
+				opts.GPUFull = mode == epFullName
 			}
 			m, err := NewWithOptions(path, opts)
 			if err != nil {

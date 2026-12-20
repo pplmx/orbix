@@ -16,10 +16,10 @@
 ## 1. 一句话结论
 
 单卡 Qwen2.5-0.5B Q4_0 的 GPU decode、GPU prefill、PP、TP、DCP，以及 TinyMixtral 的 EP 都已经
-有可运行的实现和真实模型/合成 fixture 测试。多设备实现仍是**单机原型**：EP 的 attention/KV 在
-CPU，PP 的阶段间 hidden 走 host，DCP 固定两 rank 且 FFN 复制，TP 每层仍有同步 collective。
-当前最直接的缺口是 **EP 设备 attention/device KV 与 `--gpu-full`**，以及把最近落地的 EP NCCL
-交换纳入性能复测，GPU router 已按 RSI 结果回退。完整候选清单见
+有可运行的实现和真实模型/合成 fixture 测试。多设备实现仍是**单机原型**：EP 默认 attention/KV
+在 CPU，`--gpu-full` 时 rank 0 持有 device attention/KV、expert FFN 仍在 owner rank；PP 的阶段间
+hidden 走 host，DCP 固定两 rank 且 FFN 复制，TP 每层仍有同步 collective。EP 的 GPUFull 已通过
+batch 1/8 正确性，但还没有空闲机吞吐记录；GPU router 已按 RSI 结果回退。完整候选清单见
 [docs/roadmap.md](docs/roadmap.md)。
 
 ## 2. 环境与模型
@@ -47,26 +47,29 @@ fixture 取前两张，DCP 在模型加载时硬性要求恰好 2 张）。GPU �
 
 ## 3. 功能矩阵
 
-| 路径                  | CLI                                                        | 模型               | 当前状态与边界                                                                                             |
-| --------------------- | ---------------------------------------------------------- | ------------------ | ---------------------------------------------------------------------------------------------------------- |
-| CPU exact             | 默认                                                       | 任意支持架构       | 稳定、逐位精确；GPU 的参考路径                                                                             |
-| GPU exact output-only | `--gpu-device N`                                           | Qwen               | 单行输出投影等可选路径；不要求 `--gpu-fast`                                                                |
-| GPU fast              | `--gpu-device N --gpu-fast`                                | Qwen               | FP32 cuBLAS 投影，非逐位，1e-3 容差；默认 attention/prefill/batch 仍在 CPU                                 |
-| GPU full 单卡         | `--gpu-device N --gpu-fast --gpu-full`                     | Qwen               | device KV/attention、RMSNorm/residual、qkv/o、FFN、final norm/lm_head；最多 8 个活跃序列                   |
-| PP                    | `--gpu-devices d0,... --parallel pp --gpu-fast --gpu-full` | Qwen               | 按层切 stage；stage 间 hidden 走 host；支持 device prefill；单序列仍串行                                   |
-| TP                    | `--gpu-devices d0,... --parallel tp --gpu-fast --gpu-full` | Qwen               | q-head/FFN 分片；NCCL 可用时做 all-reduce、KV head 分片与 lm_head 词表分片；无 NCCL 回退 host all-reduce   |
-| EP                    | `--gpu-devices d0,... --parallel ep --gpu-fast`            | MoE（TinyMixtral） | expert 分片；attention/KV 在 CPU；NCCL Send/Recv 专家行交换，无 NCCL 回退 host dispatch；拒绝 `--gpu-full` |
-| DCP                   | `--gpu-devices d0,d1 --parallel dcp --gpu-fast --gpu-full` | Qwen               | 固定 2 rank；按 KV head 切分；需要 NCCL；FFN/norm 复制；长上下文内存原型                                   |
-| PCP                   | 仅内部函数 `PrefillContextParallel2`                       | Qwen               | 顺序 CPU 原型，未接 CLI，不是并行 rank                                                                     |
-| DP                    | 多进程 replica + Caddy                                     | Qwen               | 进程间副本，不是单进程张量并行；已验证单机故障切换                                                         |
+| 路径                  | CLI                                                          | 模型               | 当前状态与边界                                                                                                                                                 |
+| --------------------- | ------------------------------------------------------------ | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| CPU exact             | 默认                                                         | 任意支持架构       | 稳定、逐位精确；GPU 的参考路径                                                                                                                                 |
+| GPU exact output-only | `--gpu-device N`                                             | Qwen               | 单行输出投影等可选路径；不要求 `--gpu-fast`                                                                                                                    |
+| GPU fast              | `--gpu-device N --gpu-fast`                                  | Qwen               | FP32 cuBLAS 投影，非逐位，1e-3 容差；默认 attention/prefill/batch 仍在 CPU                                                                                     |
+| GPU full 单卡         | `--gpu-device N --gpu-fast --gpu-full`                       | Qwen               | device KV/attention、RMSNorm/residual、qkv/o、FFN、final norm/lm_head；最多 8 个活跃序列                                                                       |
+| PP                    | `--gpu-devices d0,... --parallel pp --gpu-fast --gpu-full`   | Qwen               | 按层切 stage；stage 间 hidden 走 host；支持 device prefill；单序列仍串行                                                                                       |
+| TP                    | `--gpu-devices d0,... --parallel tp --gpu-fast --gpu-full`   | Qwen               | q-head/FFN 分片；NCCL 可用时做 all-reduce、KV head 分片与 lm_head 词表分片；无 NCCL 回退 host all-reduce                                                       |
+| EP                    | `--gpu-devices d0,... --parallel ep --gpu-fast [--gpu-full]` | MoE（TinyMixtral） | expert 分片；不带 `--gpu-full` 时 attention/KV 在 CPU，带上后 rank 0 持有 device attention/KV（8 slot）；NCCL Send/Recv 专家行交换，无 NCCL 回退 host dispatch |
+| DCP                   | `--gpu-devices d0,d1 --parallel dcp --gpu-fast --gpu-full`   | Qwen               | 固定 2 rank；按 KV head 切分；需要 NCCL；FFN/norm 复制；长上下文内存原型                                                                                       |
+| PCP                   | 仅内部函数 `PrefillContextParallel2`                         | Qwen               | 顺序 CPU 原型，未接 CLI，不是并行 rank                                                                                                                         |
+| DP                    | 多进程 replica + Caddy                                       | Qwen               | 进程间副本，不是单进程张量并行；已验证单机故障切换                                                                                                             |
 
 模式约束：
 
-- `pp`/`tp`/`dcp` 需要 `--gpu-fast` 和 `--gpu-full`；`ep` 需要 `--gpu-fast`，但拒绝 `--gpu-full`。
+- `pp`/`tp`/`dcp` 需要 `--gpu-fast` 和 `--gpu-full`；`ep` 需要 `--gpu-fast`，并可选 `--gpu-full`：
+  不带时 attention/KV 在 CPU，带上时 rank 0 持有 device attention/KV（8 slot）。
 - EP rank 数为 2..`Experts`；每 rank 拿连续的 expert slice；TP rank 数为 2..`FFN`。
 - PP stage 数为 2..`Layers`；DCP 必须是 2。
-- 设备 attention 当前拒绝 QK normalization、attention softcap、sliding window、post-normalization
-  和 MoE（`validateDeviceAttentionModel`），因此 GPUFull 和 PP/TP/DCP 只适用于支持的 dense 模型。
+- 设备 attention 拒绝 QK normalization、attention softcap、sliding window 和 post-normalization；
+  dense 的 `validateDeviceAttentionModel` 还拒绝 MoE，因此 GPUFull 的单卡/PP/TP/DCP 只适用于
+  支持的 dense 模型；EP 的 `validateDeviceAttentionLayers` 允许 MoE（expert FFN 走 owner rank），
+  并要求 head dim ≤64 且被 4 整除。
 - DCP 需要 `libnccl.so.2`（加载即失败）；EP 有 NCCL Send/Recv 时用它交换，无库时回退 host
   dispatch；TP 在没有 NCCL 时有 host 回退，但 device prefill 会退回 CPU prefill 后再 upload。
 
@@ -93,6 +96,12 @@ fixture 取前两张，DCP 在模型加载时硬性要求恰好 2 张）。GPU �
   fixture（`c99dab0`）、GPU test gate 扩展（`8ff915d`）、LAUNCH/GPUStats 计数修正
   （`1ae29ac`、`6979cd8`）；`8af4561` 增加本地 RSI 实验账本 `scripts/rsi`。
 - `616e28e` 绑定 `ncclSend`/`ncclRecv` 与 `ncclGroupStart`/`End`，为 EP 交换提供底层接口。
+- 本轮 P0-1：EP 接入 `--gpu-full`，rank 0 用 `SkipFFN` 的 device-attention 状态持有 device
+  KV（8 slot），逐层 `DeviceAttentionPrefillLayer`/`DeviceAttentionForwardLayer`/
+  `DeviceAttentionForwardBatchLayer`；MoE FFN 仍在 owner rank。`Forward` 在 GPUFull 下经
+  `DecodeStep`；prefix-indexed cache 走 CPU prefill 后 `uploadEPKV`。合成 EP fixture 覆盖
+  CPU-attention 与 GPUFull、2/4 rank；真实 TinyMixtral batch 1/8 对 CPU 参考的 prefill +
+  decode logits/greedy 通过，prefix cache 回退也有真模型测试。
 
 ## 5. 实现要点（并行与设备）
 
@@ -106,11 +115,13 @@ fixture 取前两张，DCP 在模型加载时硬性要求恰好 2 张）。GPU �
   每个阶段都在 `fast.stream` 上入队；rank 0 的本地 expert 直接在 rank 0 计算，不经过传输。
 - 每个 rank 的 `gpuState` 记录 `ncclRank`/`ncclRanks`，交换缓冲按需增长并在 `ep.close` 释放。
   有不少于 2 个 rank 才允许 exchange；`widths` 与本地 `EPConfig.Experts` 必须一致。
-- attention、KV 和 router 仍在 CPU；在权重可编码时，q/k/v/o 与 lm_head 的矩阵乘法可以上传到
-  rank 0 GPU；residual、sampling 仍在 CPU。若 q/k/v/o 或 `outputQuant` 未上传，
-  对应投影回退 CPU。
+- 默认 attention、KV 和 router 在 CPU；`--gpu-full` 时 rank 0 加载 `SkipFFN` 的 device-attention
+  状态，持有 8 个 device KV slot，逐层跑 RMSNorm/qkv/RoPE/KV append/attention/o/residual；
+  router、最终 norm、lm_head 分发和 sampling 仍在 CPU，encoded q/k/v/o 与 lm_head 在 rank 0
+  GPU。`Forward` 在 GPUFull 下经 `DecodeStep`，与 device KV 一致；prefix-indexed cache 仍走
+  CPU prefill 后 `uploadEPKV`。
 - `gate/up` 以 `FastGroup` 上传，`ExpertFFNBatchMany` 在一个 dispatch 内完成多个本地 expert 组；
-  `--gpu-full` 仍被拒绝，EP 没有 device KV slot。
+  EP 的 MoE FFN 永远在 owner rank 的 GPU，不在 rank 0 的 device-attention FFN 里。
 
 ### TP
 
@@ -134,11 +145,15 @@ fixture 取前两张，DCP 在模型加载时硬性要求恰好 2 张）。GPU �
 
 ### 设备 attention 与 KV 的约束
 
-- `validateDeviceAttentionModel` 在 `internal/llama/gpu.go`；单卡 GPUFull、PP、TP、DCP 共用。
-- `deviceMaxSeqs = 8`（`MaxDeviceSequences`）；`--max-active` 超过 8 时 engine 在启动阶段拒绝。
-- prefill attention kernel 要求 head dim <= 64 且能被 4 整除（`internal/qmat/prefill.go`）。
+- `validateDeviceAttentionModel` 在 `internal/llama/gpu.go`；单卡 GPUFull、PP、TP、DCP、EP 共用
+  其中的 `validateDeviceAttentionLayers`，dense 路径额外拒绝 MoE。
+- `deviceMaxSeqs = 8`（`MaxDeviceSequences`）；`--max-active` 超过 8 时 engine 在启动阶段拒绝
+  （EP 带 `--gpu-full` 同样受限，不带时用 CPU KV，不受此限制）。
+- prefill attention kernel 要求 head dim <= 64 且能被 4 整除（`internal/qmat/prefill.go`）；
+  EP 的 `--gpu-full` 在加载时也按这个约束拒绝。
 - `--prefix-cache` 使用 host KV block；device prefill 无法直接写共享 host block，所以 GPUFull/
-  PP/TP/DCP 带 prefix cache 时会退回 CPU prefill，再 upload KV 到 device slots。
+  PP/TP/DCP/EP 带 prefix cache 时会退回 CPU prefill，再 upload KV 到 device slots（EP 走
+  `uploadEPKV`）。
 
 ## 6. 验证与门禁
 
@@ -191,6 +206,12 @@ TinyMixtral 真模型测试会 skip。
   13.8s；0 skip、88 个顶层 PASS，包含 PP8/TP8、GPUFull、EP2/EP4 合成 fixture、真 Qwen 与真
   TinyMixtral、DCP 长上下文、PCP2 和 NCCL EP 交换。日志在 `/tmp/gpu-test-full.log`（临时文件，
   不入库）。
+- P0-1 落地后在同一 8 张空闲 A100 上重跑完整 `just gpu-test`：退出码 0，internal/llama
+  1463.7s、cuda 8.3s、cublas 3.7s、qmat 13.7s，0 skip、91 个顶层 PASS；新增
+  `TestExpertParallelGPUFullMatchesCPU`（真 TinyMixtral batch 1/8，prefill 与 decode 均对 CPU
+  参考比较 logits 和 greedy）、`TestExpertParallelGPUFullPrefixCache`（前缀缓存回退后上传
+  device KV）和 `TestExpertParallelFixture`/`FourRanks` 的 CPU-attention + GPUFull 两个子测试。
+  日志在 `/tmp/gpu-test-epfull-final.log`（临时文件，不入库）。
 
 `just skips` 已改为带 `-timeout 25m` 运行全套测试（与 `just gpu-test` 一致），并且只对
 checkpoint 路径型门禁做相对路径诊断；`ORBIX_CUDA_DEVICE`、`ORBIX_PP_DEVICES`、
@@ -199,9 +220,10 @@ checkpoint 路径型门禁做相对路径诊断；`ORBIX_CUDA_DEVICE`、`ORBIX_P
 
 ## 7. 已知限制与风险
 
-1. **EP attention/KV 在 CPU**：EP 的 attention、缓存与 router 仍在 host；q/k/v/o 和 lm_head
-   可在 rank 0 GPU；residual、采样在 CPU；`--gpu-full` 被拒绝。相关文案与测试已统一为
-   attention/KV/router 在 CPU，dense 投影与 lm_head 可在 rank 0 GPU。
+1. **EP attention/KV 与 `--gpu-full`**：不带 `--gpu-full` 时 attention/KV 在 CPU；带上时
+   rank 0 持有 device attention/KV，但 MoE FFN 仍在 owner rank，router、residual 加权累加和
+   采样仍在 CPU；`--gpu-full` 还要求 head dim ≤64 且被 4 整除（attention_prefill kernel 约束），
+   并仍拒绝 QK norm、softcap、post-norm 和 sliding window。
 2. **EP 通信是 rank 0 集中式点对点**：没有 NCCL all-to-all；rank 0 持有整个 batch 并逐 owner
    Send/Recv，4+ rank 时 rank 0 是带宽/同步集中点。单机可用，不是多节点方案。
 3. **EP 专家栈为 F32**：3-D expert stack 在 loader 中 widen，不能保持 Q4_0/Q8_0 encoded；
@@ -262,7 +284,7 @@ nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv,noheader
 
 多卡单进程服务把 `--gpu-device 0` 换成
 `--gpu-devices d0,d1,... --parallel pp|tp|dcp`，按模式补 `--gpu-full`；EP 使用
-`--gpu-devices d0,d1 --parallel ep --gpu-fast`（不加 `--gpu-full`）。完整部署命令、Caddy
+`--gpu-devices d0,d1 --parallel ep --gpu-fast`（需要 device attention/KV 时再加 `--gpu-full`）。完整部署命令、Caddy
 secure profile、K8s overlay 与故障切换步骤见 `docs/deployment.md`。
 
 恢复后的健康检查：
@@ -279,14 +301,15 @@ curl -s http://127.0.0.1:8080/metrics | grep '^orbix_gpu_'
 
 先做 [docs/roadmap.md](docs/roadmap.md) 的 P0，再决定 P1：
 
-1. **EP 设备 attention/device KV + `--gpu-full`**：这是当前唯一未完成的 EP 能力项；把 attention/
-   KV 移到设备，复用 `qmat` 的 device attention，并释放 `--gpu-full` 限制。
-2. **EP NCCL 交换的 RSI 记录**：GPU router 已按三轮 FAIL 回退；`9aa8715` 的 NCCL 交换还没有
-   performance 记录；先量化再写文档/性能结论。
-3. **EP 文案与测试预期**：已完成对齐（CPU attention/KV/router，rank 0 GPU dense 投影与
-   lm_head；banner 与错误断言同步）。
-4. **补齐 4-rank EP fixture/错误路径**：让后续多 rank 改动有合成回归；`just skips` 的工具缺陷
-   已在 P0-5 修复。
+1. **EP 性能复测**：EP+GPUFull 已通过 batch 1/8 正确性；下一步是在空闲机上按 RSI 记录它与
+   CPU-attention EP 的吞吐对照，不把正确性测试当性能结论。
+2. **4-rank EP 性能对比**：`TestExpertParallelFixtureFourRanks` 覆盖了 4 rank 合成正确性
+   （CPU-attention 与 GPUFull 两种模式），但 4 rank 吞吐还没有空闲机记录。
+3. **下一个 P1 缺口**：按 [docs/roadmap.md](docs/roadmap.md) 的 P1 表选择；当前较明确的方向是
+   EP 通信重叠/rank 0 负载评估（P1-2）、EP 专家栈保持编码权重（P1-3）、TP collective 重叠
+   （P1-4）、prefill head dim >64（P1-5）。
+4. **不要重开已关闭方向**：GPU router（P0-3 三轮 FAIL 已回退）、低精度与 int4 方向保持关闭；
+   任何性能改动先按 RSI 规则量化。
 5. **再谈 TP/PP/DCP 的通信重叠与 P2P**；多节点、KV 量化、speculative decoding 等排在 P2/P3，
    不要在单机基线未稳定前铺开。
 

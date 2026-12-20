@@ -532,6 +532,21 @@ func TestGPUDeviceAttentionMatchesFast(t *testing.T) {
 		token = argmax(want)
 	}
 	t.Logf("device attention max abs logit difference %.6g, relative %.6g", maxAbs, maxRel)
+	// Forward must agree with DecodeStep under GPUFull: the device KV slot is the authoritative
+	// cache, so the single-token public path routes through the device decode rather than
+	// reading a CPU cache the device prefill never wrote.
+	wantNext, err := fast.Forward(fc, int(token), fc.Len())
+	if err != nil {
+		t.Fatalf("fast forward: %v", err)
+	}
+	gotNext, err := dev.Forward(dc, int(token), dc.Len())
+	if err != nil {
+		t.Fatalf("device forward: %v", err)
+	}
+	compareLogits(t, "device forward", append([]float32(nil), wantNext...), gotNext)
+	if argmax(wantNext) != argmax(gotNext) {
+		t.Fatalf("device forward greedy token %d, fast %d", argmax(gotNext), argmax(wantNext))
+	}
 	stats, _ := dev.GPUStats()
 	t.Logf("device attention counters: calls=%d rows=%d device=%v", stats.Calls, stats.Rows, time.Duration(stats.DeviceNanos))
 }
@@ -2802,5 +2817,209 @@ func BenchmarkExpertParallelPrefill(b *testing.B) {
 			b.StopTimer()
 			b.ReportMetric(float64(promptLen*b.N)/(b.Elapsed().Seconds()), "tokens/s")
 		})
+	}
+}
+
+// TestExpertParallelGPUFullMatchesCPU checks the EP device-attention path on the real
+// TinyMixtral checkpoint: rank 0 owns device attention/KV while the expert FFN still runs on the
+// EP ranks, against the quantized CPU reference. Batch 1 and batch 8 both prefill and decode.
+func TestExpertParallelGPUFullMatchesCPU(t *testing.T) {
+	path := os.Getenv("ORBIX_EP_MODEL")
+	if path == "" {
+		t.Skip("set ORBIX_EP_MODEL to run the TinyMixtral expert-parallel GPUFull comparison")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Skipf("TinyMixtral checkpoint %s is not present: %v", path, err)
+	}
+	devices := gpuParallelDevices(t, 2)[:2]
+	for _, batch := range []int{1, 8} {
+		t.Run(fmt.Sprintf("batch=%d", batch), func(t *testing.T) {
+			ref, err := NewWithOptions(path, Options{Workers: 32, QuantizedWeights: true})
+			if err != nil {
+				t.Fatalf("CPU reference load: %v", err)
+			}
+			cfg := ref.Config()
+			const steps = 4
+			prompts := make([][]int32, batch)
+			for j := range prompts {
+				prompts[j] = make([]int32, 8)
+				for i := range prompts[j] {
+					prompts[j][i] = int32((i*11 + j*7 + 1) % cfg.VocabSize)
+				}
+			}
+			mk := func() []Cache {
+				c := make([]Cache, batch)
+				for j := range c {
+					x, err := NewKVCache(cfg, 32)
+					if err != nil {
+						t.Fatal(err)
+					}
+					c[j] = x
+				}
+				return c
+			}
+			fc := mk()
+			wantPrefill := make([][]float32, batch)
+			want := make([][][]float32, steps)
+			for j := range fc {
+				out, err := ref.Prefill(fc[j], prompts[j], 0)
+				if err != nil {
+					t.Fatalf("reference prefill %d: %v", j, err)
+				}
+				wantPrefill[j] = append([]float32(nil), out...)
+			}
+			tokens := make([]int32, batch)
+			for j := range tokens {
+				tokens[j] = int32((j*13 + 3) % cfg.VocabSize)
+			}
+			for step := range steps {
+				out, err := ref.DecodeStep(fc, tokens)
+				if err != nil {
+					t.Fatalf("reference step %d: %v", step, err)
+				}
+				want[step] = make([][]float32, batch)
+				for j := range batch {
+					want[step][j] = append([]float32(nil), out[j*cfg.VocabSize:(j+1)*cfg.VocabSize]...)
+					tokens[j] = argmax(want[step][j])
+				}
+			}
+			if err := ref.Close(); err != nil {
+				t.Fatal(err)
+			}
+			ep, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true,
+				GPUDevices: devices, Parallel: "ep", GPUFull: true})
+			if err != nil {
+				t.Fatalf("EP GPUFull load: %v", err)
+			}
+			t.Cleanup(func() { _ = ep.Close() })
+			pc := mk()
+			defer func() {
+				for _, c := range pc {
+					ep.ReleaseDeviceKV(c)
+				}
+			}()
+			beforePrefill := ep.EPGPUStats()
+			for j := range pc {
+				out, err := ep.Prefill(pc[j], prompts[j], 0)
+				if err != nil {
+					t.Fatalf("EP prefill %d: %v", j, err)
+				}
+				// Device prefill attention must return the same distribution as the CPU
+				// reference, not only leave a cache that later decode steps happen to match.
+				compareLogits(t, fmt.Sprintf("EP GPUFull batch%d prefill seq %d", batch, j), wantPrefill[j], out)
+				if argmax(wantPrefill[j]) != argmax(out) {
+					t.Fatalf("EP GPUFull batch%d prefill seq %d greedy token %d, want %d",
+						batch, j, argmax(out), argmax(wantPrefill[j]))
+				}
+			}
+			afterPrefill := ep.EPGPUStats()
+			if afterPrefill[0].Calls <= beforePrefill[0].Calls ||
+				afterPrefill[0].Launches < beforePrefill[0].Launches+uint64(batch*cfg.Layers*8) {
+				t.Fatalf("EP GPUFull batch%d prefill rank 0 counters did not move: before %+v after %+v",
+					batch, beforePrefill[0], afterPrefill[0])
+			}
+			tokens = tokens[:0]
+			for j := range batch {
+				tokens = append(tokens, int32((j*13+3)%cfg.VocabSize))
+			}
+			for step := range steps {
+				out, err := ep.DecodeStep(pc, tokens)
+				if err != nil {
+					t.Fatalf("EP step %d: %v", step, err)
+				}
+				for j := range batch {
+					g := out[j*cfg.VocabSize : (j+1)*cfg.VocabSize]
+					compareLogits(t, fmt.Sprintf("EP GPUFull batch%d step %d seq %d", batch, step, j), want[step][j], g)
+					if argmax(want[step][j]) != argmax(g) {
+						t.Fatalf("EP GPUFull batch%d step %d seq %d greedy differs", batch, step, j)
+					}
+					tokens[j] = argmax(want[step][j])
+				}
+			}
+		})
+	}
+}
+
+// TestExpertParallelGPUFullPrefixCache checks the CPU-prefill fallback under EP GPUFull: a
+// prefix-indexed pool hands out host KV blocks, so PrefillWithPrefix must prefill on the CPU and
+// upload rank 0's device KV slot, then decode through the device attention path. The second
+// request reuses the shared prompt and must produce the same next-token logits.
+func TestExpertParallelGPUFullPrefixCache(t *testing.T) {
+	path := os.Getenv("ORBIX_EP_MODEL")
+	if path == "" {
+		t.Skip("set ORBIX_EP_MODEL to run the TinyMixtral expert-parallel GPUFull prefix-cache check")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Skipf("TinyMixtral checkpoint %s is not present: %v", path, err)
+	}
+	devices := gpuParallelDevices(t, 2)[:2]
+	m, err := NewWithOptions(path, Options{Workers: 32, GPUFast: true,
+		GPUDevices: devices, Parallel: "ep", GPUFull: true})
+	if err != nil {
+		t.Fatalf("EP GPUFull load: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	cfg := m.Config()
+	prompt := make([]int32, 16)
+	for i := range prompt {
+		prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+	pool, err := NewBlockPool(cfg, BlockPoolOptions{BlockSize: 8, Blocks: 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.EnablePrefixCache()
+	c1, c2 := pool.New(), pool.New()
+	defer m.ReleaseDeviceKV(c1)
+	defer m.ReleaseDeviceKV(c2)
+	if _, err := m.PrefillWithPrefix(c1, prompt, 0); err != nil {
+		t.Fatalf("first prefix prefill: %v", err)
+	}
+	if _, err := m.PrefillWithPrefix(c2, prompt, 0); err != nil {
+		t.Fatalf("reused prefix prefill: %v", err)
+	}
+	if c2.ReusedPositions() != len(prompt) {
+		t.Fatalf("second request reused %d positions, want %d", c2.ReusedPositions(), len(prompt))
+	}
+	first, err := m.DecodeStep([]Cache{c1}, []int32{5})
+	if err != nil {
+		t.Fatalf("first decode: %v", err)
+	}
+	second, err := m.DecodeStep([]Cache{c2}, []int32{5})
+	if err != nil {
+		t.Fatalf("reused decode: %v", err)
+	}
+	compareLogits(t, "EP GPUFull reused prefix decode", append([]float32(nil), first...), second)
+	if argmax(first) != argmax(second) {
+		t.Fatalf("reused prefix greedy token %d, want %d", argmax(second), argmax(first))
+	}
+
+	// A longer prompt sharing only the first whole blocks forces the partial-reuse path: the
+	// remainder runs through the CPU prefill fallback and uploads, rather than a fully cached
+	// prompt that only needs logitsForCached.
+	long := append(append([]int32(nil), prompt...), 1, 2, 3, 4, 5, 6, 7, 8)
+	partial, plain := pool.New(), mustCache(t, cfg, cfg.ContextLen)
+	defer m.ReleaseDeviceKV(partial)
+	defer m.ReleaseDeviceKV(plain)
+	if _, err := m.PrefillWithPrefix(partial, long, 0); err != nil {
+		t.Fatalf("partial prefix prefill: %v", err)
+	}
+	if partial.ReusedPositions() != len(prompt) {
+		t.Fatalf("partial request reused %d positions, want %d", partial.ReusedPositions(), len(prompt))
+	}
+	if _, err := m.Prefill(plain, long, 0); err != nil {
+		t.Fatalf("plain prefill: %v", err)
+	}
+	want, err := m.DecodeStep([]Cache{plain}, []int32{5})
+	if err != nil {
+		t.Fatalf("plain decode: %v", err)
+	}
+	got, err := m.DecodeStep([]Cache{partial}, []int32{5})
+	if err != nil {
+		t.Fatalf("partial-reuse decode: %v", err)
+	}
+	compareLogits(t, "EP GPUFull partial prefix decode", append([]float32(nil), want...), got)
+	if argmax(want) != argmax(got) {
+		t.Fatalf("partial-reuse greedy token %d, want %d", argmax(got), argmax(want))
 	}
 }

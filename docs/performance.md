@@ -1344,10 +1344,17 @@ Layouts and kernels:
 
 The device path is exposed as `--gpu-full` on `serve` and `bench`, with the exported
 `llama.Options.GPUFull` / `engine.Options.GPUFull` underneath. It requires `--gpu-fast` and
-`--gpu-device`. It refuses QK normalization, attention softcap, post-norms and sliding
-windows, and it supports up to eight live sequences: each cache gets a device KV slot, the CPU
-prefill cache is uploaded once per slot, and the device cache appends during decode. qmat exposes `InitDeviceAttention` and `UploadDeviceKV` on its worker; the whole-layer path drives the attention kernels inside it. (The earlier single-layer `DeviceAttention` helper was removed; the batch and prefill entries replace it.)
-Attention output is downloaded once per layer, then the existing CPU post-norm/residual runs.
+`--gpu-device` (or `--gpu-devices` with a parallel mode); EP accepts it too, with rank 0 owning
+the device attention/KV and its expert FFN on the owner ranks. It refuses QK normalization,
+attention softcap, post-norms and sliding windows (and a dense mixture-of-experts model outside
+EP), and it supports up to eight live sequences: each cache gets a device KV slot, the CPU
+prefill cache is uploaded once per slot, and the device cache appends during decode. qmat exposes
+`InitDeviceAttention` and `UploadDeviceKV` on its worker; the whole-layer path drives the
+attention kernels inside it, and EP uses the per-layer
+`DeviceAttentionPrefillLayer`/`DeviceAttentionForwardLayer`/`DeviceAttentionForwardBatchLayer`
+entries on a `SkipFFN` state. (The earlier single-layer `DeviceAttention` helper was removed; the
+batch and prefill entries replace it.) Attention output is downloaded once per layer, then the
+existing CPU post-norm/residual runs.
 
 Correctness: `TestGPUDeviceAttentionMatchesFast` loads the same Qwen2.5-0.5B checkpoint twice --
 fast with CPU attention and fast with device attention -- and compares eight decoded logits. The
@@ -2004,8 +2011,9 @@ doubles from 8 to 16 because the eight-slot admission limit queues the extra str
 still a two-replica integration check, not a capacity guarantee.
 
 EP2 on the TinyMixtral Q8 checkpoint (`--gpu-devices 4,5 --parallel ep --gpu-fast`; EP does not
-need `--gpu-full`) also served end to end: a 16-token completion returned 200 in 0.35 s, and the
-streaming form produced 18 `data:` events plus `[DONE]`. The checkpoint advertises the model name
+need `--gpu-full`, and this smoke run did not pass it) also served end to end: a 16-token
+completion returned 200 in 0.35 s, and the streaming form produced 18 `data:` events plus
+`[DONE]`. The checkpoint advertises the model name
 `TinyMistral 248M SFT v4`, which is what a client has to send.
 
 The four-replica data-parallel pool on one host measured 1058-1096 tok/s at p50 345 ms for the
@@ -2285,14 +2293,17 @@ below; the planner tests alone are not an inference speed result.
 The TinyMixtral-4x248M-MoE Q8_0 checkpoint loads on the CPU as a 12-layer, hidden-1024,
 FFN-4096 model with **4 experts and top-2 routing**; its 3-D expert stacks are widened to F32 by
 the loader (Orbix does not keep 3-D Q8_0 encoded), which is sufficient for this EP prototype.
-`--gpu-devices 4,5 --parallel ep --gpu-fast` puts experts 0/1 on GPU4 and 2/3 on GPU5. Attention,
-the KV and the router stay on the CPU; encoded dense projections and lm_head can run on rank 0's
-GPU, while the residual and the sampling stay on the CPU. Each rank owns its expert F32
-matrices, grouped gate/up runs with cuBLAS, and the initial prototype's two-expert shape is
-recorded in the historical numbers below.
+`--gpu-devices 4,5 --parallel ep --gpu-fast` puts experts 0/1 on GPU4 and 2/3 on GPU5. Without
+`--gpu-full` attention, the KV and the router stay on the CPU; with `--gpu-full` rank 0 owns the
+device attention kernels and the device KV cache (up to eight live slots) while the router, the
+residual and the sampling stay on the CPU. Encoded dense projections and lm_head can run on
+rank 0's GPU. Each rank owns its expert F32 matrices, grouped gate/up runs with cuBLAS, and the
+initial prototype's two-expert shape is recorded in the historical numbers below.
 
-A decode step computes the router and attention on the CPU, batches rows by owner rank into
-grouped expert GEMMs, and sums the returned hidden rows with the routing weight on the host.
+A decode step computes the router on the CPU and, without `--gpu-full`, attention on the CPU
+too; with `--gpu-full` attention, RoPE, KV append and the output projection run on rank 0's
+device before each layer's rows are batched by owner rank into grouped expert GEMMs. The returned
+hidden rows are summed with the routing weight on the host either way.
 With `libnccl.so.2` present (`qmat.ExpertFFNExchangeNCCL`), rank 0 holds the batch and each
 layer's row exchange between rank 0 and the expert owners runs as grouped NCCL Send/Recv on every
 rank's primary context: a metadata group carries each owner its local-expert row counts, then a
@@ -2310,7 +2321,11 @@ rows one at a time; later sections record the grouped batch path and its measure
 `TestExpertParallelMatchesCPU` compares eight decode steps of EP2 against the quantized CPU
 reference on the real checkpoint; every logit is within the fast-path tolerance and every greedy
 token agrees, and the test asserts the 2/2 expert split. `TestExpertParallelBatchMatchesCPU`
-repeats this for eight sequences. The model's config is checked as `Experts=4`,
+repeats this for eight sequences. `TestExpertParallelGPUFullMatchesCPU` runs batch 1 and batch 8
+with `--gpu-full` against the same reference, prefilling through the rank-0 device attention and
+the owner-rank experts; the synthetic `TestExpertParallelFixture`/`TestExpertParallelFixtureFourRanks`
+run 2 and 4 ranks in both modes (`GPUFull` off and on), and `TestExpertParallelGPUFullPrefixCache`
+covers the CPU-prefill-then-upload fallback for a reused prefix. The model's config is checked as `Experts=4`,
 `ExpertUsed=2` before either model opens.
 
 ### Memory and performance
@@ -2327,15 +2342,18 @@ reached 162 tok/s. Batch 8 measured about **115-121 tok/s** against **45.1 tok/s
 figures then fell as low as 21 tok/s and some model opens failed with CUDA out-of-memory, while
 the CPU reference stayed stable. Treat the EP figures as provisional and rerun on an idle pair:
 `ORBIX_EP_MODEL=/tmp/orbix-models/tiny-mixtral-q8.gguf ORBIX_BENCH_BATCH=8 go test ./internal/llama -run '^$' -bench BenchmarkExpertParallel -benchtime=2s -count=3`.
-Those figures predate the NCCL expert exchange and reflect the older host per-expert dispatch;
-the remaining CPU work is attention/KV and the router.
+Those figures predate the NCCL expert exchange and the rank-0 device attention path and reflect
+the older host per-expert dispatch; the remaining CPU work is the router, residual sum and
+sampling. No performance claim is made for `--gpu-full` EP until it is measured on an idle pair.
 
 CLI smoke: EP2 serve answered a completion with 200 and shut down cleanly; the banner names each
 rank's devices and expert ids. Errors are explicit: EP refuses a dense model, a repeated device,
 or a rank count outside 2..Experts.
 
-Limitations and next steps: move attention, its KV and the router to the GPU and measure again.
-The sharding and routing arithmetic is what this prototype proves; it is not a throughput claim.
+Limitations and next steps: measure the `--gpu-full` EP path on an idle pair and record the
+numbers; moving the router to the GPU was tried and reverted (see the router RSI note). The
+sharding, routing and device-attention arithmetic is what this prototype proves; it is not a
+throughput claim.
 
 ### EP NCCL exchange versus host dispatch
 

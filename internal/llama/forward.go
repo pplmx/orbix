@@ -46,9 +46,10 @@ type Model struct {
 	parallelAttention bool
 	// deviceAttention keeps the single-sequence qkv projection, RoPE, KV append, attention and
 	// output projection on the device. It requires GPUFast and is an unexported experiment
-	// switch: the single-device, PP, TP and DCP paths prefill on the device too; a prompt that
-	// comes from the host prefix index stays on the CPU path and uploads its KV once. Decode
-	// uses the device cache. Exact and CPU paths are unaffected.
+	// switch: the single-device, PP, TP, DCP and EP-GPUFull paths prefill on the device too; a
+	// prompt that comes from the host prefix index stays on the CPU path and uploads its KV
+	// once. Decode uses the device cache. For EP, rank 0 owns the attention kernels and KV
+	// while the MoE FFN stays on the expert ranks. Exact and CPU paths are unaffected.
 	deviceAttention bool
 	// pp holds one pipeline stage per entry; ppRanges are the global [start,end) layer ranges
 	// and the last stage owns the final norm/lm_head.
@@ -239,20 +240,21 @@ type Options struct {
 	// still use the CPU path. The exact row-dot path is unaffected and remains the default.
 	GPUFast bool
 
-	// GPUDevices selects pipeline parallel stages, one CUDA device per stage. It requires
-	// Parallel "pp", GPUFull and GPUFast; GPUDevice must stay nil. The exact/CPU paths do not
-	// see it.
+	// GPUDevices selects the devices for the multi-device strategy in Parallel, one CUDA device
+	// per rank or stage. It requires GPUFast and Parallel "pp", "tp", "ep" or "dcp"; GPUDevice
+	// must stay nil. The exact/CPU paths do not see it.
 	GPUDevices []int
-	// Parallel selects the multi-device strategy. "pp" is implemented; empty means the
+	// Parallel selects the multi-device strategy: "pp", "tp", "ep" or "dcp"; empty means the
 	// single-device GPUDevice/GPUFull path.
 	Parallel string
 
-	// GPUFull keeps the whole layer on the device for up to eight live sequences: RMSNorm,
-	// qkv/o, RoPE/KV/attention, the FFN gate/up to SiLU to down segment, the residual adds and
-	// the final norm/lm_head, including a batched device prefill. It requires GPUFast (and therefore
-	// GPUDevice), is explicitly non-bit-exact, and refuses models with QK normalization,
-	// attention softcap, sliding windows or mixture-of-experts layers. The exact and CPU paths
-	// do not see it.
+	// GPUFull keeps attention and its KV on the device for up to eight live sequences. The
+	// dense whole-layer path also runs RMSNorm, qkv/o, the FFN segment, residual adds and the
+	// final norm/lm_head on the device, including a batched device prefill. EP uses the same
+	// device attention/KV on rank 0, while its mixture-of-experts FFN stays on the expert ranks.
+	// GPUFull requires GPUFast, is explicitly non-bit-exact, and refuses models with QK
+	// normalization, attention softcap, post-norms or sliding windows. The exact and CPU paths do
+	// not see it.
 	GPUFull bool
 }
 
@@ -281,9 +283,6 @@ func NewWithOptions(path string, opts Options) (*Model, error) {
 		}
 		if !opts.GPUFast {
 			return nil, fmt.Errorf("llama: GPUDevices requires GPUFast")
-		}
-		if opts.Parallel == "ep" && opts.GPUFull {
-			return nil, fmt.Errorf("llama: EP does not support GPUFull: attention and KV stay on the CPU")
 		}
 		if opts.Parallel != "ep" && !opts.GPUFull {
 			return nil, fmt.Errorf("llama: PP/TP/DCP requires GPUFull")
@@ -340,7 +339,7 @@ func NewWithOptions(path string, opts Options) (*Model, error) {
 				return nil, errors.Join(err, m.Close())
 			}
 		case "ep":
-			if err := m.enableEP(opts.GPUDevices); err != nil {
+			if err := m.enableEP(opts.GPUDevices, opts.GPUFull); err != nil {
 				return nil, errors.Join(err, m.Close())
 			}
 		case "dcp":
@@ -439,6 +438,20 @@ func (m *Model) Forward(cache Cache, token int, pos int) ([]float32, error) {
 	}
 	if pos >= len(m.rope.cos) {
 		return nil, fmt.Errorf("llama: position %d outside the rope table (%d)", pos, len(m.rope.cos))
+	}
+
+	// GPUFull owns the decode KV on the device; the CPU cache was not written by the device
+	// prefill. Route the single-token call through DecodeStep so the two public single-token
+	// entry points cannot disagree about which KV a sequence is attending over. A caller that
+	// uses Forward only (Generate does) never has a CPU cache that a later CPU read would need;
+	// the device slot in the model's map is what keeps the device KV authoritative.
+	if m.deviceAttention {
+		out, err := m.DecodeStep([]Cache{cache}, []int32{int32(token)})
+		if err != nil {
+			return nil, err
+		}
+		copy(m.logits, out)
+		return m.logits, nil
 	}
 
 	if err := m.embed(token); err != nil {

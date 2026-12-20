@@ -749,8 +749,9 @@ Without either, `gpu-info` exits 1 rather than crashing. The specific surfaces:
   (measured with 595.45.04 / CUDA 13.2). A driver that is too old fails module load with
   `CUDA_ERROR_UNSUPPORTED_PTX_VERSION`, which the load reports rather than falling back.
 - `serve --gpu-device N --gpu-fast` dequantizes the encoded matrices to FP32 and runs the
-  single-row projections through cuBLAS; adding `--gpu-full` keeps the whole decode layer on
-  the device (RMSNorm/residual, KV/attention, FFN and lm_head). `--gpu-device` implies
+  single-row projections through cuBLAS; adding `--gpu-full` keeps device KV/attention on the
+  device, and the dense path also keeps RMSNorm/residual, FFN and lm_head there. EP uses device
+  attention/KV on rank 0 with its expert FFN on the owner ranks. `--gpu-device` implies
   `--quantized-weights`, the default (no flag) never opens the driver, and a requested GPU that
   cannot be opened is a load failure rather than a silent CPU fallback. Without `--gpu-full`
   prefill and batches stay on the CPU; under `--gpu-full` prefill runs on the device and
@@ -976,15 +977,15 @@ flags and pod-level fields below, so a changed matrix fails the gate rather than
 | `gpu-dcp2` | 2        | 1        | `--gpu-devices 0,1 --parallel dcp --gpu-fast --gpu-full`                 | dense; exactly two ranks, even q/KV heads; Qwen2.5-0.5B     |
 
 The flag rules are the server's, not the manifest's: `--gpu-devices` is exclusive with
-`--gpu-device`, every parallel mode needs `--gpu-fast`, and all but EP also need `--gpu-full`.
-EP is the exception in the other direction -- attention and its KV stay on the CPU, so the
-engine rejects `--gpu-full` rather than silently ignoring it. The model restrictions come from
-the load path: PP/TP/DCP/single-device GPUFull refuses QK normalization, attention softcap,
-post-norms, sliding windows and mixture-of-experts layers; EP refuses a dense model
-(`llama: EP requires a mixture-of-experts model`); DCP is hard-wired to two ranks with an even
-q/KV head split and requires NCCL. TP device prefill requires NCCL; without NCCL TP prefills on
-the CPU and uploads KV. EP exchanges rows between rank 0 and the expert owners with grouped NCCL
-Send/Recv when `libnccl.so.2` is present and falls back to the host dispatch without it.
+`--gpu-device` and every parallel mode needs `--gpu-fast`; pp/tp/dcp also require `--gpu-full`,
+and ep accepts it to keep attention and its KV on rank 0's device (without it they stay on the
+CPU). The model restrictions come from the load path: GPUFull refuses QK normalization,
+attention softcap, post-norms and sliding windows, and a dense model with mixture-of-experts
+layers outside EP; EP refuses a dense model (`llama: EP requires a mixture-of-experts model`);
+DCP is hard-wired to two ranks with an even q/KV head split and requires NCCL. TP device prefill
+requires NCCL; without NCCL TP prefills on the CPU and uploads KV. EP exchanges rows between
+rank 0 and the expert owners with grouped NCCL Send/Recv when `libnccl.so.2` is present and
+falls back to the host dispatch without it.
 [Performance](performance.md#pipeline-parallel) has the measured throughput and per-card memory
 for each path. The shapes are Qwen2.5-0.5B Q4_0 (EP: TinyMixtral Q8_0) on A100-SXM4-80GB, so
 they size a deployment; they do not promise it.
@@ -1107,8 +1108,9 @@ layers, while the KV arena stays per rank.
 - **Eight device KV slots, not `--max-active`.** The single-device whole-layer path and
   PP/TP/DCP own eight device KV slots per rank, allocated when the model is opened. The device
   footprint does not shrink when `--max-active` is lowered, and `engine.New` refuses
-  `--max-active` above 8 on those paths. The base passes exactly 8. EP keeps attention and its
-  KV on the CPU and is not bound by 8.
+  `--max-active` above 8 on those paths. The base passes exactly 8. EP without `--gpu-full`
+  keeps attention and its KV on the CPU and is not bound by 8; with `--gpu-full` rank 0 owns
+  eight device KV slots and the same limit applies.
 - **Paged versus contiguous.** The base passes `--blocks 2048 --block-size 16`, a paged cache:
   blocks are shared across sequences, the pool bounds memory instead of every request
   reserving a context, and `--prefix-cache` can reuse blocks. Both layouts fill the device
@@ -1117,12 +1119,13 @@ layers, while the KV arena stays per rank.
   sequence reserves the whole context at Submit: at `--max-active 8` a 32k checkpoint reserves
   eight 32k arenas (24 KiB per position on the example), which is why the manifests keep paging on. TP
   replicates KV on each rank without NCCL and splits it by KV head when NCCL is present, DCP
-  halves it per rank, PP splits it by layer, and EP has none on the device; those differences,
-  not `--blocks`, drive the per-card figures in
+  halves it per rank, PP splits it by layer, and EP with `--gpu-full` keeps one device KV copy
+  on rank 0; those differences, not `--blocks`, drive the per-card figures in
   [Performance](performance.md#tensor-parallel).
-- **Host memory.** The widened CPU weights (the fallback and reference) and, on EP, the
-  attention, KV and router live in host memory on every path; device prefill does not remove
-  them. The replicated dense weights and lm_head are also uploaded to rank 0's GPU.
+- **Host memory.** The widened CPU weights (the fallback and reference) live in host memory on
+  every path; on EP the router and the CPU attention/KV fallback (without `--gpu-full`) stay
+  there too, and device prefill does not remove the host weights. The replicated dense weights
+  and lm_head are also uploaded to rank 0's GPU.
   `gpu-pp4` and `gpu-tp2` inherit the 0.5B base's 4-6 GiB; `gpu-ep2` raises it to 8-12 GiB
   because the expert stacks are widened to float32 before upload. Measure inside the pod the
   way [Baseline before a rollout](#baseline-before-a-rollout) says, not on the build host.
@@ -1137,7 +1140,8 @@ larger model or stuck in upload. `kubectl describe pod` saying `insufficient nvi
 a pool-size or node-selector problem, not an inference one. A Ready pod's startup banner names
 the active path: `gpu-device`/`gpu-full`, `gpu-pp: stage ...`, `gpu-tp: rank ...`, `gpu-ep:
 rank ...` or `gpu-dcp: rank ...`; a TP banner also says `(NCCL)` or `(host all-reduce)`, and
-the EP `gpu-full` line names `NCCL Send/Recv` or `host dispatch`.
+the EP `gpu-full` line names `NCCL Send/Recv` or `host dispatch` and, with `--gpu-full`,
+`rank 0 device attention/KV`.
 
 **Device out of memory.** The load fails with a CUDA out-of-memory while uploading fast weights
 or allocating the eight KV slots. Because the slots are fixed, lowering `--max-active` does not

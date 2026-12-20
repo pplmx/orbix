@@ -409,8 +409,9 @@ func (g *GPU) DeviceTPTokenNCCL(seq, pos int, x []float32, cos, sin [][]float32)
 
 // decodeBatchBuffers are the multi-row buffers a batched decode step needs: one hidden row and
 // one partial per sequence, plus that step's whole rope table. They are allocated on first
-// use and grown to the largest batch seen; the single-token path never allocates them. TP and
-// single-GPU GPUFull batches share this layout.
+// use and grown to the largest batch seen; the single-token path never allocates them. TP,
+// single-GPU GPUFull and EP attention-only batches share this layout; maxFFN=0 (EP SkipFFN)
+// leaves the gate/up buffers unallocated.
 type decodeBatchBuffers struct {
 	rows         int
 	ffn          int
@@ -447,15 +448,13 @@ func (b *decodeBatchBuffers) ensure(ctx *cuda.Context, cfg DeviceAttentionConfig
 		return err
 	}
 	half := cfg.RopeDim / 2
-	for _, a := range []struct {
+	allocs := []struct {
 		dst *cuda.Buffer
 		n   int
 	}{
 		{&b.x, rows * cfg.Hidden},
 		{&b.xn, rows * cfg.Hidden},
 		{&b.partial, rows * cfg.Hidden},
-		{&b.gateUp, rows * 2 * maxFFN},
-		{&b.gate, rows * maxFFN},
 		{&b.qkv, rows * maxQKV},
 		{&b.attn, rows * maxQ},
 		{&b.scores, rows * cfg.Heads * cfg.MaxPos},
@@ -463,7 +462,19 @@ func (b *decodeBatchBuffers) ensure(ctx *cuda.Context, cfg DeviceAttentionConfig
 		{&b.posMeta, rows},
 		{&b.nposMeta, rows},
 		{&b.rope, rows * 2 * cfg.Layers * half},
-	} {
+	}
+	if maxFFN > 0 {
+		allocs = append(allocs,
+			struct {
+				dst *cuda.Buffer
+				n   int
+			}{&b.gateUp, rows * 2 * maxFFN},
+			struct {
+				dst *cuda.Buffer
+				n   int
+			}{&b.gate, rows * maxFFN})
+	}
+	for _, a := range allocs {
 		buf, err := ctx.Alloc(a.n * 4)
 		if err != nil {
 			_ = b.free(ctx)

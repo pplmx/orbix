@@ -162,8 +162,9 @@ bit-identical to `quant.BlockCodec.DotRow`, plus the attention kernels used by t
 device paths. `internal/qmat` owns the device worker goroutine and the uploaded matrices.
 `internal/llama` chooses it through one of the GPU modes: the exact row-dot path
 (`Options.GPUDevice`), cuBLAS projections (`Options.GPUFast`), or the whole-layer and parallel
-paths PP/TP/EP/DCP. `--gpu-full` and PP/TP/DCP run prefill and batches on the device; the exact
-row-dot path keeps them on the CPU. The seam is deliberately inside the existing matvec helpers
+paths PP/TP/EP/DCP. `--gpu-full` and PP/TP/DCP run prefill and batches on the device, and EP with
+`--gpu-full` runs attention/KV on rank 0 with its experts on the owner ranks; the exact row-dot
+path keeps prefill and batches on the CPU. The seam is deliberately inside the existing matvec helpers
 rather than a `Backend` interface, for the reason the diagram gives: one path exists, and the
 opt-in is a measurement, not a second engine.
 
@@ -171,8 +172,9 @@ opt-in is a measurement, not a second engine.
 vendor GEMM library. With `Options.GPUFast`/`--gpu-fast`, qmat keeps FP32 dequantized copies of
 every encoded matrix and routes projections through cuBLAS, with SGEMV for single rows and GEMM
 for batches, grouped so q/k/v and gate/up share one activation upload. In the projection-only
-mode attention, normalization and sampling still run on the CPU; `--gpu-full` and the parallel
-modes add device attention and FFN. This mode is deliberately **not bit-exact** and is compared
+mode attention, normalization and sampling still run on the CPU; `--gpu-full` adds device
+attention/KV, with the dense FFN on the device and the EP FFN on the expert ranks. This mode is
+deliberately **not bit-exact** and is compared
 with a tolerance; the row-dot path above remains the exact default. Both modes share the same
 worker, context and Close lifecycle, and [Performance](performance.md) records the measured
 ceiling of each.

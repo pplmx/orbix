@@ -285,56 +285,58 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 				return err
 			}
 			mark(l, 6, 1)
-			// FFN
-			mark(l, 7, 0)
-			if err := st.batchRMSNorm(pf.x.Ptr(), ls.ffnNorm.Ptr(), pf.xn.Ptr(), rows, cfg.Hidden); err != nil {
-				return err
-			}
-			mark(l, 7, 1)
-			mark(l, 8, 0)
-			gateW, ok := fast.groups[ls.gateUp]
-			if !ok {
-				return fmt.Errorf("qmat: prefill layer %d gate/up group disappeared", l)
-			}
-			if err := gemmRows(fast.handle, gateW.Ptr(), pf.xn.Ptr(), pf.gateUp.Ptr(), rows, 2*ffn, cfg.Hidden); err != nil {
-				return err
-			}
-			mark(l, 8, 1)
-			mark(l, 9, 0)
-			gateUpPtr, gatePtr := pf.gateUp.Ptr(), pf.gate.Ptr()
-			ffnArg := int32(ffn)
-			if err := pf.siluRows.LaunchOn(fast.stream,
-				cuda.Dim3{X: uint32((rows*ffn + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
-				[]unsafe.Pointer{unsafe.Pointer(&gateUpPtr), unsafe.Pointer(&gatePtr),
-					unsafe.Pointer(&rowsArg), unsafe.Pointer(&ffnArg)}); err != nil {
-				return err
-			}
-			mark(l, 9, 1)
-			mark(l, 10, 0)
-			downW, ok := fast.mats[ls.down]
-			if !ok {
-				return fmt.Errorf("qmat: prefill layer %d down matrix disappeared", l)
-			}
-			if err := gemmRows(fast.handle, downW.Ptr(), pf.gate.Ptr(), pf.o.Ptr(), rows, cfg.Hidden, ffn); err != nil {
-				return err
-			}
-			mark(l, 10, 1)
-			if shards.allreduceFFN {
-				if st.nccl == nil {
-					return fmt.Errorf("qmat: device prefill FFN all-reduce needs NCCL")
-				}
-				if err := st.nccl.AllReduce(uintptr(pf.o.Ptr()), rows*cfg.Hidden, fast.stream.Handle()); err != nil {
+			if !cfg.SkipFFN {
+				// FFN
+				mark(l, 7, 0)
+				if err := st.batchRMSNorm(pf.x.Ptr(), ls.ffnNorm.Ptr(), pf.xn.Ptr(), rows, cfg.Hidden); err != nil {
 					return err
 				}
-				if err := st.ctx.MakeCurrent(); err != nil {
+				mark(l, 7, 1)
+				mark(l, 8, 0)
+				gateW, ok := fast.groups[ls.gateUp]
+				if !ok {
+					return fmt.Errorf("qmat: prefill layer %d gate/up group disappeared", l)
+				}
+				if err := gemmRows(fast.handle, gateW.Ptr(), pf.xn.Ptr(), pf.gateUp.Ptr(), rows, 2*ffn, cfg.Hidden); err != nil {
 					return err
 				}
+				mark(l, 8, 1)
+				mark(l, 9, 0)
+				gateUpPtr, gatePtr := pf.gateUp.Ptr(), pf.gate.Ptr()
+				ffnArg := int32(ffn)
+				if err := pf.siluRows.LaunchOn(fast.stream,
+					cuda.Dim3{X: uint32((rows*ffn + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+					[]unsafe.Pointer{unsafe.Pointer(&gateUpPtr), unsafe.Pointer(&gatePtr),
+						unsafe.Pointer(&rowsArg), unsafe.Pointer(&ffnArg)}); err != nil {
+					return err
+				}
+				mark(l, 9, 1)
+				mark(l, 10, 0)
+				downW, ok := fast.mats[ls.down]
+				if !ok {
+					return fmt.Errorf("qmat: prefill layer %d down matrix disappeared", l)
+				}
+				if err := gemmRows(fast.handle, downW.Ptr(), pf.gate.Ptr(), pf.o.Ptr(), rows, cfg.Hidden, ffn); err != nil {
+					return err
+				}
+				mark(l, 10, 1)
+				if shards.allreduceFFN {
+					if st.nccl == nil {
+						return fmt.Errorf("qmat: device prefill FFN all-reduce needs NCCL")
+					}
+					if err := st.nccl.AllReduce(uintptr(pf.o.Ptr()), rows*cfg.Hidden, fast.stream.Handle()); err != nil {
+						return err
+					}
+					if err := st.ctx.MakeCurrent(); err != nil {
+						return err
+					}
+				}
+				mark(l, 11, 0)
+				if err := residualRows(st, fast, pf.x.Ptr(), pf.o.Ptr(), rows*cfg.Hidden); err != nil {
+					return err
+				}
+				mark(l, 11, 1)
 			}
-			mark(l, 11, 0)
-			if err := residualRows(st, fast, pf.x.Ptr(), pf.o.Ptr(), rows*cfg.Hidden); err != nil {
-				return err
-			}
-			mark(l, 11, 1)
 		}
 		if final && cfg.VocabShard {
 			markFinal(0)
@@ -525,7 +527,7 @@ func (st *gpuState) ensurePrefill(ctx *cuda.Context, cfg DeviceAttentionConfig, 
 		if d := ls.qHeads * cfg.HeadDim; d > qdim {
 			qdim = d
 		}
-		if ls.ffn > ffn {
+		if !cfg.SkipFFN && ls.ffn > ffn {
 			ffn = ls.ffn
 		}
 	}
@@ -535,8 +537,18 @@ func (st *gpuState) ensurePrefill(ctx *cuda.Context, cfg DeviceAttentionConfig, 
 	}{
 		{&pf.x, rows * cfg.Hidden}, {&pf.xn, rows * cfg.Hidden},
 		{&pf.qkv, rows * (qdim + 2*kvdim)}, {&pf.attn, rows * qdim},
-		{&pf.o, rows * cfg.Hidden}, {&pf.gateUp, rows * 2 * ffn},
-		{&pf.gate, rows * ffn}, {&pf.rope, cfg.Layers * 2 * rows * half},
+		{&pf.o, rows * cfg.Hidden}, {&pf.rope, cfg.Layers * 2 * rows * half},
+	}
+	if !cfg.SkipFFN {
+		allocs = append(allocs,
+			struct {
+				dst *cuda.Buffer
+				n   int
+			}{&pf.gateUp, rows * 2 * ffn},
+			struct {
+				dst *cuda.Buffer
+				n   int
+			}{&pf.gate, rows * ffn})
 	}
 	for _, a := range allocs {
 		buf, err := ctx.Alloc(a.n * 4)

@@ -801,9 +801,6 @@ func validateServeFlags(v serveFlags) error {
 			if !v.gpuFast {
 				return fmt.Errorf("serve: --parallel ep requires --gpu-fast")
 			}
-			if v.gpuFull {
-				return fmt.Errorf("serve: --parallel ep does not support --gpu-full")
-			}
 		} else if !v.gpuFast || !v.gpuFull {
 			return fmt.Errorf("serve: --gpu-devices requires --gpu-fast and --gpu-full")
 		}

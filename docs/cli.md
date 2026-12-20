@@ -116,16 +116,19 @@ the 2x-old-CPU target; [Performance](performance.md#parallel-single-stream-atten
 breakdown.
 
 `--gpu-full` is the opt-in that removes the CPU attention segment: it requires `--gpu-fast` and
-`--gpu-device` (or `--gpu-devices` with a non-EP parallel mode), keeps the whole layer
-(RMSNorm/residual, device KV/attention, qkv/o, FFN and final norm/lm_head) on the GPU for up to
-eight live sequences, and is explicitly **not bit-exact**. It refuses QK normalization,
-attention softcap, post-norms, sliding windows and mixture-of-experts models on the
-single-device path and PP/TP/DCP; sampling remains on the host. The single-device GPUFull path
-also prefills on the GPU, as do PP, TP and DCP; only a prefix-indexed cache keeps the CPU prefill
-because its shared blocks are host KV. TP device prefill requires NCCL; without NCCL TP prefills
-on the CPU and uploads KV. On the measured Qwen2.5-0.5B Q4_0 it reaches a median 285.9 tok/s
-single-stream and 309.8 tok/s for batch 8 at `--workers 32`;
-[Performance](performance.md#whole-layer-device-forward) has the table.
+`--gpu-device` (or `--gpu-devices` with `--parallel`), keeps device KV/attention on the GPU for up
+to eight live sequences, and is explicitly **not bit-exact**. On the dense single-device path and
+PP/TP/DCP it also keeps the whole layer (RMSNorm/residual, qkv/o, FFN and final norm/lm_head) on
+the device; on EP rank 0 owns the device attention/KV while the expert FFN stays on the owner
+ranks. It refuses QK normalization, attention softcap, post-norms and sliding windows, and a dense
+model with mixture-of-experts layers outside EP; sampling remains on the host. The dense
+single-device path also prefills on the GPU, as do PP, TP, DCP and EP (EP's prefill runs each
+layer's attention on rank 0 and each selected expert on its owner); only a prefix-indexed cache
+keeps the CPU prefill because its shared blocks are host KV, then uploads the KV to the device.
+TP device prefill requires NCCL; without NCCL TP prefills on the CPU and uploads KV. On the
+measured Qwen2.5-0.5B Q4_0 the dense path reaches a median 285.9 tok/s single-stream and 309.8
+tok/s for batch 8 at `--workers 32`; [Performance](performance.md#whole-layer-device-forward)
+has the table.
 
 `--gpu-devices 4,5,6,7 --parallel pp` splits the layers into contiguous pipeline stages, one
 device each. Every stage uploads only its own projections and KV; the hidden row crosses stages
@@ -164,12 +167,15 @@ two, copies rank 0's K/V to rank 1 and runs the second chunk there. It is sequen
 to `--parallel`; [Performance](performance.md#prefill-context-parallel) has the 512/1k/4k data.
 
 `--parallel ep` is the mixture-of-experts prototype: `--gpu-devices 4,5` gives each rank a
-contiguous half of the experts, while attention, its KV and the router stay on the CPU. Encoded
-dense projections and lm_head run on rank 0's GPU. It requires `--gpu-fast` and rejects
-`--gpu-full`. With `libnccl.so.2`
-present, rank 0 exchanges each expert's rows with its owner through grouped NCCL Send/Recv on the
-primary context, and the banner names `NCCL Send/Recv`; without the library the host routes each
-selected expert's input to its owner instead and sums the returned hidden rows.
+contiguous half of the experts. Encoded dense projections and lm_head run on rank 0's GPU; the
+router, residual and sampling stay on the CPU. Without `--gpu-full` attention and its KV stay on
+the CPU; with `--gpu-full` rank 0 owns the device attention kernels and up to eight device KV
+slots, and its prompt prefill runs the attention half on rank 0 before each layer's selected
+experts on the owner ranks (a prefix-indexed cache still prefills on the CPU and uploads). It
+requires `--gpu-fast`. With `libnccl.so.2` present, rank 0 exchanges each expert's rows with its
+owner through grouped NCCL Send/Recv on the primary context, and the banner names
+`NCCL Send/Recv`; without the library the host routes each selected expert's input to its owner
+instead and sums the returned hidden rows.
 [Performance](performance.md#expert-parallel) has the TinyMixtral correctness/memory/throughput
 data and the dispatch bottleneck.
 

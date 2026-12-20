@@ -369,14 +369,14 @@ type Options struct {
 	GPUFast bool
 
 	// GPUFull keeps the whole decode layer on the device. It requires GPUFast, is
-	// non-bit-exact, and refuses QK normalization, softcap, post-norms, sliding windows and
-	// mixture-of-experts layers on the paths that use device attention. See
-	// llama.Options.GPUFull.
+	// non-bit-exact, and refuses QK normalization, softcap, post-norms and sliding windows;
+	// a dense FFN stays on the device while an EP layer sends its FFN to the expert ranks
+	// and runs attention/KV on rank 0. See llama.Options.GPUFull.
 	GPUFull bool
 
 	// GPUDevices selects the devices for the multi-device strategy in Parallel. It requires
-	// GPUFast; PP/TP/DCP also require GPUFull, while EP rejects GPUFull; GPUDevice must stay
-	// nil. See llama.Options.GPUDevices.
+	// GPUFast; PP/TP/DCP also require GPUFull, while EP accepts it to move attention/KV to
+	// rank 0. GPUDevice must stay nil. See llama.Options.GPUDevices.
 	GPUDevices []int
 	// Parallel is the multi-device strategy: pp, tp, ep or dcp; empty is single-device.
 	Parallel string
@@ -391,7 +391,7 @@ func New(path string, opts Options) (*Engine, error) {
 	// The device modes allocate a fixed number of KV slots per context; an engine that admits
 	// more active sequences than that would fail on the first over-capacity round. Reject it at
 	// startup, before a checkpoint is read, where the sentence still names the flag.
-	if opts.GPUFull && maxActive > llama.MaxDeviceSequences && len(opts.GPUDevices) == 0 {
+	if opts.GPUFull && maxActive > llama.MaxDeviceSequences {
 		return nil, fmt.Errorf("engine: --gpu-full supports at most %d active sequences, got %d",
 			llama.MaxDeviceSequences, maxActive)
 	}

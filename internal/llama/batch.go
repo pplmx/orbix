@@ -156,8 +156,7 @@ func (m *Model) uploadDeviceCache(cache Cache) error {
 	case len(m.tp) > 0:
 		return m.uploadTPKV(cache)
 	case len(m.ep) > 0:
-		// EP attention runs on the CPU, so EP never owns a device KV slot.
-		return nil
+		return m.uploadEPKV(cache)
 	case len(m.pp) > 0:
 		return m.uploadPPKV(cache)
 	case m.gpu != nil:
@@ -380,6 +379,9 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 			}
 		}
 	}
+	if m.deviceAttention && len(m.ep) > 0 && !hostPrefillKV(cache) {
+		return m.prefillEPDevice(b, cache, startPos, n)
+	}
 	if m.deviceAttention && m.gpu != nil && len(m.pp) == 0 && len(m.tp) == 0 && len(m.dcp) == 0 &&
 		!hostPrefillKV(cache) {
 		seq, err := m.deviceSlotFor(cache)
@@ -408,19 +410,7 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 	}
 	cache.setLen(startPos + n)
 	if m.deviceAttention {
-		if len(m.dcp) > 0 {
-			if err := m.uploadDCPKV(cache); err != nil {
-				return nil, err
-			}
-		} else if len(m.tp) > 0 {
-			if err := m.uploadTPKV(cache); err != nil {
-				return nil, err
-			}
-		} else if m.pp != nil {
-			if err := m.uploadPPKV(cache); err != nil {
-				return nil, err
-			}
-		} else if err := m.uploadDeviceKV(cache); err != nil {
+		if err := m.uploadDeviceCache(cache); err != nil {
 			return nil, err
 		}
 	}
@@ -958,6 +948,9 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 				c.setLen(c.Len() + 1)
 			}
 			return b.finishDeviceLogits(n), nil
+		}
+		if len(m.ep) > 0 {
+			return m.decodeEPDevice(b, caches, tokens)
 		}
 		if n > 1 {
 			seqs := make([]int, n)

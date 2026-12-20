@@ -80,6 +80,11 @@ func (m *Model) Close() error {
 			}
 		}
 		m.ep = nil
+		m.epQKVGroup = nil
+		m.epDenseFast = nil
+		m.deviceAttention = false
+		m.deviceSlots = nil
+		m.deviceSlotFree = nil
 		return errors.Join(errs...)
 	}
 	if len(m.tp) > 0 {
@@ -324,17 +329,27 @@ func (w *Weights) quantizedMatrices() []*qmat.Matrix {
 // implement. Every device mode calls it, not just the single-device one: PP, TP and DCP run the
 // same kernels over a layer subset and would silently ignore these features otherwise.
 func validateDeviceAttentionModel(cfg Config, mode string) error {
+	if err := validateDeviceAttentionLayers(cfg, mode); err != nil {
+		return err
+	}
+	if cfg.Experts > 0 {
+		return fmt.Errorf("llama: %s does not implement the mixed-expert feed-forward", mode)
+	}
+	return nil
+}
+
+// validateDeviceAttentionLayers is the model-feature gate shared by the dense whole-layer modes
+// and the expert-parallel attention path: EP supplies its own MoE FFN, so only the layer features
+// the device attention kernels cannot express are refused there.
+func validateDeviceAttentionLayers(cfg Config, mode string) error {
 	if cfg.QKNorm {
 		return fmt.Errorf("llama: %s does not implement QK normalization", mode)
 	}
 	if cfg.AttnSoftcap != 0 {
 		return fmt.Errorf("llama: %s does not implement attention softcap %g", mode, cfg.AttnSoftcap)
 	}
-	if cfg.Experts > 0 {
-		return fmt.Errorf("llama: %s does not implement the mixed-expert feed-forward", mode)
-	}
 	if cfg.PostNorms {
-		return fmt.Errorf("llama: %s whole-layer path does not implement post-layer normalization", mode)
+		return fmt.Errorf("llama: %s does not implement post-layer normalization", mode)
 	}
 	for l := range cfg.Layers {
 		if w := windowFor(cfg, l); w > 0 {
@@ -415,8 +430,9 @@ func (m *Model) enableDeviceAttention() error {
 const deviceMaxSeqs = 8
 
 // MaxDeviceSequences is the fixed number of device KV slots the single-device GPUFull path and
-// the multi-device PP/TP/DCP paths allocate. The engine checks it before loading a checkpoint so
-// an impossible --max-active fails at startup instead of at the first over-capacity round.
+// the multi-device PP/TP/DCP/EP-GPUFull paths allocate. The engine checks it before loading a
+// checkpoint so an impossible --max-active fails at startup instead of at the first
+// over-capacity round.
 const MaxDeviceSequences = deviceMaxSeqs
 
 // deviceSlotFor returns the device KV slot for cache, allocating one on first use. The caller

@@ -30,6 +30,11 @@ func TestDeviceParallelLimits(t *testing.T) {
 		t.Fatalf("EP dense-model error = %v", err)
 	}
 	if _, err := New(path, Options{Workers: 1, GPUFast: true, GPUFull: true,
+		GPUDevices: []int{4, 5}, Parallel: "ep", MaxActive: llama.MaxDeviceSequences + 1}); err == nil ||
+		!strings.Contains(err.Error(), "at most") {
+		t.Fatalf("EP GPUFull over-capacity error = %v", err)
+	}
+	if _, err := New(path, Options{Workers: 1, GPUFast: true, GPUFull: true,
 		GPUDevices: []int{4}, Parallel: "dcp"}); err == nil ||
 		!strings.Contains(err.Error(), "two devices") {
 		t.Fatalf("DCP one-rank error = %v", err)

@@ -6,7 +6,8 @@
 
 - 基准提交：`9aa8715 feat(ep): exchange expert rows with NCCL Send/Recv`
 - 环境：8 × NVIDIA A100-SXM4-80GB，NCCL 2.27.3，Go 1.27.5，`CGO_ENABLED=0`
-- 当前边界：EP 的 attention/KV 在 CPU；TP/PP/EP/DCP 都是单机原型；低精度和 int4 方向已关闭
+- 当前边界：EP 默认 attention/KV 在 CPU，`--gpu-full` 时 rank 0 持有 device attention/KV，
+  expert FFN 仍在 owner rank；TP/PP/EP/DCP 都是单机原型；低精度和 int4 方向已关闭
 - 工作方式：一次只推进一个可验证的改动；性能结论走 RSI 账本（[rsi.md](rsi.md)），
   不能用单次运行或未记录的机器状态下结论
 - 估算记号：S（小时级/小改动）、M（1-2 天）、L（数天到一周以上）；只是相对大小，不是承诺
@@ -33,31 +34,38 @@
 
 ## P0：收口 EP 与可信门禁
 
-| ID   | 项目                                                 | 规模 | 当前依据                                                                                                                                                                                                                                                              | 验收                                                                                                                    |
-| ---- | ---------------------------------------------------- | ---- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| P0-1 | EP 设备 attention/device KV 与解除 `--gpu-full` 限制 | L    | [ep.go](../internal/llama/ep.go) 的 attention/KV 走 CPU；`NewWithOptions` 拒绝 EP+GPUFull；`validateDeviceAttentionModel` 拒绝 MoE                                                                                                                                    | EP 在 TinyMixtral 上可用 `--gpu-full`，与 CPU 参考比较通过；batch 1/8 真实测试和合成 EP fixture 均覆盖；banner/文档更新 |
-| P0-2 | EP NCCL Send/Recv 交换的 RSI 性能记录                | M    | 已完成 2 rank 的三轮交错记录：batch 1 NCCL 比 host 慢约 15%，batch 8 慢约 8%；`TestExpertParallelFixtureFourRanks` 覆盖 4 rank 的合成正确性；数字、记录名和 compare 警告写入 performance.md                                                                           | 4 rank 性能对比尚需单独设备与记录；当前不把 NCCL 宣称为吞吐提升                                                         |
-| P0-3 | GPU router 的测量复核                                | S    | 已完成：干净 worktree 三轮 RSI 为 +1.86%、+0.70%、-2.67%，均 FAIL；已回退 `0f87aa4`，router 回到 CPU，记录写入 performance.md                                                                                                                                         | 已验证回退后的构建与测试；保留 RSI 记录与复算命令                                                                       |
-| P0-4 | 清理 EP 文案、文档与测试预期                         | S    | 已完成：错误文本、banner、README/CLI/configuration/deployment/performance/external-lessons 已统一为 CPU attention/KV/router、rank 0 GPU dense 投影/lm_head（GPU router 已随 P0-3 回退）；`docs/deployment.md` 的证书 reload 文案已与 TLS 轮换章节对齐；测试断言已更新 | `go build ./...`、`go test ./internal/llama ./cmd/orbix`、pinned rumdl 和 `just hooks` 通过；banner/错误断言已更新      |
-| P0-5 | 修复 `just skips` 的超时和门禁误报                   | S    | 已完成：recipe 使用 `-timeout 25m`，`PATH_GATES` 只保留 checkpoint 路径变量，`scripts/justfile_test.go` 钉住两处行为；`ORBIX_CUDA_DEVICE`/`ORBIX_PP_DEVICES`/`ORBIX_QUANTIZED` 不再误报                                                                               | 已验证 `just skips` 在相对路径 `MODEL` 下只报告 `MODEL`，在无模型门禁时通过；`go test ./scripts` 通过                   |
-| P0-6 | 完整真实模型 GPU 回归与记录                          | M    | 已完成：2026-12-20 在 8 张空闲 A100 上带 Qwen/TinyMixtral 跑完整 gpu-test，退出码 0、0 skip、88 个 PASS，覆盖 PP8/TP8、GPUFull、EP2/EP4、DCP 长上下文与 PCP2；结果已写入 handover                                                                                     | 日志 `/tmp/gpu-test-full.log` 为临时文件；后续改动后仍需重跑                                                            |
+| ID   | 项目                                                 | 规模 | 当前依据                                                                                                                                                                                                                                                                                                                                                                          | 验收                                                                                                                                                                                                                                                                                                                                 |
+| ---- | ---------------------------------------------------- | ---- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| P0-1 | EP 设备 attention/device KV 与解除 `--gpu-full` 限制 | L    | 已完成：`qmat` 新增带 `SkipFFN` 的 device-attention 状态和逐层 `DeviceAttentionPrefillLayer`/`DeviceAttentionForwardLayer`/`DeviceAttentionForwardBatchLayer`；EP 的 `--gpu-full` 在 rank 0 持有 device attention/KV（8 slot），expert FFN 仍走 owner rank；`NewWithOptions`、serve/bench 校验已允许 EP+GPUFull；`Forward` 在 GPUFull 下经 `DecodeStep`，与 rank 0 device KV 一致 | `TestExpertParallelFixture`/`FourRanks`（CPU-attention 与 GPUFull，2/4 rank，计数断言）、`TestExpertParallelGPUFullMatchesCPU`（TinyMixtral batch 1/8，prefill/decode 对 CPU 参考）、`TestExpertParallelGPUFullPrefixCache`（prefix cache 回退上传）均通过；完整 `just gpu-test` 0 skip、91 PASS；banner、CLI 文档和 handover 已更新 |
+| P0-2 | EP NCCL Send/Recv 交换的 RSI 性能记录                | M    | 已完成 2 rank 的三轮交错记录：batch 1 NCCL 比 host 慢约 15%，batch 8 慢约 8%；`TestExpertParallelFixtureFourRanks` 覆盖 4 rank 的合成正确性；数字、记录名和 compare 警告写入 performance.md                                                                                                                                                                                       | 4 rank 性能对比尚需单独设备与记录；当前不把 NCCL 宣称为吞吐提升                                                                                                                                                                                                                                                                      |
+| P0-3 | GPU router 的测量复核                                | S    | 已完成：干净 worktree 三轮 RSI 为 +1.86%、+0.70%、-2.67%，均 FAIL；已回退 `0f87aa4`，router 回到 CPU，记录写入 performance.md                                                                                                                                                                                                                                                     | 已验证回退后的构建与测试；保留 RSI 记录与复算命令                                                                                                                                                                                                                                                                                    |
+| P0-4 | 清理 EP 文案、文档与测试预期                         | S    | 已完成：错误文本、banner、README/CLI/configuration/deployment/performance/external-lessons 已统一为 CPU attention/KV/router、rank 0 GPU dense 投影/lm_head（GPU router 已随 P0-3 回退）；`docs/deployment.md` 的证书 reload 文案已与 TLS 轮换章节对齐；测试断言已更新                                                                                                             | `go build ./...`、`go test ./internal/llama ./cmd/orbix`、pinned rumdl 和 `just hooks` 通过；banner/错误断言已更新                                                                                                                                                                                                                   |
+| P0-5 | 修复 `just skips` 的超时和门禁误报                   | S    | 已完成：recipe 使用 `-timeout 25m`，`PATH_GATES` 只保留 checkpoint 路径变量，`scripts/justfile_test.go` 钉住两处行为；`ORBIX_CUDA_DEVICE`/`ORBIX_PP_DEVICES`/`ORBIX_QUANTIZED` 不再误报                                                                                                                                                                                           | 已验证 `just skips` 在相对路径 `MODEL` 下只报告 `MODEL`，在无模型门禁时通过；`go test ./scripts` 通过                                                                                                                                                                                                                                |
+| P0-6 | 完整真实模型 GPU 回归与记录                          | M    | 已完成：2026-12-20 在 8 张空闲 A100 上带 Qwen/TinyMixtral 跑完整 gpu-test，退出码 0、0 skip、88 个 PASS，覆盖 PP8/TP8、GPUFull、EP2/EP4、DCP 长上下文与 PCP2；结果已写入 handover                                                                                                                                                                                                 | 日志 `/tmp/gpu-test-full.log` 为临时文件；后续改动后仍需重跑                                                                                                                                                                                                                                                                         |
 
-### P0-1 的设计约束
+### P0-1 的落地结果
 
-EP 的设备 attention 不是把 dense 的 `enableDeviceAttention` 直接打开：MoE 被
-`validateDeviceAttentionModel` 拒绝，EP 的 attention 输入来自 rank 0 的 hidden 行，expert 输出
-还要按原 work 顺序回到 host 做加权累加。先确定所有权再做代码：
-
-- attention/KV 放在 rank 0，还是每个 rank 都保留一份 replica；如果只放 rank 0，rank 0 需要同时
-  持有 device KV slot 和 exchange 缓冲，内存/同步模型要写清楚。
-- `prefill` 和 decode 是否都走 device；`DecodeStep` 的 batch 与 EP 的 `ExpertFFBNatchMany` 如何
-  共享 stream，不能引入“GPU 还在读 KV，host 已覆盖 slot”的竞态。
-- QK norm/softcap/sliding window 等模型特性要么实现，要么继续在加载时按模式明确拒绝；不要
-  静默忽略。
-- 设备 KV 固定 8 slot、`--max-active` 上限和 `ReleaseDeviceKV` 的 finish 路径都要覆盖；EP 不能
-  破坏当前 `--prefix-cache` 的 CPU prefill 回退。
-- 验收至少包含：TinyMixtral 真实模型 batch 1/8 的 logits 容差与贪心 token 一致；合成 EP
-  fixture 覆盖 2/4 rank；CUDA 计数断言能证明 expert/attention 没悄悄退回 CPU。
+- 所有权：attention/KV 只在 rank 0；每个 rank 仍只持有自己的 expert slice。rank 0 同时持有
+  8 个 device KV slot 和 EP exchange 缓冲，内存按 `MaxSeqs` 固定；`ReleaseDeviceKV` 由 engine
+  finish 路径释放 slot。EP 的 decode batch 与 prefill 每层先跑 rank 0 的 device attention，
+  再让 `runEPGroups` 走 owner rank 的专家 FFN；所有 GPU 工作在同一 worker/stream 上顺序执行，
+  不会出现 device 还在读 KV、host 已覆盖 slot 的问题。
+- 内核：`DeviceAttentionConfig.SkipFFN` 让 device-attention 状态只加载 attention 部分；新增
+  `DeviceAttentionPrefillLayer`、`DeviceAttentionForwardLayer` 和
+  `DeviceAttentionForwardBatchLayer` 在 rank 0 上执行 RMSNorm→qkv→RoPE→KV append→attention→o
+  与 residual。MoE FFN 仍由 `runEPGroups` 分派到 owner rank；阶段间 residual 经 host 给 CPU
+  router 与加权累加使用。router、最终 norm、lm_head 分发和 sampling 仍在 CPU（encoded lm_head
+  可在 rank 0）。
+- 开关：EP 不带 `--gpu-full` 保留原 CPU attention/KV 路径；带 `--gpu-full` 时 rank 0 device
+  attention + device KV，expert FFN 仍在 owner rank。`validateDeviceAttentionLayers` 允许
+  `Experts>0`，仍拒绝 QK norm、softcap、post-norm、sliding window；head dim 需 ≤64 且被 4 整除
+  （prefill kernel 约束）。
+- prefill：非 prefix-indexed cache 走 `prefillEPDevice`（逐层 device attention + owner expert）；
+  prefix-indexed cache 仍走 CPU prefill 后 `uploadEPKV`。`Forward` 在 GPUFull 下走 `DecodeStep`，
+  保持与 device KV 一致。
+- 验收：`TestExpertParallelFixture`/`TestExpertParallelFixtureFourRanks` 以 CPU-attention 与 GPUFull
+  两种模式跑 2/4 rank，GPUFull 断言 rank 0 每层每步的 device-attention 调用/launch 数；`TestExpertParallelGPUFullMatchesCPU`
+  在 TinyMixtral 上对比 batch 1/8 的 logits 容差与贪心 token。
 
 ### P0-3 的记录处理
 
@@ -77,19 +85,19 @@ EP 的设备 attention 不是把 dense 的 `enableDeviceAttention` 直接打开�
 
 ## P1：并行路径与设备内核
 
-| ID    | 项目                                 | 规模 | 目标与验收                                                                                                                                                                                                         |
-| ----- | ------------------------------------ | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| P1-1  | EP 4 rank 回归与空 rank 覆盖         | S/M  | 已新增 `TestExpertParallelFixtureFourRanks`（4 rank、4 experts，一 rank 一 expert，NCCL 与 host fallback），断言 `EPExperts` 切分与 logits；空 rank 交换继续由 `TestExpertFFNExchangeNCCLMatchesLocalBatches` 覆盖 |
-| P1-2  | EP 通信重叠与 rank 0 负载评估        | M    | rank 0 串行向每个 owner 入队 metadata/payload/return；profile 后决定能否在 metadata 返回时提前发送 payload、或按 owner 流水；验收要有 RSI 记录，不能只通过改 buffer 宣称提速                                       |
-| P1-3  | EP 专家栈保持编码权重                | M/L  | 3-D `ffn_{gate,up,down}_exps` 目前 loader widen 为 F32；为 Q4_0/Q8_0 增加按 expert 切片并保持块编码的路径，或明确记录为什么不做；验收含加载内存、逐位/容差对比、`quantExpert`/tests 同步                           |
-| P1-4  | TP collective 重叠与 P2P 实验        | L    | 当前单流每层 48 次 collective 在临界路径；评估跨序列 overlap、rank 间 Send/Recv/P2P 或 fused all-reduce；要求 profile 证据和真实 TP2/TP4 正确性；无收益就记录否掉                                                  |
-| P1-5  | Prefill attention 支持更大 head dim  | M    | `devicePrefill` 目前拒绝 `HeadDim > 64`；为 128 head dim（Llama/Qwen3 等）扩展 PTX tile（Q16/K32），保持 1e-3 容差；kernel 单测 + 4k prompt 测试                                                                   |
-| P1-6  | GPUFull/PP/TP/DCP 支持的模型特性补齐 | M/L  | 按收益排序实现 QK normalization、attention softcap、post-norm、sliding window；每加一项加 `validateDeviceAttentionModel` 反向测试和 fixture；sliding window 要同时处理 device KV/attention 与 prefix cache         |
-| P1-7  | Device prefix cache 的增量 prefill   | M    | 当前 `--prefix-cache` 强制 CPU prefill 后 upload；设计从 CPU prefix 的 device slot 继续 device prefill 后缀，或把 prefix 放入 device cache，验收 logits 一致且不破坏共享 host block 的回收语义                     |
-| P1-8  | PP stage 间 hidden 走 P2P 与微批     | L    | 去掉 stage 间 host memcpy/同步，评估 NCCL Send/Recv（grouped）隐藏行传输和更细的 micro-batch；单序列/多序列正确性与延迟都要记录                                                                                    |
-| P1-9  | DCP 泛化到 4 rank 与 FFN 分片评估    | M/L  | DCP 固定 2 rank、FFN 复制；先支持 `KVHeads % ranks == 0` 的 DCP4（选有 4 KV head 的模型或合成 fixture），再评估 FFN 分片是否值得新增 collective                                                                    |
-| P1-10 | PCP：实现真并行或正式退役            | M    | PCP2 顺序原型未接 CLI；要么做每层 K/V all-gather 的并行版本并接 `--parallel pcp` + 文档/测试，要么删除/标记为仅在 engineering notes 保留并在 CLI/配置说明边界；不要保留含混能力声明                                |
-| P1-11 | EP/TP 热路径分配与 host 计划优化     | S/M  | `epExchangePlan`/`epExchangeInputs` 每层分配切片；先 profile 再复用 scratch，保持 plan 升序契约；验收用 RSI 证明有收益或记录为无显著收益                                                                           |
+| ID    | 项目                                 | 规模 | 目标与验收                                                                                                                                                                                                                                                                                                                                 |
+| ----- | ------------------------------------ | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| P1-1  | EP 4 rank 回归与空 rank 覆盖         | S/M  | 已完成：`TestExpertParallelFixtureFourRanks` 覆盖 4 rank、4 experts、一 rank 一 expert 的 CPU-attention 与 GPUFull 两种模式（NCCL 与 host fallback 由 `TestExpertParallelHostFallback` 子进程覆盖），断言 `EPExperts` 切分与 logits；空 rank 交换由 `TestExpertFFNExchangeNCCLMatchesLocalBatches` 覆盖；4 rank 性能对比仍属 P0-2 未完成项 |
+| P1-2  | EP 通信重叠与 rank 0 负载评估        | M    | rank 0 串行向每个 owner 入队 metadata/payload/return；profile 后决定能否在 metadata 返回时提前发送 payload、或按 owner 流水；验收要有 RSI 记录，不能只通过改 buffer 宣称提速                                                                                                                                                               |
+| P1-3  | EP 专家栈保持编码权重                | M/L  | 3-D `ffn_{gate,up,down}_exps` 目前 loader widen 为 F32；为 Q4_0/Q8_0 增加按 expert 切片并保持块编码的路径，或明确记录为什么不做；验收含加载内存、逐位/容差对比、`quantExpert`/tests 同步                                                                                                                                                   |
+| P1-4  | TP collective 重叠与 P2P 实验        | L    | 当前单流每层 48 次 collective 在临界路径；评估跨序列 overlap、rank 间 Send/Recv/P2P 或 fused all-reduce；要求 profile 证据和真实 TP2/TP4 正确性；无收益就记录否掉                                                                                                                                                                          |
+| P1-5  | Prefill attention 支持更大 head dim  | M    | `devicePrefill` 目前拒绝 `HeadDim > 64`；为 128 head dim（Llama/Qwen3 等）扩展 PTX tile（Q16/K32），保持 1e-3 容差；kernel 单测 + 4k prompt 测试                                                                                                                                                                                           |
+| P1-6  | GPUFull/PP/TP/DCP 支持的模型特性补齐 | M/L  | 按收益排序实现 QK normalization、attention softcap、post-norm、sliding window；每加一项加 `validateDeviceAttentionModel` 反向测试和 fixture；sliding window 要同时处理 device KV/attention 与 prefix cache                                                                                                                                 |
+| P1-7  | Device prefix cache 的增量 prefill   | M    | 当前 `--prefix-cache` 强制 CPU prefill 后 upload；设计从 CPU prefix 的 device slot 继续 device prefill 后缀，或把 prefix 放入 device cache，验收 logits 一致且不破坏共享 host block 的回收语义                                                                                                                                             |
+| P1-8  | PP stage 间 hidden 走 P2P 与微批     | L    | 去掉 stage 间 host memcpy/同步，评估 NCCL Send/Recv（grouped）隐藏行传输和更细的 micro-batch；单序列/多序列正确性与延迟都要记录                                                                                                                                                                                                            |
+| P1-9  | DCP 泛化到 4 rank 与 FFN 分片评估    | M/L  | DCP 固定 2 rank、FFN 复制；先支持 `KVHeads % ranks == 0` 的 DCP4（选有 4 KV head 的模型或合成 fixture），再评估 FFN 分片是否值得新增 collective                                                                                                                                                                                            |
+| P1-10 | PCP：实现真并行或正式退役            | M    | PCP2 顺序原型未接 CLI；要么做每层 K/V all-gather 的并行版本并接 `--parallel pcp` + 文档/测试，要么删除/标记为仅在 engineering notes 保留并在 CLI/配置说明边界；不要保留含混能力声明                                                                                                                                                        |
+| P1-11 | EP/TP 热路径分配与 host 计划优化     | S/M  | `epExchangePlan`/`epExchangeInputs` 每层分配切片；先 profile 再复用 scratch，保持 plan 升序契约；验收用 RSI 证明有收益或记录为无显著收益                                                                                                                                                                                                   |
 
 ## P2：模型、调度与量化
 
@@ -138,8 +146,8 @@ EP 的设备 attention 不是把 dense 的 `enableDeviceAttention` 直接打开�
 1. **先让门禁可信（P0-5、P0-4、P0-3）**：均已完成；GPU router 已按 RSI FAIL 回退，门禁和文档与当前代码一致。
 2. **再补真实测量（P0-2、P0-6）**：`P0-6` 已完成（完整 GPU 套件全绿）；`P0-2` 已记录 2 rank 的
    NCCL 与 host 对照，4 rank 性能对比仍待单独设备。没有这些数字之前不写“EP 更快”。
-3. **推进 EP 设备 attention（P0-1）**：这是当前功能矩阵里最明确的缺口；先写设计约束和失败/
-   边界测试，再改 `qmat`/`llama`，最后开放 `--gpu-full`。
+3. **EP 性能复测**：EP+GPUFull 已通过正确性，但还没有空闲机上的吞吐记录；后续按 RSI 记录
+   batch 1/8 与 CPU-attention EP 的对照。
 4. **并行内核与模型覆盖（P1）**：优先 P1-1、P1-5、P1-6、P1-7 这些能扩大验证范围或改善
    memory 的方向；TP overlap、PP P2P、DCP4 需要单独 profile，按收益排序。
 5. **调度与量化（P2）**：只在 P0/P1 的空闲机和基线稳定后做；chunked prefill 和 speculative

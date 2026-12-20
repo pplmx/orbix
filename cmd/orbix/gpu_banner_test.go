@@ -41,7 +41,7 @@ func TestGPUBannerLinesParallelModes(t *testing.T) {
 		{
 			"ep",
 			gpuBannerInfo{ep: []qmat.GPUStats{{Device: 4}, {Device: 5}}, epExperts: [][]int{{0, 1}, {2, 3}}, epNCCL: true},
-			[]string{"gpu-ep:     rank 0 device 4 experts [0 1]", "rank 1 device 5 experts [2 3]", "expert-parallel FFN, CPU attention/KV, 2 ranks (NCCL Send/Recv; non-bit-exact)"},
+			[]string{"gpu-ep:     rank 0 device 4 experts [0 1]", "rank 1 device 5 experts [2 3]", "expert-parallel FFN, rank 0 device attention/KV, 2 ranks (NCCL Send/Recv; non-bit-exact)"},
 		},
 		{
 			"tp",
@@ -72,5 +72,15 @@ func TestGPUBannerLinesParallelModes(t *testing.T) {
 func TestGPUBannerLinesEmptyOnCPU(t *testing.T) {
 	if lines := gpuBannerLines(gpuBannerInfo{}, false); len(lines) != 0 {
 		t.Fatalf("CPU banner printed GPU lines: %v", lines)
+	}
+}
+
+// TestGPUBannerLinesEPWithoutGPUFull keeps the two EP modes distinguishable: without --gpu-full
+// attention stays on the CPU, and with it rank 0 owns the device KV/attention.
+func TestGPUBannerLinesEPWithoutGPUFull(t *testing.T) {
+	info := gpuBannerInfo{ep: []qmat.GPUStats{{Device: 4}, {Device: 5}}, epExperts: [][]int{{0, 1}, {2, 3}}}
+	got := strings.Join(gpuBannerLines(info, false), "\n")
+	if !strings.Contains(got, "expert-parallel FFN, CPU attention/KV, 2 ranks (host dispatch; non-bit-exact)") {
+		t.Fatalf("EP without GPUFull banner = %q", got)
 	}
 }

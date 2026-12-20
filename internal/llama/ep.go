@@ -3,6 +3,7 @@ package llama
 import (
 	"cmp"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 
@@ -11,15 +12,16 @@ import (
 	"github.com/pplmx/orbix/internal/qmat"
 )
 
-// enableEP opens one GPU per expert-parallel rank. Attention, its KV and the router stay on the
-// CPU; each rank holds only its contiguous expert slice (gate/up/down, widened to F32). The
-// replicated dense weights are uploaded to rank 0, so encoded q/k/v/o and lm_head run on its
-// GPU, while the router, the residual and sampling stay on the CPU. Routing is per token, so the
-// decode path sends each selected expert's input to its owner rank and sums the returned hidden
-// rows on the host. With NCCL the row exchange between rank 0 and the expert owners uses grouped
-// Send/Recv on each rank's primary context; without it the host dispatches the owner GPUs
-// directly.
-func (m *Model) enableEP(devices []int) error {
+// enableEP opens one GPU per expert-parallel rank. Each rank holds only its contiguous expert
+// slice (gate/up/down, widened to F32); the replicated dense weights are uploaded to rank 0, so
+// encoded q/k/v/o and lm_head run on its GPU, while the router, the residual and sampling stay on
+// the CPU. Without full, attention and its KV also stay on the CPU. With full, rank 0 owns the
+// device attention kernels and the device KV cache (up to deviceMaxSeqs slots), while the MoE FFN
+// still runs on the expert ranks. Routing is per token, so the decode path sends each selected
+// expert's input to its owner rank and sums the returned hidden rows on the host. With NCCL the
+// row exchange between rank 0 and the expert owners uses grouped Send/Recv on each rank's primary
+// context; without it the host dispatches the owner GPUs directly.
+func (m *Model) enableEP(devices []int, full bool) error {
 	cfg := m.W.Config
 	if cfg.Experts <= 0 {
 		return fmt.Errorf("llama: EP requires a mixture-of-experts model, got Experts=%d", cfg.Experts)
@@ -182,6 +184,11 @@ func (m *Model) enableEP(devices []int) error {
 	m.epDenseFast = make(map[*qmat.Matrix]struct{}, len(dense))
 	for _, q := range dense {
 		m.epDenseFast[q] = struct{}{}
+	}
+	if full {
+		if err := m.initEPAttention(ranks); err != nil {
+			return fail(err)
+		}
 	}
 	return nil
 }
@@ -452,4 +459,183 @@ func (m *Model) EPExperts() [][]int {
 		}
 	}
 	return out
+}
+
+// initEPAttention builds rank 0's device-attention state on top of the replicated dense uploads.
+// The attention kernels and the KV cache stay on rank 0; every layer's MoE FFN is still dispatched
+// to the owner ranks after the attention half returns, so the attention state is initialized with
+// SkipFFN and its layers carry no dense gate/up or down matrices.
+func (m *Model) initEPAttention(ranks []*qmat.GPU) error {
+	cfg := m.W.Config
+	if err := validateDeviceAttentionLayers(cfg, "expert parallel"); err != nil {
+		return err
+	}
+	if cfg.HeadDim > 64 || cfg.HeadDim%4 != 0 {
+		return fmt.Errorf("llama: EP device attention prefill needs head dim <= 64 and divisible by 4, got %d", cfg.HeadDim)
+	}
+	layers := make([]qmat.DeviceAttentionLayer, cfg.Layers)
+	for l := range cfg.Layers {
+		layer := &m.W.Layers[l]
+		grp := m.epQKVGroup[l]
+		if grp == nil {
+			return fmt.Errorf("llama: EP GPUFull layer %d needs encoded q/k/v projections", l)
+		}
+		if layer.qwo == nil {
+			return fmt.Errorf("llama: EP GPUFull layer %d has no encoded output projection", l)
+		}
+		if _, ok := m.epDenseFast[layer.qwo]; !ok {
+			return fmt.Errorf("llama: EP GPUFull layer %d output projection was not uploaded", l)
+		}
+		layers[l] = qmat.DeviceAttentionLayer{
+			QKV:      grp,
+			O:        layer.qwo,
+			AttnNorm: layer.attnNorm,
+			QBias:    layer.qBias,
+			KBias:    layer.kBias,
+			VBias:    layer.vBias,
+		}
+	}
+	if err := ranks[0].InitDeviceAttention(qmat.DeviceAttentionConfig{
+		Layers:    cfg.Layers,
+		Hidden:    cfg.Hidden,
+		VocabSize: cfg.VocabSize,
+		Heads:     cfg.Heads,
+		KVHeads:   cfg.KVHeads,
+		HeadDim:   cfg.HeadDim,
+		RopeDim:   cfg.RopeDim,
+		FFN:       cfg.FFN,
+		MaxPos:    cfg.ContextLen,
+		MaxSeqs:   deviceMaxSeqs,
+		Scale:     float32(1 / math.Sqrt(float64(cfg.HeadDim))),
+		Epsilon:   cfg.RMSNormEps,
+		NeoX:      m.rope.layout == RopeNeox,
+		SkipFFN:   true,
+	}, layers); err != nil {
+		return fmt.Errorf("llama: EP device attention: %w", err)
+	}
+	m.deviceAttention = true
+	m.deviceSlots = make(map[Cache]int, deviceMaxSeqs)
+	m.deviceSlotFree = make([]bool, deviceMaxSeqs)
+	return nil
+}
+
+// uploadEPKV copies a CPU-prefilled cache into rank 0's device KV slot. The parallel EP path
+// keeps KV on rank 0 only, so every layer and KV head is uploaded there.
+func (m *Model) uploadEPKV(cache Cache) error {
+	cfg := m.W.Config
+	n := cache.Len()
+	if n == 0 || len(m.ep) == 0 {
+		return nil
+	}
+	seq, err := m.deviceSlotFor(cache)
+	if err != nil {
+		return err
+	}
+	for l := range cfg.Layers {
+		for kv := range cfg.KVHeads {
+			kHost, vHost, err := gatherHeadKV(cache, l, kv, n, cfg.HeadDim)
+			if err != nil {
+				return err
+			}
+			if err := m.ep[0].UploadDeviceKV(seq, l, kv, kHost, vHost, n); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// prefillEPDevice runs each layer's attention half on rank 0's device KV cache and its
+// mixture-of-experts FFN through the EP ranks. The residual rows cross through host memory only
+// to run the CPU router and distribute selected experts; attention, RoPE, KV append and the
+// output projection stay on rank 0. The CPU cache is deliberately not appended: the device KV
+// slot is the authoritative copy while GPUFull is on, and a prefix-indexed cache takes the CPU
+// prefill fallback and then uploadEPKV.
+func (m *Model) prefillEPDevice(b *batch, cache Cache, startPos, n int) ([]float32, error) {
+	cfg := m.W.Config
+	seq, err := m.deviceSlotFor(cache)
+	if err != nil {
+		return nil, err
+	}
+	cos, sin, err := m.prefillRope(startPos, n, 0, cfg.Layers)
+	if err != nil {
+		return nil, err
+	}
+	hidden := b.x[:n*cfg.Hidden]
+	for l := range cfg.Layers {
+		out, err := m.ep[0].DeviceAttentionPrefillLayer(seq, startPos, l, n, hidden, cos[l], sin[l])
+		if err != nil {
+			return nil, fmt.Errorf("llama: EP prefill layer %d: %w", l, err)
+		}
+		copy(hidden, out)
+		if err := m.feedForwardRows(rowsFromBatch(b, cfg), l, &m.W.Layers[l], cfg); err != nil {
+			return nil, err
+		}
+	}
+	cache.setLen(startPos + n)
+	if err := m.finishBatch(b); err != nil {
+		return nil, err
+	}
+	return b.logits, nil
+}
+
+// decodeEPDevice advances each sequence through rank 0's device attention layer and the EP
+// expert exchange. The CPU still owns embedding, routing, the weighted expert sum, final norm
+// and the vocabulary head dispatch, which shares rank 0's uploaded output projection.
+func (m *Model) decodeEPDevice(b *decodeBatch, caches []Cache, tokens []int32) ([]float32, error) {
+	cfg := m.W.Config
+	n := len(tokens)
+	seqs := make([]int, n)
+	poses := make([]int, n)
+	fullCos := make([][][]float32, n)
+	fullSin := make([][][]float32, n)
+	for i := range tokens {
+		seq, err := m.deviceSlotFor(caches[i])
+		if err != nil {
+			return nil, err
+		}
+		seqs[i], poses[i] = seq, caches[i].Len()
+		fullCos[i] = make([][]float32, cfg.Layers)
+		fullSin[i] = make([][]float32, cfg.Layers)
+		for l := range cfg.Layers {
+			rot := m.ropeFor(l)
+			if poses[i] >= len(rot.cos) {
+				return nil, fmt.Errorf("llama: EP device position %d outside the rope table (%d)", poses[i], len(rot.cos))
+			}
+			fullCos[i][l], fullSin[i][l] = rot.cos[poses[i]], rot.sin[poses[i]]
+		}
+	}
+	for l := range cfg.Layers {
+		if n == 1 {
+			out, err := m.ep[0].DeviceAttentionForwardLayer(seqs[0], poses[0], l,
+				b.x[:cfg.Hidden], fullCos[0][l], fullSin[0][l])
+			if err != nil {
+				return nil, fmt.Errorf("llama: EP device layer %d: %w", l, err)
+			}
+			copy(b.x, out)
+		} else {
+			cos := make([][]float32, n)
+			sin := make([][]float32, n)
+			for i := range n {
+				cos[i], sin[i] = fullCos[i][l], fullSin[i][l]
+			}
+			out, err := m.ep[0].DeviceAttentionForwardBatchLayer(seqs, poses, l, b.x, cos, sin)
+			if err != nil {
+				return nil, fmt.Errorf("llama: EP device layer %d batch: %w", l, err)
+			}
+			for i := range n {
+				copy(b.x[i*cfg.Hidden:(i+1)*cfg.Hidden], out[i])
+			}
+		}
+		if err := m.feedForwardRows(rowsFromDecode(b, cfg), l, &m.W.Layers[l], cfg); err != nil {
+			return nil, err
+		}
+	}
+	if err := b.finish(m); err != nil {
+		return nil, err
+	}
+	for _, c := range caches {
+		c.setLen(c.Len() + 1)
+	}
+	return b.logits[:n*cfg.VocabSize], nil
 }

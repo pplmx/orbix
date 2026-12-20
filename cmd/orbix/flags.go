@@ -170,17 +170,19 @@ func parseGPUDevices(spec string) ([]int, error) {
 	return out, nil
 }
 
-// gpuFullFlag registers --gpu-full, the whole-layer device path used by single-device, PP, TP
-// and DCP. It is a separate opt-in from --gpu-fast because it refuses models with QK norm,
-// softcap, post-norms, sliding windows or MoE and because it is not bit-exact. The command
-// validators require both --gpu-fast and --gpu-device (or --gpu-devices with a non-EP mode).
+// gpuFullFlag registers --gpu-full, the whole-layer device path used by single-device, PP, TP,
+// DCP and EP. It is a separate opt-in from --gpu-fast because it refuses models with QK norm,
+// softcap, post-norms or sliding windows on the dense whole-layer paths and because it is not
+// bit-exact. The command validators require both --gpu-fast and a device source; EP keeps its
+// attention/KV on rank 0 and its expert FFN on the owner ranks.
 func gpuFullFlag(fs *flag.FlagSet) *bool {
 	return fs.Bool("gpu-full", false,
-		"keep the whole layer on the GPU for up to eight live sequences: device KV/attention, "+
-			"RMSNorm/residual, qkv/o, FFN gate/up to SiLU to down and the final norm/lm_head; "+
-			"requires --gpu-fast and --gpu-device (or --gpu-devices with a non-EP parallel "+
-			"mode). Non-bit-exact; refuses QK norm, attention softcap, post-norms, sliding "+
-			"windows and mixture-of-experts models; device prefill, sampling on the host")
+		"keep device KV/attention on the GPU for up to eight live sequences: the dense "+
+			"whole-layer path also runs RMSNorm/residual, qkv/o, FFN and final norm/lm_head "+
+			"on the device, while EP runs attention/KV on rank 0 and its expert FFN on the "+
+			"owner ranks; requires --gpu-fast and --gpu-device (or --gpu-devices with "+
+			"--parallel). Non-bit-exact; refuses QK norm, attention softcap, post-norms and "+
+			"sliding windows, and dense mixture-of-experts outside EP; sampling on the host")
 }
 
 // gpuDeviceOption maps --gpu-device's -1 sentinel onto the options pointer: nil is the CPU.

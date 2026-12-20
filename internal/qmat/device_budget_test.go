@@ -17,3 +17,19 @@ func TestDeviceAttentionKVBytes(t *testing.T) {
 		t.Fatalf("total bytes = %d, want the K/V cache %d plus scratch", got, want)
 	}
 }
+
+// TestDeviceAttentionBytesSkipFFN pins the attention-only estimate: a SkipFFN state allocates
+// no dense gate/up or down scratch, so the preflight must not charge the FFN width for it.
+func TestDeviceAttentionBytesSkipFFN(t *testing.T) {
+	cfg := DeviceAttentionConfig{MaxSeqs: 4, Hidden: 128, Heads: 4, KVHeads: 2, HeadDim: 32,
+		RopeDim: 32, FFN: 4096, MaxPos: 256}
+	layers := make([]DeviceAttentionLayer, 2)
+	full := deviceAttentionBytes(cfg, layers)
+	cfg.SkipFFN = true
+	skip := deviceAttentionBytes(cfg, layers)
+	// gate/up (2*FFN) and the down output (Hidden) are the only difference.
+	const wantDelta = 2*4096*4 + 128*4
+	if delta := full - skip; delta != wantDelta {
+		t.Fatalf("SkipFFN estimate delta = %d bytes, want %d", delta, wantDelta)
+	}
+}

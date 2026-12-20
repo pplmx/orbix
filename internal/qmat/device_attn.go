@@ -40,6 +40,10 @@ type DeviceAttentionConfig struct {
 	// Scale multiplies every q·k score, normally 1/sqrt(HeadDim).
 	Scale float32
 	NeoX  bool
+	// SkipFFN leaves the feed-forward block to the caller. Expert parallel owns the dense
+	// attention projections on rank 0 but runs each selected expert on its owner rank, so its
+	// device-attention state needs the attention kernels and KV cache without a dense FFN.
+	SkipFFN bool
 }
 
 // DeviceAttentionLayer is one layer's weights and biases for the device attention path. QKV must
@@ -216,13 +220,15 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 			_ = module.Close()
 			return err
 		}
-		if state.ffnBuf, err = alloc(2*cfg.FFN*4, "FFN gate/up"); err != nil {
-			_ = module.Close()
-			return err
-		}
-		if state.ffnOutBuf, err = alloc(cfg.Hidden*4, "FFN down"); err != nil {
-			_ = module.Close()
-			return err
+		if !cfg.SkipFFN {
+			if state.ffnBuf, err = alloc(2*cfg.FFN*4, "FFN gate/up"); err != nil {
+				_ = module.Close()
+				return err
+			}
+			if state.ffnOutBuf, err = alloc(cfg.Hidden*4, "FFN down"); err != nil {
+				_ = module.Close()
+				return err
+			}
 		}
 		if state.xDev, err = alloc(cfg.Hidden*4, "whole-layer hidden"); err != nil {
 			_ = module.Close()
@@ -305,10 +311,10 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 			if layer.O == nil {
 				return fmt.Errorf("qmat: device attention layer %d has no output matrix", i)
 			}
-			if layer.GateUp == nil {
+			if !cfg.SkipFFN && layer.GateUp == nil {
 				return fmt.Errorf("qmat: device layer %d has no gate/up group", i)
 			}
-			if layer.Down == nil {
+			if !cfg.SkipFFN && layer.Down == nil {
 				return fmt.Errorf("qmat: device layer %d has no down matrix", i)
 			}
 			if _, ok := st.fast.groups[layer.QKV]; !ok {
@@ -317,11 +323,13 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 			if _, ok := st.fast.mats[layer.O]; !ok {
 				return fmt.Errorf("qmat: device attention layer %d output matrix was not uploaded", i)
 			}
-			if _, ok := st.fast.groups[layer.GateUp]; !ok {
-				return fmt.Errorf("qmat: device layer %d gate/up group was not uploaded", i)
-			}
-			if _, ok := st.fast.mats[layer.Down]; !ok {
-				return fmt.Errorf("qmat: device layer %d down matrix was not uploaded", i)
+			if !cfg.SkipFFN {
+				if _, ok := st.fast.groups[layer.GateUp]; !ok {
+					return fmt.Errorf("qmat: device layer %d gate/up group was not uploaded", i)
+				}
+				if _, ok := st.fast.mats[layer.Down]; !ok {
+					return fmt.Errorf("qmat: device layer %d down matrix was not uploaded", i)
+				}
 			}
 			ffn := layer.FFN
 			if ffn == 0 {
@@ -362,14 +370,16 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 			if ls.vb, err = uploadBias(layer.VBias, kvdim, "v bias"); err != nil {
 				return err
 			}
-			if len(layer.AttnNorm) < cfg.Hidden || len(layer.FFNNorm) < cfg.Hidden {
+			if len(layer.AttnNorm) < cfg.Hidden || (!cfg.SkipFFN && len(layer.FFNNorm) < cfg.Hidden) {
 				return fmt.Errorf("qmat: device layer %d norm weights are short", i)
 			}
 			if ls.attnNorm, err = st.ctx.Upload(float32Bytes(layer.AttnNorm[:cfg.Hidden])); err != nil {
 				return fmt.Errorf("qmat: upload layer %d attention norm: %w", i, err)
 			}
-			if ls.ffnNorm, err = st.ctx.Upload(float32Bytes(layer.FFNNorm[:cfg.Hidden])); err != nil {
-				return fmt.Errorf("qmat: upload layer %d FFN norm: %w", i, err)
+			if !cfg.SkipFFN {
+				if ls.ffnNorm, err = st.ctx.Upload(float32Bytes(layer.FFNNorm[:cfg.Hidden])); err != nil {
+					return fmt.Errorf("qmat: upload layer %d FFN norm: %w", i, err)
+				}
 			}
 			kvBytes := cfg.MaxSeqs * cfg.KVHeads * cfg.MaxPos * cfg.HeadDim * 4
 			if ls.kKV, err = alloc(kvBytes, "attention K cache"); err != nil {
@@ -470,9 +480,11 @@ func deviceAttentionBytes(cfg DeviceAttentionConfig, layers []DeviceAttentionLay
 	need += (qdim + 2*kvdim) * 4 // qkv
 	need += qdim * 4             // attention output
 	need += hidden * 4           // o projection
-	need += 2 * ffn * 4          // gate/up scratch
-	need += hidden * 4           // FFN down output
-	need += 3 * hidden * 4       // hidden, normed hidden, residual scratch
+	if !cfg.SkipFFN {
+		need += 2 * ffn * 4 // gate/up scratch
+		need += hidden * 4  // FFN down output
+	}
+	need += 3 * hidden * 4 // hidden, normed hidden, residual scratch
 	need += 2 * uint64(cfg.Layers) * half * 4
 	need += uint64(cfg.Heads) * uint64(cfg.MaxPos) * 4
 	need += 2 * uint64(cfg.RopeDim/2) * 4
@@ -600,34 +612,36 @@ func (g *GPU) DeviceForward(seq, pos int, x []float32, cos, sin [][]float32) ([]
 			if err := residualOneRow(st, fast, st.attn.xDev.Ptr(), st.attn.oBuf.Ptr(), cfg.Hidden); err != nil {
 				return err
 			}
-			// FFN norm, gate/up, SiLU, down, residual.
-			if err := st.rowRMSNorm(st.attn.xDev.Ptr(), ls.ffnNorm.Ptr(), st.attn.xnDev.Ptr()); err != nil {
-				return err
-			}
-			gateBuf, ok := fast.groups[ls.gateUp]
-			if !ok {
-				return fmt.Errorf("qmat: layer %d gate/up group disappeared", l)
-			}
-			downBuf, ok := fast.mats[ls.down]
-			if !ok {
-				return fmt.Errorf("qmat: layer %d down matrix disappeared", l)
-			}
-			if err := fast.handle.SgemvRowMajor(uintptr(gateBuf.Ptr()), uintptr(st.attn.xnDev.Ptr()),
-				uintptr(st.attn.ffnBuf.Ptr()), 2*ls.ffn, cfg.Hidden); err != nil {
-				return err
-			}
-			siluPtr, ffnArg := st.attn.ffnBuf.Ptr(), int32(ls.ffn)
-			if err := st.attn.siluK.LaunchOn(fast.stream,
-				cuda.Dim3{X: uint32((ls.ffn + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
-				[]unsafe.Pointer{unsafe.Pointer(&siluPtr), unsafe.Pointer(&ffnArg)}); err != nil {
-				return err
-			}
-			if err := fast.handle.SgemvRowMajor(uintptr(downBuf.Ptr()), uintptr(st.attn.ffnBuf.Ptr()),
-				uintptr(st.attn.ffnOutBuf.Ptr()), cfg.Hidden, ls.ffn); err != nil {
-				return err
-			}
-			if err := residualOneRow(st, fast, st.attn.xDev.Ptr(), st.attn.ffnOutBuf.Ptr(), cfg.Hidden); err != nil {
-				return err
+			if !cfg.SkipFFN {
+				// FFN norm, gate/up, SiLU, down, residual.
+				if err := st.rowRMSNorm(st.attn.xDev.Ptr(), ls.ffnNorm.Ptr(), st.attn.xnDev.Ptr()); err != nil {
+					return err
+				}
+				gateBuf, ok := fast.groups[ls.gateUp]
+				if !ok {
+					return fmt.Errorf("qmat: layer %d gate/up group disappeared", l)
+				}
+				downBuf, ok := fast.mats[ls.down]
+				if !ok {
+					return fmt.Errorf("qmat: layer %d down matrix disappeared", l)
+				}
+				if err := fast.handle.SgemvRowMajor(uintptr(gateBuf.Ptr()), uintptr(st.attn.xnDev.Ptr()),
+					uintptr(st.attn.ffnBuf.Ptr()), 2*ls.ffn, cfg.Hidden); err != nil {
+					return err
+				}
+				siluPtr, ffnArg := st.attn.ffnBuf.Ptr(), int32(ls.ffn)
+				if err := st.attn.siluK.LaunchOn(fast.stream,
+					cuda.Dim3{X: uint32((ls.ffn + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+					[]unsafe.Pointer{unsafe.Pointer(&siluPtr), unsafe.Pointer(&ffnArg)}); err != nil {
+					return err
+				}
+				if err := fast.handle.SgemvRowMajor(uintptr(downBuf.Ptr()), uintptr(st.attn.ffnBuf.Ptr()),
+					uintptr(st.attn.ffnOutBuf.Ptr()), cfg.Hidden, ls.ffn); err != nil {
+					return err
+				}
+				if err := residualOneRow(st, fast, st.attn.xDev.Ptr(), st.attn.ffnOutBuf.Ptr(), cfg.Hidden); err != nil {
+					return err
+				}
 			}
 		}
 		if st.attn.final {
@@ -807,34 +821,36 @@ func (g *GPU) DeviceForwardBatch(seqs, poses []int, x []float32, cos, sin [][][]
 			if err := residualRows(st, fast, b.x.Ptr(), b.partial.Ptr(), n*cfg.Hidden); err != nil {
 				return err
 			}
-			if err := st.batchRMSNorm(b.x.Ptr(), ls.ffnNorm.Ptr(), b.xn.Ptr(), n, cfg.Hidden); err != nil {
-				return err
-			}
-			gateUpBuf, ok := fast.groups[ls.gateUp]
-			if !ok {
-				return fmt.Errorf("qmat: layer %d gate/up group disappeared", l)
-			}
-			downBuf, ok := fast.mats[ls.down]
-			if !ok {
-				return fmt.Errorf("qmat: layer %d down matrix disappeared", l)
-			}
-			if err := gemmRows(fast.handle, gateUpBuf.Ptr(), b.xn.Ptr(), b.gateUp.Ptr(), n, 2*ls.ffn, cfg.Hidden); err != nil {
-				return err
-			}
-			rowsArg := int32(n)
-			gateUpPtr, gatePtr := b.gateUp.Ptr(), b.gate.Ptr()
-			ffnArg := int32(ls.ffn)
-			if err := st.attn.siluRowsK.LaunchOn(fast.stream,
-				cuda.Dim3{X: uint32((n*ls.ffn + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
-				[]unsafe.Pointer{unsafe.Pointer(&gateUpPtr), unsafe.Pointer(&gatePtr),
-					unsafe.Pointer(&rowsArg), unsafe.Pointer(&ffnArg)}); err != nil {
-				return err
-			}
-			if err := gemmRows(fast.handle, downBuf.Ptr(), b.gate.Ptr(), b.partial.Ptr(), n, cfg.Hidden, ls.ffn); err != nil {
-				return err
-			}
-			if err := residualRows(st, fast, b.x.Ptr(), b.partial.Ptr(), n*cfg.Hidden); err != nil {
-				return err
+			if !cfg.SkipFFN {
+				if err := st.batchRMSNorm(b.x.Ptr(), ls.ffnNorm.Ptr(), b.xn.Ptr(), n, cfg.Hidden); err != nil {
+					return err
+				}
+				gateUpBuf, ok := fast.groups[ls.gateUp]
+				if !ok {
+					return fmt.Errorf("qmat: layer %d gate/up group disappeared", l)
+				}
+				downBuf, ok := fast.mats[ls.down]
+				if !ok {
+					return fmt.Errorf("qmat: layer %d down matrix disappeared", l)
+				}
+				if err := gemmRows(fast.handle, gateUpBuf.Ptr(), b.xn.Ptr(), b.gateUp.Ptr(), n, 2*ls.ffn, cfg.Hidden); err != nil {
+					return err
+				}
+				rowsArg := int32(n)
+				gateUpPtr, gatePtr := b.gateUp.Ptr(), b.gate.Ptr()
+				ffnArg := int32(ls.ffn)
+				if err := st.attn.siluRowsK.LaunchOn(fast.stream,
+					cuda.Dim3{X: uint32((n*ls.ffn + 127) / 128), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
+					[]unsafe.Pointer{unsafe.Pointer(&gateUpPtr), unsafe.Pointer(&gatePtr),
+						unsafe.Pointer(&rowsArg), unsafe.Pointer(&ffnArg)}); err != nil {
+					return err
+				}
+				if err := gemmRows(fast.handle, downBuf.Ptr(), b.gate.Ptr(), b.partial.Ptr(), n, cfg.Hidden, ls.ffn); err != nil {
+					return err
+				}
+				if err := residualRows(st, fast, b.x.Ptr(), b.partial.Ptr(), n*cfg.Hidden); err != nil {
+					return err
+				}
 			}
 		}
 		if !cfg.Final {

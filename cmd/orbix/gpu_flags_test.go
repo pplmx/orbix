@@ -207,8 +207,8 @@ func TestTensorParallelFlags(t *testing.T) {
 	}
 }
 
-// TestExpertParallelFlags checks the ep strategy's lighter requirement: it needs --gpu-fast but
-// not --gpu-full, because attention and its KV stay on the CPU.
+// TestExpertParallelFlags checks the ep strategy's requirement: it needs --gpu-fast, and
+// --gpu-full is optional (without it attention and its KV stay on the CPU).
 func TestExpertParallelFlags(t *testing.T) {
 	for _, command := range []string{"serve", "bench"} {
 		t.Run(command+"/help", func(t *testing.T) {
@@ -275,18 +275,19 @@ func TestGPUFullMaxActiveRejected(t *testing.T) {
 	}
 }
 
-// TestExpertParallelRejectsGPUFull pins the combination that used to be accepted and then
-// silently ignored GPUFull: EP keeps attention and its KV on the CPU.
-func TestExpertParallelRejectsGPUFull(t *testing.T) {
+// TestExpertParallelAcceptsGPUFull pins the EP/GPUFull combination: the flag reaches the model
+// loader (so the error is the missing checkpoint, not a flag refusal) and the help names the
+// rank-0 device attention path.
+func TestExpertParallelAcceptsGPUFull(t *testing.T) {
 	for _, command := range []string{"serve", "bench"} {
 		t.Run(command, func(t *testing.T) {
 			err := run([]string{command, "--model", "/nonexistent/ep-full-check.gguf",
 				"--gpu-devices", "4,5", "--parallel", "ep", "--gpu-fast", "--gpu-full"})
-			if err == nil || !strings.Contains(err.Error(), "does not support --gpu-full") {
-				t.Fatalf("error = %v, want the EP/GPUFull rejection", err)
+			if err == nil || strings.Contains(err.Error(), "does not support --gpu-full") {
+				t.Fatalf("error = %v, want the flag validator to accept EP/GPUFull", err)
 			}
-			if strings.Contains(err.Error(), "no such file") {
-				t.Fatalf("the checkpoint was opened before flags were validated: %v", err)
+			if !strings.Contains(err.Error(), "no such file") {
+				t.Fatalf("EP/GPUFull did not reach the checkpoint loader: %v", err)
 			}
 		})
 	}

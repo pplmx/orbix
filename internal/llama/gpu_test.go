@@ -246,8 +246,6 @@ func TestNewWithOptionsRejectsInvalidParallelCombinations(t *testing.T) {
 		{"unsupported parallel", Options{GPUDevices: []int{0, 1}, Parallel: "bogus", GPUFast: true, GPUFull: true}, "pp, tp, ep or dcp"},
 		{"devices without fast", Options{GPUDevices: []int{0, 1}, Parallel: "pp"}, "GPUDevices requires GPUFast"},
 		{"pp without full", Options{GPUDevices: []int{0, 1}, Parallel: "pp", GPUFast: true}, "PP/TP/DCP requires GPUFull"},
-		{"ep with full", Options{GPUDevices: []int{0, 1}, Parallel: "ep", GPUFast: true, GPUFull: true},
-			"EP does not support GPUFull: attention and KV stay on the CPU"},
 		{"one device", Options{GPUDevices: []int{0}, Parallel: "tp", GPUFast: true, GPUFull: true}, "needs at least two devices"},
 		{"parallel without devices", Options{GPUDevice: &dev, GPUFast: true, Parallel: "tp"}, "requires GPUDevices"},
 	}
@@ -289,6 +287,32 @@ func TestValidateDeviceAttentionModelNamesEveryUnsupportedFeature(t *testing.T) 
 	}
 	if err := validateDeviceAttentionModel(base, "testmode"); err != nil {
 		t.Fatalf("plain config rejected: %v", err)
+	}
+}
+
+// TestValidateDeviceAttentionLayersForEP pins the shared feature gate: EP supplies its own MoE
+// FFN, so the layer validator must accept Experts>0 while still refusing QK norm and the other
+// features the attention kernels cannot express.
+func TestValidateDeviceAttentionLayersForEP(t *testing.T) {
+	base := Config{Layers: 2, Hidden: 4, Heads: 2, KVHeads: 1, HeadDim: 2, VocabSize: 8, Experts: 4}
+	if err := validateDeviceAttentionLayers(base, "expert parallel"); err != nil {
+		t.Fatalf("EP MoE config rejected: %v", err)
+	}
+	if err := validateDeviceAttentionModel(base, "testmode"); err == nil ||
+		!strings.Contains(err.Error(), "mixed-expert") {
+		t.Fatalf("dense whole-layer validation = %v, want the mixed-expert refusal", err)
+	}
+	for name, mutate := range map[string]func(*Config){
+		"qk norm":           func(c *Config) { c.QKNorm = true },
+		"attention softcap": func(c *Config) { c.AttnSoftcap = 50 },
+		"post norms":        func(c *Config) { c.PostNorms = true },
+		"sliding window":    func(c *Config) { c.WindowLen = 16 },
+	} {
+		cfg := base
+		mutate(&cfg)
+		if err := validateDeviceAttentionLayers(cfg, "expert parallel"); err == nil {
+			t.Errorf("%s was accepted for EP device attention", name)
+		}
 	}
 }
 
@@ -438,17 +462,21 @@ func TestDecodeContextParallelFixture(t *testing.T) {
 // TestExpertParallelFixtureFourRanks repeats it with one expert per rank on four devices, so the
 // four-rank exchange plan and the per-rank routing split are covered without a real MoE file.
 func TestExpertParallelFixture(t *testing.T) {
-	runExpertParallelFixture(t, 2)
+	for _, full := range []bool{false, true} {
+		t.Run(fmt.Sprintf("gpu-full=%t", full), func(t *testing.T) { runExpertParallelFixture(t, 2, full) })
+	}
 }
 
 // TestExpertParallelFixtureFourRanks covers the same exchange and dense paths with 4 ranks and
 // one expert per rank, where every rank owns a single expert and the rank-0 exchange plan has
 // four peer entries instead of two.
 func TestExpertParallelFixtureFourRanks(t *testing.T) {
-	runExpertParallelFixture(t, 4)
+	for _, full := range []bool{false, true} {
+		t.Run(fmt.Sprintf("gpu-full=%t", full), func(t *testing.T) { runExpertParallelFixture(t, 4, full) })
+	}
 }
 
-func runExpertParallelFixture(t *testing.T, ranks int) {
+func runExpertParallelFixture(t *testing.T, ranks int, full bool) {
 	if !cuda.Available() {
 		t.Skip("no CUDA driver or device available")
 	}
@@ -481,7 +509,7 @@ func runExpertParallelFixture(t *testing.T, ranks int) {
 		t.Skipf("need %d devices for EP%d, ORBIX_PP_DEVICES has %d", ranks, ranks, len(devices))
 	}
 	devices = devices[:ranks]
-	ep, err := NewWithOptions(path, Options{Workers: 4, GPUFast: true, GPUDevices: devices, Parallel: "ep"})
+	ep, err := NewWithOptions(path, Options{Workers: 4, GPUFast: true, GPUDevices: devices, Parallel: "ep", GPUFull: full})
 	if err != nil {
 		t.Fatalf("EP load: %v", err)
 	}
@@ -523,6 +551,11 @@ func runExpertParallelFixture(t *testing.T, ranks int) {
 				return out
 			}
 			refCaches, epCaches := mk(), mk()
+			defer func() {
+				for _, c := range epCaches {
+					ep.ReleaseDeviceKV(c)
+				}
+			}()
 			beforePrefill := ep.EPGPUStats()
 			wantPrefill := make([][]float32, batch)
 			for j := range batch {
@@ -552,11 +585,28 @@ func runExpertParallelFixture(t *testing.T, ranks int) {
 				t.Fatalf("EP prefill ran no expert work: calls=%d rows=%d: before %+v after %+v",
 					prefillCalls, prefillRows, beforePrefill, beforeDecode)
 			}
-			// The replicated dense projections run on rank 0 once per prefill: one grouped q/k/v
-			// call and one o projection per layer, plus one output projection.
-			denseCalls := uint64(batch * (2*cfg.Layers + 1))
-			if got := beforeDecode[0].Calls - beforePrefill[0].Calls; got < denseCalls {
-				t.Fatalf("EP rank 0 made %d prefill calls, want at least %d for the dense projections", got, denseCalls)
+			rankCalls := beforeDecode[0].Calls - beforePrefill[0].Calls
+			rankLaunches := beforeDecode[0].Launches - beforePrefill[0].Launches
+			if full {
+				// Rank 0 runs one device-attention call per layer per prefill (the qkv/o GEMMs
+				// and attention kernels are inside it) plus the lm_head; expert exchange adds
+				// calls on top when rank 0 owns a selected expert.
+				minCalls := uint64(batch * (cfg.Layers + 1))
+				minLaunches := uint64(batch * cfg.Layers * 8)
+				if rankCalls < minCalls {
+					t.Fatalf("EP rank 0 made %d prefill calls, want at least %d for device attention plus lm_head", rankCalls, minCalls)
+				}
+				if rankLaunches < minLaunches {
+					t.Fatalf("EP rank 0 launched %d prefill kernels, want at least %d for device attention", rankLaunches, minLaunches)
+				}
+			} else {
+				// Without GPUFull the replicated dense projections run on rank 0 once per
+				// prefill: one grouped q/k/v call and one o projection per layer, plus one
+				// output projection.
+				denseCalls := uint64(batch * (2*cfg.Layers + 1))
+				if rankCalls < denseCalls {
+					t.Fatalf("EP rank 0 made %d prefill calls, want at least %d for the dense projections", rankCalls, denseCalls)
+				}
 			}
 			tokens := make([]int32, batch)
 			for j := range tokens {
@@ -593,6 +643,41 @@ func runExpertParallelFixture(t *testing.T, ranks int) {
 			if decodeCalls == 0 || expertRows == 0 {
 				t.Fatalf("EP decode ran no expert work: calls=%d rows=%d: before %+v after %+v",
 					decodeCalls, expertRows, beforeDecode, after)
+			}
+			if full {
+				// Rank 0's decode must run one device-attention call per layer per step;
+				// without it the attention kernels' launches would collapse and the CPU
+				// fallback could hide.
+				rankDecodeCalls := after[0].Calls - beforeDecode[0].Calls
+				rankDecodeLaunches := after[0].Launches - beforeDecode[0].Launches
+				minDecodeCalls := uint64(steps * cfg.Layers)
+				minDecodeLaunches := uint64(steps * cfg.Layers * 8)
+				if rankDecodeCalls < minDecodeCalls || rankDecodeLaunches < minDecodeLaunches {
+					t.Fatalf("EP rank 0 decode calls=%d launches=%d, want at least %d/%d for device attention",
+						rankDecodeCalls, rankDecodeLaunches, minDecodeCalls, minDecodeLaunches)
+				}
+			}
+			if batch == 1 && full {
+				// Forward must agree with DecodeStep under GPUFull: the device KV slot is the
+				// authoritative cache, so both single-token entry points route through it.
+				stepCache := mustCache(t, cfg, c.ctx)
+				fwdCache := mustCache(t, cfg, c.ctx)
+				defer ep.ReleaseDeviceKV(stepCache)
+				defer ep.ReleaseDeviceKV(fwdCache)
+				for _, cache := range []Cache{stepCache, fwdCache} {
+					if _, err := ep.Prefill(cache, prompts[0], 0); err != nil {
+						t.Fatalf("EP Forward fixture prefill: %v", err)
+					}
+				}
+				stepOut, err := ep.DecodeStep([]Cache{stepCache}, []int32{tokens[0]})
+				if err != nil {
+					t.Fatalf("EP DecodeStep for Forward comparison: %v", err)
+				}
+				fwdOut, err := ep.Forward(fwdCache, int(tokens[0]), fwdCache.Len())
+				if err != nil {
+					t.Fatalf("EP Forward: %v", err)
+				}
+				compareLogits(t, "EP GPUFull Forward vs DecodeStep", append([]float32(nil), stepOut...), fwdOut)
 			}
 		})
 	}

@@ -157,11 +157,12 @@ divides evenly. Prefill gains from the shard: at 4k, TP2 measured 448 ms and TP4
 699 ms on one device. [Performance](performance.md#tensor-parallel) has the numbers, the
 per-token all-reduce byte count, and the remaining work.
 
-`--parallel dcp` is the context-parallel prototype: exactly two ranks split the two KV heads of
-Qwen2.5-0.5B 1/1, each rank owns the seven q heads mapped to its KV head, the o partials are
-NCCL-all-reduced, and the FFN/norm are replicated. DCP prefill also runs on the device with the
-same Q16/K32 FlashAttention kernel and a per-layer o all-reduce; [Performance](performance.md#decode-context-parallel) has the 4k/8k correctness and
-prefill numbers.
+`--parallel dcp` is the decode-context-parallel path: ranks split the KV heads evenly (the
+common case is two ranks, one KV head and the mapped q heads each on Qwen2.5-0.5B; four ranks
+work when the model has at least four KV heads), the o partials are NCCL-all-reduced, and the
+FFN/norm are replicated. DCP prefill also runs on the device with the same Q16/K32 FlashAttention
+kernel and a per-layer o all-reduce; [Performance](performance.md#decode-context-parallel) has
+the 4k/8k correctness and prefill numbers.
 
 `--parallel` rejects any other value, including the retired `pcp` prototype; only `pp`, `tp`, `ep`
 and `dcp` are accepted.

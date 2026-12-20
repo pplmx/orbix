@@ -266,6 +266,11 @@ TinyMixtral 真模型测试会 skip。
   `ResidentBytes`/finite 检查与 `quantExpert`/`expertSlice` 支持两种表示，EP `enableEP` 复用
   编码矩阵不再二次 widen。新增 `TestQuantizedMoEKeepsEncodedExperts` 与
   `TestExpertParallelEncodedExpertsFixture`。
+- P1-9（DCP 泛化到 N rank）：`enableDCP` 接受任意 ≥2 且同时整除 `Heads` 与 `KVHeads` 的 rank
+  数（`parallel.PlanKVHeads`），`uploadDCPKV` 按 `KVHeads/ranks` 计算全局 KV head；DCP4 合成
+  fixture（8 q / 4 KV，每 rank 2 q / 1 KV）`TestDecodeContextParallelFourRanksFixture` 覆盖
+  prefill/decode，`TestDecodeContextParallelRejectsIndivisibleHeadSplit` 覆盖错误；FFN 分片仍
+  为后续可选方向（复制 FFN 需额外 all-reduce）。
 - P2-9 Embedding 修复后跑完整 `just gpu-test`：退出码 0，internal/llama 1488.1s、cuda 9.5s、
   cublas 3.7s、qmat 14.3s，0 skip、107 个顶层 PASS；新增 `TestGPUFullEmbedMatchesCPU`、
   `TestExpertParallelEmbedFixture`、`TestGPUFullEmbedPagedCache`（gpu-test 正则未含
@@ -275,6 +280,11 @@ TinyMixtral 真模型测试会 skip。
   cublas 3.6s、qmat 14.2s，0 skip、107 个顶层 PASS；新增
   `TestExpertParallelEncodedExpertsFixture`（EP2 GPUFull false/true）。日志在
   `/tmp/gpu-test-p13.log`（临时文件，不入库）。
+- P1-9（DCP N rank）落地后跑完整 `just gpu-test`：退出码 0，internal/llama 1280.4s、cuda 9.4s、
+  cublas 3.8s、qmat 14.2s，0 skip、109 个顶层 PASS；新增
+  `TestDecodeContextParallelFourRanksFixture` 与
+  `TestDecodeContextParallelRejectsIndivisibleHeadSplit`，真实 Qwen DCP2（LongPrompt/Prefill/
+  BatchMatchesCPU/PagedCache）仍通过。日志在 `/tmp/gpu-test-dcp4.log`（临时文件，不入库）。
 
 `just skips` 已改为带 `-timeout 25m` 运行全套测试（与 `just gpu-test` 一致），并且只对
 checkpoint 路径型门禁做相对路径诊断；`ORBIX_CUDA_DEVICE`、`ORBIX_PP_DEVICES`、
@@ -296,8 +306,8 @@ checkpoint 路径型门禁做相对路径诊断；`ORBIX_CUDA_DEVICE`、`ORBIX_P
    micro-batch。
 5. **TP collective 在临界路径**：单流仍付每层 collective；rank 间没有 overlap；无 NCCL 时回退
    host all-reduce 且 KV 不切分；lm_head 分片要求词表整除。
-6. **DCP 固定 2 rank 且 FFN/norm 复制**：每层一次 o collective；它是长上下文内存原型，不是吞吐
-   路径。
+6. **DCP 需头数整除且 FFN/norm 复制**：rank 数须整除 Heads 与 KVHeads（Qwen2.5-0.5B 为 DCP2），
+   每层一次 o collective；它是长上下文内存原型，不是吞吐路径。
 7. **PCP 原型已退役**：顺序 CPU 原型连同 `PrefillContextParallel2` 与专门测试已删除，`--parallel pcp`
    仍被 CLI 拒绝；位置切分的 `PlanContext`/`PlanKVHeads` 仍由 `internal/parallel` 保留给 DCP 使用。
 8. **设备 attention 能力有限**：支持 attention softcap、QK norm、post-norm、逐层 sliding

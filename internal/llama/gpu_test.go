@@ -1836,3 +1836,92 @@ func TestExpertParallelEncodedExpertsFixture(t *testing.T) {
 		})
 	}
 }
+
+// TestDecodeContextParallelFourRanksFixture runs DCP4 on a synthetic quantized fixture whose
+// 8 q heads and 4 KV heads split evenly across four ranks: each rank owns two q heads and one
+// KV head, all-reduces its o partial, and must match the CPU reference on prefill and decode.
+func TestDecodeContextParallelFourRanksFixture(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !nccl.Available() {
+		t.Skip("DCP requires libnccl.so.2")
+	}
+	devices := gpuParallelDevices(t, 4)[:4]
+	c := tinyConfig{hidden: 128, layers: 2, heads: 8, kvHeads: 4, ffn: 128, ctx: 128, vocab: 64}
+	path := writeQuantizedTiny(t, c, denseProjections(c.layers))
+	ref, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	cfg := ref.Config()
+	prompt := make([]int32, 8)
+	for i := range prompt {
+		prompt[i] = int32((i*5 + 3) % cfg.VocabSize)
+	}
+	refCache, err := NewKVCache(cfg, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := ref.Prefill(refCache, prompt, 0)
+	if err != nil {
+		t.Fatalf("reference prefill: %v", err)
+	}
+	dcp, err := NewWithOptions(path, Options{Workers: 4, GPUFast: true, GPUFull: true,
+		GPUDevices: devices, Parallel: "dcp"})
+	if err != nil {
+		t.Fatalf("DCP4 load: %v", err)
+	}
+	t.Cleanup(func() { _ = dcp.Close() })
+	q, kv := dcp.DCPHeads()
+	if q != 2 || kv != 1 {
+		t.Fatalf("DCP4 heads = %d q / %d kv, want 2/1", q, kv)
+	}
+	if got := len(dcp.DCPGPUStats()); got != 4 {
+		t.Fatalf("DCP4 has %d rank stats, want 4", got)
+	}
+	cache, err := NewKVCache(cfg, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := dcp.Prefill(cache, prompt, 0)
+	if err != nil {
+		t.Fatalf("DCP4 prefill: %v", err)
+	}
+	compareLogits(t, "DCP4 prefill", want, got)
+	token := argmax(want)
+	wantStep, err := ref.DecodeStep([]Cache{refCache}, []int32{token})
+	if err != nil {
+		t.Fatalf("reference step: %v", err)
+	}
+	out, err := dcp.DecodeStep([]Cache{cache}, []int32{token})
+	if err != nil {
+		t.Fatalf("DCP4 step: %v", err)
+	}
+	compareLogits(t, "DCP4 step", append([]float32(nil), wantStep...), out)
+}
+
+// TestDecodeContextParallelRejectsIndivisibleHeadSplit pins the rank-count check: a model with
+// 6 q and 2 KV heads cannot split evenly across 3 DCP ranks, and the error names both counts.
+func TestDecodeContextParallelRejectsIndivisibleHeadSplit(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !nccl.Available() {
+		t.Skip("DCP requires libnccl.so.2")
+	}
+	devices := gpuParallelDevices(t, 3)[:3]
+	c := tinyConfig{hidden: 96, layers: 1, heads: 6, kvHeads: 2, ffn: 128, ctx: 64, vocab: 64}
+	path := writeQuantizedTiny(t, c, denseProjections(c.layers))
+	_, err := NewWithOptions(path, Options{Workers: 4, GPUFast: true, GPUFull: true,
+		GPUDevices: devices, Parallel: "dcp"})
+	if err == nil {
+		t.Fatal("DCP accepted 3 ranks for Heads=6 KVHeads=2")
+	}
+	for _, want := range []string{"even q/KV head split across 3 ranks", "Heads=6 KVHeads=2"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %v, want substring %q", err, want)
+		}
+	}
+}

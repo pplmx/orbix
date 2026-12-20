@@ -10,20 +10,23 @@ import (
 	"github.com/pplmx/orbix/internal/qmat"
 )
 
-// enableDCP opens two decode-context-parallel ranks. Each rank owns half the KV heads (one of
-// Qwen2.5's two) and the q heads that GQA maps to them; q/k/v and o are sharded, the o partial is
+// enableDCP opens decode-context-parallel ranks. Each rank owns an equal slice of the KV heads
+// and the q heads that GQA maps to them; q/k/v and o are sharded, the o partial is
 // NCCL-all-reduced, and the RMSNorm/FFN/residual are replicated. Prefill runs the same device
-// path with the o all-reduce; a CPU fallback uploads its KV split by KV head.
+// path with the o all-reduce; a CPU fallback uploads its KV split by KV head. The rank count
+// must divide both Heads and KVHeads; two ranks per model is the common case (DCP2), four is
+// supported when the model has enough heads.
 func (m *Model) enableDCP(devices []int) error {
 	cfg := m.W.Config
 	if err := validateDeviceAttentionModel(cfg, "decode context parallel"); err != nil {
 		return err
 	}
-	if len(devices) != 2 {
-		return fmt.Errorf("llama: DCP prototype needs exactly two devices, got %d", len(devices))
+	if len(devices) < 2 {
+		return fmt.Errorf("llama: DCP needs at least two devices, got %d", len(devices))
 	}
-	if cfg.KVHeads%2 != 0 || cfg.Heads%2 != 0 {
-		return fmt.Errorf("llama: DCP needs an even q/KV head split, got Heads=%d KVHeads=%d", cfg.Heads, cfg.KVHeads)
+	if cfg.KVHeads%len(devices) != 0 || cfg.Heads%len(devices) != 0 {
+		return fmt.Errorf("llama: DCP needs an even q/KV head split across %d ranks, got Heads=%d KVHeads=%d",
+			len(devices), cfg.Heads, cfg.KVHeads)
 	}
 	if !nccl.Available() {
 		return fmt.Errorf("llama: DCP requires libnccl.so.2 for the o all-reduce")
@@ -35,17 +38,17 @@ func (m *Model) enableDCP(devices []int) error {
 		}
 		seen[d] = true
 	}
-	headShards, err := parallel.PlanKVHeads(cfg.Heads, 2)
+	headShards, err := parallel.PlanKVHeads(cfg.Heads, len(devices))
 	if err != nil {
 		return fmt.Errorf("llama: DCP q heads: %w", err)
 	}
-	kvShards, err := parallel.PlanKVHeads(cfg.KVHeads, 2)
+	kvShards, err := parallel.PlanKVHeads(cfg.KVHeads, len(devices))
 	if err != nil {
 		return fmt.Errorf("llama: DCP kv heads: %w", err)
 	}
 	qPer := headShards[0].End - headShards[0].Start
 	kvPer := kvShards[0].End - kvShards[0].Start
-	ranks := make([]*qmat.GPU, 0, 2)
+	ranks := make([]*qmat.GPU, 0, len(devices))
 	fail := func(err error) error {
 		for _, g := range ranks {
 			_ = g.Close()
@@ -196,10 +199,11 @@ func (m *Model) uploadDCPKV(cache Cache) error {
 	if err != nil {
 		return err
 	}
+	kvPer := cfg.KVHeads / len(m.dcp)
 	for r, g := range m.dcp {
 		for l := range cfg.Layers {
 			for local := range m.dcpKVHeads {
-				global := r*m.dcpKVHeads + local
+				global := r*kvPer + local
 				kHost, vHost, err := gatherHeadKV(cache, l, global, n, cfg.HeadDim)
 				if err != nil {
 					return err

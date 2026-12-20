@@ -149,7 +149,7 @@ func gpuTestDevice(tb testing.TB) int {
 }
 
 // gpuParallelDevices returns the configured PP/TP/EP/DCP device indices, requiring at least n.
-// Callers that need an exact rank count slice the result (EP and DCP reject anything but two).
+// Callers that need an exact rank count slice the result (EP and DCP need at least two).
 // ORBIX_PP_DEVICES keeps its historical name so existing invocations still select the cards.
 func gpuParallelDevices(tb testing.TB, n int) []int {
 	tb.Helper()

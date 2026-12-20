@@ -2283,7 +2283,7 @@ a throughput claim. Ledger records: `ep-many2-base-r1`/`ep-many2-cand-r1`,
 
 The data-parallel, pipeline-parallel, tensor-parallel and expert-parallel paths are wired into
 the engine and measured (Expert parallel below uses TinyMixtral). Decode context parallel (DCP)
-has a wired two-rank prototype below.
+has a wired two-rank prototype below, with four-rank DCP when the model has enough heads.
 
 [`internal/parallel`](../internal/parallel/plan.go) computes contiguous expert ranges
 (`PlanExperts`), routes expert ids to their owner (`Route`), and splits prefill positions or KV
@@ -2411,18 +2411,19 @@ share of step time and a change that includes top-k/softmax or a larger batch ef
 
 ## Decode context parallel
 
-The context-parallel prototype is DCP2 (decode context parallel). Qwen2.5-0.5B has 14 q
-heads and 2 KV heads; DCP2 gives each rank **one KV head** and the seven q heads that GQA maps to
-it. The q, k, v and o projections are sharded by those local heads, each rank keeps only its half
-of the KV cache, and the o partials are NCCL-all-reduced to the full attention output. RMSNorm,
-the residual and the full FFN are replicated on both ranks (the FFN is duplicated compute, not an
+The context-parallel prototype is DCP (decode context parallel). Qwen2.5-0.5B has 14 q heads and
+2 KV heads; DCP2 gives each rank **one KV head** and the seven q heads that GQA maps to it. A
+model with four KV heads can run DCP4: each rank owns one KV head and the q heads mapped to it.
+The q, k, v and o projections are sharded by those local heads, each rank keeps only its slice of
+the KV cache, and the o partials are NCCL-all-reduced to the full attention output. RMSNorm, the
+residual and the full FFN are replicated on every rank (the FFN is duplicated compute, not an
 all-reduce). Prefill runs on the device with the same o all-reduce (`DevicePrefillDCP`); a
 prefix-indexed cache keeps the CPU prefill and uploads its KV split by KV head into each rank's
 local slots. Decode keeps the hidden row on the device and only downloads logits from rank 0.
 
-`--gpu-devices 4,5 --parallel dcp --gpu-fast --gpu-full` selects it; the prototype requires
-exactly two ranks, an even q/KV head split and `libnccl.so.2`. The banner prints each rank's local
-q/KV head counts and fast-weight size.
+`--gpu-devices 4,5 --parallel dcp --gpu-fast --gpu-full` selects it; the rank count must divide
+both Heads and KVHeads (2 or 4 for a model with enough heads) and `libnccl.so.2` is required. The
+banner prints each rank's local q/KV head counts and fast-weight size.
 
 ### Correctness
 
@@ -2454,8 +2455,8 @@ duplicated norm/residual work on both ranks. Decode is much slower than one devi
 contexts: 51.7 ms/step at 4k and 75.1 ms/step at 8k, so the per-layer 3.5 KiB collective latency
 and stream synchronisation dominate; this prototype is about correctness and memory, not speed.
 
-Limitations: the prototype is fixed to two ranks and an even q/KV split, FFN/norm are replicated,
-and long-context decode was not benchmarked cleanly while the GPU was shared. PP and DCP have
+Limitations: the rank count must divide the q and KV heads, FFN/norm are replicated, and
+long-context decode was not benchmarked cleanly while the GPU was shared. PP and DCP have
 device-prefill entry points. The PCP position-split prefill prototype was retired; only `--parallel
 pp`, `tp`, `ep` and `dcp` remain.
 

@@ -766,7 +766,7 @@ single-device path (`--gpu-device`) opens one CUDA context and holds the whole d
 one card, so scaling across cards is data-parallel: one replica per GPU behind the Service
 (`gpu-dp`). The parallel paths instead give one process several cards: `--parallel pp` splits
 layers into pipeline stages, `tp` shards attention heads and the FFN, `ep` puts expert slices on
-separate cards, and `dcp` splits KV heads across exactly two. All four are wired into the engine
+separate cards, and `dcp` splits KV heads evenly across the requested ranks (DCP2 and DCP4, when the model has enough heads). All four are wired into the engine
 and measured on one node; the numbers, per-card memory and restrictions are in
 [GPU parallel deployment matrix](#gpu-parallel-deployment-matrix).
 
@@ -974,7 +974,7 @@ flags and pod-level fields below, so a changed matrix fails the gate rather than
 | `gpu-pp4`  | 4        | 1        | `--gpu-devices 0,1,2,3 --parallel pp --gpu-fast --gpu-full --workers 32` | dense; measured on Qwen2.5-0.5B                             |
 | `gpu-tp2`  | 2        | 1        | `--gpu-devices 0,1 --parallel tp --gpu-fast --gpu-full`                  | dense; q heads and FFN split; measured on Qwen2.5-0.5B      |
 | `gpu-ep2`  | 2        | 1        | `--gpu-devices 0,1 --parallel ep --gpu-fast`                             | mixture-of-experts only; measured on TinyMixtral-4x248M MoE |
-| `gpu-dcp2` | 2        | 1        | `--gpu-devices 0,1 --parallel dcp --gpu-fast --gpu-full`                 | dense; exactly two ranks, even q/KV heads; Qwen2.5-0.5B     |
+| `gpu-dcp2` | 2        | 1        | `--gpu-devices 0,1 --parallel dcp --gpu-fast --gpu-full`                 | dense; even q/KV head split (DCP2/DCP4); Qwen2.5-0.5B       |
 
 The flag rules are the server's, not the manifest's: `--gpu-devices` is exclusive with
 `--gpu-device` and every parallel mode needs `--gpu-fast`; pp/tp/dcp also require `--gpu-full`,
@@ -983,7 +983,8 @@ CPU). The model restrictions come from the load path: GPUFull implements attenti
 normalization, post-norms, per-layer sliding windows and GELU, and refuses a dense model with
 mixture-of-experts layers outside EP; EP refuses a dense model (`llama: EP requires a
 mixture-of-experts model`);
-DCP is hard-wired to two ranks with an even q/KV head split and requires NCCL. TP device prefill
+DCP accepts any rank count that divides the q and KV heads (two for Qwen2.5-0.5B, four for a
+model with four or more KV heads) and requires NCCL. TP device prefill
 requires NCCL; without NCCL TP prefills on the CPU and uploads KV. EP exchanges rows between
 rank 0 and the expert owners with grouped NCCL Send/Recv when `libnccl.so.2` is present and
 falls back to the host dispatch without it.

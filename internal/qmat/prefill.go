@@ -213,6 +213,9 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 					unsafe.Pointer(&rowsArg), unsafe.Pointer(&qdimArg), unsafe.Pointer(&kvdimArg)}); err != nil {
 				return err
 			}
+			if err := st.launchQKNorm(ls, qkvPtr, rows, qHeads, cfg.KVHeads, cfg.HeadDim, qkvStride); err != nil {
+				return err
+			}
 			cosPtr := devOff(pf.rope.Ptr(), l*ropeFloats*4)
 			sinPtr := devOff(cosPtr, rows*half*4)
 			headsArg, kvHeadsArg := int32(qHeads), int32(cfg.KVHeads)

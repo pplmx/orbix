@@ -54,6 +54,9 @@ type DeviceAttentionConfig struct {
 	// GELU selects Gemma's tanh-approximated GELU feed-forward gate instead of SiLU. The CPU
 	// path activates through Config.activateGate, so a device mode must use the same curve.
 	GELU bool
+	// QKNorm makes every q/k head pass through Qwen3's per-head RMSNorm before RoPE, matching
+	// llama.normQK. The device kernels need the per-layer q/k norm weights.
+	QKNorm bool
 }
 
 // DeviceAttentionLayer is one layer's weights and biases for the device attention path. QKV must
@@ -79,9 +82,12 @@ type DeviceAttentionLayer struct {
 	// attention. The CPU path tracks the same number in llama.windowFor; a device mode that
 	// ignored it would attend over more keys than the model allows.
 	Window int
-	QBias  []float32
-	KBias  []float32
-	VBias  []float32
+	// QNorm and KNorm are the per-layer q/k head norm weights; nil unless QKNorm is set.
+	QNorm []float32
+	KNorm []float32
+	QBias []float32
+	KBias []float32
+	VBias []float32
 }
 
 type deviceAttentionState struct {
@@ -100,6 +106,7 @@ type deviceAttentionState struct {
 	siluRowsK    *cuda.Kernel
 	geluK        *cuda.Kernel
 	geluRowsK    *cuda.Kernel
+	qkNormK      *cuda.Kernel
 	rmsK         *cuda.Kernel
 	residualK    *cuda.Kernel
 
@@ -144,6 +151,8 @@ type deviceAttentionLayerState struct {
 	ffnNorm      cuda.Buffer
 	attnPostNorm cuda.Buffer
 	ffnPostNorm  cuda.Buffer
+	qNorm        cuda.Buffer
+	kNorm        cuda.Buffer
 	window       int
 	qb           cuda.Buffer
 	kb           cuda.Buffer
@@ -212,6 +221,7 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 			{"silu_mul_rows", &state.siluRowsK},
 			{"gelu_mul", &state.geluK},
 			{"gelu_mul_rows", &state.geluRowsK},
+			{"qk_norm_rows", &state.qkNormK},
 			{"rmsnorm", &state.rmsK},
 			{"residual_add", &state.residualK},
 		}
@@ -422,6 +432,17 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 					if ls.ffnPostNorm, err = st.ctx.Upload(float32Bytes(layer.FFNPostNorm[:cfg.Hidden])); err != nil {
 						return fmt.Errorf("qmat: upload layer %d FFN post-norm: %w", i, err)
 					}
+				}
+			}
+			if cfg.QKNorm {
+				if len(layer.QNorm) < cfg.HeadDim || len(layer.KNorm) < cfg.HeadDim {
+					return fmt.Errorf("qmat: device layer %d q/k norm weights are short", i)
+				}
+				if ls.qNorm, err = st.ctx.Upload(float32Bytes(layer.QNorm[:cfg.HeadDim])); err != nil {
+					return fmt.Errorf("qmat: upload layer %d q norm: %w", i, err)
+				}
+				if ls.kNorm, err = st.ctx.Upload(float32Bytes(layer.KNorm[:cfg.HeadDim])); err != nil {
+					return fmt.Errorf("qmat: upload layer %d k norm: %w", i, err)
 				}
 			}
 			kvBytes := cfg.MaxSeqs * cfg.KVHeads * cfg.MaxPos * cfg.HeadDim * 4
@@ -651,6 +672,9 @@ func (g *GPU) DeviceForward(seq, pos int, x []float32, cos, sin [][]float32) ([]
 			if err := st.rowQKVBias(qkvPtr, ls.qb.Ptr(), ls.kb.Ptr(), ls.vb.Ptr(), qdim, kvdim); err != nil {
 				return err
 			}
+			if err := st.launchQKNorm(ls, qkvPtr, 1, cfg.Heads, cfg.KVHeads, cfg.HeadDim, qdim+2*kvdim); err != nil {
+				return err
+			}
 			cosPtr := devOff(st.attn.ropeDev.Ptr(), l*half*4)
 			sinPtr := devOff(st.attn.ropeDev.Ptr(), (cfg.Layers+l)*half*4)
 			if err := st.rowRoPE(qkvPtr, cosPtr, sinPtr, qdim, cfg.Heads, cfg.KVHeads,
@@ -869,6 +893,9 @@ func (g *GPU) DeviceForwardBatch(seqs, poses []int, x []float32, cos, sin [][][]
 			if err := st.batchQKVBias(qkvPtr, ls.qb.Ptr(), ls.kb.Ptr(), ls.vb.Ptr(), n, qdim, kvdim); err != nil {
 				return err
 			}
+			if err := st.launchQKNorm(ls, qkvPtr, n, cfg.Heads, cfg.KVHeads, cfg.HeadDim, qkvStride); err != nil {
+				return err
+			}
 			cosPtr := devOff(b.rope.Ptr(), l*perLayer*4)
 			sinPtr := devOff(cosPtr, n*half*4)
 			if err := st.batchRoPE(qkvPtr, cosPtr, sinPtr, n, cfg.Heads, cfg.KVHeads,
@@ -1044,7 +1071,7 @@ func (st *deviceAttentionState) close(ctx *cuda.Context) error {
 		}
 	}
 	for _, ls := range st.layers {
-		for _, buf := range []cuda.Buffer{ls.qb, ls.kb, ls.vb, ls.attnNorm, ls.ffnNorm, ls.attnPostNorm, ls.ffnPostNorm, ls.kKV, ls.vKV} {
+		for _, buf := range []cuda.Buffer{ls.qb, ls.kb, ls.vb, ls.attnNorm, ls.ffnNorm, ls.attnPostNorm, ls.ffnPostNorm, ls.qNorm, ls.kNorm, ls.kKV, ls.vKV} {
 			if buf.Size() > 0 {
 				if err := ctx.Free(buf); err != nil {
 					errs = append(errs, err)

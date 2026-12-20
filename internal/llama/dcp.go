@@ -111,6 +111,7 @@ func (m *Model) enableDCP(devices []int) error {
 				FFN: cfg.FFN, QHeads: qPer, QStart: 0, Window: windowFor(cfg, l),
 				AttnNorm: layer.attnNorm, FFNNorm: layer.ffnNorm,
 				AttnPostNorm: layer.attnPostNorm, FFNPostNorm: layer.ffnPostNorm,
+				QNorm: layer.qNorm, KNorm: layer.kNorm,
 				QBias: qb, KBias: kb, VBias: vb,
 			})
 		}
@@ -123,6 +124,7 @@ func (m *Model) enableDCP(devices []int) error {
 			Softcap:   cfg.AttnSoftcap,
 			PostNorms: cfg.PostNorms,
 			GELU:      cfg.FFNAct == ffnGELU,
+			QKNorm:    cfg.QKNorm,
 			Epsilon:   cfg.RMSNormEps, NeoX: m.rope.layout == RopeNeox,
 		}
 		if final {

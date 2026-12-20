@@ -160,6 +160,9 @@ type tinyConfig struct {
 	// arch overrides general.architecture; empty keeps "llama". It lets a device fixture pick
 	// an architecture whose archSpec carries a feature (for example gemma2's PostNorms).
 	arch string
+	// qkNorm writes the per-head attn_q_norm/attn_k_norm weights so a fixture can exercise the
+	// Qwen3-style QK normalization path; it pairs with arch "qwen3".
+	qkNorm bool
 }
 
 func (c tinyConfig) headDim() int { return c.hidden / c.heads }
@@ -167,9 +170,12 @@ func (c tinyConfig) headDim() int { return c.hidden / c.heads }
 func (c tinyConfig) kvs() []kv {
 	arch := c.arch
 	if arch == "" {
-		if c.postNorms {
+		switch {
+		case c.qkNorm:
+			arch = "qwen3"
+		case c.postNorms:
 			arch = "gemma2"
-		} else {
+		default:
 			arch = "llama"
 		}
 	}
@@ -372,6 +378,12 @@ func (c tinyConfig) tensors() []gguf.TensorInfo {
 			gguf.TensorInfo{Name: p + "attn_output.weight", Dims: []uint64{h, h}, Type: gguf.F32},
 			gguf.TensorInfo{Name: p + "ffn_norm.weight", Dims: []uint64{h}, Type: gguf.F32},
 		)
+		if c.qkNorm {
+			out = append(out,
+				gguf.TensorInfo{Name: p + "attn_q_norm.weight", Dims: []uint64{uint64(c.headDim())}, Type: gguf.F32},
+				gguf.TensorInfo{Name: p + "attn_k_norm.weight", Dims: []uint64{uint64(c.headDim())}, Type: gguf.F32},
+			)
+		}
 		// Post-norm tensors belong to both dense and MoE layers; add them before the expert
 		// branch so a post-norm MoE fixture does not skip them.
 		if c.postNorms {

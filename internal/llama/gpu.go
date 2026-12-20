@@ -342,9 +342,6 @@ func validateDeviceAttentionModel(cfg Config, mode string) error {
 // and the expert-parallel attention path: EP supplies its own MoE FFN, so only the layer features
 // the device attention kernels cannot express are refused there.
 func validateDeviceAttentionLayers(cfg Config, mode string) error {
-	if cfg.QKNorm {
-		return fmt.Errorf("llama: %s does not implement QK normalization", mode)
-	}
 	return nil
 }
 
@@ -381,6 +378,8 @@ func (m *Model) enableDeviceAttention() error {
 			FFNNorm:      layer.ffnNorm,
 			AttnPostNorm: layer.attnPostNorm,
 			FFNPostNorm:  layer.ffnPostNorm,
+			QNorm:        layer.qNorm,
+			KNorm:        layer.kNorm,
 			QBias:        layer.qBias,
 			KBias:        layer.kBias,
 			VBias:        layer.vBias,
@@ -410,6 +409,7 @@ func (m *Model) enableDeviceAttention() error {
 		Softcap:    cfg.AttnSoftcap,
 		PostNorms:  cfg.PostNorms,
 		GELU:       cfg.FFNAct == ffnGELU,
+		QKNorm:     cfg.QKNorm,
 		NeoX:       neoX,
 	}, layers); err != nil {
 		return fmt.Errorf("llama: %w", err)
@@ -561,6 +561,8 @@ func (m *Model) enablePP(devices []int) error {
 				FFNNorm:      layer.ffnNorm,
 				AttnPostNorm: layer.attnPostNorm,
 				FFNPostNorm:  layer.ffnPostNorm,
+				QNorm:        layer.qNorm,
+				KNorm:        layer.kNorm,
 				QBias:        layer.qBias,
 				KBias:        layer.kBias,
 				VBias:        layer.vBias,
@@ -582,6 +584,7 @@ func (m *Model) enablePP(devices []int) error {
 			Softcap:   cfg.AttnSoftcap,
 			PostNorms: cfg.PostNorms,
 			GELU:      cfg.FFNAct == ffnGELU,
+			QKNorm:    cfg.QKNorm,
 			Epsilon:   cfg.RMSNormEps,
 			NeoX:      m.rope.layout == RopeNeox,
 		}

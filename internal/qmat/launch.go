@@ -1,6 +1,7 @@
 package qmat
 
 import (
+	"fmt"
 	"unsafe"
 
 	"github.com/pplmx/orbix/internal/cuda"
@@ -90,6 +91,27 @@ func (st *gpuState) batchRoPE(qkv, cosPtr, sinPtr cuda.DevicePtr, rows, qHeads, 
 			unsafe.Pointer(&rowsArg), unsafe.Pointer(&qHeadsArg), unsafe.Pointer(&kvHeadsArg),
 			unsafe.Pointer(&headDimArg), unsafe.Pointer(&ropeDimArg), unsafe.Pointer(&neoxArg),
 			unsafe.Pointer(&strideArg)})
+}
+
+// launchQKNorm applies Qwen3's per-head q/k RMSNorm to the q and k heads of every row in qkv.
+// It runs after the q/k/v bias and before RoPE, the same order as llama.attentionBatch. A
+// no-op unless the model config sets QKNorm.
+func (st *gpuState) launchQKNorm(ls *deviceAttentionLayerState, qkv cuda.DevicePtr, rows, qHeads, kvHeads, headDim, stride int) error {
+	if !st.attn.cfg.QKNorm {
+		return nil
+	}
+	if ls.qNorm.Size() == 0 || ls.kNorm.Size() == 0 {
+		return fmt.Errorf("qmat: qk-norm is enabled but the layer has no q/k norm weights")
+	}
+	rowsArg, qHeadsArg, kvHeadsArg := int32(rows), int32(qHeads), int32(kvHeads)
+	headDimArg, strideArg := int32(headDim), int32(stride)
+	epsArg := st.rmsNormEpsilon()
+	total := rows * (qHeads + kvHeads)
+	return st.attn.qkNormK.LaunchOn(st.fast.stream,
+		cuda.Dim3{X: uint32(total), Y: 1, Z: 1}, cuda.Dim3{X: 256, Y: 1, Z: 1},
+		[]unsafe.Pointer{unsafe.Pointer(&qkv), unsafe.Pointer(&ls.qNorm), unsafe.Pointer(&ls.kNorm),
+			unsafe.Pointer(&rowsArg), unsafe.Pointer(&qHeadsArg), unsafe.Pointer(&kvHeadsArg),
+			unsafe.Pointer(&headDimArg), unsafe.Pointer(&strideArg), unsafe.Pointer(&epsArg)})
 }
 
 // rowKVAppend appends one row's k/v into a sequence's device KV slot.

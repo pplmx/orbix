@@ -929,3 +929,97 @@ func TestAttentionWindowKernel(t *testing.T) {
 		t.Fatal("window kept the oldest positions instead of the newest")
 	}
 }
+
+// TestQKNormKernel checks qk_norm_rows against a CPU RMSNorm per head: q and k heads are
+// normalized with their own weight, v is untouched, and the row stride puts k after all q heads.
+func TestQKNormKernel(t *testing.T) {
+	ctx := openTestContext(t)
+	module, err := ctx.LoadPTX(cuda.AttentionPTX())
+	if err != nil {
+		t.Fatalf("LoadPTX(AttentionPTX): %v", err)
+	}
+	t.Cleanup(func() { _ = module.Close() })
+	kernel, err := module.Kernel("qk_norm_rows")
+	if err != nil {
+		t.Fatalf("Kernel(qk_norm_rows): %v", err)
+	}
+	const (
+		rows, qHeads, kvHeads, headDim = 2, 3, 1, 4
+		eps                            = 1e-5
+	)
+	qdim, kvdim := qHeads*headDim, kvHeads*headDim
+	stride := qdim + 2*kvdim
+	qWeight := []float32{1.1, 0.9, 1.2, 0.8}
+	kWeight := []float32{0.7, 1.3, 0.85, 1.15}
+	qkv := make([]float32, rows*stride)
+	for i := range qkv {
+		qkv[i] = float32((i*7)%13-6) * 0.35
+	}
+	// v must stay bit-identical; copy before the kernel runs.
+	vBefore := append([]float32(nil), qkv...)
+	rms := func(x []float32, w []float32) {
+		var ss float32
+		for _, v := range x {
+			ss += v * v
+		}
+		scale := float32(math.Sqrt(float64(ss/float32(headDim) + eps)))
+		for i := range x {
+			x[i] = x[i] / scale * w[i]
+		}
+	}
+	for r := range rows {
+		for h := range qHeads {
+			rms(qkv[r*stride+h*headDim:r*stride+(h+1)*headDim], qWeight)
+		}
+		for h := range kvHeads {
+			off := r*stride + qdim + h*headDim
+			rms(qkv[off:off+headDim], kWeight)
+		}
+	}
+	upload := func(v []float32) cuda.Buffer {
+		b, err := ctx.Upload(float32sToBytes(v))
+		if err != nil {
+			t.Fatalf("upload: %v", err)
+		}
+		t.Cleanup(func() { _ = ctx.Free(b) })
+		return b
+	}
+	qkvBuf := upload(append([]float32(nil), vBefore...))
+	wqBuf, wkBuf := upload(qWeight), upload(kWeight)
+	qkvPtr := qkvBuf.Ptr()
+	qwPtr, kwPtr := wqBuf.Ptr(), wkBuf.Ptr()
+	rowsArg, qHeadsArg, kvHeadsArg := int32(rows), int32(qHeads), int32(kvHeads)
+	headDimArg, strideArg, epsArg := int32(headDim), int32(stride), float32(eps)
+	if err := kernel.Launch(cuda.Dim3{X: uint32(rows * (qHeads + kvHeads)), Y: 1, Z: 1},
+		cuda.Dim3{X: 256, Y: 1, Z: 1},
+		[]unsafe.Pointer{unsafe.Pointer(&qkvPtr), unsafe.Pointer(&qwPtr), unsafe.Pointer(&kwPtr),
+			unsafe.Pointer(&rowsArg), unsafe.Pointer(&qHeadsArg), unsafe.Pointer(&kvHeadsArg),
+			unsafe.Pointer(&headDimArg), unsafe.Pointer(&strideArg), unsafe.Pointer(&epsArg)}); err != nil {
+		t.Fatalf("qk_norm_rows: %v", err)
+	}
+	if err := ctx.Sync(); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	raw := make([]byte, len(qkv)*4)
+	if err := ctx.CopyFrom(qkvBuf, raw); err != nil {
+		t.Fatalf("download: %v", err)
+	}
+	got := decodeFloat32s(raw)
+	for i := range qkv {
+		if diff := math.Abs(float64(got[i] - qkv[i])); diff > 1e-4 {
+			t.Fatalf("qkv[%d] = %v, want %v (diff %g)", i, got[i], qkv[i], diff)
+		}
+	}
+	// The seeded values must have changed somewhere, or the assertion above would pass on a
+	// no-op kernel.
+	changed := false
+	for i := range got {
+		if got[i] != vBefore[i] {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		t.Fatal("qk_norm_rows left the buffer unchanged")
+	}
+}

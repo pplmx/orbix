@@ -120,9 +120,9 @@ breakdown.
 to eight live sequences, and is explicitly **not bit-exact**. On the dense single-device path and
 PP/TP/DCP it also keeps the whole layer (RMSNorm/residual, qkv/o, FFN and final norm/lm_head) on
 the device; on EP rank 0 owns the device attention/KV while the expert FFN stays on the owner
-ranks. It implements attention softcap (tanh(score/cap)*cap), Gemma's post-norms, per-layer
-sliding windows and the GELU gate; it refuses QK normalization and a dense model
-with mixture-of-experts layers outside EP; sampling remains on the host. The dense
+ranks. It implements attention softcap (tanh(score/cap)*cap), Qwen3's per-head QK normalization,
+Gemma's post-norms, per-layer sliding windows and the GELU gate; it refuses a dense model with
+mixture-of-experts layers outside EP; sampling remains on the host. The dense
 single-device path also prefills on the GPU, as do PP, TP, DCP and EP (EP's prefill runs each
 layer's attention on rank 0 and each selected expert on its owner); only a prefix-indexed cache
 keeps the CPU prefill because its shared blocks are host KV, then uploads the KV to the device.

@@ -271,7 +271,6 @@ func TestValidateDeviceAttentionModelNamesEveryUnsupportedFeature(t *testing.T) 
 		cfg  Config
 		want string
 	}{
-		{"qk norm", func() Config { c := base; c.QKNorm = true; return c }(), "QK normalization"},
 		{"experts", func() Config { c := base; c.Experts = 4; return c }(), "mixed-expert"},
 	}
 	for _, tt := range tests {
@@ -299,13 +298,18 @@ func TestValidateDeviceAttentionLayersForEP(t *testing.T) {
 		!strings.Contains(err.Error(), "mixed-expert") {
 		t.Fatalf("dense whole-layer validation = %v, want the mixed-expert refusal", err)
 	}
+	// Every feature the attention kernels now implement must pass the shared gate; only the
+	// dense MoE refusal (checked above) remains on validateDeviceAttentionModel.
 	for name, mutate := range map[string]func(*Config){
-		"qk norm": func(c *Config) { c.QKNorm = true },
+		"qk norm":        func(c *Config) { c.QKNorm = true },
+		"post norms":     func(c *Config) { c.PostNorms = true },
+		"sliding window": func(c *Config) { c.WindowLen = 16 },
+		"softcap":        func(c *Config) { c.AttnSoftcap = 30 },
 	} {
 		cfg := base
 		mutate(&cfg)
-		if err := validateDeviceAttentionLayers(cfg, "expert parallel"); err == nil {
-			t.Errorf("%s was accepted for EP device attention", name)
+		if err := validateDeviceAttentionLayers(cfg, "expert parallel"); err != nil {
+			t.Errorf("%s was rejected for EP device attention: %v", name, err)
 		}
 	}
 }
@@ -1236,4 +1240,279 @@ func TestParallelPostNormsFixtures(t *testing.T) {
 			compareLogits(t, mode+" post-norm step", append([]float32(nil), wantStep...), out)
 		})
 	}
+}
+
+// TestGPUFullQKNormFixture runs the whole-layer device path on a synthetic qwen3 fixture, whose
+// architecture sets QKNorm. The CPU reference and GPUFull must agree on prefill and decode,
+// which pins the per-head q/k RMSNorm that runs before RoPE in the CPU path.
+func TestGPUFullQKNormFixture(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !cublas.Available() {
+		t.Skip("GPUFull requires libcublas.so.12")
+	}
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64, qkNorm: true}
+	path := writeQuantizedTiny(t, c, denseProjections(c.layers))
+	ref, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	if !ref.Config().QKNorm {
+		t.Fatalf("fixture did not load as a QK-norm model: %+v", ref.Config())
+	}
+	cfg := ref.Config()
+	prompt := make([]int32, 8)
+	for i := range prompt {
+		prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+	refCache, err := NewKVCache(cfg, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := ref.Prefill(refCache, prompt, 0)
+	if err != nil {
+		t.Fatalf("reference prefill: %v", err)
+	}
+	dev := gpuTestDevice(t)
+	m, err := NewWithOptions(path, Options{Workers: 4, GPUDevice: &dev, GPUFast: true, GPUFull: true, gpuAll: true})
+	if err != nil {
+		t.Fatalf("GPUFull qk-norm load: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	cache, err := NewKVCache(cfg, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := m.Prefill(cache, prompt, 0)
+	if err != nil {
+		t.Fatalf("GPUFull qk-norm prefill: %v", err)
+	}
+	compareLogits(t, "GPUFull qk-norm prefill", want, got)
+	token := argmax(want)
+	wantStep, err := ref.DecodeStep([]Cache{refCache}, []int32{token})
+	if err != nil {
+		t.Fatalf("reference step: %v", err)
+	}
+	out, err := m.DecodeStep([]Cache{cache}, []int32{token})
+	if err != nil {
+		t.Fatalf("GPUFull qk-norm step: %v", err)
+	}
+	compareLogits(t, "GPUFull qk-norm step", append([]float32(nil), wantStep...), out)
+
+	// A two-sequence batch decode exercises the batched q/k norm path.
+	prompts := [][]int32{prompt, make([]int32, 8)}
+	for i := range prompts[1] {
+		prompts[1][i] = int32((i*5 + 1) % cfg.VocabSize)
+	}
+	refPair, devPair := make([]Cache, 2), make([]Cache, 2)
+	for i := range 2 {
+		refPair[i], _ = NewKVCache(cfg, 128)
+		devPair[i], _ = NewKVCache(cfg, 128)
+		if _, err := ref.Prefill(refPair[i], prompts[i], 0); err != nil {
+			t.Fatalf("reference pair prefill %d: %v", i, err)
+		}
+		if _, err := m.Prefill(devPair[i], prompts[i], 0); err != nil {
+			t.Fatalf("GPUFull pair prefill %d: %v", i, err)
+		}
+	}
+	pairTokens := []int32{argmax(want), int32(cfg.VocabSize - 1)}
+	wantPair, err := ref.DecodeStep(refPair, append([]int32(nil), pairTokens...))
+	if err != nil {
+		t.Fatalf("reference batch step: %v", err)
+	}
+	gotPair, err := m.DecodeStep(devPair, append([]int32(nil), pairTokens...))
+	if err != nil {
+		t.Fatalf("GPUFull qk-norm batch step: %v", err)
+	}
+	compareLogits(t, "GPUFull qk-norm batch step", append([]float32(nil), wantPair...), gotPair)
+}
+
+// TestExpertParallelGPUFullQKNormFixture runs the EP GPUFull attention path on a synthetic qwen3
+// fixture, covering the per-layer q/k norm before RoPE on rank 0 with an MoE FFN.
+func TestExpertParallelGPUFullQKNormFixture(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !cublas.Available() {
+		t.Skip("EP fast path requires libcublas.so.12")
+	}
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64,
+		experts: 4, used: 2, qkNorm: true}
+	encodings := denseProjections(c.layers)
+	for i := range c.layers {
+		encodings[fmt.Sprintf("blk.%d.ffn_gate_inp.weight", i)] = gguf.Q4_0
+	}
+	path := writeQuantizedTiny(t, c, encodings)
+	ref, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	if !ref.Config().QKNorm {
+		t.Fatal("fixture did not load as a QK-norm model")
+	}
+	cfg := ref.Config()
+	prompt := make([]int32, 8)
+	for i := range prompt {
+		prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+	refCache, err := NewKVCache(cfg, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := ref.Prefill(refCache, prompt, 0)
+	if err != nil {
+		t.Fatalf("reference prefill: %v", err)
+	}
+	devices := gpuParallelDevices(t, 2)[:2]
+	ep, err := NewWithOptions(path, Options{Workers: 4, GPUFast: true, GPUDevices: devices, Parallel: "ep", GPUFull: true})
+	if err != nil {
+		t.Fatalf("EP GPUFull qk-norm load: %v", err)
+	}
+	t.Cleanup(func() { _ = ep.Close() })
+	cache, err := NewKVCache(cfg, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ep.ReleaseDeviceKV(cache)
+	got, err := ep.Prefill(cache, prompt, 0)
+	if err != nil {
+		t.Fatalf("EP GPUFull qk-norm prefill: %v", err)
+	}
+	compareLogits(t, "EP GPUFull qk-norm prefill", want, got)
+	token := argmax(want)
+	wantStep, err := ref.DecodeStep([]Cache{refCache}, []int32{token})
+	if err != nil {
+		t.Fatalf("reference step: %v", err)
+	}
+	out, err := ep.DecodeStep([]Cache{cache}, []int32{token})
+	if err != nil {
+		t.Fatalf("EP GPUFull qk-norm step: %v", err)
+	}
+	compareLogits(t, "EP GPUFull qk-norm step", append([]float32(nil), wantStep...), out)
+}
+
+// TestParallelQKNormFixtures runs PP and TP on the qwen3 QK-norm fixture.
+func TestParallelQKNormFixtures(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !cublas.Available() {
+		t.Skip("GPUFull requires libcublas.so.12")
+	}
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64, qkNorm: true}
+	path := writeQuantizedTiny(t, c, denseProjections(c.layers))
+	ref, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	if !ref.Config().QKNorm {
+		t.Fatal("fixture did not load as a QK-norm model")
+	}
+	cfg := ref.Config()
+	prompt := make([]int32, 8)
+	for i := range prompt {
+		prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+	devices := gpuParallelDevices(t, 2)[:2]
+	for _, mode := range []string{"pp", "tp"} {
+		t.Run(mode, func(t *testing.T) {
+			refCache, err := NewKVCache(cfg, 128)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := ref.Prefill(refCache, prompt, 0)
+			if err != nil {
+				t.Fatalf("reference prefill: %v", err)
+			}
+			m, err := NewWithOptions(path, Options{Workers: 4, GPUFast: true, GPUFull: true,
+				GPUDevices: devices, Parallel: mode})
+			if err != nil {
+				t.Fatalf("%s qk-norm load: %v", mode, err)
+			}
+			t.Cleanup(func() { _ = m.Close() })
+			cache, err := NewKVCache(cfg, 128)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := m.Prefill(cache, prompt, 0)
+			if err != nil {
+				t.Fatalf("%s qk-norm prefill: %v", mode, err)
+			}
+			compareLogits(t, mode+" qk-norm prefill", want, got)
+			token := argmax(want)
+			wantStep, err := ref.DecodeStep([]Cache{refCache}, []int32{token})
+			if err != nil {
+				t.Fatalf("reference step: %v", err)
+			}
+			out, err := m.DecodeStep([]Cache{cache}, []int32{token})
+			if err != nil {
+				t.Fatalf("%s qk-norm step: %v", mode, err)
+			}
+			compareLogits(t, mode+" qk-norm step", append([]float32(nil), wantStep...), out)
+		})
+	}
+}
+
+// TestDecodeContextParallelQKNormFixture runs DCP2 on the qwen3 QK-norm fixture, covering the
+// sharded q/k heads' per-head norm before each rank's RoPE.
+func TestDecodeContextParallelQKNormFixture(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !nccl.Available() {
+		t.Skip("DCP requires libnccl.so.2")
+	}
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64, qkNorm: true}
+	path := writeQuantizedTiny(t, c, denseProjections(c.layers))
+	ref, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	if !ref.Config().QKNorm {
+		t.Fatal("fixture did not load as a QK-norm model")
+	}
+	cfg := ref.Config()
+	prompt := make([]int32, 8)
+	for i := range prompt {
+		prompt[i] = int32((i*5 + 3) % cfg.VocabSize)
+	}
+	refCache, err := NewKVCache(cfg, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := ref.Prefill(refCache, prompt, 0)
+	if err != nil {
+		t.Fatalf("reference prefill: %v", err)
+	}
+	devices := gpuParallelDevices(t, 2)[:2]
+	dcp, err := NewWithOptions(path, Options{Workers: 4, GPUFast: true, GPUFull: true,
+		GPUDevices: devices, Parallel: "dcp"})
+	if err != nil {
+		t.Fatalf("DCP qk-norm load: %v", err)
+	}
+	t.Cleanup(func() { _ = dcp.Close() })
+	cache, err := NewKVCache(cfg, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := dcp.Prefill(cache, prompt, 0)
+	if err != nil {
+		t.Fatalf("DCP qk-norm prefill: %v", err)
+	}
+	compareLogits(t, "DCP qk-norm prefill", want, got)
+	token := argmax(want)
+	wantStep, err := ref.DecodeStep([]Cache{refCache}, []int32{token})
+	if err != nil {
+		t.Fatalf("reference step: %v", err)
+	}
+	out, err := dcp.DecodeStep([]Cache{cache}, []int32{token})
+	if err != nil {
+		t.Fatalf("DCP qk-norm step: %v", err)
+	}
+	compareLogits(t, "DCP qk-norm step", append([]float32(nil), wantStep...), out)
 }

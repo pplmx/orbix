@@ -93,6 +93,9 @@ func (g *GPU) DeviceAttentionPrefillLayer(seq, start, layer, rows int, x []float
 				unsafe.Pointer(&rowsArg), unsafe.Pointer(&qdimArg), unsafe.Pointer(&kvdimArg)}); err != nil {
 			return err
 		}
+		if err := st.launchQKNorm(ls, qkvPtr, rows, qHeads, cfg.KVHeads, cfg.HeadDim, qkvStride); err != nil {
+			return err
+		}
 		cosPtr := pf.rope.Slice(base*4, rows*half*4).Ptr()
 		sinPtr := pf.rope.Slice((base+rows*half)*4, rows*half*4).Ptr()
 		headsArg, kvHeadsArg := int32(qHeads), int32(cfg.KVHeads)
@@ -243,6 +246,9 @@ func (g *GPU) DeviceAttentionForwardLayer(seq, pos, layer int, x, cos, sin []flo
 		}
 		qkvPtr := st.attn.qkvBuf.Ptr()
 		if err := st.rowQKVBias(qkvPtr, ls.qb.Ptr(), ls.kb.Ptr(), ls.vb.Ptr(), qdim, kvdim); err != nil {
+			return err
+		}
+		if err := st.launchQKNorm(ls, qkvPtr, 1, qHeads, cfg.KVHeads, cfg.HeadDim, qdim+2*kvdim); err != nil {
 			return err
 		}
 		cosPtr := st.attn.ropeDev.Ptr() + cuda.DevicePtr(base*4)
@@ -402,6 +408,9 @@ func (g *GPU) DeviceAttentionForwardBatchLayer(seqs, poses []int, layer int, x [
 		}
 		qkvPtr := b.qkv.Ptr()
 		if err := st.batchQKVBias(qkvPtr, ls.qb.Ptr(), ls.kb.Ptr(), ls.vb.Ptr(), n, qdim, kvdim); err != nil {
+			return err
+		}
+		if err := st.launchQKNorm(ls, qkvPtr, n, qHeads, cfg.KVHeads, cfg.HeadDim, qkvStride); err != nil {
 			return err
 		}
 		cosPtr := b.rope.Slice(base*4, n*half*4).Ptr()

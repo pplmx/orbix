@@ -368,10 +368,9 @@ type Options struct {
 	// attention, normalization and sampling on the CPU. See llama.Options.GPUFast.
 	GPUFast bool
 
-	// GPUFull keeps the whole decode layer on the device. It requires GPUFast, is
-	// non-bit-exact, and refuses QK normalization; a dense FFN stays on the device while an EP
-	// layer sends its FFN to the expert ranks and runs attention/KV on rank 0. See
-	// llama.Options.GPUFull.
+	// GPUFull keeps the whole decode layer on the device. It requires GPUFast and is
+	// non-bit-exact; a dense FFN stays on the device while an EP layer sends its FFN to the
+	// expert ranks and runs attention/KV on rank 0. See llama.Options.GPUFull.
 	GPUFull bool
 
 	// GPUDevices selects the devices for the multi-device strategy in Parallel. It requires

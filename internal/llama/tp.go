@@ -223,6 +223,8 @@ func (m *Model) enableTP(devices []int) error {
 				FFNNorm:      layer.ffnNorm,
 				AttnPostNorm: layer.attnPostNorm,
 				FFNPostNorm:  layer.ffnPostNorm,
+				QNorm:        layer.qNorm,
+				KNorm:        layer.kNorm,
 				QBias:        qb,
 				KBias:        kb,
 				VBias:        vb,
@@ -248,6 +250,7 @@ func (m *Model) enableTP(devices []int) error {
 			Softcap:   cfg.AttnSoftcap,
 			PostNorms: cfg.PostNorms,
 			GELU:      cfg.FFNAct == ffnGELU,
+			QKNorm:    cfg.QKNorm,
 			Epsilon:   cfg.RMSNormEps,
 			NeoX:      m.rope.layout == RopeNeox,
 		}

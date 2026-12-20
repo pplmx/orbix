@@ -262,6 +262,51 @@ extern "C" __global__ void silu_mul(float* gate_up, int ffn) {
     gate_up[i] = silu * gate_up[ffn + i];
 }
 
+// qk_norm_rows applies Qwen3's per-head RMSNorm to every query and key head in place. The qkv
+// buffer is [rows, qStride] with q at offset 0 (qHeads heads), k at qHeads*headDim (kvHeads
+// heads) and v after; only q and k are normalized, with one shared weight vector per layer.
+// Each block owns one (row, head) pair.
+extern "C" __global__ void qk_norm_rows(float* qkv, const float* qWeight, const float* kWeight,
+                                        int rows, int qHeads, int kvHeads, int headDim,
+                                        int qStride, float eps) {
+    long long idx = (long long)blockIdx.x;
+    long long total = (long long)rows * (qHeads + kvHeads);
+    if (idx >= total) {
+        return;
+    }
+    int r = (int)(idx / (qHeads + kvHeads));
+    int h = (int)(idx % (qHeads + kvHeads));
+    float* x;
+    const float* weight;
+    if (h < qHeads) {
+        x = qkv + (long long)r * qStride + (long long)h * headDim;
+        weight = qWeight;
+    } else {
+        x = qkv + (long long)r * qStride + (long long)qHeads * headDim + (long long)(h - qHeads) * headDim;
+        weight = kWeight;
+    }
+    int tid = threadIdx.x;
+    int nthreads = blockDim.x;
+    float ss = 0.0f;
+    for (int i = tid; i < headDim; i += nthreads) {
+        float v = x[i];
+        ss += v * v;
+    }
+    __shared__ float red[256];
+    red[tid] = ss;
+    __syncthreads();
+    for (int stride = nthreads / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            red[tid] += red[tid + stride];
+        }
+        __syncthreads();
+    }
+    float scale = rsqrtf(red[0] / headDim + eps);
+    for (int i = tid; i < headDim; i += nthreads) {
+        x[i] = x[i] * scale * weight[i];
+    }
+}
+
 // gelu_mul is silu_mul with Gemma's tanh-approximated GELU: the gate half of [gate | up]
 // becomes gelu(gate) * up. The constants match kernel.GELU (sqrt(2/pi), 0.044715).
 extern "C" __global__ void gelu_mul(float* gate_up, int ffn) {

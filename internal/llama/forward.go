@@ -252,8 +252,8 @@ type Options struct {
 	// dense whole-layer path also runs RMSNorm, qkv/o, the FFN segment, residual adds and the
 	// final norm/lm_head on the device, including a batched device prefill. EP uses the same
 	// device attention/KV on rank 0, while its mixture-of-experts FFN stays on the expert ranks.
-	// GPUFull requires GPUFast, is explicitly non-bit-exact, and refuses models with QK
-	// normalization. The exact and CPU paths do not see it.
+	// GPUFull requires GPUFast and is explicitly non-bit-exact; a dense mixture-of-experts
+	// model is refused outside EP. The exact and CPU paths do not see it.
 	GPUFull bool
 }
 

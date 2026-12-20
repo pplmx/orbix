@@ -251,6 +251,9 @@ func (st *gpuState) tpAttentionRow(seq, layer, pos int, x, xn, out, cosPtr, sinP
 	if err := st.rowQKVBias(qkvPtr, ls.qb.Ptr(), ls.kb.Ptr(), ls.vb.Ptr(), qdim, kvdim); err != nil {
 		return err
 	}
+	if err := st.launchQKNorm(ls, qkvPtr, 1, ls.qHeads, cfg.KVHeads, cfg.HeadDim, qdim+2*kvdim); err != nil {
+		return err
+	}
 	if err := st.rowRoPE(qkvPtr, cosPtr, sinPtr, qdim, ls.qHeads, cfg.KVHeads,
 		cfg.HeadDim, cfg.RopeDim, cfg.NeoX); err != nil {
 		return err
@@ -719,6 +722,9 @@ func (g *GPU) DeviceTPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][]
 			if err := st.batchQKVBias(qkvPtr, ls.qb.Ptr(), ls.kb.Ptr(), ls.vb.Ptr(), n, qdim, kvdim); err != nil {
 				return err
 			}
+			if err := st.launchQKNorm(ls, qkvPtr, n, ls.qHeads, cfg.KVHeads, cfg.HeadDim, qkvStride); err != nil {
+				return err
+			}
 			cosPtr := devOff(b.rope.Ptr(), l*perLayer*4)
 			sinPtr := devOff(cosPtr, n*half*4)
 			if err := st.batchRoPE(qkvPtr, cosPtr, sinPtr, n, ls.qHeads, cfg.KVHeads,
@@ -1083,6 +1089,9 @@ func (g *GPU) DeviceDCPTokensNCCL(seqs, poses []int, x []float32, cos, sin [][][
 			}
 			qkvPtr := b.qkv.Ptr()
 			if err := st.batchQKVBias(qkvPtr, ls.qb.Ptr(), ls.kb.Ptr(), ls.vb.Ptr(), n, qdim, kvdim); err != nil {
+				return err
+			}
+			if err := st.launchQKNorm(ls, qkvPtr, n, ls.qHeads, cfg.KVHeads, cfg.HeadDim, qkvStride); err != nil {
 				return err
 			}
 			cosPtr := devOff(b.rope.Ptr(), l*perLayer*4)

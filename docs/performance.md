@@ -2386,9 +2386,8 @@ the same runs was 54.3-54.8 (b1), 55.6-57.6 (b8) and 126.4-129.5 tok/s (prefill)
 - `ORBIX_EP_MODEL=... ORBIX_PP_DEVICES=0,1 ORBIX_BENCH_BATCH=1 go test -run '^$' -count=3 -bench '^BenchmarkExpertParallel(Prefill)?$' -benchtime=2s ./internal/llama`
 - `ORBIX_EP_MODEL=... ORBIX_PP_DEVICES=0,1 ORBIX_BENCH_BATCH=8 go test -run '^$' -count=3 -bench '^BenchmarkExpertParallel/(cpu|ep2|ep2-full)/batch=8$' -benchtime=2s ./internal/llama`
 
-The remaining CPU work in the `ep2-full` arm is the router, residual sum and sampling. Whether the
-MoE exchange or [INFERENCE] one of those host steps now bounds the path needs a profile before a
-communication-overlap change.
+The remaining CPU work in the `ep2-full` arm is the router, residual sum and sampling; the next
+subsection records the profile that decided the P1-2 overlap question.
 
 CLI smoke: EP2 serve answered a completion with 200 and shut down cleanly; the banner names each
 rank's devices and expert ids. Errors are explicit: EP refuses a dense model, a repeated device,
@@ -2397,6 +2396,39 @@ or a rank count outside 2..Experts.
 Limitations and next steps: the 4-rank performance comparison is still unmeasured; moving the
 router to the GPU was tried and reverted (see the router RSI note). The sharding, routing and
 device-attention arithmetic is what this prototype proves.
+
+### EP exchange profile and the P1-2 overlap decision
+
+A CPU profile of the EP2 GPUFull batch-8 decode loop on the idle pair (2026-12-20, commit
+`a0904df`, `-benchtime=30x -count=1 -cpuprofile`; the benchmark run measured 960.9 tok/s and
+1.041 ms/token) puts 32.2% of samples in `ExpertFFNExchangeNCCL` (14.49s of 45.04s). Inside it,
+`Stream.Sync` is 17.7% (7.96s: 3.89s after rank 0 downloads the returned rows, 3.16s in peers'
+final sync, 0.91s after the metadata receive), `epFFNRows` 7.3%, and the three NCCL groups
+together 4.6% (`epGroup`: metadata 0.63s, payload 0.69s, return 0.73s). `runEPGroups` is 2.6% and
+the host plan helpers are well below that.
+
+Rerun with:
+
+```sh
+env CGO_ENABLED=0 ORBIX_EP_MODEL=/tmp/orbix-models/tiny-mixtral-q8.gguf \
+  ORBIX_PP_DEVICES=0,1 ORBIX_BENCH_BATCH=8 go test ./internal/llama -run '^$' \
+  -bench '^BenchmarkExpertParallel/ep2-full/batch=8$' -benchtime=30x -count=1 \
+  -cpuprofile /tmp/ep-full-b8.prof
+```
+
+The profile does not show a host-enqueue or payload-size bottleneck. The exchange already sends
+metadata, payload and return rows to every peer in one NCCL group per phase, so there is no
+per-owner serial enqueue to pipeline; rank 0 sends payload right after metadata without waiting
+for an acknowledgement, and all ranks run their local expert rows inside the same exchange call,
+so peer FFN execution already overlaps rank 0's own local experts. At batch 8 the exchanged
+payload is about 64 KiB per layer (16 routed rows × 1024 hidden × 4 bytes), so chunking rows to
+overlap transfer with compute would add synchronizations without hiding peer FFN time. The
+blocking sync is the data dependency: rank 0 cannot finish the layer before its peers return
+their rows. Hiding that would need cross-layer or cross-sequence pipelining (splitting the batch
+into micro-batches or a second stream with events), which is a larger change with its own
+correctness surface and no evidence here that it would pay. P1-2 therefore closes with this
+profile and no code change; reopen it if a 4-rank or larger-batch profile shows the host groups
+or payload transfer, rather than peer FFN dependency, dominating.
 
 ### EP NCCL exchange versus host dispatch
 

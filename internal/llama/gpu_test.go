@@ -1516,3 +1516,240 @@ func TestDecodeContextParallelQKNormFixture(t *testing.T) {
 	}
 	compareLogits(t, "DCP qk-norm step", append([]float32(nil), wantStep...), out)
 }
+
+// TestGPUFullEmbedMatchesCPU pins the embedding contract under GPUFull: Embed pools the residual
+// stream left in the batch scratch by Prefill, so a device prefill that returns only logits and
+// leaves the token embeddings in b.x would silently produce the wrong vector. The CPU reference
+// and GPUFull must agree within the fast-path tolerance.
+func TestGPUFullEmbedMatchesCPU(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !cublas.Available() {
+		t.Skip("GPUFull requires libcublas.so.12")
+	}
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64}
+	path := writeQuantizedTiny(t, c, denseProjections(c.layers))
+	ref, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	dev := gpuTestDevice(t)
+	m, err := NewWithOptions(path, Options{Workers: 4, GPUDevice: &dev, GPUFast: true, GPUFull: true, gpuAll: true})
+	if err != nil {
+		t.Fatalf("GPUFull load: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	cfg := ref.Config()
+	seqs := [][]int32{
+		{1, 2, 3, 4},
+		{5, 6, 7, 8, 9, 10, 11, 12},
+		{13},
+	}
+	refCaches := make([]Cache, len(seqs))
+	devCaches := make([]Cache, len(seqs))
+	for i := range seqs {
+		refCaches[i], _ = NewKVCache(cfg, 128)
+		devCaches[i], _ = NewKVCache(cfg, 128)
+	}
+	want, err := ref.Embed(refCaches, seqs)
+	if err != nil {
+		t.Fatalf("reference Embed: %v", err)
+	}
+	got, err := m.Embed(devCaches, seqs)
+	if err != nil {
+		t.Fatalf("GPUFull Embed: %v", err)
+	}
+	for i := range seqs {
+		compareLogits(t, fmt.Sprintf("GPUFull embed seq %d", i), want[i], got[i])
+	}
+
+	// A shorter sequence after a longer one must still pool its own rows (batch scratch reuse).
+	refCaches = []Cache{mustCache(t, cfg, 128)}
+	devCaches = []Cache{mustCache(t, cfg, 128)}
+	want, err = ref.Embed(refCaches, [][]int32{{1, 2}})
+	if err != nil {
+		t.Fatalf("reference second Embed: %v", err)
+	}
+	got, err = m.Embed(devCaches, [][]int32{{1, 2}})
+	if err != nil {
+		t.Fatalf("GPUFull second Embed: %v", err)
+	}
+	compareLogits(t, "GPUFull embed after longer batch", want[0], got[0])
+
+	// More sequences than the eight device KV slots must work: Embed releases each slot after
+	// pooling it, so a batch of ten cannot exhaust the table.
+	many := make([][]int32, 10)
+	for i := range many {
+		many[i] = []int32{int32(i + 1), int32((i*3 + 2) % cfg.VocabSize)}
+	}
+	caches := make([]Cache, len(many))
+	for i := range caches {
+		caches[i], _ = NewKVCache(cfg, 128)
+	}
+	got, err = m.Embed(caches, many)
+	if err != nil {
+		t.Fatalf("GPUFull Embed with %d sequences: %v", len(many), err)
+	}
+	if len(got) != len(many) || len(got[0]) != cfg.Hidden {
+		t.Fatalf("many-sequence Embed returned %d vectors of width %d", len(got), len(got[0]))
+	}
+}
+
+// TestParallelEmbedFixtures checks Embed under every parallel GPUFull mode: the device prefill
+// must hand the final residual rows back to the host in each mode, not just the single-GPU one.
+func TestParallelEmbedFixtures(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !cublas.Available() {
+		t.Skip("GPUFull requires libcublas.so.12")
+	}
+	if !nccl.Available() {
+		t.Skip("parallel GPUFull modes require libnccl.so.2")
+	}
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64}
+	path := writeQuantizedTiny(t, c, denseProjections(c.layers))
+	ref, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	cfg := ref.Config()
+	seqs := [][]int32{{1, 2, 3, 4}, {5, 6, 7, 8, 9}}
+	refCaches := make([]Cache, len(seqs))
+	for i := range seqs {
+		refCaches[i], _ = NewKVCache(cfg, 128)
+	}
+	want, err := ref.Embed(refCaches, seqs)
+	if err != nil {
+		t.Fatalf("reference Embed: %v", err)
+	}
+	devices := gpuParallelDevices(t, 2)[:2]
+	for _, mode := range []string{"pp", "tp", "dcp"} {
+		t.Run(mode, func(t *testing.T) {
+			m, err := NewWithOptions(path, Options{Workers: 4, GPUFast: true, GPUFull: true,
+				GPUDevices: devices, Parallel: mode})
+			if err != nil {
+				t.Fatalf("%s load: %v", mode, err)
+			}
+			t.Cleanup(func() { _ = m.Close() })
+			caches := make([]Cache, len(seqs))
+			for i := range seqs {
+				caches[i], _ = NewKVCache(cfg, 128)
+			}
+			got, err := m.Embed(caches, seqs)
+			if err != nil {
+				t.Fatalf("%s Embed: %v", mode, err)
+			}
+			for i := range seqs {
+				compareLogits(t, fmt.Sprintf("%s embed seq %d", mode, i), want[i], got[i])
+			}
+		})
+	}
+}
+
+// TestExpertParallelEmbedFixture checks Embed under EP GPUFull: attention runs on rank 0 and the
+// MoE FFN on the owner ranks, so the residual rows must still come back to the host for pooling.
+func TestExpertParallelEmbedFixture(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !cublas.Available() {
+		t.Skip("EP fast path requires libcublas.so.12")
+	}
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64,
+		experts: 4, used: 2}
+	encodings := denseProjections(c.layers)
+	for i := range c.layers {
+		encodings[fmt.Sprintf("blk.%d.ffn_gate_inp.weight", i)] = gguf.Q4_0
+	}
+	path := writeQuantizedTiny(t, c, encodings)
+	ref, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	cfg := ref.Config()
+	seqs := [][]int32{{1, 2, 3, 4}, {5, 6, 7, 8, 9}}
+	refCaches := make([]Cache, len(seqs))
+	for i := range seqs {
+		refCaches[i], _ = NewKVCache(cfg, 128)
+	}
+	want, err := ref.Embed(refCaches, seqs)
+	if err != nil {
+		t.Fatalf("reference Embed: %v", err)
+	}
+	devices := gpuParallelDevices(t, 2)[:2]
+	ep, err := NewWithOptions(path, Options{Workers: 4, GPUFast: true, GPUDevices: devices, Parallel: "ep", GPUFull: true})
+	if err != nil {
+		t.Fatalf("EP load: %v", err)
+	}
+	t.Cleanup(func() { _ = ep.Close() })
+	caches := make([]Cache, len(seqs))
+	for i := range seqs {
+		caches[i], _ = NewKVCache(cfg, 128)
+	}
+	defer ep.ReleaseDeviceKV(caches[0])
+	defer ep.ReleaseDeviceKV(caches[1])
+	got, err := ep.Embed(caches, seqs)
+	if err != nil {
+		t.Fatalf("EP Embed: %v", err)
+	}
+	for i := range seqs {
+		compareLogits(t, fmt.Sprintf("EP embed seq %d", i), want[i], got[i])
+	}
+}
+
+// TestGPUFullEmbedPagedCache checks Embed under GPUFull with a pooled paged cache, where the
+// prefill falls back to the CPU because shared host KV blocks cannot feed device prefill. The
+// pooled vector must still match the reference and the cache must reset cleanly.
+func TestGPUFullEmbedPagedCache(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !cublas.Available() {
+		t.Skip("GPUFull requires libcublas.so.12")
+	}
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64}
+	path := writeQuantizedTiny(t, c, denseProjections(c.layers))
+	ref, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	cfg := ref.Config()
+	dev := gpuTestDevice(t)
+	m, err := NewWithOptions(path, Options{Workers: 4, GPUDevice: &dev, GPUFast: true, GPUFull: true, gpuAll: true})
+	if err != nil {
+		t.Fatalf("GPUFull load: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	pool, err := NewBlockPool(cfg, BlockPoolOptions{BlockSize: 4, Blocks: 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.EnablePrefixCache()
+	seq := []int32{1, 2, 3, 4, 5, 6}
+	refCache, _ := NewKVCache(cfg, 128)
+	want, err := ref.Embed([]Cache{refCache}, [][]int32{seq})
+	if err != nil {
+		t.Fatalf("reference Embed: %v", err)
+	}
+	paged := pool.New()
+	got, err := m.Embed([]Cache{paged}, [][]int32{seq})
+	if err != nil {
+		t.Fatalf("GPUFull paged Embed: %v", err)
+	}
+	compareLogits(t, "GPUFull paged embed", want[0], got[0])
+	if err := paged.Reset(); err != nil {
+		t.Fatalf("reset paged cache: %v", err)
+	}
+	// A second pass through the same reset cache must match the first, i.e. no stale KV.
+	got2, err := m.Embed([]Cache{paged}, [][]int32{seq})
+	if err != nil {
+		t.Fatalf("GPUFull paged Embed after reset: %v", err)
+	}
+	compareLogits(t, "GPUFull paged embed after reset", want[0], got2[0])
+}

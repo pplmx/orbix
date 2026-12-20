@@ -253,6 +253,18 @@ func (m *Model) prefillRope(startPos, n, lo, hi int) (cos, sin [][]float32, err 
 // written by the layer that failed; callers treat a batched pass as
 // all-or-nothing and must not decode after an error.
 func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, error) {
+	return m.prefill(cache, tokens, startPos, false)
+}
+
+// prefillResidual runs one prompt and leaves every position's final residual row in the batch
+// scratch instead of returning logits. Embed pools those rows, so a device prefill must download
+// them: the logits-only entry points return nothing the pooling contract can use.
+func (m *Model) prefillResidual(cache Cache, tokens []int32, startPos int) error {
+	_, err := m.prefill(cache, tokens, startPos, true)
+	return err
+}
+
+func (m *Model) prefill(cache Cache, tokens []int32, startPos int, residual bool) ([]float32, error) {
 	cfg := m.W.Config
 	n := len(tokens)
 	if n == 0 {
@@ -300,19 +312,34 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 		if err != nil {
 			return nil, err
 		}
-		var logits []float32
+		var logits, rows []float32
 		x := b.x[:n*cfg.Hidden]
 		if err := m.tpRanksOn(m.dcp, func(rank int, g *qmat.GPU) error {
-			out, err := g.DevicePrefillDCP(seq, startPos, x, cos, sin)
+			var (
+				out []float32
+				err error
+			)
+			if residual {
+				out, err = g.DevicePrefillDCPResidual(seq, startPos, x, cos, sin)
+			} else {
+				out, err = g.DevicePrefillDCP(seq, startPos, x, cos, sin)
+			}
 			if err != nil {
 				return fmt.Errorf("DCP prefill rank %d: %w", rank, err)
 			}
 			if rank == 0 {
-				logits = out
+				logits, rows = out, out
 			}
 			return nil
 		}); err != nil {
 			return nil, err
+		}
+		if residual {
+			if err := m.copyResidualRows(rows, n); err != nil {
+				return nil, err
+			}
+			cache.setLen(startPos + n)
+			return nil, nil
 		}
 		if len(logits) == 0 {
 			return nil, fmt.Errorf("llama: DCP prefill returned no logits")
@@ -330,19 +357,34 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 		if err != nil {
 			return nil, err
 		}
-		var logits []float32
+		var logits, rows []float32
 		x := b.x[:n*cfg.Hidden]
 		if err := m.tpRanks(func(rank int, g *qmat.GPU) error {
-			out, err := g.DevicePrefillTP(seq, startPos, x, cos, sin)
+			var (
+				out []float32
+				err error
+			)
+			if residual {
+				out, err = g.DevicePrefillTPResidual(seq, startPos, x, cos, sin)
+			} else {
+				out, err = g.DevicePrefillTP(seq, startPos, x, cos, sin)
+			}
 			if err != nil {
 				return fmt.Errorf("TP prefill rank %d: %w", rank, err)
 			}
 			if rank == 0 {
-				logits = out
+				logits, rows = out, out
 			}
 			return nil
 		}); err != nil {
 			return nil, err
+		}
+		if residual {
+			if err := m.copyResidualRows(rows, n); err != nil {
+				return nil, err
+			}
+			cache.setLen(startPos + n)
+			return nil, nil
 		}
 		if len(logits) == 0 {
 			return nil, fmt.Errorf("llama: TP prefill returned no logits")
@@ -369,6 +411,17 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 					return nil, fmt.Errorf("llama: PP prefill stage %d (local %d hidden): %w", s, len(hidden), err)
 				}
 			} else {
+				if residual {
+					rows, err := g.DevicePrefillResidual(seq, startPos, hidden, cos, sin)
+					if err != nil {
+						return nil, fmt.Errorf("llama: PP prefill final stage %d (local %d hidden): %w", s, len(hidden), err)
+					}
+					if err := m.copyResidualRows(rows, n); err != nil {
+						return nil, err
+					}
+					cache.setLen(startPos + n)
+					return nil, nil
+				}
 				logits, err := g.DevicePrefill(seq, startPos, hidden, cos, sin)
 				if err != nil {
 					return nil, fmt.Errorf("llama: PP prefill final stage %d (local %d hidden): %w", s, len(hidden), err)
@@ -380,7 +433,11 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 		}
 	}
 	if m.deviceAttention && len(m.ep) > 0 && !hostPrefillKV(cache) {
-		return m.prefillEPDevice(b, cache, startPos, n)
+		out, err := m.prefillEPDevice(b, cache, startPos, n, residual)
+		if residual {
+			return nil, err
+		}
+		return out, err
 	}
 	if m.deviceAttention && m.gpu != nil && len(m.pp) == 0 && len(m.tp) == 0 && len(m.dcp) == 0 &&
 		!hostPrefillKV(cache) {
@@ -391,6 +448,17 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 		cos, sin, err := m.prefillRope(startPos, n, 0, cfg.Layers)
 		if err != nil {
 			return nil, err
+		}
+		if residual {
+			rows, err := m.gpu.DevicePrefillResidual(seq, startPos, b.x[:n*cfg.Hidden], cos, sin)
+			if err != nil {
+				return nil, err
+			}
+			if err := m.copyResidualRows(rows, n); err != nil {
+				return nil, err
+			}
+			cache.setLen(startPos + n)
+			return nil, nil
 		}
 		out, err := m.gpu.DevicePrefill(seq, startPos, b.x[:n*cfg.Hidden], cos, sin)
 		if err != nil {
@@ -414,11 +482,27 @@ func (m *Model) Prefill(cache Cache, tokens []int32, startPos int) ([]float32, e
 			return nil, err
 		}
 	}
+	if residual {
+		return nil, nil
+	}
 
 	if err := m.finishBatch(b); err != nil {
 		return nil, err
 	}
 	return b.logits, nil
+}
+
+// copyResidualRows copies the device prefill's final hidden rows into the batch scratch Embed
+// pools from. The count is checked rather than trusted: a prefill variant returning logits here
+// would otherwise be sliced as residuals and pool a vocabulary distribution.
+func (m *Model) copyResidualRows(rows []float32, n int) error {
+	cfg := m.W.Config
+	if len(rows) != n*cfg.Hidden {
+		return fmt.Errorf("llama: device prefill returned %d residual values for %d rows of hidden %d",
+			len(rows), n, cfg.Hidden)
+	}
+	copy(m.buf.x[:n*cfg.Hidden], rows)
+	return nil
 }
 
 // embedBatch gathers the embedding rows for every token.

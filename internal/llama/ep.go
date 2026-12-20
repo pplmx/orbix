@@ -558,7 +558,7 @@ func (m *Model) uploadEPKV(cache Cache) error {
 // output projection stay on rank 0. The CPU cache is deliberately not appended: the device KV
 // slot is the authoritative copy while GPUFull is on, and a prefix-indexed cache takes the CPU
 // prefill fallback and then uploadEPKV.
-func (m *Model) prefillEPDevice(b *batch, cache Cache, startPos, n int) ([]float32, error) {
+func (m *Model) prefillEPDevice(b *batch, cache Cache, startPos, n int, residual bool) ([]float32, error) {
 	cfg := m.W.Config
 	seq, err := m.deviceSlotFor(cache)
 	if err != nil {
@@ -580,6 +580,11 @@ func (m *Model) prefillEPDevice(b *batch, cache Cache, startPos, n int) ([]float
 		}
 	}
 	cache.setLen(startPos + n)
+	// Embedding pools the hidden rows, so the final norm and lm_head are not needed; skip
+	// them for a residual pass and leave b.x for the caller.
+	if residual {
+		return nil, nil
+	}
 	if err := m.finishBatch(b); err != nil {
 		return nil, err
 	}

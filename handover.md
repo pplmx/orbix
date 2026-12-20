@@ -116,6 +116,19 @@ fixture 取前两张，DCP 在模型加载时硬性要求恰好 2 张）。GPU �
   `TestGPUFullAttentionSoftcapFixture`、`TestExpertParallelGPUFullSoftcapFixture`、
   `TestGPUFullPostNormsFixture`、`TestExpertParallelGPUFullPostNormsFixture`、
   `TestParallelPostNormsFixtures`。
+- 本轮 P1-6（QK normalization）：内核新增 `qk_norm_rows`（逐 head q/k RMSNorm，q/k 每层共享权重，
+  v 不变，bias 后 RoPE 前）；`DeviceAttentionConfig` 增加 `QKNorm`，`DeviceAttentionLayer` 增加
+  `QNorm`/`KNorm`，`launchQKNorm` 接入 whole-layer forward、batch decode、prefill、EP 逐层、
+  TP、DCP；特性守卫不再拒绝任何模型特性（dense MoE 仍由 `validateDeviceAttentionModel` 拒绝）。
+  新增 `TestQKNormKernel`、`TestGPUFullQKNormFixture`、`TestExpertParallelGPUFullQKNormFixture`、
+  `TestParallelQKNormFixtures`、`TestDecodeContextParallelQKNormFixture`。
+- 本轮 P2-9（Embedding 与批处理边界）：修复 GPUFull/PP/TP/DCP/EP 下 `Embed` 池化错值的缺陷——
+  设备 prefill 只返回 logits，`Embed` 却从 host scratch 读残差。新增
+  `DevicePrefillResidual`/`DevicePrefillDCPResidual`/`DevicePrefillTPResidual`（跳过 final
+  norm/lm_head，下载每个位置的最终残差），`Embed` 走 `prefillResidual`，`copyResidualRows` 校验
+  行数；EP 逐层 attention 后 host 残差本来就是完整的。新增 `TestGPUFullEmbedMatchesCPU`、
+  `TestParallelEmbedFixtures`（PP/TP/DCP）、`TestExpertParallelEmbedFixture`、
+  `TestGPUFullEmbedPagedCache`。
 
 ## 5. 实现要点（并行与设备）
 
@@ -246,6 +259,11 @@ TinyMixtral 真模型测试会 skip。
   `TestGPUFullQKNormFixture`、`TestExpertParallelGPUFullQKNormFixture`、
   `TestDecodeContextParallelQKNormFixture`；`TestParallelQKNormFixtures`（PP/TP）在 gpu-test
   正则之外，单独跑过通过。日志在 `/tmp/gpu-test-qknorm.log`（临时文件，不入库）。
+- P2-9 Embedding 修复后跑完整 `just gpu-test`：退出码 0，internal/llama 1488.1s、cuda 9.5s、
+  cublas 3.7s、qmat 14.3s，0 skip、107 个顶层 PASS；新增 `TestGPUFullEmbedMatchesCPU`、
+  `TestExpertParallelEmbedFixture`、`TestGPUFullEmbedPagedCache`（gpu-test 正则未含
+  `TestParallelEmbedFixtures`，该项单独跑过 PP/TP/DCP 均通过）。日志在 `/tmp/gpu-test-embed.log`
+  （临时文件，不入库）。
 
 `just skips` 已改为带 `-timeout 25m` 运行全套测试（与 `just gpu-test` 一致），并且只对
 checkpoint 路径型门禁做相对路径诊断；`ORBIX_CUDA_DEVICE`、`ORBIX_PP_DEVICES`、

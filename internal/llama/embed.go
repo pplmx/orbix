@@ -42,8 +42,11 @@ import (
 // stays valid: pooling every sequence in one call therefore works, and so does holding a
 // vector across later Embeds.
 //
-// The logits Prefill computes are discarded, because pooling reads the residual stream
-// rather than the vocabulary distribution.
+// The pass that fills the residual rows does not compute logits: it stops after the last
+// layer's residual add, since pooling reads the residual stream rather than the vocabulary
+// distribution. The device prefill paths hand the final residual rows back to the host in
+// every GPUFull mode (single GPU, PP, TP, DCP and EP) rather than only the last token's
+// logits, so pooling sees the same rows the CPU path leaves in the batch scratch.
 //
 // Like every method on Model, this is not safe for concurrent use.
 func (m *Model) Embed(caches []Cache, sequences [][]int32) ([][]float32, error) {
@@ -77,7 +80,7 @@ func (m *Model) Embed(caches []Cache, sequences [][]int32) ([][]float32, error) 
 				i, n, cache.Cap())
 		}
 
-		if _, err := m.Prefill(cache, seq, 0); err != nil {
+		if err := m.prefillResidual(cache, seq, 0); err != nil {
 			return nil, fmt.Errorf("llama: embed sequence %d: %w", i, err)
 		}
 		// GPUFull's Prefill uploads the CPU KV into a device slot. Embedding

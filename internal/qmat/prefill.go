@@ -34,6 +34,8 @@ type prefillShards struct {
 // DevicePrefill runs a single-sequence prompt through the whole device layer stack. Embeddings
 // arrive row-major [rows,hidden]; every layer's activation and KV stay on the device, and only
 // the final token's logits are downloaded. cos/sin are per layer, each flattened [rows,half].
+// The Residual variants stop before the final norm and lm_head and download every position's
+// hidden row, which is what Embed pools.
 func (g *GPU) DevicePrefill(seq, start int, x []float32, cos, sin [][]float32) ([]float32, error) {
 	return g.devicePrefill(seq, start, x, cos, sin, true, prefillShards{}, false)
 }
@@ -68,6 +70,27 @@ func (g *GPU) StateVocabShard() bool {
 // cache; the final stage uses DevicePrefill for logits.
 func (g *GPU) DevicePrefillHidden(seq, start int, x []float32, cos, sin [][]float32) ([]float32, error) {
 	return g.devicePrefill(seq, start, x, cos, sin, false, prefillShards{}, true)
+}
+
+// DevicePrefillResidual runs the whole device layer stack and returns every position's final
+// residual rows instead of the logits. Embedding pools those rows, so a caller that only needs
+// the residual does not have to run the final norm and lm_head.
+func (g *GPU) DevicePrefillResidual(seq, start int, x []float32, cos, sin [][]float32) ([]float32, error) {
+	return g.devicePrefill(seq, start, x, cos, sin, false, prefillShards{}, true)
+}
+
+// DevicePrefillDCPResidual is DevicePrefillResidual for a DCP rank: local q/KV heads and an
+// all-reduce of each layer's o partial, with replicated FFN.
+func (g *GPU) DevicePrefillDCPResidual(seq, start int, x []float32, cos, sin [][]float32) ([]float32, error) {
+	return g.devicePrefill(seq, start, x, cos, sin, false, prefillShards{allreduceO: true}, true)
+}
+
+// DevicePrefillTPResidual is DevicePrefillResidual for a tensor-parallel rank: the local q-head
+// slice and FFN shard, all-reducing both partials per layer. Every rank computes the same
+// residual rows.
+func (g *GPU) DevicePrefillTPResidual(seq, start int, x []float32, cos, sin [][]float32) ([]float32, error) {
+	return g.devicePrefill(seq, start, x, cos, sin, false,
+		prefillShards{allreduceO: true, allreduceFFN: true}, true)
 }
 
 // StateFinal reports whether this rank owns the final norm/lm_head. It is used by the DCP

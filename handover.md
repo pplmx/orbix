@@ -18,9 +18,9 @@
 单卡 Qwen2.5-0.5B Q4_0 的 GPU decode、GPU prefill、PP、TP、DCP，以及 TinyMixtral 的 EP 都已经
 有可运行的实现和真实模型/合成 fixture 测试。多设备实现仍是**单机原型**：EP 默认 attention/KV
 在 CPU，`--gpu-full` 时 rank 0 持有 device attention/KV、expert FFN 仍在 owner rank；PP 的阶段间
-hidden 走 host，DCP 固定两 rank 且 FFN 复制，TP 每层仍有同步 collective。EP 的 GPUFull 已通过
-batch 1/8 正确性，但还没有空闲机吞吐记录；GPU router 已按 RSI 结果回退。完整候选清单见
-[docs/roadmap.md](docs/roadmap.md)。
+hidden 走 host，DCP 支持满足整除条件的 N rank 且 FFN 复制，TP 每层仍有同步 collective。EP 的
+GPUFull 已有空闲机 2/4 rank 的 decode/prefill RSI 记录（`docs/performance.md`）；GPU router 已按
+RSI 结果回退。完整候选清单见 [docs/roadmap.md](docs/roadmap.md)。
 
 ## 2. 环境与模型
 
@@ -42,30 +42,30 @@ batch 1/8 正确性，但还没有空闲机吞吐记录；GPU router 已按 RSI 
 | TinyMixtral-4x248M-MoE Q8_0 | `/tmp/orbix-models/tiny-mixtral-q8.gguf`            | EP 真实 MoE 测试             |
 
 `ORBIX_PP_DEVICES` 给并行测试提供卡列表；测试夹具按实际需要的 rank 数切片（EP/DCP 的现有
-fixture 取前两张，DCP 在模型加载时硬性要求恰好 2 张）。GPU 测试 helper 在没有 CUDA 时 skip，
-而不是失败。
+fixture 取前两张；DCP 要求 rank 数同时整除 Heads 与 KVHeads，因此真实 Qwen 测试是 DCP2）。
+GPU 测试 helper 在没有 CUDA 时 skip，而不是失败。
 
 ## 3. 功能矩阵
 
-| 路径                  | CLI                                                          | 模型               | 当前状态与边界                                                                                                                                                 |
-| --------------------- | ------------------------------------------------------------ | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| CPU exact             | 默认                                                         | 任意支持架构       | 稳定、逐位精确；GPU 的参考路径                                                                                                                                 |
-| GPU exact output-only | `--gpu-device N`                                             | Qwen               | 单行输出投影等可选路径；不要求 `--gpu-fast`                                                                                                                    |
-| GPU fast              | `--gpu-device N --gpu-fast`                                  | Qwen               | FP32 cuBLAS 投影，非逐位，1e-3 容差；默认 attention/prefill/batch 仍在 CPU                                                                                     |
-| GPU full 单卡         | `--gpu-device N --gpu-fast --gpu-full`                       | Qwen               | device KV/attention、RMSNorm/residual、qkv/o、FFN、final norm/lm_head；最多 8 个活跃序列                                                                       |
-| PP                    | `--gpu-devices d0,... --parallel pp --gpu-fast --gpu-full`   | Qwen               | 按层切 stage；stage 间 hidden 走 host；支持 device prefill；单序列仍串行                                                                                       |
-| TP                    | `--gpu-devices d0,... --parallel tp --gpu-fast --gpu-full`   | Qwen               | q-head/FFN 分片；NCCL 可用时做 all-reduce、KV head 分片与 lm_head 词表分片；无 NCCL 回退 host all-reduce                                                       |
-| EP                    | `--gpu-devices d0,... --parallel ep --gpu-fast [--gpu-full]` | MoE（TinyMixtral） | expert 分片；不带 `--gpu-full` 时 attention/KV 在 CPU，带上后 rank 0 持有 device attention/KV（8 slot）；NCCL Send/Recv 专家行交换，无 NCCL 回退 host dispatch |
-| DCP                   | `--gpu-devices d0,d1 --parallel dcp --gpu-fast --gpu-full`   | Qwen               | 固定 2 rank；按 KV head 切分；需要 NCCL；FFN/norm 复制；长上下文内存原型                                                                                       |
-| —                     | `--parallel pcp` 已拒绝                                      | —                  | PCP 顺序原型已退役，不再保留内部入口                                                                                                                           |
-| DP                    | 多进程 replica + Caddy                                       | Qwen               | 进程间副本，不是单进程张量并行；已验证单机故障切换                                                                                                             |
+| 路径                  | CLI                                                            | 模型               | 当前状态与边界                                                                                                                                                 |
+| --------------------- | -------------------------------------------------------------- | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| CPU exact             | 默认                                                           | 任意支持架构       | 稳定、逐位精确；GPU 的参考路径                                                                                                                                 |
+| GPU exact output-only | `--gpu-device N`                                               | Qwen               | 单行输出投影等可选路径；不要求 `--gpu-fast`                                                                                                                    |
+| GPU fast              | `--gpu-device N --gpu-fast`                                    | Qwen               | FP32 cuBLAS 投影，非逐位，1e-3 容差；默认 attention/prefill/batch 仍在 CPU                                                                                     |
+| GPU full 单卡         | `--gpu-device N --gpu-fast --gpu-full`                         | Qwen               | device KV/attention、RMSNorm/residual、qkv/o、FFN、final norm/lm_head；最多 8 个活跃序列                                                                       |
+| PP                    | `--gpu-devices d0,... --parallel pp --gpu-fast --gpu-full`     | Qwen               | 按层切 stage；stage 间 hidden 走 host；支持 device prefill；单序列仍串行                                                                                       |
+| TP                    | `--gpu-devices d0,... --parallel tp --gpu-fast --gpu-full`     | Qwen               | q-head/FFN 分片；NCCL 可用时做 all-reduce、KV head 分片与 lm_head 词表分片；无 NCCL 回退 host all-reduce                                                       |
+| EP                    | `--gpu-devices d0,... --parallel ep --gpu-fast [--gpu-full]`   | MoE（TinyMixtral） | expert 分片；不带 `--gpu-full` 时 attention/KV 在 CPU，带上后 rank 0 持有 device attention/KV（8 slot）；NCCL Send/Recv 专家行交换，无 NCCL 回退 host dispatch |
+| DCP                   | `--gpu-devices d0,d1,... --parallel dcp --gpu-fast --gpu-full` | Qwen               | rank 数须整除 Heads 与 KVHeads；按 KV head 切分并做 o all-reduce；需要 NCCL；FFN/norm 复制；长上下文内存原型                                                   |
+| —                     | `--parallel pcp` 已拒绝                                        | —                  | PCP 顺序原型已退役，不再保留内部入口                                                                                                                           |
+| DP                    | 多进程 replica + Caddy                                         | Qwen               | 进程间副本，不是单进程张量并行；已验证单机故障切换                                                                                                             |
 
 模式约束：
 
 - `pp`/`tp`/`dcp` 需要 `--gpu-fast` 和 `--gpu-full`；`ep` 需要 `--gpu-fast`，并可选 `--gpu-full`：
   不带时 attention/KV 在 CPU，带上时 rank 0 持有 device attention/KV（8 slot）。
 - EP rank 数为 2..`Experts`；每 rank 拿连续的 expert slice；TP rank 数为 2..`FFN`。
-- PP stage 数为 2..`Layers`；DCP 必须是 2。
+- PP stage 数为 2..`Layers`；DCP rank 数为大于 1 且同时整除 `Heads` 与 `KVHeads` 的整数（合成 fixture 覆盖 DCP4）。
 - 设备 attention 已支持 attention softcap（`tanh(score/cap)*cap`）、post-norm（Gemma 2/3
   的 sub-layer 输出 RMSNorm）、QK normalization（逐 head RMSNorm）、逐层 sliding window 和 GELU
   gate；`validateDeviceAttentionLayers` 不再拒绝任何特性。dense 的 `validateDeviceAttentionModel`
@@ -73,7 +73,8 @@ fixture 取前两张，DCP 在模型加载时硬性要求恰好 2 张）。GPU �
   `validateDeviceAttentionLayers` 允许 MoE（expert FFN 走 owner rank），并要求 head dim ≤128 且被
   4 整除。
 - DCP 需要 `libnccl.so.2`（加载即失败）；EP 有 NCCL Send/Recv 时用它交换，无库时回退 host
-  dispatch；TP 在没有 NCCL 时有 host 回退，但 device prefill 会退回 CPU prefill 后再 upload。
+  dispatch；TP 在没有 NCCL 时有 host 回退，device prefill 需要 NCCL（无 NCCL 时整段 TP 走
+  CPU prefill 后 upload KV，banner 标出 `host all-reduce`）。
 
 ## 4. 最近做了什么
 
@@ -146,8 +147,8 @@ fixture 取前两张，DCP 在模型加载时硬性要求恰好 2 张）。GPU �
 - 默认 attention、KV 和 router 在 CPU；`--gpu-full` 时 rank 0 加载 `SkipFFN` 的 device-attention
   状态，持有 8 个 device KV slot，逐层跑 RMSNorm/qkv/RoPE/KV append/attention/o/residual；
   router、最终 norm、lm_head 分发和 sampling 仍在 CPU，encoded q/k/v/o 与 lm_head 在 rank 0
-  GPU。`Forward` 在 GPUFull 下经 `DecodeStep`，与 device KV 一致；prefix-indexed cache 仍走
-  CPU prefill 后 `uploadEPKV`。
+  GPU。`Forward` 在 GPUFull 下经 `DecodeStep`，与 device KV 一致；prefix-indexed cache 的已 adopt
+  整 block 上传 device slot 后走 device prefill 后缀，新位置写回 host paged block。
 - `gate/up` 以 `FastGroup` 上传，`ExpertFFNBatchMany` 在一个 dispatch 内完成多个本地 expert 组；
   EP 的 MoE FFN 永远在 owner rank 的 GPU，不在 rank 0 的 device-attention FFN 里。
 
@@ -163,8 +164,9 @@ fixture 取前两张，DCP 在模型加载时硬性要求恰好 2 张）。GPU �
 ### PP / DCP
 
 - PP 核心在 `internal/llama/gpu.go`、`batch.go`；每 stage 拥有自己的 8 个 device KV slot；
-  prefill 通过 `DevicePrefillHidden`/`DevicePrefill` 逐 stage 运行，batch 只用序列级 goroutine
-  重叠，没有 row-level micro-batch 或 P2P ring。
+  prefill 通过 `DevicePrefillHidden`/`DevicePrefill` 逐 stage 运行；batch decode 对 n > 1 每
+  stage 一次 `DeviceForwardBatch`，stage 间通过 host 传 hidden，没有跨 stage 重叠、row-level
+  micro-batch 或 P2P ring。
 - DCP 核心在 `internal/llama/dcp.go`、`internal/qmat/prefill.go`、`internal/qmat/tp.go`；2 rank
   各持一半 KV head 和对应 q head；prefill/decode 的 o partial 做 NCCL all-reduce；FFN/norm
   复制；prefix-indexed cache 的已 adopt 整 block 上传 device slot 后走 device prefill 后缀，
@@ -180,8 +182,7 @@ fixture 取前两张，DCP 在模型加载时硬性要求恰好 2 张）。GPU �
   EP 的 `--gpu-full` 在加载时也按这个约束拒绝。
 - `--prefix-cache` 使用 host KV block；device prefill 无法直接写共享 host block，所以 GPUFull/
   PP/TP/DCP/EP 带 prefix cache 时把已 adopt 的整 block 上传 device slots 后走 device prefill
-  后缀，新位置写回 host paged block（上传仍走 `uploadEPKV`
-  等既有 helper）。
+  后缀，新位置写回 host paged block（上传走 `uploadDeviceCache` 的按模式分派）。
 
 ## 6. 验证与门禁
 
@@ -315,8 +316,8 @@ checkpoint 路径型门禁做相对路径诊断；`ORBIX_CUDA_DEVICE`、`ORBIX_P
    栈仍 widen 为 F32。
 4. **EP host 计划 scratch 无收益**：P1-11 的复用候选在 EP2 batch 8 上 -0.86% 且未达 5% 门槛，
    已回退；不要把 `epExchangePlan`/`epExchangeInputs` 的分配当瓶颈（profile 占比约 3%）。
-5. **PP 阶段间走 host**：不是 P2P；单序列串行穿过 stage；batch 只有序列级重叠，没有 row-level
-   micro-batch。
+5. **PP 阶段间走 host**：不是 P2P；单序列串行穿过 stage；batch decode 每 stage 一次
+   `DeviceForwardBatch`，没有跨 stage 重叠或 row-level micro-batch。
 6. **TP collective 在临界路径**：单流仍付每层 collective；rank 间没有 overlap；无 NCCL 时回退
    host all-reduce 且 KV 不切分；lm_head 分片要求词表整除。
 7. **DCP 需头数整除且 FFN/norm 复制**：rank 数须整除 Heads 与 KVHeads（Qwen2.5-0.5B 为 DCP2），

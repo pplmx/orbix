@@ -34,8 +34,8 @@ func (g *GPU) DeviceAttentionPrefillLayer(seq, start, layer, rows int, x []float
 		if len(x) < rows*cfg.Hidden {
 			return fmt.Errorf("qmat: device attention prefill has %d input values, need %d", len(x), rows*cfg.Hidden)
 		}
-		if cfg.HeadDim > 64 || cfg.HeadDim%4 != 0 {
-			return fmt.Errorf("qmat: device prefill attention supports head dim <= 64 and divisible by 4, got %d", cfg.HeadDim)
+		if cfg.HeadDim > 128 || cfg.HeadDim%4 != 0 {
+			return fmt.Errorf("qmat: device prefill attention supports head dim <= 128 and divisible by 4, got %d", cfg.HeadDim)
 		}
 		half := cfg.RopeDim / 2
 		if len(cos) < rows*half || len(sin) < rows*half {

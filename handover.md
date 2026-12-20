@@ -69,7 +69,7 @@ fixture 取前两张，DCP 在模型加载时硬性要求恰好 2 张）。GPU �
 - 设备 attention 拒绝 QK normalization、attention softcap、sliding window 和 post-normalization；
   dense 的 `validateDeviceAttentionModel` 还拒绝 MoE，因此 GPUFull 的单卡/PP/TP/DCP 只适用于
   支持的 dense 模型；EP 的 `validateDeviceAttentionLayers` 允许 MoE（expert FFN 走 owner rank），
-  并要求 head dim ≤64 且被 4 整除。
+  并要求 head dim ≤128 且被 4 整除。
 - DCP 需要 `libnccl.so.2`（加载即失败）；EP 有 NCCL Send/Recv 时用它交换，无库时回退 host
   dispatch；TP 在没有 NCCL 时有 host 回退，但 device prefill 会退回 CPU prefill 后再 upload。
 
@@ -102,6 +102,10 @@ fixture 取前两张，DCP 在模型加载时硬性要求恰好 2 张）。GPU �
   `DecodeStep`；prefix-indexed cache 走 CPU prefill 后 `uploadEPKV`。合成 EP fixture 覆盖
   CPU-attention 与 GPUFull、2/4 rank；真实 TinyMixtral batch 1/8 对 CPU 参考的 prefill +
   decode logits/greedy 通过，prefix cache 回退也有真模型测试。
+- 本轮 P1-5：`attention_prefill` 扩到 128 head dim（shared K/V tile 32x128、`acc4` 每
+  query 32 个 float4 group），`qmat`/`llama`（含 EP）的加载守卫从 64 放宽到 128；新增
+  kernel 单测（64/128 对 CPU 参考）、`TestGPUFullHeadDim128Fixture`、
+  `TestExpertParallelGPUFullHeadDim128Fixture` 和 `TestDeviceAttentionRejectsHeadDimAbove128`。
 
 ## 5. 实现要点（并行与设备）
 
@@ -149,7 +153,7 @@ fixture 取前两张，DCP 在模型加载时硬性要求恰好 2 张）。GPU �
   其中的 `validateDeviceAttentionLayers`，dense 路径额外拒绝 MoE。
 - `deviceMaxSeqs = 8`（`MaxDeviceSequences`）；`--max-active` 超过 8 时 engine 在启动阶段拒绝
   （EP 带 `--gpu-full` 同样受限，不带时用 CPU KV，不受此限制）。
-- prefill attention kernel 要求 head dim <= 64 且能被 4 整除（`internal/qmat/prefill.go`）；
+- prefill attention kernel 要求 head dim <= 128 且能被 4 整除（`internal/qmat/prefill.go`）；
   EP 的 `--gpu-full` 在加载时也按这个约束拒绝。
 - `--prefix-cache` 使用 host KV block；device prefill 无法直接写共享 host block，所以 GPUFull/
   PP/TP/DCP/EP 带 prefix cache 时会退回 CPU prefill，再 upload KV 到 device slots（EP 走
@@ -212,6 +216,12 @@ TinyMixtral 真模型测试会 skip。
   参考比较 logits 和 greedy）、`TestExpertParallelGPUFullPrefixCache`（前缀缓存回退后上传
   device KV）和 `TestExpertParallelFixture`/`FourRanks` 的 CPU-attention + GPUFull 两个子测试。
   日志在 `/tmp/gpu-test-epfull-final.log`（临时文件，不入库）。
+- P1-5 落地后再次在同一 8 张空闲 A100 上跑完整 `just gpu-test`：退出码 0，internal/llama
+  1449.0s、cuda 8.7s、cublas 3.8s、qmat 13.7s，0 skip、94 个顶层 PASS；新增
+  `TestAttentionPrefillKernel`、`TestGPUFullHeadDim128Fixture`、
+  `TestExpertParallelGPUFullHeadDim128Fixture` 与 `TestDeviceAttentionRejectsHeadDimAbove128`，
+  Qwen `TestGPUFullPrefillLongPrompt` 的 512/1024/4096 仍通过。日志在 `/tmp/gpu-test-p15.log`
+  （临时文件，不入库）。
 
 `just skips` 已改为带 `-timeout 25m` 运行全套测试（与 `just gpu-test` 一致），并且只对
 checkpoint 路径型门禁做相对路径诊断；`ORBIX_CUDA_DEVICE`、`ORBIX_PP_DEVICES`、
@@ -222,7 +232,7 @@ checkpoint 路径型门禁做相对路径诊断；`ORBIX_CUDA_DEVICE`、`ORBIX_P
 
 1. **EP attention/KV 与 `--gpu-full`**：不带 `--gpu-full` 时 attention/KV 在 CPU；带上时
    rank 0 持有 device attention/KV，但 MoE FFN 仍在 owner rank，router、residual 加权累加和
-   采样仍在 CPU；`--gpu-full` 还要求 head dim ≤64 且被 4 整除（attention_prefill kernel 约束），
+   采样仍在 CPU；`--gpu-full` 还要求 head dim ≤128 且被 4 整除（attention_prefill kernel 约束），
    并仍拒绝 QK norm、softcap、post-norm 和 sliding window。
 2. **EP 通信是 rank 0 集中式点对点**：没有 NCCL all-to-all；rank 0 持有整个 batch 并逐 owner
    Send/Recv，4+ rank 时 rank 0 是带宽/同步集中点。单机可用，不是多节点方案。
@@ -305,9 +315,9 @@ curl -s http://127.0.0.1:8080/metrics | grep '^orbix_gpu_'
    CPU-attention EP 的吞吐对照，不把正确性测试当性能结论。
 2. **4-rank EP 性能对比**：`TestExpertParallelFixtureFourRanks` 覆盖了 4 rank 合成正确性
    （CPU-attention 与 GPUFull 两种模式），但 4 rank 吞吐还没有空闲机记录。
-3. **下一个 P1 缺口**：按 [docs/roadmap.md](docs/roadmap.md) 的 P1 表选择；当前较明确的方向是
-   EP 通信重叠/rank 0 负载评估（P1-2）、EP 专家栈保持编码权重（P1-3）、TP collective 重叠
-   （P1-4）、prefill head dim >64（P1-5）。
+3. **下一个 P1 缺口**：按 [docs/roadmap.md](docs/roadmap.md) 的 P1 表选择；P1-5 已完成
+   （prefill head dim 支持到 128），当前较明确的方向是 EP 通信重叠/rank 0 负载评估（P1-2）、
+   EP 专家栈保持编码权重（P1-3）、TP collective 重叠（P1-4）、GPUFull 模型特性补齐（P1-6）。
 4. **不要重开已关闭方向**：GPU router（P0-3 三轮 FAIL 已回退）、低精度与 int4 方向保持关闭；
    任何性能改动先按 RSI 规则量化。
 5. **再谈 TP/PP/DCP 的通信重叠与 P2P**；多节点、KV 量化、speculative decoding 等排在 P2/P3，

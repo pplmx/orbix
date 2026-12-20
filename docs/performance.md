@@ -1572,12 +1572,14 @@ After the FlashAttention-style rewrite, a 4,096-token run profiled at **820 ms**
 
 The new kernel is `attention_prefill`: one block per 16-query tile and head, 32-key K/V tiles
 staged once for the whole query tile, online softmax per query in shared memory, and float4
-score/accumulator loads (Qwen's 64-wide head gives exactly 256 accumulator groups for 256
-threads). The previous per-query/head block spent 1.93 s in attention; the Q16 tile brought that
-to 0.47-0.58 s and the total from 2.15 s to 0.82-0.92 s. Larger Q tiles (32), larger K tiles
-(64/128), a 128-thread block, and a scalar 4-query warp variant were measured and either were
-slower or failed the logit check; the Q16 x 32 x float4 configuration is the retained one. FP32
-throughout; TF32 remains off because the earlier trial exceeded the 1e-3 tolerance.
+score/accumulator loads (64-wide heads use 16 of the 32 accumulator groups per query, and
+128-wide heads use all 32). The previous per-query/head block spent 1.93 s in attention; the Q16
+tile brought that to 0.47-0.58 s and the total from 2.15 s to 0.82-0.92 s. Larger Q tiles (32),
+larger K tiles (64/128), a 128-thread block, and a scalar 4-query warp variant were measured and
+either were slower or failed the logit check; the Q16 x 32 x float4 configuration is the retained
+one. The shared-memory tiles were later widened from 64 to 128 head dims so Llama/Qwen3-style
+128-wide heads can prefill on the device too. FP32 throughout; TF32 remains off because the
+earlier trial exceeded the 1e-3 tolerance.
 
 The 4k target below 1.5 s is met (0.86 s wall). Attention is still the largest single stage, but
 the remaining time is split across four GEMMs and the attention kernel rather than one
@@ -1607,7 +1609,7 @@ single sequence. TP and DCP also prefill on the device now; see
 [DCP prefill with FlashAttention](#dcp-prefill-with-flashattention). Their per-rank KV is written
 during prefill, so the KV upload path is only reached by the CPU fallback.
 
-Limitations: single sequence, head dimension <=64 and divisible by four, causal prefill only,
+Limitations: single sequence, head dimension <=128 and divisible by four, causal prefill only,
 no overlap for PP4, and the attention kernel remains the dominant single stage. A cache with a
 host prefix index keeps the CPU prefill path and uploads afterwards: the index shares host KV
 blocks, which a device prefill never writes (see the `--prefix-cache` note in

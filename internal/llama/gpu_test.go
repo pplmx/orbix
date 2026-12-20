@@ -705,3 +705,164 @@ func TestExpertParallelHostFallback(t *testing.T) {
 		t.Fatalf("host-fallback child did not report the host dispatch backend for both rank counts (got %d):\n%s", got, out)
 	}
 }
+
+// TestGPUFullHeadDim128Fixture checks the device prefill and decode stack on a synthetic model
+// whose head width is 128. Before the prefill kernel widened its tile, this shape was refused
+// at load; the test pins the whole path (prefill + decode) against the CPU reference so the
+// kernel geometry stays covered without a real checkpoint.
+func TestGPUFullHeadDim128Fixture(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !cublas.Available() {
+		t.Skip("GPUFull requires libcublas.so.12")
+	}
+	// hidden 256 with 2 heads gives head dim 128; the column counts stay multiples of 32 so the
+	// quantized fixture encoder accepts every projection.
+	c := tinyConfig{hidden: 256, layers: 2, heads: 2, kvHeads: 1, ffn: 256, ctx: 64, vocab: 64}
+	path := writeQuantizedTiny(t, c, denseProjections(c.layers))
+	ref, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	cfg := ref.Config()
+	if cfg.HeadDim != 128 {
+		t.Fatalf("fixture HeadDim = %d, want 128", cfg.HeadDim)
+	}
+	prompt := make([]int32, 8)
+	for i := range prompt {
+		prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+	refCache, err := NewKVCache(cfg, c.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := ref.Prefill(refCache, prompt, 0)
+	if err != nil {
+		t.Fatalf("reference prefill: %v", err)
+	}
+	dev := gpuTestDevice(t)
+	m, err := NewWithOptions(path, Options{Workers: 4, GPUDevice: &dev, GPUFast: true, GPUFull: true, gpuAll: true})
+	if err != nil {
+		t.Fatalf("GPUFull load: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	cache, err := NewKVCache(cfg, c.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := m.Prefill(cache, prompt, 0)
+	if err != nil {
+		t.Fatalf("GPUFull prefill: %v", err)
+	}
+	compareLogits(t, "GPUFull headDim=128 prefill", want, got)
+	token := argmax(want)
+	wantStep, err := ref.DecodeStep([]Cache{refCache}, []int32{token})
+	if err != nil {
+		t.Fatalf("reference step: %v", err)
+	}
+	out, err := m.DecodeStep([]Cache{cache}, []int32{token})
+	if err != nil {
+		t.Fatalf("GPUFull step: %v", err)
+	}
+	compareLogits(t, "GPUFull headDim=128 step", append([]float32(nil), wantStep...), out)
+}
+
+// TestExpertParallelGPUFullHeadDim128Fixture runs the EP GPUFull attention path on the same
+// synthetic head-dim 128 model, so the per-layer prefill entry point (not only the dense
+// whole-layer one) is covered at the widened head width.
+func TestExpertParallelGPUFullHeadDim128Fixture(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !cublas.Available() {
+		t.Skip("EP fast path requires libcublas.so.12")
+	}
+	c := tinyConfig{hidden: 256, layers: 2, heads: 2, kvHeads: 1, ffn: 256, ctx: 64, vocab: 64, experts: 4, used: 2}
+	encodings := denseProjections(c.layers)
+	for i := range c.layers {
+		encodings[fmt.Sprintf("blk.%d.ffn_gate_inp.weight", i)] = gguf.Q4_0
+	}
+	path := writeQuantizedTiny(t, c, encodings)
+	ref, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	cfg := ref.Config()
+	if cfg.HeadDim != 128 {
+		t.Fatalf("fixture HeadDim = %d, want 128", cfg.HeadDim)
+	}
+	prompt := make([]int32, 8)
+	for i := range prompt {
+		prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+	refCache, err := NewKVCache(cfg, c.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := ref.Prefill(refCache, prompt, 0)
+	if err != nil {
+		t.Fatalf("reference prefill: %v", err)
+	}
+	devices := gpuParallelDevices(t, 2)[:2]
+	ep, err := NewWithOptions(path, Options{Workers: 4, GPUFast: true, GPUDevices: devices, Parallel: "ep", GPUFull: true})
+	if err != nil {
+		t.Fatalf("EP GPUFull load: %v", err)
+	}
+	t.Cleanup(func() { _ = ep.Close() })
+	cache, err := NewKVCache(cfg, c.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ep.ReleaseDeviceKV(cache)
+	got, err := ep.Prefill(cache, prompt, 0)
+	if err != nil {
+		t.Fatalf("EP GPUFull prefill: %v", err)
+	}
+	compareLogits(t, "EP GPUFull headDim=128 prefill", want, got)
+	token := argmax(want)
+	wantStep, err := ref.DecodeStep([]Cache{refCache}, []int32{token})
+	if err != nil {
+		t.Fatalf("reference step: %v", err)
+	}
+	out, err := ep.DecodeStep([]Cache{cache}, []int32{token})
+	if err != nil {
+		t.Fatalf("EP GPUFull step: %v", err)
+	}
+	compareLogits(t, "EP GPUFull headDim=128 step", append([]float32(nil), wantStep...), out)
+}
+
+// TestDeviceAttentionRejectsHeadDimAbove128 pins the widened kernel's upper bound: the prefill
+// tile holds 128 dims, so a 256-wide head must fail at load rather than run a truncated kernel.
+func TestDeviceAttentionRejectsHeadDimAbove128(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !cublas.Available() {
+		t.Skip("GPUFull requires libcublas.so.12")
+	}
+	c := tinyConfig{hidden: 512, layers: 1, heads: 2, kvHeads: 1, ffn: 512, ctx: 32, vocab: 64}
+	path := writeQuantizedTiny(t, c, denseProjections(c.layers))
+	dev := gpuTestDevice(t)
+	m, err := NewWithOptions(path, Options{Workers: 4, GPUDevice: &dev, GPUFast: true, GPUFull: true, gpuAll: true})
+	if err == nil {
+		_ = m.Close()
+		t.Fatal("GPUFull accepted a head dim of 256")
+	}
+	if !strings.Contains(err.Error(), "head dim 256") {
+		t.Fatalf("GPUFull head-dim error = %v, want it to name 256", err)
+	}
+	epCfg := tinyConfig{hidden: 512, layers: 1, heads: 2, kvHeads: 1, ffn: 512, ctx: 32, vocab: 64, experts: 4, used: 2}
+	epPath := writeQuantizedTiny(t, epCfg, denseProjections(epCfg.layers))
+	devices := gpuParallelDevices(t, 2)[:2]
+	ep, err := NewWithOptions(epPath, Options{Workers: 4, GPUFast: true, GPUDevices: devices, Parallel: "ep", GPUFull: true})
+	if err == nil {
+		_ = ep.Close()
+		t.Fatal("EP GPUFull accepted a head dim of 256")
+	}
+	if !strings.Contains(err.Error(), "head dim <= 128") {
+		t.Fatalf("EP head-dim error = %v, want the <=128 requirement", err)
+	}
+}

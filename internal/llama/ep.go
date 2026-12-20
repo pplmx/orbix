@@ -470,8 +470,8 @@ func (m *Model) initEPAttention(ranks []*qmat.GPU) error {
 	if err := validateDeviceAttentionLayers(cfg, "expert parallel"); err != nil {
 		return err
 	}
-	if cfg.HeadDim > 64 || cfg.HeadDim%4 != 0 {
-		return fmt.Errorf("llama: EP device attention prefill needs head dim <= 64 and divisible by 4, got %d", cfg.HeadDim)
+	if cfg.HeadDim > 128 || cfg.HeadDim%4 != 0 {
+		return fmt.Errorf("llama: EP device attention prefill needs head dim <= 128 and divisible by 4, got %d", cfg.HeadDim)
 	}
 	layers := make([]qmat.DeviceAttentionLayer, cfg.Layers)
 	for l := range cfg.Layers {

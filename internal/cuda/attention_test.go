@@ -597,3 +597,127 @@ func cudaBytes(v []int32) []byte {
 	}
 	return unsafe.Slice((*byte)(unsafe.Pointer(&v[0])), len(v)*4)
 }
+
+// TestAttentionPrefillKernel covers the causal prefill kernel at headDim 64 and 128 against a
+// CPU reference. Both widths run the same shared-memory tile: the 64 arm keeps the old geometry
+// and the 128 arm exercises the extra accumulator groups, so an index that still assumes 16
+// groups fails here.
+func TestAttentionPrefillKernel(t *testing.T) {
+	ctx := openTestContext(t)
+	module, err := ctx.LoadPTX(cuda.AttentionPTX())
+	if err != nil {
+		t.Fatalf("LoadPTX(AttentionPTX): %v", err)
+	}
+	t.Cleanup(func() { _ = module.Close() })
+	kernel, err := module.Kernel("attention_prefill")
+	if err != nil {
+		t.Fatalf("Kernel(attention_prefill): %v", err)
+	}
+	// No t.Run here: a CUDA context is bound to the OS thread that opened it, and a subtest
+	// body runs on a new goroutine. Both widths run in this goroutine.
+	for _, headDim := range []int{64, 128} {
+		const (
+			heads    = 2
+			kvHeads  = 1
+			nQueries = 19
+			startPos = 6
+			maxPos   = 64
+		)
+		qdim, kvdim := heads*headDim, kvHeads*headDim
+		qStride := qdim + 2*kvdim
+		// A deterministic, non-symmetric pattern makes a swapped row, head or dimension
+		// visible in the output.
+		qkvHost := make([]float32, nQueries*qStride)
+		for i := range qkvHost {
+			qkvHost[i] = float32((i*37)%101-50) / 31
+		}
+		kCache := make([]float32, kvHeads*maxPos*headDim)
+		vCache := make([]float32, kvHeads*maxPos*headDim)
+		for p := 0; p < maxPos; p++ {
+			for d := 0; d < headDim; d++ {
+				kCache[p*headDim+d] = float32((p*13+d*7)%41-20) / 23
+				vCache[p*headDim+d] = float32((p*5-d*11)%29-14) / 17
+			}
+		}
+		// The kernel reads the query rows straight out of one qkv buffer and appends the
+		// rows' K/V into the cache at startPos, like the device prefill path.
+		kCacheHost := append([]float32(nil), kCache...)
+		vCacheHost := append([]float32(nil), vCache...)
+		for qRow := 0; qRow < nQueries; qRow++ {
+			row := qkvHost[qRow*qStride : (qRow+1)*qStride]
+			copy(kCacheHost[(startPos+qRow)*headDim:], row[qdim:qdim+kvdim])
+			copy(vCacheHost[(startPos+qRow)*headDim:], row[qdim+kvdim:])
+		}
+		scale := float32(1 / math.Sqrt(float64(headDim)))
+		want := make([]float32, nQueries*qdim)
+		for h := 0; h < heads; h++ {
+			kv := h / (heads / kvHeads)
+			for qRow := 0; qRow < nQueries; qRow++ {
+				qpos := startPos + qRow + 1
+				scores := make([]float32, qpos)
+				maxv := float32(-math.MaxFloat32)
+				for p := 0; p < qpos; p++ {
+					var dot float32
+					for d := 0; d < headDim; d++ {
+						dot += qkvHost[qRow*qStride+h*headDim+d] * kCacheHost[(kv*maxPos+p)*headDim+d]
+					}
+					dot *= scale
+					scores[p] = dot
+					if dot > maxv {
+						maxv = dot
+					}
+				}
+				var sum float32
+				for p := range scores {
+					scores[p] = float32(math.Exp(float64(scores[p] - maxv)))
+					sum += scores[p]
+				}
+				for d := 0; d < headDim; d++ {
+					var acc float32
+					for p := 0; p < qpos; p++ {
+						acc += scores[p] / sum * vCacheHost[(kv*maxPos+p)*headDim+d]
+					}
+					want[qRow*qdim+h*headDim+d] = acc
+				}
+			}
+		}
+		upload := func(v []float32) cuda.Buffer {
+			b, err := ctx.Upload(float32sToBytes(v))
+			if err != nil {
+				t.Fatalf("upload: %v", err)
+			}
+			t.Cleanup(func() { _ = ctx.Free(b) })
+			return b
+		}
+		qkvBuf := upload(qkvHost)
+		kBuf, vBuf := upload(kCacheHost), upload(vCacheHost)
+		outBuf := upload(make([]float32, nQueries*qdim))
+		qkvPtr, kPtr, vPtr, outPtr := qkvBuf.Ptr(), kBuf.Ptr(), vBuf.Ptr(), outBuf.Ptr()
+		headsArg, kvHeadsArg, headDimArg := int32(heads), int32(kvHeads), int32(headDim)
+		maxPosArg, nArg, startArg := int32(maxPos), int32(nQueries), int32(startPos)
+		groupArg, scaleArg, strideArg := int32(heads/kvHeads), scale, int32(qStride)
+		qStartArg := int32(0)
+		if err := kernel.Launch(cuda.Dim3{X: uint32((nQueries + 15) / 16), Y: uint32(heads), Z: 1},
+			cuda.Dim3{X: 256, Y: 1, Z: 1},
+			[]unsafe.Pointer{unsafe.Pointer(&qkvPtr), unsafe.Pointer(&kPtr), unsafe.Pointer(&vPtr),
+				unsafe.Pointer(&outPtr), unsafe.Pointer(&headsArg), unsafe.Pointer(&kvHeadsArg),
+				unsafe.Pointer(&headDimArg), unsafe.Pointer(&maxPosArg), unsafe.Pointer(&nArg),
+				unsafe.Pointer(&startArg), unsafe.Pointer(&groupArg), unsafe.Pointer(&scaleArg),
+				unsafe.Pointer(&strideArg), unsafe.Pointer(&qStartArg)}); err != nil {
+			t.Fatalf("attention_prefill: %v", err)
+		}
+		if err := ctx.Sync(); err != nil {
+			t.Fatalf("sync: %v", err)
+		}
+		raw := make([]byte, len(want)*4)
+		if err := ctx.CopyFrom(outBuf, raw); err != nil {
+			t.Fatalf("download: %v", err)
+		}
+		got := decodeFloat32s(raw)
+		for i := range want {
+			if diff := math.Abs(float64(got[i] - want[i])); diff > 1e-4 {
+				t.Fatalf("out[%d] = %v, want %v (diff %g)", i, got[i], want[i], diff)
+			}
+		}
+	}
+}

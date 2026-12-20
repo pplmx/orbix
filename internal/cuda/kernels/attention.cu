@@ -373,12 +373,12 @@ extern "C" __global__ void silu_mul_rows(const float* gateUp, float* gateOut, in
 
 // attention_prefill computes causal attention for one sequence. One block handles Q_TILE=16
 // query rows for one head. A 32-key K/V tile is staged once for all 16 queries; the online
-// softmax and the 16x64 accumulator live in shared memory. Scores and the weighted-V pass use
-// float4 loads (the Qwen head is 64 dims, divisible by four). The block is 256 threads; each
-// thread owns one 4-float accumulator group, so headDim=64 maps exactly 16 queries x 16 groups.
-// qHeadStart is the global index of this block's first q head. A tensor-parallel rank holds a
-// contiguous q-head slice but every KV head, so head h of the slice reads KV head
-// (qHeadStart+h)/group.
+// softmax and the 16x128 accumulator live in shared memory. Scores and the weighted-V pass use
+// float4 loads (headDim is divisible by four). The block is 256 threads; each thread owns one or
+// more 4-float accumulator groups, so headDim=64 maps each thread to one group and headDim=128
+// maps two groups per thread. qHeadStart is the global index of this block's first q head. A
+// tensor-parallel rank holds a contiguous q-head slice but every KV head, so head h of the slice
+// reads KV head (qHeadStart+h)/group.
 extern "C" __global__ void attention_prefill(const float* q, const float* kcache,
                                              const float* vcache, float* out,
                                              int heads, int kvHeads, int headDim, int maxPos,
@@ -386,14 +386,16 @@ extern "C" __global__ void attention_prefill(const float* q, const float* kcache
                                              int qStride, int qHeadStart) {
     const int Q_TILE = 16;
     const int TILE = 32;
-    __shared__ float kTile[TILE * 64];
-    __shared__ float vTile[TILE * 64];
+    // 128 dims is the widest head the prefill tile supports: the shared K/V tiles are 32 x 128
+    // floats each and the accumulator holds 16 rows x 32 float4 groups (~42 KiB total).
+    __shared__ float kTile[TILE * 128];
+    __shared__ float vTile[TILE * 128];
     __shared__ float scores[Q_TILE * TILE];
-    __shared__ float4 acc4[Q_TILE * 16];
+    __shared__ float4 acc4[Q_TILE * 32];
     __shared__ float rowMax[Q_TILE];
     __shared__ float rowSum[Q_TILE];
     __shared__ float rowAlpha[Q_TILE];
-    if (headDim > 64 || headDim % 4 != 0 || blockDim.x < 256) {
+    if (headDim > 128 || headDim % 4 != 0 || blockDim.x < 256) {
         return;
     }
     const int vecs = headDim / 4;
@@ -413,7 +415,10 @@ extern "C" __global__ void attention_prefill(const float* q, const float* kcache
         rowSum[tid] = 0.0f;
         rowAlpha[tid] = 0.0f;
     }
-    for (int i = tid; i < Q_TILE * 16; i += blockDim.x) {
+    // Zero every accumulator slot: the row stride is fixed at 32 groups so headDim=64 and
+    // headDim=128 share one indexing scheme, and leaving the unused half uninitialised would
+    // read whatever the previous block left in shared memory.
+    for (int i = tid; i < Q_TILE * 32; i += blockDim.x) {
         acc4[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
     __syncthreads();
@@ -468,9 +473,9 @@ extern "C" __global__ void attention_prefill(const float* q, const float* kcache
             rowSum[qi] += sum;
         }
         __syncthreads();
-        if (tid < Q_TILE * vecs) {
-            int qi = tid / vecs, g = tid % vecs;
-            float4 a = acc4[qi * 16 + g];
+        for (int i = tid; i < Q_TILE * vecs; i += blockDim.x) {
+            int qi = i / vecs, g = i % vecs;
+            float4 a = acc4[qi * 32 + g];
             float alpha = rowAlpha[qi];
             a.x *= alpha;
             a.y *= alpha;
@@ -484,15 +489,15 @@ extern "C" __global__ void attention_prefill(const float* q, const float* kcache
                 a.z += w * v.z;
                 a.w += w * v.w;
             }
-            acc4[qi * 16 + g] = a;
+            acc4[qi * 32 + g] = a;
         }
         __syncthreads();
     }
-    if (tid < Q_TILE * vecs) {
-        int qi = tid / vecs, g = tid % vecs;
+    for (int i = tid; i < Q_TILE * vecs; i += blockDim.x) {
+        int qi = i / vecs, g = i % vecs;
         int qRow = baseRow + qi;
         if (qRow < nQueries) {
-            float4 a = acc4[qi * 16 + g];
+            float4 a = acc4[qi * 32 + g];
             float inv = 1.0f / rowSum[qi];
             float4 o = make_float4(a.x * inv, a.y * inv, a.z * inv, a.w * inv);
             float* dst = out + ((long long)qRow * heads + h) * headDim + (long long)g * 4;

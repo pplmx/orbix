@@ -1637,11 +1637,11 @@ blocks into each stage's slot, runs the suffix on the device, and writes the new
 into fresh host blocks. Decode sends the hidden row through host memory between
 stages and downloads logits only at the last one.
 
-Each sequence is one micro-batch. Batch decode now runs **one goroutine per sequence**, so while
-stage 0 works on sequence i+1, stage 1 can process sequence i. Stages still serialize their own
-work inside the qmat worker, but the host no longer waits for a whole sequence before launching
-the next. A single sequence keeps the serial stage chain; the goroutine path is only used for
-n > 1.
+Batch decode for n > 1 runs one `DeviceForwardBatch` per stage over the whole batch, then hands
+the hidden rows to the next stage through host memory; a single sequence runs the stages in order
+with `DeviceForward`. There is no cross-stage overlap: each stage's qmat worker finishes the batch
+before the next stage starts, and the only sequence-level overlap the earlier per-sequence
+goroutine path provided was removed together with that dead path.
 
 ### Correctness and memory
 
@@ -1662,27 +1662,32 @@ the embedding because the CPU still embeds the token.
 
 ### Performance
 
-Qwen2.5-0.5B Q4_0, `ORBIX_BENCH_WORKERS=32`, 2 s x 3:
+Qwen2.5-0.5B Q4_0, `-benchtime=2s -count=3`, two rounds on idle 8xA100 (commit `d266ff6`), with
+`BenchmarkPipelineParallel` (batch 1 and 8). Each value is a round median; records
+`pp-b1-r1`, `pp-b1-r2`, `pp-b8-r1`, `pp-b8-r2`:
 
-| path          | batch 1, tok/s (median)     | batch 8, tok/s (median)         | batch 8 ms/token |
-| ------------- | --------------------------- | ------------------------------- | ---------------- |
-| single device | 295.1, 288.4, 292.0 (292.0) | 314.6, 307.1, 301.2 (307.1)     | 3.18-3.32        |
-| PP2           | 272.5, 268.6, 260.9 (268.6) | 486.8, 469.3, 500.2 (486.8)     | 2.00-2.13        |
-| PP4           | 239.3, 235.0, 236.1 (236.1) | **634.7, 656.6, 647.7 (647.7)** | 1.52-1.58        |
+| path | batch 1 tok/s (r1/r2) | batch 8 tok/s (r1/r2) |
+| ---- | --------------------- | --------------------- |
+| PP1  | 281.6 / 289.3         | 1149.0 / 1164.0       |
+| PP2  | 279.9 / 282.0         | 1066.0 / 1057.0       |
+| PP4  | 248.8 / 250.2         | 1007.0 / 981.8        |
+| PP8  | 228.4 / 230.1         | 964.4 / 903.7         |
 
-Batch 8 is the shape PP is for: the four stages overlap different sequences and PP4 reaches
-**647.7 tok/s**, more than 2x the single-device batch rate and well above the 300 tok/s target.
-PP2 reaches 486.8. A single sequence still pays the stage bubbles (PP4 236 vs single 292), because
-there is no other sequence to fill the ring.
+The earlier PP table (single device 307.1, PP4 647.7 at batch 8) predates the batched GPUFull and
+batched per-stage forward changes and is retired. On the current path PP1 is the fastest arm at
+both batch sizes; PP2/PP4/PP8 trade stage parallelism for one host round trip per stage, and the
+single-device batched whole-layer forward already removes the per-layer dispatch that PP used to
+divide. PP remains useful for fitting weights and KV across cards, not as a throughput win for
+this model. A single sequence pays the serial stage chain (PP4 248.8 vs PP1 281.6 tok/s).
 
 CLI smoke: `serve --gpu-devices 4,5,6,7 --parallel pp --gpu-fast --gpu-full --max-active 8`
 answered two rounds of eight concurrent completions with 16/16 HTTP 200 and shut down cleanly;
 the banner prints the stage range and fast-weight figure for each device.
 
-Limitations: the overlap is sequence-level (one goroutine per sequence), not a row-level
-micro-batch kernel; stages communicate through host memory, not P2P; each stage owns eight device
-KV slots; a prefix-indexed cache uploads adopted whole blocks per stage and runs the suffix on the
-device; and the exact/CPU paths remain the default. A true P2P ring and a stage scheduler that can fill the last layer with
+Limitations: batch decode runs one batched forward per stage with no cross-stage overlap; stages
+communicate through host memory, not P2P; each stage owns eight device KV slots; a prefix-indexed
+cache uploads adopted whole blocks per stage and runs the suffix on the device; and the exact/CPU
+paths remain the default. A true P2P ring and a stage scheduler that can fill the last layer with
 partial micro-batches are the next steps, not more layer splitting.
 
 ## Tensor parallel

@@ -1116,59 +1116,34 @@ func (m *Model) DecodeStep(caches []Cache, tokens []int32) ([]float32, error) {
 				}
 				return b.finishDeviceLogits(n), nil
 			}
-			// One goroutine per sequence keeps all stages busy: while stage 0 works on
-			// sequence i+1, stage 1 can process sequence i. Each stage's qmat worker still
-			// serializes its own calls, but the host no longer waits for a whole sequence
-			// before starting the next one.
-			run := func(i int) error {
-				cache := caches[i]
-				seq, err := m.deviceSlotFor(cache)
-				if err != nil {
-					return err
-				}
-				pos := cache.Len()
-				hidden := b.x[i*cfg.Hidden : (i+1)*cfg.Hidden]
-				for s, g := range m.pp {
-					start, end := m.ppRanges[s][0], m.ppRanges[s][1]
-					cos := make([][]float32, end-start)
-					sin := make([][]float32, end-start)
-					for l := start; l < end; l++ {
-						rot := m.ropeFor(l)
-						if pos >= len(rot.cos) {
-							return fmt.Errorf("llama: pipeline position %d outside the rope table (%d)", pos, len(rot.cos))
-						}
-						cos[l-start], sin[l-start] = rot.cos[pos], rot.sin[pos]
-					}
-					out, err := g.DeviceForward(seq, pos, hidden, cos, sin)
-					if err != nil {
-						return err
-					}
-					if s == len(m.pp)-1 {
-						copy(b.logits[i*cfg.VocabSize:(i+1)*cfg.VocabSize], out)
-					} else {
-						hidden = out
-					}
-				}
-				return nil
+			// n == 1 here: DeviceForwardBatch above covers n > 1, and one sequence runs the
+			// stages in order with nothing to fill the ring.
+			cache := caches[0]
+			seq, err := m.deviceSlotFor(cache)
+			if err != nil {
+				return nil, err
 			}
-			if n == 1 {
-				if err := run(0); err != nil {
+			pos := cache.Len()
+			hidden := b.x[:cfg.Hidden]
+			for s, g := range m.pp {
+				start, end := m.ppRanges[s][0], m.ppRanges[s][1]
+				cos := make([][]float32, end-start)
+				sin := make([][]float32, end-start)
+				for l := start; l < end; l++ {
+					rot := m.ropeFor(l)
+					if pos >= len(rot.cos) {
+						return nil, fmt.Errorf("llama: pipeline position %d outside the rope table (%d)", pos, len(rot.cos))
+					}
+					cos[l-start], sin[l-start] = rot.cos[pos], rot.sin[pos]
+				}
+				out, err := g.DeviceForward(seq, pos, hidden, cos, sin)
+				if err != nil {
 					return nil, err
 				}
-			} else {
-				errs := make(chan error, n)
-				var wg sync.WaitGroup
-				for i := range tokens {
-					wg.Go(func() {
-						if err := run(i); err != nil {
-							errs <- fmt.Errorf("llama: pipeline sequence %d: %w", i, err)
-						}
-					})
-				}
-				wg.Wait()
-				close(errs)
-				if err := <-errs; err != nil {
-					return nil, err
+				if s == len(m.pp)-1 {
+					copy(b.logits[:cfg.VocabSize], out)
+				} else {
+					hidden = out
 				}
 			}
 			for _, c := range caches {

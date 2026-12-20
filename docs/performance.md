@@ -2360,25 +2360,43 @@ about **+1.6 GiB per rank** including the cuBLAS/context buffers; attention/KV/r
 and the full CPU model remain resident once, and rank 0 also holds the uploaded dense and lm_head
 copies.
 
-On an otherwise idle GPU pair, EP2 single-stream measured **113.0 tok/s** in a 2 s run, against
-**45.9 tok/s** for the quantized CPU path (2 s x 3: 45.86/44.92/45.98); an earlier one-second run
-reached 162 tok/s. Batch 8 measured about **115-121 tok/s** against **45.1 tok/s** on the CPU
-(42.5/45.1/45.3). A second workload started using GPU4-7 at 99% during the runs: the single-stream
-figures then fell as low as 21 tok/s and some model opens failed with CUDA out-of-memory, while
-the CPU reference stayed stable. Treat the EP figures as provisional and rerun on an idle pair:
-`ORBIX_EP_MODEL=/tmp/orbix-models/tiny-mixtral-q8.gguf ORBIX_BENCH_BATCH=8 go test ./internal/llama -run '^$' -bench BenchmarkExpertParallel -benchtime=2s -count=3`.
-Those figures predate the NCCL expert exchange and the rank-0 device attention path and reflect
-the older host per-expert dispatch; the remaining CPU work is the router, residual sum and
-sampling. No performance claim is made for `--gpu-full` EP until it is measured on an idle pair.
+Earlier runs on a busy GPU pair measured EP2 single-stream at 113.0 tok/s and batch 8 at
+115-121 tok/s against about 45 tok/s CPU, but a second workload was using GPU4-7 at 99% and those
+figures predate the NCCL exchange and the rank-0 device attention path. They are not a baseline.
+
+### EP2 GPUFull versus CPU-attention EP2
+
+Three clean RSI runs each on a 2xA100 pair with both GPUs idle at run start
+(`ORBIX_PP_DEVICES=0,1`, `ORBIX_EP_MODEL=/tmp/orbix-models/tiny-mixtral-q8.gguf`, commit
+`6175c40`, `-benchtime=2s -count=3`, host `load average` 2.7-10.0), using
+`BenchmarkExpertParallel` (decode) and `BenchmarkExpertParallelPrefill`:
+
+| Round | b1 EP2 | b1 EP2-full | b8 EP2 | b8 EP2-full | prefill EP2 | prefill EP2-full |
+| ----- | ------ | ----------- | ------ | ----------- | ----------- | ---------------- |
+| r1    | 190.7  | 238.7       | 765.4  | 942.2       | 1256        | 2506             |
+| r2    | 194.7  | 228.9       | 742.9  | 924.8       | 1112        | 2265             |
+| r3    | 193.5  | 228.1       | 727.9  | 915.3       | 1257        | 2542             |
+
+Every value is a median `tok/s` (decode) or `tokens/s` (prefill). `ep2-full` beats `ep2` in all
+nine comparisons: batch-1 decode by 17.6-25.2%, batch-8 decode by 23.1-25.7%, and prefill by
+99.5-103.7% (about 2x, the CPU attention half moves to rank 0). The quantized CPU reference in
+the same runs was 54.3-54.8 (b1), 55.6-57.6 (b8) and 126.4-129.5 tok/s (prefill). Records:
+`ep-full-b1-r1..r3` and `ep-full-b8-r1..r3`. Rerun with:
+
+- `ORBIX_EP_MODEL=... ORBIX_PP_DEVICES=0,1 ORBIX_BENCH_BATCH=1 go test -run '^$' -count=3 -bench '^BenchmarkExpertParallel(Prefill)?$' -benchtime=2s ./internal/llama`
+- `ORBIX_EP_MODEL=... ORBIX_PP_DEVICES=0,1 ORBIX_BENCH_BATCH=8 go test -run '^$' -count=3 -bench '^BenchmarkExpertParallel/(cpu|ep2|ep2-full)/batch=8$' -benchtime=2s ./internal/llama`
+
+The remaining CPU work in the `ep2-full` arm is the router, residual sum and sampling. Whether the
+MoE exchange or [INFERENCE] one of those host steps now bounds the path needs a profile before a
+communication-overlap change.
 
 CLI smoke: EP2 serve answered a completion with 200 and shut down cleanly; the banner names each
 rank's devices and expert ids. Errors are explicit: EP refuses a dense model, a repeated device,
 or a rank count outside 2..Experts.
 
-Limitations and next steps: measure the `--gpu-full` EP path on an idle pair and record the
-numbers; moving the router to the GPU was tried and reverted (see the router RSI note). The
-sharding, routing and device-attention arithmetic is what this prototype proves; it is not a
-throughput claim.
+Limitations and next steps: the 4-rank performance comparison is still unmeasured; moving the
+router to the GPU was tried and reverted (see the router RSI note). The sharding, routing and
+device-attention arithmetic is what this prototype proves.
 
 ### EP NCCL exchange versus host dispatch
 

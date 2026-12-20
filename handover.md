@@ -391,8 +391,9 @@ curl -s http://127.0.0.1:8080/metrics | grep '^orbix_gpu_'
 
 先做 [docs/roadmap.md](docs/roadmap.md) 的 P0，再决定 P1：
 
-1. **EP 性能复测**：EP+GPUFull 已通过 batch 1/8 正确性；下一步是在空闲机上按 RSI 记录它与
-   CPU-attention EP 的吞吐对照，不把正确性测试当性能结论。
+1. **EP 性能复测**：已完成（`ep-full-b1-r1..r3`、`ep-full-b8-r1..r3`）：EP2 GPUFull 在空闲
+   2xA100 上 b1 decode +17.6~25.2%、b8 decode +23.1~25.7%、prefill 约 2x；下一步是 4-rank EP
+   性能对比和 P1-2 的通信重叠/profile 决策。
 2. **4-rank EP 性能对比**：`TestExpertParallelFixtureFourRanks` 覆盖了 4 rank 合成正确性
    （CPU-attention 与 GPUFull 两种模式），但 4 rank 吞吐还没有空闲机记录。
 3. **下一个 P1 缺口**：按 [docs/roadmap.md](docs/roadmap.md) 的 P1 表选择；P1-5 已完成

@@ -1121,8 +1121,8 @@ layers, while the KV arena stays per rank.
   not `--blocks`, drive the per-card figures in
   [Performance](performance.md#tensor-parallel).
 - **Host memory.** The widened CPU weights (the fallback and reference) and, on EP, the
-  attention/KV live in host memory on every path; device prefill does not remove them. The
-  replicated dense weights, router and lm_head are also uploaded to rank 0's GPU.
+  attention, KV and router live in host memory on every path; device prefill does not remove
+  them. The replicated dense weights and lm_head are also uploaded to rank 0's GPU.
   `gpu-pp4` and `gpu-tp2` inherit the 0.5B base's 4-6 GiB; `gpu-ep2` raises it to 8-12 GiB
   because the expert stacks are widened to float32 before upload. Measure inside the pod the
   way [Baseline before a rollout](#baseline-before-a-rollout) says, not on the build host.

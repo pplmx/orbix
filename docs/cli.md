@@ -164,9 +164,9 @@ two, copies rank 0's K/V to rank 1 and runs the second chunk there. It is sequen
 to `--parallel`; [Performance](performance.md#prefill-context-parallel) has the 512/1k/4k data.
 
 `--parallel ep` is the mixture-of-experts prototype: `--gpu-devices 4,5` gives each rank a
-contiguous half of the experts, while attention and its KV stay on the CPU. Encoded dense
-projections, router scores and lm_head run on rank 0's GPU; the router's top-k selection and
-sampling stay on the CPU. It requires `--gpu-fast` and rejects `--gpu-full`. With `libnccl.so.2`
+contiguous half of the experts, while attention, its KV and the router stay on the CPU. Encoded
+dense projections and lm_head run on rank 0's GPU. It requires `--gpu-fast` and rejects
+`--gpu-full`. With `libnccl.so.2`
 present, rank 0 exchanges each expert's rows with its owner through grouped NCCL Send/Recv on the
 primary context, and the banner names `NCCL Send/Recv`; without the library the host routes each
 selected expert's input to its owner instead and sums the returned hidden rows.

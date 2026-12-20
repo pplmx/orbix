@@ -33,14 +33,14 @@
 
 ## P0：收口 EP 与可信门禁
 
-| ID   | 项目                                                 | 规模 | 当前依据                                                                                                                                                                                                                                 | 验收                                                                                                                         |
-| ---- | ---------------------------------------------------- | ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| P0-1 | EP 设备 attention/device KV 与解除 `--gpu-full` 限制 | L    | [ep.go](../internal/llama/ep.go) 的 attention/KV 走 CPU；`NewWithOptions` 拒绝 EP+GPUFull；`validateDeviceAttentionModel` 拒绝 MoE                                                                                                       | EP 在 TinyMixtral 上可用 `--gpu-full`，与 CPU 参考比较通过；batch 1/8 真实测试和合成 EP fixture 均覆盖；banner/文档更新      |
-| P0-2 | EP NCCL Send/Recv 交换的 RSI 性能记录                | M    | `9aa8715` 只有正确性验证；`docs/performance.md` 仍是旧 host dispatch 数据                                                                                                                                                                | 2 rank 与 4 rank、batch 1/8 的同条件记录；host fallback 对照；compare 结果和未决噪声写进 performance/rsi                     |
-| P0-3 | GPU router 的测量复核                                | S    | `.cache/rsi/records/*ep-router-*` 三轮 verdict 为 FAIL：+3.87%（未到 5%）、-0.63%、-2.43%；`0f87aa4` 还没写进 performance.md                                                                                                             | 在空闲机按相同命令重跑 3 轮；要么回退/缩小改动，要么给出清晰记录与限制；不编造收益                                           |
-| P0-4 | 清理 EP 文案、文档与测试预期                         | S    | 已完成：错误文本、banner、README/CLI/configuration/deployment/performance/external-lessons 已统一为 CPU attention/KV、rank 0 GPU dense/router 评分/lm_head；`docs/deployment.md` 的证书 reload 文案已与 TLS 轮换章节对齐；测试断言已更新 | `go build ./...`、`go test ./internal/llama ./cmd/orbix`、pinned rumdl 和 `just hooks` 通过；banner/错误断言已更新           |
-| P0-5 | 修复 `just skips` 的超时和门禁误报                   | S    | 已完成：recipe 使用 `-timeout 25m`，`PATH_GATES` 只保留 checkpoint 路径变量，`scripts/justfile_test.go` 钉住两处行为；`ORBIX_CUDA_DEVICE`/`ORBIX_PP_DEVICES`/`ORBIX_QUANTIZED` 不再误报                                                  | 已验证 `just skips` 在相对路径 `MODEL` 下只报告 `MODEL`，在无模型门禁时通过；`go test ./scripts` 通过                        |
-| P0-6 | 完整真实模型 GPU 回归与记录                          | M    | 2026-12-20 更新 handover 时只复跑了 EP 真模型和合成 GPU fixture；带 Qwen 的完整套件未重新完成                                                                                                                                            | 用 `MODEL=... ORBIX_EP_MODEL=... ORBIX_PP_DEVICES=0,1,2,3,4,5,6,7 just gpu-test` 全绿；结果写入 RSI 与 handover 的“已验证”段 |
+| ID   | 项目                                                 | 规模 | 当前依据                                                                                                                                                                                                                                                              | 验收                                                                                                                         |
+| ---- | ---------------------------------------------------- | ---- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| P0-1 | EP 设备 attention/device KV 与解除 `--gpu-full` 限制 | L    | [ep.go](../internal/llama/ep.go) 的 attention/KV 走 CPU；`NewWithOptions` 拒绝 EP+GPUFull；`validateDeviceAttentionModel` 拒绝 MoE                                                                                                                                    | EP 在 TinyMixtral 上可用 `--gpu-full`，与 CPU 参考比较通过；batch 1/8 真实测试和合成 EP fixture 均覆盖；banner/文档更新      |
+| P0-2 | EP NCCL Send/Recv 交换的 RSI 性能记录                | M    | `9aa8715` 只有正确性验证；`docs/performance.md` 仍是旧 host dispatch 数据                                                                                                                                                                                             | 2 rank 与 4 rank、batch 1/8 的同条件记录；host fallback 对照；compare 结果和未决噪声写进 performance/rsi                     |
+| P0-3 | GPU router 的测量复核                                | S    | 已完成：干净 worktree 三轮 RSI 为 +1.86%、+0.70%、-2.67%，均 FAIL；已回退 `0f87aa4`，router 回到 CPU，记录写入 performance.md                                                                                                                                         | 已验证回退后的构建与测试；保留 RSI 记录与复算命令                                                                            |
+| P0-4 | 清理 EP 文案、文档与测试预期                         | S    | 已完成：错误文本、banner、README/CLI/configuration/deployment/performance/external-lessons 已统一为 CPU attention/KV/router、rank 0 GPU dense 投影/lm_head（GPU router 已随 P0-3 回退）；`docs/deployment.md` 的证书 reload 文案已与 TLS 轮换章节对齐；测试断言已更新 | `go build ./...`、`go test ./internal/llama ./cmd/orbix`、pinned rumdl 和 `just hooks` 通过；banner/错误断言已更新           |
+| P0-5 | 修复 `just skips` 的超时和门禁误报                   | S    | 已完成：recipe 使用 `-timeout 25m`，`PATH_GATES` 只保留 checkpoint 路径变量，`scripts/justfile_test.go` 钉住两处行为；`ORBIX_CUDA_DEVICE`/`ORBIX_PP_DEVICES`/`ORBIX_QUANTIZED` 不再误报                                                                               | 已验证 `just skips` 在相对路径 `MODEL` 下只报告 `MODEL`，在无模型门禁时通过；`go test ./scripts` 通过                        |
+| P0-6 | 完整真实模型 GPU 回归与记录                          | M    | 2026-12-20 更新 handover 时只复跑了 EP 真模型和合成 GPU fixture；带 Qwen 的完整套件未重新完成                                                                                                                                                                         | 用 `MODEL=... ORBIX_EP_MODEL=... ORBIX_PP_DEVICES=0,1,2,3,4,5,6,7 just gpu-test` 全绿；结果写入 RSI 与 handover 的“已验证”段 |
 
 ### P0-1 的设计约束
 
@@ -61,13 +61,11 @@ EP 的设备 attention 不是把 dense 的 `enableDeviceAttention` 直接打开�
 
 ### P0-3 的记录处理
 
-三轮 `ep-router` compare 已经说明“改完 router 不一定更快”。可能的处置只有三种，不要停在
-“已提交所以肯定有用”：
-
-1. 把 top-k/softmax 或整层 router 进一步放进 device，重新测量；若 profile 证明收益，再写
-   performance 条目。
-2. 保留 GPU router 但标注为无收益/未证实，并决定是否为了减少 CPU row dot 而保留。
-3. 如果收益不成立且增加复杂度，回退 `0f87aa4`，连同文档和测试一起撤，不只删一行代码。
+三轮 `ep-router` compare 已经说明“改完 router 不一定更快”。2026-12-20 在干净 worktree 上重跑
+三轮（`ep-router-base-clean-r1..r3` 对 `ep-router-cand-clean-r1..r3`）结果为 +1.86%、+0.70%、
+-2.67%，均未达到 5% 门槛；因此按第 3 种处置回退 `0f87aa4`，router 回到 CPU，并在
+`docs/performance.md` 记录完整数字和复算命令。若未来 profile 证明 router 是热点，重新开启时
+应把 top-k/softmax 或整层 router 放进 device 并重新过 RSI，而不是恢复旧提交。
 
 ### P0-5 的记录
 
@@ -137,7 +135,7 @@ EP 的设备 attention 不是把 dense 的 `enableDeviceAttention` 直接打开�
 
 ## 推荐执行顺序
 
-1. **先让门禁可信（P0-5、P0-4、P0-3）**：`P0-5`、`P0-4` 已完成；继续重新核对 GPU router 记录。这几项便宜，且能避免后面的性能与文档建立在错误事实上。
+1. **先让门禁可信（P0-5、P0-4、P0-3）**：均已完成；GPU router 已按 RSI FAIL 回退，门禁和文档与当前代码一致。
 2. **再补真实测量（P0-2、P0-6）**：在空闲机上跑 EP NCCL 交换（2/4 rank）和完整 GPU 套件，
    把结果写入 `.cache/rsi/` 与 `docs/performance.md`。没有这些数字之前不写“EP 更快”。
 3. **推进 EP 设备 attention（P0-1）**：这是当前功能矩阵里最明确的缺口；先写设计约束和失败/

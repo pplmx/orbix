@@ -19,7 +19,7 @@
 有可运行的实现和真实模型/合成 fixture 测试。多设备实现仍是**单机原型**：EP 的 attention/KV 在
 CPU，PP 的阶段间 hidden 走 host，DCP 固定两 rank 且 FFN 复制，TP 每层仍有同步 collective。
 当前最直接的缺口是 **EP 设备 attention/device KV 与 `--gpu-full`**，以及把最近落地的 EP NCCL
-交换与 GPU router 纳入性能复测和文档一致性清理。完整候选清单见
+交换纳入性能复测，GPU router 已按 RSI 结果回退。完整候选清单见
 [docs/roadmap.md](docs/roadmap.md)。
 
 ## 2. 环境与模型
@@ -80,10 +80,10 @@ fixture 取前两张，DCP 在模型加载时硬性要求恰好 2 张）。GPU �
   按 local expert 升序打包/解包；保留无 NCCL 的 host dispatch。配套测试
   `TestExpertFFNExchangeNCCLMatchesLocalBatches`（2/4 rank、空 rank、非均匀行数）和
   `TestExpertParallelFixture`/`TestExpertParallelHostFallback`。
-- `0f87aa4` `perf(ep): score batched router rows on the GPU`：EP 的 2-D router 权重随 replicated
-  dense 权重上传到 rank 0，批量路径用一次 device 投影打出所有行的 router logits；top-k 与
-  softmax 仍在 CPU。非 EP 模型和未上传的 router 仍走 CPU 路径。**性能结论尚未写入 performance.md**，
-  本机 `.cache/rsi/records/` 有 `ep-router-*` 记录且方向不一致，需按 RSI 规则复核后再下结论。
+- `0f87aa4` 的 GPU router 改动已按 RSI 结果回退：2026-12-20 在干净 worktree 上三轮对比
+  `ep-router-base-clean-r1..r3` / `ep-router-cand-clean-r1..r3`，delta 为 +1.86%、+0.70%、
+  -2.67%，均未达到 5% 门槛；批量 EP 的 router 重新回到 CPU，详情见
+  `docs/performance.md` 的 "GPU router RSI check and revert"。
 - `8c65ef2` `refactor(parallel): route EP groups and PCP chunks through planners`：
   `internal/parallel` 的 `PlanExperts`/`Route`/`PlanContext`/`PlanKVHeads` 接入 EP、DCP、PCP2。
 - EP 系列优化已完成：分组 batch dispatch、并发 owner dispatch、kernel session、单行 GPU fast
@@ -106,8 +106,8 @@ fixture 取前两张，DCP 在模型加载时硬性要求恰好 2 张）。GPU �
   每个阶段都在 `fast.stream` 上入队；rank 0 的本地 expert 直接在 rank 0 计算，不经过传输。
 - 每个 rank 的 `gpuState` 记录 `ncclRank`/`ncclRanks`，交换缓冲按需增长并在 `ep.close` 释放。
   有不少于 2 个 rank 才允许 exchange；`widths` 与本地 `EPConfig.Experts` 必须一致。
-- attention/KV 仍在 CPU；在权重可编码时，q/k/v/o、lm_head、router 的矩阵乘法可以上传到 rank 0
-  GPU；router 的 top-k/softmax、residual、sampling 仍在 CPU。若 `qRouter`/`outputQuant` 未上传，
+- attention、KV 和 router 仍在 CPU；在权重可编码时，q/k/v/o 与 lm_head 的矩阵乘法可以上传到
+  rank 0 GPU；residual、sampling 仍在 CPU。若 q/k/v/o 或 `outputQuant` 未上传，
   对应投影回退 CPU。
 - `gate/up` 以 `FastGroup` 上传，`ExpertFFNBatchMany` 在一个 dispatch 内完成多个本地 expert 组；
   `--gpu-full` 仍被拒绝，EP 没有 device KV slot。
@@ -195,9 +195,9 @@ checkpoint 路径型门禁做相对路径诊断；`ORBIX_CUDA_DEVICE`、`ORBIX_P
 
 ## 7. 已知限制与风险
 
-1. **EP attention/KV 在 CPU**：EP 的 attention 与缓存仍在 host；batch router logits 已走 rank 0
-   GPU，但 top-k/softmax、residual、采样在 CPU；`--gpu-full` 被拒绝。`--gpu-full` 的拒绝文案和
-   相关文档和测试已统一为 attention/KV 在 CPU，dense/router 评分/lm_head 可在 rank 0 GPU。
+1. **EP attention/KV 在 CPU**：EP 的 attention、缓存与 router 仍在 host；q/k/v/o 和 lm_head
+   可在 rank 0 GPU；residual、采样在 CPU；`--gpu-full` 被拒绝。相关文案与测试已统一为
+   attention/KV/router 在 CPU，dense 投影与 lm_head 可在 rank 0 GPU。
 2. **EP 通信是 rank 0 集中式点对点**：没有 NCCL all-to-all；rank 0 持有整个 batch 并逐 owner
    Send/Recv，4+ rank 时 rank 0 是带宽/同步集中点。单机可用，不是多节点方案。
 3. **EP 专家栈为 F32**：3-D expert stack 在 loader 中 widen，不能保持 Q4_0/Q8_0 encoded；
@@ -221,8 +221,9 @@ checkpoint 路径型门禁做相对路径诊断；`ORBIX_CUDA_DEVICE`、`ORBIX_P
     streaming 遇到 drain 可能没有 `[DONE]`（客户端应按流关闭处理）。
 12. **部署尚未闭环**：GPU 镜像未 push；K8s overlay 未在真实集群 apply；Podman 只读根 + GPU
     未端到端验证；DP 池故障切换只在单机验证。
-13. **性能数字是快照**：机器共享、load 会漂；当前 EP NCCL 交换和 GPU router 没有完整记录到
-    `docs/performance.md`，不要把代码意图当吞吐结论。Rerun 走 RSI 账本（`docs/rsi.md`）。
+13. **性能数字是快照**：机器共享、load 会漂；GPU router 已按三轮 RSI FAIL 回退并记录在
+    `docs/performance.md`；EP NCCL 交换尚无完整 RSI 记录，不要把代码意图当吞吐结论。Rerun 走
+    RSI 账本（`docs/rsi.md`）。
 14. **`just docs` 的版本要求**：PATH 上的 rumdl 不是 pinned 版本时按设计拒绝；CI/本地使用
     `0.3.4` 的 rumdl 或 `uvx --offline --from 'rumdl==0.3.4' ...`。
 
@@ -276,10 +277,10 @@ curl -s http://127.0.0.1:8080/metrics | grep '^orbix_gpu_'
 
 1. **EP 设备 attention/device KV + `--gpu-full`**：这是当前唯一未完成的 EP 能力项；把 attention/
    KV 移到设备，复用 `qmat` 的 device attention，并释放 `--gpu-full` 限制。
-2. **EP NCCL 交换与 GPU router 的 RSI 复测**：现有 `0f87aa4` 的 `ep-router-*` 记录方向不一致，
-   `9aa8715` 的 NCCL 交换也还没有 performance 记录；先量化再写文档/性能结论。
-3. **EP 文案与测试预期**：已完成对齐（CPU attention/KV，rank 0 GPU dense/router 评分/lm_head；
-   banner 与错误断言同步）。
+2. **EP NCCL 交换的 RSI 记录**：GPU router 已按三轮 FAIL 回退；`9aa8715` 的 NCCL 交换还没有
+   performance 记录；先量化再写文档/性能结论。
+3. **EP 文案与测试预期**：已完成对齐（CPU attention/KV/router，rank 0 GPU dense 投影与
+   lm_head；banner 与错误断言同步）。
 4. **补齐 4-rank EP fixture/错误路径**：让后续多 rank 改动有合成回归；`just skips` 的工具缺陷
    已在 P0-5 修复。
 5. **再谈 TP/PP/DCP 的通信重叠与 P2P**；多节点、KV 量化、speculative decoding 等排在 P2/P3，

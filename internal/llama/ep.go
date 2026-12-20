@@ -11,14 +11,14 @@ import (
 	"github.com/pplmx/orbix/internal/qmat"
 )
 
-// enableEP opens one GPU per expert-parallel rank. Attention and its KV stay on the CPU; each
-// rank holds only its contiguous expert slice (gate/up/down, widened to F32). The replicated
-// dense weights are uploaded to rank 0, so encoded q/k/v/o, router scores and lm_head run on its
-// GPU, while the router's top-k selection, the residual and sampling stay on the CPU. Routing is
-// per token, so the decode path sends each selected expert's input to its owner rank and sums
-// the returned hidden rows on the host. With NCCL the row exchange between rank 0 and the expert
-// owners uses grouped Send/Recv on each rank's primary context; without it the host dispatches
-// the owner GPUs directly.
+// enableEP opens one GPU per expert-parallel rank. Attention, its KV and the router stay on the
+// CPU; each rank holds only its contiguous expert slice (gate/up/down, widened to F32). The
+// replicated dense weights are uploaded to rank 0, so encoded q/k/v/o and lm_head run on its
+// GPU, while the router, the residual and sampling stay on the CPU. Routing is per token, so the
+// decode path sends each selected expert's input to its owner rank and sums the returned hidden
+// rows on the host. With NCCL the row exchange between rank 0 and the expert owners uses grouped
+// Send/Recv on each rank's primary context; without it the host dispatches the owner GPUs
+// directly.
 func (m *Model) enableEP(devices []int) error {
 	cfg := m.W.Config
 	if cfg.Experts <= 0 {
@@ -162,12 +162,6 @@ func (m *Model) enableEP(devices []int) error {
 		}
 		if layer.qwo != nil {
 			dense = append(dense, layer.qwo)
-		}
-		if layer.qRouter != nil {
-			// The router is a tiny [experts, hidden] projection shared by every rank. Upload
-			// its FP32 copy with the other replicated dense weights so a batch scores every
-			// row in one GEMM instead of one GEMV per row on the CPU.
-			dense = append(dense, layer.qRouter)
 		}
 	}
 	if out := m.outputQuant(); out != nil {

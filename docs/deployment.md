@@ -52,10 +52,10 @@ The example checkpoint used throughout this page, Qwen2.5-0.5B-Instruct Q4_0, re
 `weights: 2.3 GiB resident (4 bytes per parameter, widened from the file at load)`.
 
 `--quantized-weights` (on `serve` and `bench`) changes the trade. It keeps 2-D Q4_0/Q8_0 matrices
-in their encoded blocks and decodes each block inside the multiply; every other tensor -- F32
-norms and biases, other quantization formats, and 3-D expert stacks -- is still widened. The
-loader keeps a row encoded only when it is two-dimensional and the row ends on a 32-weight block
-boundary. The resident figure then becomes:
+in their encoded blocks and decodes each block inside the multiply, and splits a 3-D Q4_0/Q8_0
+expert stack into one encoded matrix per expert when each expert's rows are block-aligned; every
+other tensor -- F32 norms and biases and other quantization formats -- is still widened. The
+resident figure then becomes:
 
 ```text
 quantized_resident_bytes =
@@ -1127,9 +1127,11 @@ layers, while the KV arena stays per rank.
   every path; on EP the router and the CPU attention/KV fallback (without `--gpu-full`) stay
   there too, and device prefill does not remove the host weights. The replicated dense weights
   and lm_head are also uploaded to rank 0's GPU.
-  `gpu-pp4` and `gpu-tp2` inherit the 0.5B base's 4-6 GiB; `gpu-ep2` raises it to 8-12 GiB
-  because the expert stacks are widened to float32 before upload. Measure inside the pod the
-  way [Baseline before a rollout](#baseline-before-a-rollout) says, not on the build host.
+  `gpu-pp4` and `gpu-tp2` inherit the 0.5B base's 4-6 GiB; `gpu-ep2` starts from 8-12 GiB
+  because the default load widens the expert stacks to float32 before upload; with
+  `--quantized-weights` a block-aligned Q4_0/Q8_0 stack stays encoded in host memory and each
+  expert is uploaded dequantized only on its owner rank. Measure inside the pod the way
+  [Baseline before a rollout](#baseline-before-a-rollout) says, not on the build host.
 
 ### Runbook
 
@@ -1322,7 +1324,8 @@ every PP stage is doing work rather than one rank carrying the token.
   bytes per parameter at rest, whatever the file size. `--quantized-weights` keeps 2-D Q4_0/Q8_0
   matrices encoded (about 5.6x less RSS on the example) and measured faster decode on both the
   single-stream and batch-8 shapes, at a small load-time cost; it is not a drop-in default
-  because other formats and expert stacks still widen, so measure the checkpoint first.
+  because other formats and non-block-aligned expert stacks still widen, so measure the
+  checkpoint first.
 - **HTTP latency has no endpoint label.** The duration histogram is whole-handler and includes
   an entire stream; per-route SLOs need ingress or access-log data. TTFT covers streams only, and
   a blocking-only deployment has no TTFT samples.

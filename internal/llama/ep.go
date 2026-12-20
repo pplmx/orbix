@@ -12,6 +12,34 @@ import (
 	"github.com/pplmx/orbix/internal/qmat"
 )
 
+// expertCount returns how many experts a layer's expert tensor provides under either
+// representation: widened slices or one encoded matrix per expert.
+func expertCount(f [][]float32, q []*qmat.Matrix) int {
+	return max(len(f), len(q))
+}
+
+// expertMatrix returns expert e's matrix for EP upload, preferring the encoded tensor the loader
+// kept over a widened copy. A widened slice becomes an F32 matrix; an encoded matrix is returned
+// directly so the GPU upload dequantizes it once without a second host copy.
+func expertMatrix(f [][]float32, q []*qmat.Matrix, e, rows, cols int, name string) (*qmat.Matrix, error) {
+	if e >= 0 && e < len(q) && q[e] != nil {
+		m := q[e]
+		if m.Rows() != rows || m.Cols() != cols {
+			return nil, fmt.Errorf("%s expert %d has shape %dx%d, want %dx%d",
+				name, e, m.Rows(), m.Cols(), rows, cols)
+		}
+		return m, nil
+	}
+	if e < 0 || e >= len(f) || f[e] == nil {
+		return nil, fmt.Errorf("%s expert %d is missing", name, e)
+	}
+	m, err := qmat.NewFloat32(rows, cols, f[e])
+	if err != nil {
+		return nil, fmt.Errorf("%s expert %d: %w", name, e, err)
+	}
+	return m, nil
+}
+
 // enableEP opens one GPU per expert-parallel rank. Each rank holds only its contiguous expert
 // slice (gate/up/down, widened to F32); the replicated dense weights are uploaded to rank 0, so
 // encoded q/k/v/o and lm_head run on its GPU, while the router, the residual and sampling stay on
@@ -77,9 +105,13 @@ func (m *Model) enableEP(devices []int, full bool) error {
 		epLayers := make([]qmat.EPLayer, 0, cfg.Layers)
 		for l := range cfg.Layers {
 			layer := &m.W.Layers[l]
-			if len(layer.expertGate) < cfg.Experts || len(layer.expertUp) < cfg.Experts || len(layer.expertDown) < cfg.Experts {
+			if expertCount(layer.expertGate, layer.qExpertGate) < cfg.Experts ||
+				expertCount(layer.expertUp, layer.qExpertUp) < cfg.Experts ||
+				expertCount(layer.expertDown, layer.qExpertDown) < cfg.Experts {
 				return fail(fmt.Errorf("llama: EP layer %d has %d/%d/%d experts, want %d",
-					l, len(layer.expertGate), len(layer.expertUp), len(layer.expertDown), cfg.Experts))
+					l, expertCount(layer.expertGate, layer.qExpertGate),
+					expertCount(layer.expertUp, layer.qExpertUp),
+					expertCount(layer.expertDown, layer.qExpertDown), cfg.Experts))
 			}
 			el := qmat.EPLayer{
 				Gate:   make([]*qmat.Matrix, 0, widths[r]),
@@ -90,18 +122,19 @@ func (m *Model) enableEP(devices []int, full bool) error {
 			for e := starts[r]; e < starts[r]+widths[r]; e++ {
 				// The GGUF expert slices are already row-major [FFN,Hidden] for gate/up and
 				// [Hidden,FFN] for down; the storage dimension that varies fastest is the
-				// hidden width, not the expert index.
-				gate, err := qmat.NewFloat32(cfg.FFN, cfg.Hidden, layer.expertGate[e])
+				// hidden width, not the expert index. An encoded stack is reused as-is so EP
+				// keeps the block weights instead of widening a second copy.
+				gate, err := expertMatrix(layer.expertGate, layer.qExpertGate, e, cfg.FFN, cfg.Hidden, "gate")
 				if err != nil {
-					return fail(fmt.Errorf("llama: EP rank %d layer %d expert %d gate: %w", r, l, e, err))
+					return fail(fmt.Errorf("llama: EP rank %d layer %d expert %d: %w", r, l, e, err))
 				}
-				up, err := qmat.NewFloat32(cfg.FFN, cfg.Hidden, layer.expertUp[e])
+				up, err := expertMatrix(layer.expertUp, layer.qExpertUp, e, cfg.FFN, cfg.Hidden, "up")
 				if err != nil {
-					return fail(fmt.Errorf("llama: EP rank %d layer %d expert %d up: %w", r, l, e, err))
+					return fail(fmt.Errorf("llama: EP rank %d layer %d expert %d: %w", r, l, e, err))
 				}
-				down, err := qmat.NewFloat32(cfg.Hidden, cfg.FFN, layer.expertDown[e])
+				down, err := expertMatrix(layer.expertDown, layer.qExpertDown, e, cfg.Hidden, cfg.FFN, "down")
 				if err != nil {
-					return fail(fmt.Errorf("llama: EP rank %d layer %d expert %d down: %w", r, l, e, err))
+					return fail(fmt.Errorf("llama: EP rank %d layer %d expert %d: %w", r, l, e, err))
 				}
 				if err := g.UploadFast([]*qmat.Matrix{down}); err != nil {
 					return fail(fmt.Errorf("llama: EP rank %d layer %d expert %d upload: %w", r, l, e, err))

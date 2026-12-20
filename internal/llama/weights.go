@@ -69,9 +69,10 @@ type layer struct {
 	// rather than kept when it is not Q4_0/Q8_0, when it is not a 2-D matrix, or when its row
 	// does not end on a block boundary.
 	//
-	// The expert stacks stay widened: they are 3-D tensors with an expert stride, and splitting
-	// the encoded bytes per expert is a separate change. Their q fields are therefore nil today,
-	// and quantExpert reads them defensively rather than assuming that stays true.
+	// A 3-D Q4_0/Q8_0 expert stack is split into one encoded matrix per expert when every
+	// expert's rows are block-aligned; the widened slice fields above then stay nil. A stack
+	// whose geometry does not divide cleanly is widened and the per-expert encoded fields stay
+	// nil, so quantExpert and expertSlice each read whichever form the loader kept.
 	qwq, qwk, qwv, qwo *qmat.Matrix
 	qGate, qUp, qDown  *qmat.Matrix
 	qRouter            *qmat.Matrix
@@ -124,19 +125,24 @@ func LoadWeights(path string) (*Weights, error) {
 }
 
 // loadedTensor is one tensor in the form the loader kept it: widened float32, or encoded blocks
-// with a qmat.Matrix view over them. Exactly one of the two fields is set.
+// with a qmat.Matrix view over them. An expert stack kept encoded has one matrix per expert in
+// qExperts and no widened slice; exactly one representation is populated.
 type loadedTensor struct {
 	f32 []float32
 	q   *qmat.Matrix
+	// qExperts is one encoded matrix per expert when a 3-D expert stack was kept encoded. The
+	// stack's first dimension is the contiguous input width, the second the output rows and the
+	// third the expert count, so the per-expert slices are contiguous block-aligned runs.
+	qExperts []*qmat.Matrix
 }
 
 // loadWeights is LoadWeights with the representation choice made by the caller.
 //
 // The two paths share the tensor list, the rope frequencies and the finite-value check; they
 // differ only in what a tensor becomes as it is read. The quantized path keeps Q4_0/Q8_0 bytes
-// for a 2-D matrix whose rows end on a block boundary and widens everything else -- F32 norm
-// vectors, formats the fused path does not keep, and the 3-D expert stacks -- so one model can
-// legitimately hold both forms.
+// for a 2-D matrix whose rows end on a block boundary, splits a 3-D expert stack of the same
+// formats into one encoded matrix per expert, and widens everything else -- F32 norm vectors and
+// formats the fused path does not keep -- so one model can legitimately hold both forms.
 func loadWeights(path string, quantized bool) (*Weights, error) {
 	l, err := quant.OpenLoader(path)
 	if err != nil {
@@ -207,9 +213,11 @@ func loadTensors(l *quant.Loader, names []string, quantized bool) (map[string]lo
 //
 // The decision is deliberately conservative. Q4_0 and Q8_0 are the formats whose bytes dominate
 // real checkpoints; every other format goes through quant.Decode exactly as it did before, so a
-// Q4_K or F16 file still loads and only goes without the memory saving. A 3-D tensor is widened
-// because its blocks cross expert boundaries, and a row that is not a whole number of blocks is
-// widened because a fused row decode would have to share a block with the row above it.
+// Q4_K or F16 file still loads and only goes without the memory saving. A 3-D stack is kept
+// encoded only when each expert's slice is a whole number of blocks and the stacked byte length
+// divides evenly by the expert count; otherwise it is widened as before. A row that is not a
+// whole number of blocks is widened because a fused row decode would have to share a block with
+// the row above it.
 func materialize(name string, raw quant.RawTensor) (loadedTensor, error) {
 	ti := raw.Info
 	if quantizedTensor(ti.Type) {
@@ -220,6 +228,13 @@ func materialize(name string, raw quant.RawTensor) (loadedTensor, error) {
 					return loadedTensor{}, fmt.Errorf("llama: weight %q: %w", name, err)
 				}
 				return loadedTensor{q: m}, nil
+			}
+		}
+		if experts, rows, cols, ok := stackDims(ti); ok {
+			if codec, ok := quant.BlockCodecFor(ti.Type); ok && cols%codec.Block == 0 {
+				if mats, err := splitEncodedExperts(rows, cols, experts, ti.Type, raw.Bytes); err == nil {
+					return loadedTensor{qExperts: mats}, nil
+				}
 			}
 		}
 	}
@@ -272,6 +287,56 @@ func matrixDims(ti gguf.TensorInfo) (rows, cols int, ok bool) {
 	return int(rows64), int(cols64), true
 }
 
+// stackDims reads a 3-D expert stack's shape: the expert count and each expert's matrix dims.
+// GGUF lists dimensions fastest-first, so dims[0] is the contiguous input width, dims[1] the
+// output rows and dims[2] the expert count.
+func stackDims(ti gguf.TensorInfo) (experts, rows, cols int, ok bool) {
+	if len(ti.Dims) != 3 {
+		return 0, 0, 0, false
+	}
+	cols64, rows64, experts64 := ti.Dims[0], ti.Dims[1], ti.Dims[2]
+	if cols64 > math.MaxInt || rows64 > math.MaxInt || experts64 > math.MaxInt {
+		return 0, 0, 0, false
+	}
+	if cols64 == 0 || rows64 == 0 || experts64 == 0 {
+		return 0, 0, 0, false
+	}
+	return int(experts64), int(rows64), int(cols64), true
+}
+
+// splitEncodedExperts slices a 3-D Q4_0/Q8_0 expert stack into one encoded matrix per expert.
+//
+// The stacked tensor is expert-major: each expert occupies a contiguous run of rows*cols weights
+// encoded as whole blocks. A stack whose byte length does not divide exactly by the expert count,
+// or whose per-expert run exceeds what an int can index, returns an error so the caller widens it
+// instead of keeping a misaligned split.
+func splitEncodedExperts(rows, cols, experts int, format gguf.QuantType, raw []byte) ([]*qmat.Matrix, error) {
+	codec, ok := quant.BlockCodecFor(format)
+	if !ok || codec.Block <= 0 || codec.Bytes <= 0 || cols%codec.Block != 0 {
+		return nil, fmt.Errorf("llama: expert stack of %s must have block-aligned columns", format)
+	}
+	rowBytes := int64(cols) / int64(codec.Block) * int64(codec.Bytes)
+	expertBytes := int64(rows) * rowBytes
+	if rowBytes <= 0 || expertBytes <= 0 || expertBytes > int64(math.MaxInt) {
+		return nil, fmt.Errorf("llama: expert stack geometry %dx%dx%d is out of range", experts, rows, cols)
+	}
+	total := int64(len(raw))
+	if total <= 0 || total%expertBytes != 0 || total/expertBytes != int64(experts) {
+		return nil, fmt.Errorf("llama: expert stack has %d bytes, want %d experts of %d",
+			total, experts, expertBytes)
+	}
+	per := int(expertBytes)
+	out := make([]*qmat.Matrix, experts)
+	for e := range experts {
+		m, err := qmat.New(rows, cols, format, raw[e*per:(e+1)*per])
+		if err != nil {
+			return nil, fmt.Errorf("llama: expert %d: %w", e, err)
+		}
+		out[e] = m
+	}
+	return out, nil
+}
+
 // buildWeights assembles the model from loaded tensors.
 //
 // Every name came from tensorNames and the loader refuses a missing one, so the zero-value
@@ -312,11 +377,11 @@ func buildWeights(cfg Config, tensors map[string]loadedTensor) *Weights {
 		if cfg.Experts > 0 {
 			l.router = t("ffn_gate_inp.weight").f32
 			l.qRouter = t("ffn_gate_inp.weight").q
-			// The stacked expert tensors are 3-D, so materialize widens them today and the
-			// qExpert fields stay nil. splitExperts still has to see the widened stack.
-			l.expertGate = splitExperts(t("ffn_gate_exps.weight").f32, cfg.Experts)
-			l.expertUp = splitExperts(t("ffn_up_exps.weight").f32, cfg.Experts)
-			l.expertDown = splitExperts(t("ffn_down_exps.weight").f32, cfg.Experts)
+			gateStack, upStack, downStack := t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight")
+			l.qExpertGate, l.qExpertUp, l.qExpertDown = gateStack.qExperts, upStack.qExperts, downStack.qExperts
+			l.expertGate = splitExperts(gateStack.f32, cfg.Experts)
+			l.expertUp = splitExperts(upStack.f32, cfg.Experts)
+			l.expertDown = splitExperts(downStack.f32, cfg.Experts)
 		} else {
 			l.wGate = t("ffn_gate.weight").f32
 			l.qGate = t("ffn_gate.weight").q
@@ -417,6 +482,20 @@ func checkFiniteTensors(tensors map[string]loadedTensor) error {
 			}
 			continue
 		}
+		if len(t.qExperts) > 0 {
+			var total int64
+			for _, q := range t.qExperts {
+				total += q.Elems()
+			}
+			base := int64(0)
+			for _, q := range t.qExperts {
+				if index, value, ok := q.FirstNonFinite(); ok {
+					return nonFinite(name, base+index, value, total)
+				}
+				base += q.Elems()
+			}
+			continue
+		}
 		for i, v := range t.f32 {
 			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
 				return nonFinite(name, int64(i), v, int64(len(t.f32)))
@@ -473,14 +552,24 @@ func (w *Weights) Params() int64 {
 		n += int64(len(l.ffnNorm)) + paramsOf(l.wGate, l.qGate) + paramsOf(l.wUp, l.qUp) +
 			paramsOf(l.wDown, l.qDown)
 		n += paramsOf(l.router, l.qRouter)
-		for _, e := range l.expertGate {
-			n += int64(len(e))
-		}
-		for _, e := range l.expertUp {
-			n += int64(len(e))
-		}
-		for _, e := range l.expertDown {
-			n += int64(len(e))
+		n += expertParams(l.expertGate, l.qExpertGate)
+		n += expertParams(l.expertUp, l.qExpertUp)
+		n += expertParams(l.expertDown, l.qExpertDown)
+	}
+	return n
+}
+
+// expertParams counts a stacked expert tensor from whichever representation the loader kept:
+// widened slices or one encoded matrix per expert. Exactly one form is populated, so summing
+// both never double-counts.
+func expertParams(f [][]float32, q []*qmat.Matrix) int64 {
+	n := int64(0)
+	for _, e := range f {
+		n += int64(len(e))
+	}
+	for _, m := range q {
+		if m != nil {
+			n += m.Elems()
 		}
 	}
 	return n
@@ -600,9 +689,9 @@ func (m *Model) outputQuant() *qmat.Matrix {
 // matVec computes dst = w @ v, through the encoded form when q is set.
 //
 // This is the one place the forward pass chooses a representation per tensor, which is what lets
-// one model mix them: a Q4_0 projection, a widened F32 norm vector and an unwidened 3-D expert
-// stack all live in the same layer. The two arms return the same bits -- internal/qmat decodes a
-// block to the values quant.Decode would produce and accumulates in the kernel's order.
+// one model mix them: a Q4_0 projection, a widened F32 norm vector and an encoded or widened
+// expert stack all live in the same layer. The two arms return the same bits -- internal/qmat
+// decodes a block to the values quant.Decode would produce and accumulates in the kernel's order.
 func (m *Model) matVec(dst, w []float32, q *qmat.Matrix, v []float32, n, k int) error {
 	if q != nil {
 		if handled, err := m.epFastMatVec(q, dst, v, n, k); handled || err != nil {
@@ -731,16 +820,25 @@ func (m *Model) matMulTransposed(dst, w []float32, q *qmat.Matrix, a []float32, 
 	return m.run.MatMulTransposed(dst, a, w, rows, n, k)
 }
 
-// quantExpert returns expert e's encoded matrix, or nil when that expert's tensor was widened.
+// quantExpert returns expert e's encoded matrix, or nil when that expert's stack was widened.
 //
-// The stacked expert tensors are 3-D and stay widened today, so the nil arm is the only one in
-// production. Reading the slice defensively means enabling them later is a loader change rather
-// than a change to every forward path.
+// The loader keeps a Q4_0/Q8_0 expert stack encoded when each expert's slice is block-aligned,
+// and widens it otherwise, so both arms are reachable on real files. Reading the slice
+// defensively keeps a mixed model from indexing past the end.
 func quantExpert(mats []*qmat.Matrix, e int) *qmat.Matrix {
 	if e < 0 || e >= len(mats) {
 		return nil
 	}
 	return mats[e]
+}
+
+// expertSlice returns expert e's widened slice, or nil when the stack is encoded. The forward
+// paths index this alongside quantExpert, so both representations stay reachable in one model.
+func expertSlice(slices [][]float32, e int) []float32 {
+	if e < 0 || e >= len(slices) {
+		return nil
+	}
+	return slices[e]
 }
 
 // capLogits applies the output softcap, if the architecture declares one.

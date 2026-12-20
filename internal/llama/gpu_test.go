@@ -1753,3 +1753,86 @@ func TestGPUFullEmbedPagedCache(t *testing.T) {
 	}
 	compareLogits(t, "GPUFull paged embed after reset", want[0], got2[0])
 }
+
+// TestExpertParallelEncodedExpertsFixture runs EP2 with Q4_0/Q8_0 expert stacks: the loader keeps
+// each expert encoded, enableEP reuses those matrices without widening a second copy, and the
+// GPU expert FFN must match the quantized CPU reference on prefill and decode.
+func TestExpertParallelEncodedExpertsFixture(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !cublas.Available() {
+		t.Skip("EP fast path requires libcublas.so.12")
+	}
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64, experts: 4, used: 2}
+	encodings := denseProjections(c.layers)
+	for i := range c.layers {
+		p := fmt.Sprintf("blk.%d.", i)
+		encodings[p+"ffn_gate_inp.weight"] = gguf.Q4_0
+		encodings[p+"ffn_gate_exps.weight"] = gguf.Q4_0
+		encodings[p+"ffn_up_exps.weight"] = gguf.Q8_0
+		encodings[p+"ffn_down_exps.weight"] = gguf.Q4_0
+	}
+	path := writeQuantizedTiny(t, c, encodings)
+	ref, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	layer := &ref.W.Layers[0]
+	if len(layer.qExpertGate) != c.experts || len(layer.qExpertUp) != c.experts || len(layer.qExpertDown) != c.experts {
+		t.Fatalf("reference encoded expert stacks = %d/%d/%d, want %d each",
+			len(layer.qExpertGate), len(layer.qExpertUp), len(layer.qExpertDown), c.experts)
+	}
+	cfg := ref.Config()
+	devices := gpuParallelDevices(t, 2)[:2]
+	for _, full := range []bool{false, true} {
+		t.Run(fmt.Sprintf("gpu-full=%t", full), func(t *testing.T) {
+			ep, err := NewWithOptions(path, Options{Workers: 4, GPUFast: true, GPUDevices: devices,
+				Parallel: "ep", GPUFull: full})
+			if err != nil {
+				t.Fatalf("EP load: %v", err)
+			}
+			t.Cleanup(func() { _ = ep.Close() })
+			epLayer := &ep.W.Layers[0]
+			if len(epLayer.qExpertGate) != c.experts || len(epLayer.qExpertUp) != c.experts ||
+				len(epLayer.qExpertDown) != c.experts {
+				t.Fatalf("EP load did not keep the encoded expert stacks")
+			}
+			prompts := [][]int32{
+				{1, 2, 3, 4, 5, 6, 7, 8},
+				{9, 10, 11, 12, 13, 14, 15, 16},
+			}
+			refCaches := make([]Cache, len(prompts))
+			epCaches := make([]Cache, len(prompts))
+			for i := range prompts {
+				refCaches[i], _ = NewKVCache(cfg, 128)
+				epCaches[i], _ = NewKVCache(cfg, 128)
+				want, err := ref.Prefill(refCaches[i], prompts[i], 0)
+				if err != nil {
+					t.Fatalf("reference prefill %d: %v", i, err)
+				}
+				got, err := ep.Prefill(epCaches[i], prompts[i], 0)
+				if err != nil {
+					t.Fatalf("EP prefill %d: %v", i, err)
+				}
+				compareLogits(t, fmt.Sprintf("encoded-expert EP prefill %d", i), want, got)
+			}
+			defer func() {
+				for _, c := range epCaches {
+					ep.ReleaseDeviceKV(c)
+				}
+			}()
+			tokens := []int32{6, 10}
+			want, err := ref.DecodeStep(refCaches, append([]int32(nil), tokens...))
+			if err != nil {
+				t.Fatalf("reference DecodeStep: %v", err)
+			}
+			got, err := ep.DecodeStep(epCaches, append([]int32(nil), tokens...))
+			if err != nil {
+				t.Fatalf("EP DecodeStep: %v", err)
+			}
+			compareLogits(t, "encoded-expert EP batch decode", append([]float32(nil), want...), got)
+		})
+	}
+}

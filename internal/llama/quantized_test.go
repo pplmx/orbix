@@ -99,13 +99,16 @@ func writeQuantizedTiny(t *testing.T, c tinyConfig, encodings map[string]gguf.Qu
 			data = appendFloat32s(data, vals)
 			continue
 		}
-		if len(ti.Dims) != 2 {
-			t.Fatalf("fixture: %s is not a matrix, so it cannot be stored as %s", ti.Name, qt)
+		if len(ti.Dims) < 2 || len(ti.Dims) > 3 {
+			t.Fatalf("fixture: %s has %d dimensions, want 2 or 3", ti.Name, len(ti.Dims))
 		}
 		cols := int(ti.Dims[0])
 		if cols%32 != 0 {
 			t.Fatalf("fixture: %s has %d columns, which is not a multiple of 32", ti.Name, cols)
 		}
+		// A 3-D expert stack encodes every expert as its own contiguous block run; the
+		// fixture writes the same value pattern as the widened path, so both decode the
+		// same numbers.
 		switch qt {
 		case gguf.Q4_0:
 			data = append(data, encodeQ4_0(vals)...)
@@ -426,10 +429,10 @@ func TestQuantizedWeightsMatchTiedModel(t *testing.T) {
 	}
 }
 
-// TestQuantizedMoEMixesWidenedExperts is the mixed-representation case: the router and the dense
-// projections are kept encoded while the 3-D expert stacks are widened, because their blocks
-// cross expert boundaries. The forward pass has to pick the right form per tensor and still
-// produce the same bits.
+// TestQuantizedMoEMixesWidenedExperts is the mixed-representation case with an F32 expert stack:
+// the router and the dense projections are kept encoded while the 3-D expert stacks stay widened
+// because the fixture stores them as F32. The forward pass has to pick the right form per tensor
+// and still produce the same bits. TestQuantizedMoEKeepsEncodedExperts covers the encoded stack.
 func TestQuantizedMoEMixesWidenedExperts(t *testing.T) {
 	c := quantTiny()
 	c.experts, c.used = 2, 1
@@ -450,7 +453,10 @@ func TestQuantizedMoEMixesWidenedExperts(t *testing.T) {
 		t.Fatal("the router was not kept encoded")
 	}
 	if fused.W.Layers[0].qExpertGate != nil {
-		t.Fatal("the 3-D expert stack was kept encoded; splitting it is not implemented")
+		t.Fatal("an F32 expert stack was split into encoded matrices")
+	}
+	if fused.W.Layers[0].expertGate == nil || fused.W.Layers[0].expertGate[0] == nil {
+		t.Fatal("the F32 expert stack was not widened")
 	}
 	cfg := wide.Config()
 	tokens := []int32{1, 2, 3, 5}
@@ -482,6 +488,102 @@ func TestQuantizedMoEMixesWidenedExperts(t *testing.T) {
 		t.Fatalf("quantized single-row DecodeStep: %v", err)
 	}
 	equalBits(t, "MoE single-row decode logits", want, got)
+}
+
+// TestQuantizedMoEKeepsEncodedExperts covers a Q4_0/Q8_0 3-D expert stack under
+// QuantizedWeights: the loader splits the stack into one encoded matrix per expert, the widened
+// path keeps F32 slices, and prefill, single-row decode and batched decode must agree bit for
+// bit. It also pins the memory claim: the encoded model must hold less than the widened one.
+func TestQuantizedMoEKeepsEncodedExperts(t *testing.T) {
+	c := quantTiny()
+	c.experts, c.used = 2, 1
+	encodings := denseProjections(c.layers)
+	for i := range c.layers {
+		p := fmt.Sprintf("blk.%d.", i)
+		encodings[p+"ffn_gate_inp.weight"] = gguf.Q4_0
+		encodings[p+"ffn_gate_exps.weight"] = gguf.Q4_0
+		encodings[p+"ffn_up_exps.weight"] = gguf.Q8_0
+		encodings[p+"ffn_down_exps.weight"] = gguf.Q4_0
+	}
+	path := writeQuantizedTiny(t, c, encodings)
+	wide, err := New(path)
+	if err != nil {
+		t.Fatalf("widened load: %v", err)
+	}
+	fused, err := NewWithOptions(path, Options{QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("quantized load: %v", err)
+	}
+	layer := &fused.W.Layers[0]
+	if len(layer.qExpertGate) != c.experts || len(layer.qExpertUp) != c.experts || len(layer.qExpertDown) != c.experts {
+		t.Fatalf("encoded expert stacks = %d/%d/%d, want %d each",
+			len(layer.qExpertGate), len(layer.qExpertUp), len(layer.qExpertDown), c.experts)
+	}
+	if layer.expertGate != nil || layer.expertUp != nil || layer.expertDown != nil {
+		t.Fatal("an encoded expert stack also held widened slices")
+	}
+	if layer.qExpertGate[0].Rows() != c.ffn || layer.qExpertGate[0].Cols() != c.hidden ||
+		layer.qExpertDown[0].Rows() != c.hidden || layer.qExpertDown[0].Cols() != c.ffn {
+		t.Fatalf("encoded expert shapes = gate %dx%d down %dx%d, want %dx%d and %dx%d",
+			layer.qExpertGate[0].Rows(), layer.qExpertGate[0].Cols(),
+			layer.qExpertDown[0].Rows(), layer.qExpertDown[0].Cols(),
+			c.ffn, c.hidden, c.hidden, c.ffn)
+	}
+	if fused.W.ResidentBytes() >= wide.W.ResidentBytes() {
+		t.Fatalf("encoded experts take %d bytes, not less than the widened %d",
+			fused.W.ResidentBytes(), wide.W.ResidentBytes())
+	}
+	if got, want := fused.W.Params(), wide.W.Params(); got != want {
+		t.Fatalf("Params() = %d on the encoded expert load, want %d", got, want)
+	}
+
+	cfg := wide.Config()
+	tokens := []int32{1, 2, 3, 5}
+	want, err := wide.Prefill(mustCache(t, cfg, c.ctx), tokens, 0)
+	if err != nil {
+		t.Fatalf("widened Prefill: %v", err)
+	}
+	got, err := fused.Prefill(mustCache(t, cfg, c.ctx), tokens, 0)
+	if err != nil {
+		t.Fatalf("encoded Prefill: %v", err)
+	}
+	equalBits(t, "encoded-expert MoE prefill logits", want, got)
+
+	wideCache, fusedCache := mustCache(t, cfg, c.ctx), mustCache(t, cfg, c.ctx)
+	if _, err := wide.Prefill(wideCache, tokens, 0); err != nil {
+		t.Fatalf("widened Prefill: %v", err)
+	}
+	if _, err := fused.Prefill(fusedCache, tokens, 0); err != nil {
+		t.Fatalf("encoded Prefill: %v", err)
+	}
+	want, err = wide.DecodeStep([]Cache{wideCache}, []int32{6})
+	if err != nil {
+		t.Fatalf("widened single-row DecodeStep: %v", err)
+	}
+	got, err = fused.DecodeStep([]Cache{fusedCache}, []int32{6})
+	if err != nil {
+		t.Fatalf("encoded single-row DecodeStep: %v", err)
+	}
+	equalBits(t, "encoded-expert MoE single-row decode logits", want, got)
+
+	// Two sequences route independently through the expert stack.
+	promptB := []int32{7, 8, 9, 10, 11}
+	wcB, fcB := mustCache(t, cfg, c.ctx), mustCache(t, cfg, c.ctx)
+	if _, err := wide.Prefill(wcB, promptB, 0); err != nil {
+		t.Fatalf("widened Prefill B: %v", err)
+	}
+	if _, err := fused.Prefill(fcB, promptB, 0); err != nil {
+		t.Fatalf("encoded Prefill B: %v", err)
+	}
+	want, err = wide.DecodeStep([]Cache{wideCache, wcB}, []int32{12, 13})
+	if err != nil {
+		t.Fatalf("widened batch DecodeStep: %v", err)
+	}
+	got, err = fused.DecodeStep([]Cache{fusedCache, fcB}, []int32{12, 13})
+	if err != nil {
+		t.Fatalf("encoded batch DecodeStep: %v", err)
+	}
+	equalBits(t, "encoded-expert MoE batch decode logits", want, got)
 }
 
 // TestQuantizedOptionWithNothingToKeep loads a fixture whose hidden width is not block-aligned, so
@@ -530,6 +632,87 @@ func TestQuantizedLoadingRefusesNonFinite(t *testing.T) {
 	for _, want := range []string{"blk.0.attn_q.weight", "non-finite", "index"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error = %q, want it to contain %q", err.Error(), want)
+		}
+	}
+}
+
+// TestQuantizedEncodedExpertStackRejectsNonFinite pins the corruption check on the per-expert
+// split: a NaN scale in the 3-D expert stack must be caught and name the stack tensor, not only
+// work for widened slices or 2-D encoded matrices.
+func TestQuantizedEncodedExpertStackRejectsNonFinite(t *testing.T) {
+	m := gguftest.Model{NoEOS: true, ContextLen: 64, Experts: 4, ExpertUsed: 2,
+		NaNScaleTensor: "blk.0.ffn_gate_exps.weight"}
+	_, err := NewWithOptions(m.Write(t, t.TempDir()), Options{QuantizedWeights: true})
+	if err == nil {
+		t.Fatal("a file whose blk.0.ffn_gate_exps.weight holds a NaN scale loaded without error")
+	}
+	for _, want := range []string{"blk.0.ffn_gate_exps.weight", "non-finite", "index"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want it to contain %q", err.Error(), want)
+		}
+	}
+}
+
+// TestSplitEncodedExperts checks the 3-D stack slicing and its refusal paths. The happy path is
+// also covered end-to-end by TestQuantizedMoEKeepsEncodedExperts; these cases pin the geometry
+// checks so a misaligned stack is widened rather than split from a block boundary that crosses
+// an expert.
+func TestSplitEncodedExperts(t *testing.T) {
+	const rows, cols, experts = 4, 64, 3
+	blocks := rows * cols / 32
+	raw := make([]byte, experts*blocks*18)
+	for i := range raw {
+		raw[i] = byte(i)
+	}
+	mats, err := splitEncodedExperts(rows, cols, experts, gguf.Q4_0, raw)
+	if err != nil {
+		t.Fatalf("splitEncodedExperts: %v", err)
+	}
+	if len(mats) != experts {
+		t.Fatalf("got %d expert matrices, want %d", len(mats), experts)
+	}
+	for e, m := range mats {
+		if m.Rows() != rows || m.Cols() != cols {
+			t.Errorf("expert %d is %dx%d, want %dx%d", e, m.Rows(), m.Cols(), rows, cols)
+		}
+		if m.Format() != gguf.Q4_0 {
+			t.Errorf("expert %d format = %v, want Q4_0", e, m.Format())
+		}
+	}
+	// Each expert must see its own byte run, not the start of the stack.
+	m := mats[1]
+	dst := make([]float32, cols)
+	if err := m.Row(dst, 0); err != nil {
+		t.Fatalf("row 0 of expert 1: %v", err)
+	}
+	first := blocks * 18
+	if raw[first] == raw[0] {
+		t.Fatal("the test bytes are periodic, so the per-expert slice cannot be told apart")
+	}
+
+	// A byte count that is not an exact multiple of the expert count is refused.
+	if _, err := splitEncodedExperts(rows, cols, experts, gguf.Q4_0, raw[:len(raw)-1]); err == nil {
+		t.Error("splitEncodedExperts accepted a byte count that does not divide by the expert count")
+	}
+	// A row that is not block-aligned cannot be split at a block boundary.
+	if _, err := splitEncodedExperts(rows, 48, experts, gguf.Q4_0, raw); err == nil {
+		t.Error("splitEncodedExperts accepted a non-block-aligned row")
+	}
+	// An F32 stack is not block-encoded and must be left to the widening path.
+	if _, err := splitEncodedExperts(rows, cols, experts, gguf.F32, raw); err == nil {
+		t.Error("splitEncodedExperts accepted an F32 stack")
+	}
+}
+
+// TestStackDims checks the 3-D shape reader accepts only a well-formed expert stack.
+func TestStackDims(t *testing.T) {
+	experts, rows, cols, ok := stackDims(gguf.TensorInfo{Dims: []uint64{64, 4, 3}})
+	if !ok || experts != 3 || rows != 4 || cols != 64 {
+		t.Fatalf("stackDims = %d,%d,%d,%v, want 3,4,64,true", experts, rows, cols, ok)
+	}
+	for _, dims := range [][]uint64{{64, 4}, {64, 4, 3, 1}, {64, 0, 3}, {64, 4, 0}, {0, 4, 3}} {
+		if _, _, _, ok := stackDims(gguf.TensorInfo{Dims: dims}); ok {
+			t.Errorf("stackDims(%v) accepted", dims)
 		}
 	}
 }

@@ -476,10 +476,11 @@ The exact resident figure is four bytes times the parameter count, which is the 
 read; the file-size column is there only to show how little it predicts.
 
 `serve --quantized-weights` (and `bench --quantized-weights`) keeps 2-D Q4_0/Q8_0 matrices in
-their encoded block form instead, decoding each block inside the multiply. It is off by default
-because only 2-D, block-aligned Q4_0/Q8_0 tensors are kept while other formats and expert stacks
-still widen, and load is slightly slower; [Performance](performance.md) has the measured
-table and the command. A one-sequence quantized `DecodeStep` also uses a spinning
+their encoded block form instead, decoding each block inside the multiply, and keeps a 3-D
+Q4_0/Q8_0 expert stack encoded by splitting it into one matrix per expert when each expert's
+rows are block-aligned. It is off by default because other formats, F32 tensors and
+non-block-aligned stacks still widen, and load is slightly slower; [Performance](performance.md)
+has the measured table and the command. A one-sequence quantized `DecodeStep` also uses a spinning
 session-scoped worker group: it roughly halves wall time at about twice the CPU time per token.
 Plain CPU batches of two or more and the float32 path do not use it; EP batch decode does (see
 [Performance](performance.md#ep-batched-decode-in-a-kernel-session)). `--workers` caps the
@@ -552,10 +553,12 @@ peaks at 2.87 GiB -- the extra gibibyte is the contiguous KV cache reserving the
 which is the second number to add rather than a rounding error.
 
 A mixture-of-experts file is worth calling out separately, because its file size is the least
-predictive of all: every expert is widened and held even though only `expert_used_count` of them
-run per token. Measured on TitanML's 101 MiB Tiny Mixtral test file, which has 8 experts at 2
-per token, the startup banner reports `weights: 942.1 MiB` -- nine times the file, and all of it
-resident for a model that computes with a quarter of it.
+predictive of all: every expert is held even though only `expert_used_count` of them run per
+token, and without `--quantized-weights` each expert is widened to F32. Measured on TitanML's
+101 MiB Tiny Mixtral test file, which has 8 experts at 2 per token, the default startup banner
+reports `weights: 942.1 MiB` -- nine times the file, and all of it resident for a model that
+computes with a quarter of it. With `--quantized-weights` a block-aligned Q4_0/Q8_0 expert
+stack stays encoded per expert, so that inflation shrinks to the encoded size of those stacks.
 
 Planning a deployment means adding the two costs: the widened weights above, plus whatever
 `--blocks` sets aside for KV. On Llama 3.2 1B the weights alone are 4.6 GiB

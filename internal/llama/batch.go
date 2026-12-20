@@ -1586,10 +1586,10 @@ func (m *Model) feedForwardMoERows(r ffnRows, l int, layer *layer, cfg Config) e
 			copy(r.up[i*hidden:(i+1)*hidden], r.xn[row*hidden:(row+1)*hidden])
 		}
 
-		if err := m.matMulTransposed(r.gate, layer.expertGate[e], quantExpert(layer.qExpertGate, e), r.up, len(rows), ffn, hidden); err != nil {
+		if err := m.matMulTransposed(r.gate, expertSlice(layer.expertGate, e), quantExpert(layer.qExpertGate, e), r.up, len(rows), ffn, hidden); err != nil {
 			return err
 		}
-		if err := m.matMulTransposed(r.proj, layer.expertUp[e], quantExpert(layer.qExpertUp, e), r.up, len(rows), ffn, hidden); err != nil {
+		if err := m.matMulTransposed(r.proj, expertSlice(layer.expertUp, e), quantExpert(layer.qExpertUp, e), r.up, len(rows), ffn, hidden); err != nil {
 			return err
 		}
 		// Through the dispatch rather than SiLU directly: no Gemma mixture exists today, but a
@@ -1599,7 +1599,7 @@ func (m *Model) feedForwardMoERows(r ffnRows, l int, layer *layer, cfg Config) e
 		if err := kernel.MulInPlace(r.proj[:len(rows)*ffn], r.gate[:len(rows)*ffn]); err != nil {
 			return err
 		}
-		if err := m.matMulTransposed(r.out, layer.expertDown[e], quantExpert(layer.qExpertDown, e), r.proj, len(rows), hidden, ffn); err != nil {
+		if err := m.matMulTransposed(r.out, expertSlice(layer.expertDown, e), quantExpert(layer.qExpertDown, e), r.proj, len(rows), hidden, ffn); err != nil {
 			return err
 		}
 

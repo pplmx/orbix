@@ -764,9 +764,10 @@ pool reservation per call instead of one per worker. Batch five then got its own
 remainder arm (42.88 to 47.49) and batch six two three-row groups. Every batch from one to
 eight now leads the widened path; batch eight measured 56.31 in the final sweep.
 The flag is still off by default, but the reason is coverage rather than a throughput loss: only
-2-D Q4_0/Q8_0 tensors whose row ends on a 32-weight block boundary are kept encoded, so other
-formats and 3-D expert stacks widen exactly as before, and load is 9.2% slower. Measure the
-checkpoint before enabling it; the command below prints both arms.
+Q4_0/Q8_0 tensors whose rows end on a 32-weight block boundary are kept encoded (a 3-D expert
+stack is split per expert when each slice is block-aligned), so other formats and F32 tensors
+widen exactly as before, and load is 9.2% slower. Measure the checkpoint before enabling it; the
+command below prints both arms.
 
 ```sh
 MODEL=/path/to/qwen2.5-0.5b-instruct-q4_0.gguf ORBIX_BENCH_WORKERS=128 \
@@ -2298,13 +2299,15 @@ inference speed result.
 ## Expert parallel
 
 The TinyMixtral-4x248M-MoE Q8_0 checkpoint loads on the CPU as a 12-layer, hidden-1024,
-FFN-4096 model with **4 experts and top-2 routing**; its 3-D expert stacks are widened to F32 by
-the loader (Orbix does not keep 3-D Q8_0 encoded), which is sufficient for this EP prototype.
+FFN-4096 model with **4 experts and top-2 routing**. Without `--quantized-weights` the loader
+widens its 3-D expert stacks to F32, which is sufficient for this EP prototype; with
+`--quantized-weights` a block-aligned Q8_0 stack is split into one encoded matrix per expert and
+each EP rank uploads only its own experts as F32 device weights.
 `--gpu-devices 4,5 --parallel ep --gpu-fast` puts experts 0/1 on GPU4 and 2/3 on GPU5. Without
 `--gpu-full` attention, the KV and the router stay on the CPU; with `--gpu-full` rank 0 owns the
 device attention kernels and the device KV cache (up to eight live slots) while the router, the
 residual and the sampling stay on the CPU. Encoded dense projections and lm_head can run on
-rank 0's GPU. Each rank owns its expert F32 matrices, grouped gate/up runs with cuBLAS, and the
+rank 0's GPU. Each rank owns its expert matrices, grouped gate/up runs with cuBLAS, and the
 initial prototype's two-expert shape is recorded in the historical numbers below.
 
 A decode step computes the router on the CPU and, without `--gpu-full`, attention on the CPU

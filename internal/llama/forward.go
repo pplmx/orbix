@@ -195,8 +195,9 @@ type Options struct {
 	// The numbers never change: the fused path decodes each block to the same float32 values the
 	// widening path holds and accumulates in the same order, and its tests compare bit patterns.
 	//
-	// Only 2-D Q4_0/Q8_0 tensors whose row ends on a block boundary are kept; everything else
-	// (F32 norms and biases, other formats, the 3-D expert stacks) is widened exactly as before.
+	// 2-D Q4_0/Q8_0 tensors whose row ends on a block boundary are kept, and a 3-D expert stack
+	// is split per expert when each slice is block-aligned; everything else (F32 norms and
+	// biases, other formats) is widened exactly as before.
 	// That coverage, plus the slower load, is why the option stays off by default even where the
 	// fused path wins; a deployment should measure its own checkpoint. False selects the float32
 	// reference path, which is what every existing test runs.
@@ -675,10 +676,10 @@ func (m *Model) feedForwardMoE(l int) error {
 	// each expert adds in.
 	clear(m.expertOut)
 	for i, e := range selected {
-		if err := m.matVec(m.gate, layer.expertGate[e], quantExpert(layer.qExpertGate, e), m.xn, cfg.FFN, cfg.Hidden); err != nil {
+		if err := m.matVec(m.gate, expertSlice(layer.expertGate, e), quantExpert(layer.qExpertGate, e), m.xn, cfg.FFN, cfg.Hidden); err != nil {
 			return err
 		}
-		if err := m.matVec(m.up, layer.expertUp[e], quantExpert(layer.qExpertUp, e), m.xn, cfg.FFN, cfg.Hidden); err != nil {
+		if err := m.matVec(m.up, expertSlice(layer.expertUp, e), quantExpert(layer.qExpertUp, e), m.xn, cfg.FFN, cfg.Hidden); err != nil {
 			return err
 		}
 		m.W.Config.activateGate(m.gate)
@@ -687,7 +688,7 @@ func (m *Model) feedForwardMoE(l int) error {
 		}
 		// Reuse attnOut as this expert's hidden-width output, then scale it by the
 		// routing weight and add it to the running sum.
-		if err := m.matVec(m.attnOut, layer.expertDown[e], quantExpert(layer.qExpertDown, e), m.up, cfg.Hidden, cfg.FFN); err != nil {
+		if err := m.matVec(m.attnOut, expertSlice(layer.expertDown, e), quantExpert(layer.qExpertDown, e), m.up, cfg.Hidden, cfg.FFN); err != nil {
 			return err
 		}
 		for j := range m.attnOut {

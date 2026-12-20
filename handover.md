@@ -260,11 +260,21 @@ TinyMixtral 真模型测试会 skip。
 - P1-10（PCP 退役）：删除 `internal/llama/pcp.go` 与 `TestPrefillContextParallel2`、`PlanContext` 的 PCP
   专用测试；CLI 的 `--parallel pcp` 拒绝边界与 `TestParallelRejectsPCP` 保留；README、architecture、
   cli、performance、roadmap、handover 中移除 PCP 原型声明。
+- P1-3（EP 专家栈保持编码权重）：`--quantized-weights` 下块对齐的 3-D Q4_0/Q8_0
+  `ffn_{gate,up,down}_exps` 由 `splitEncodedExperts` 按 expert 切成编码矩阵，`loadedTensor`
+  增加 `qExperts`，`buildWeights` 填充 `qExpertGate`/`qExpertUp`/`qExpertDown`，`Params`/
+  `ResidentBytes`/finite 检查与 `quantExpert`/`expertSlice` 支持两种表示，EP `enableEP` 复用
+  编码矩阵不再二次 widen。新增 `TestQuantizedMoEKeepsEncodedExperts` 与
+  `TestExpertParallelEncodedExpertsFixture`。
 - P2-9 Embedding 修复后跑完整 `just gpu-test`：退出码 0，internal/llama 1488.1s、cuda 9.5s、
   cublas 3.7s、qmat 14.3s，0 skip、107 个顶层 PASS；新增 `TestGPUFullEmbedMatchesCPU`、
   `TestExpertParallelEmbedFixture`、`TestGPUFullEmbedPagedCache`（gpu-test 正则未含
   `TestParallelEmbedFixtures`，该项单独跑过 PP/TP/DCP 均通过）。日志在 `/tmp/gpu-test-embed.log`
   （临时文件，不入库）。
+- P1-3（编码专家栈）落地后跑完整 `just gpu-test`：退出码 0，internal/llama 1269.0s、cuda 9.4s、
+  cublas 3.6s、qmat 14.2s，0 skip、107 个顶层 PASS；新增
+  `TestExpertParallelEncodedExpertsFixture`（EP2 GPUFull false/true）。日志在
+  `/tmp/gpu-test-p13.log`（临时文件，不入库）。
 
 `just skips` 已改为带 `-timeout 25m` 运行全套测试（与 `just gpu-test` 一致），并且只对
 checkpoint 路径型门禁做相对路径诊断；`ORBIX_CUDA_DEVICE`、`ORBIX_PP_DEVICES`、
@@ -279,8 +289,9 @@ checkpoint 路径型门禁做相对路径诊断；`ORBIX_CUDA_DEVICE`、`ORBIX_P
    并支持 attention softcap、QK norm、post-norm、sliding window 和 GELU。
 2. **EP 通信是 rank 0 集中式点对点**：没有 NCCL all-to-all；rank 0 持有整个 batch 并逐 owner
    Send/Recv，4+ rank 时 rank 0 是带宽/同步集中点。单机可用，不是多节点方案。
-3. **EP 专家栈为 F32**：3-D expert stack 在 loader 中 widen，不能保持 Q4_0/Q8_0 encoded；
-   `--quantized-weights` 只保留 2-D Q4_0/Q8_0。
+3. **EP 专家栈编码**：`--quantized-weights` 下块对齐的 3-D Q4_0/Q8_0 expert stack 会按 expert
+   切分并保持编码，EP upload 复用编码矩阵并在设备端 dequantize；非 Q4_0/Q8_0 或行未块对齐的
+   栈仍 widen 为 F32。
 4. **PP 阶段间走 host**：不是 P2P；单序列串行穿过 stage；batch 只有序列级重叠，没有 row-level
    micro-batch。
 5. **TP collective 在临界路径**：单流仍付每层 collective；rank 间没有 overlap；无 NCCL 时回退
@@ -361,9 +372,9 @@ curl -s http://127.0.0.1:8080/metrics | grep '^orbix_gpu_'
 2. **4-rank EP 性能对比**：`TestExpertParallelFixtureFourRanks` 覆盖了 4 rank 合成正确性
    （CPU-attention 与 GPUFull 两种模式），但 4 rank 吞吐还没有空闲机记录。
 3. **下一个 P1 缺口**：按 [docs/roadmap.md](docs/roadmap.md) 的 P1 表选择；P1-5 已完成
-   （prefill head dim 支持到 128），P1-6 已完成 softcap/QK norm/post-norm/sliding window/GELU；
-   其他方向是 EP 通信重叠/rank 0 负载评估（P1-2）、EP 专家栈保持编码权重（P1-3）、TP collective
-   重叠（P1-4）。
+   （prefill head dim 支持到 128），P1-6 已完成 softcap/QK norm/post-norm/sliding window/GELU，
+   P1-3 已完成编码专家栈，P1-10 已退役 PCP；其他方向是 EP 通信重叠/rank 0 负载评估（P1-2）、
+   TP collective 重叠（P1-4）。
 4. **不要重开已关闭方向**：GPU router（P0-3 三轮 FAIL 已回退）、低精度与 int4 方向保持关闭；
    任何性能改动先按 RSI 规则量化。
 5. **再谈 TP/PP/DCP 的通信重叠与 P2P**；多节点、KV 量化、speculative decoding 等排在 P2/P3，

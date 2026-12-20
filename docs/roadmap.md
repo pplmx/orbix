@@ -39,7 +39,7 @@
 | P0-2 | EP NCCL Send/Recv 交换的 RSI 性能记录                | M    | `9aa8715` 只有正确性验证；`docs/performance.md` 仍是旧 host dispatch 数据                                                                                                                                                                                                                                                                     | 2 rank 与 4 rank、batch 1/8 的同条件记录；host fallback 对照；compare 结果和未决噪声写进 performance/rsi                     |
 | P0-3 | GPU router 的测量复核                                | S    | `.cache/rsi/records/*ep-router-*` 三轮 verdict 为 FAIL：+3.87%（未到 5%）、-0.63%、-2.43%；`0f87aa4` 还没写进 performance.md                                                                                                                                                                                                                  | 在空闲机按相同命令重跑 3 轮；要么回退/缩小改动，要么给出清晰记录与限制；不编造收益                                           |
 | P0-4 | 清理 EP 文案、文档与测试预期                         | S    | `forward.go:288`、`gpu_banner.go:87`、`docs/cli.md:167`、`docs/configuration.md:82`、`docs/deployment.md:980/1110/1124`、`docs/performance.md:2288/2292/2317/2334`、`docs/external-lessons.md:35` 仍写 attention/router/lm_head 在 CPU，而 router 与 lm_head 已可上传；`docs/deployment.md:1328` 的“no certificate reload”与 TLS 轮换章节矛盾 | 所有文案与当前代码一致；更新 banner/错误断言测试；保留 `--gpu-full` 的真实边界说明                                           |
-| P0-5 | 修复 `just skips` 的超时和门禁误报                   | S    | 2026-12-20 实测 `MODEL=... ORBIX_EP_MODEL=... ORBIX_CUDA_DEVICE=0 ORBIX_PP_DEVICES=0,1,... just skips` 以默认 10m 超时失败于 `TestDecodeContextParallelLongPrompt` 的 CPU prefill，并把数字型门禁误报为 relative path                                                                                                                         | recipe 使用与 `just gpu-test` 一致的 25m 超时；只对路径型变量做相对路径诊断；加一个不依赖模型的 shell/测试用例               |
+| P0-5 | 修复 `just skips` 的超时和门禁误报                   | S    | 已完成：recipe 使用 `-timeout 25m`，`PATH_GATES` 只保留 checkpoint 路径变量，`scripts/justfile_test.go` 钉住两处行为；`ORBIX_CUDA_DEVICE`/`ORBIX_PP_DEVICES`/`ORBIX_QUANTIZED` 不再误报                                                                                                                                                       | 已验证 `just skips` 在相对路径 `MODEL` 下只报告 `MODEL`，在无模型门禁时通过；`go test ./scripts` 通过                        |
 | P0-6 | 完整真实模型 GPU 回归与记录                          | M    | 2026-12-20 更新 handover 时只复跑了 EP 真模型和合成 GPU fixture；带 Qwen 的完整套件未重新完成                                                                                                                                                                                                                                                 | 用 `MODEL=... ORBIX_EP_MODEL=... ORBIX_PP_DEVICES=0,1,2,3,4,5,6,7 just gpu-test` 全绿；结果写入 RSI 与 handover 的“已验证”段 |
 
 ### P0-1 的设计约束
@@ -69,19 +69,13 @@ EP 的设备 attention 不是把 dense 的 `enableDeviceAttention` 直接打开�
 2. 保留 GPU router 但标注为无收益/未证实，并决定是否为了减少 CPU row dot 而保留。
 3. 如果收益不成立且增加复杂度，回退 `0f87aa4`，连同文档和测试一起撤，不只删一行代码。
 
-### P0-5 的定位
+### P0-5 的记录
 
-`just skips` 当前直接调用：
-
-```bash
-go test ./... -count=1 -v
-```
-
-它没有 `just gpu-test` 的 `-timeout 25m`，所以设置真实 `MODEL` 后会在
-`TestDecodeContextParallelLongPrompt` 的 4k CPU 参考 prefill 上先撞到 10 分钟超时。同时
-recipe 的路径检查把 `ORBIX_CUDA_DEVICE=0`、`ORBIX_PP_DEVICES=0,1,...` 这类非路径值也列进
-“relative path”。修法应先改执行参数（超时与 `just gpu-test` 对齐）和路径判断（对白名单门禁
-只检查 `/` 开头的路径变量），再加最小回归用例，不要通过改环境变量的写法绕过。
+已完成并提交。`just skips` 现在用 `go test ./... -count=1 -timeout 25m -v`，超时参数与
+`just gpu-test` 对齐；`PATH_GATES` 只包含 checkpoint 路径变量，`ORBIX_CUDA_DEVICE`、
+`ORBIX_PP_DEVICES`、`ORBIX_QUANTIZED` 属于 `GATES` 但不参与 relative-path 诊断。
+`scripts/justfile_test.go` 钉住这两点，`just skips` 在真实门禁下不再因默认 10m 超时或数字型
+变量误报而给出误导性结论。
 
 ## P1：并行路径与设备内核
 
@@ -126,7 +120,7 @@ recipe 的路径检查把 `ORBIX_CUDA_DEVICE=0`、`ORBIX_PP_DEVICES=0,1,...` 这
 | P3-6  | GPU 加载前容量预检覆盖全部模式            | S/M  | goinfer 经验要求；当前 device attention 有 `MemInfo` 预检，但 TP/EP/DCP/PP 的分配失败可能留下部分初始化；在加载前用 required/free MiB 明确拒绝，名称和测试覆盖                                         |
 | P3-7  | 能力矩阵命令与文档单一来源                | S    | `gpu-info` 目前只报库/设备；增加或提供 `model inspect --gpu` 级别的模式/特性矩阵，列出每个模式拒绝的模型特性，替代散落在文档里的推断；加测试并链接回各模式说明                                         |
 | P3-8  | 发布与版本记录                            | S    | 当前最新 tag 是 `v0.4.0`，GPU/并行功能在 `main` 尚未 cut release；决定 v0.5 范围，更新 CHANGELOG、README/Models 状态和 release artifacts；不要提前把未 push 的本地提交当已发布                         |
-| P3-9  | RSI 工具与 GPU 门禁整合                   | S/M  | 当前 `just skips` 有超时/路径误报（P0-5）；把 `rsi preflight --require-idle-gpus` 纳入 GPU 测试前置检查，补记录保留/比较的回归，避免 path/load 噪声进入结论                                            |
+| P3-9  | RSI 工具与 GPU 门禁整合                   | S/M  | `just skips` 的超时/路径误报已由 P0-5 修复；把 `rsi preflight --require-idle-gpus` 纳入 GPU 测试前置检查，补记录保留/比较的回归，避免 path/load 噪声进入结论                                           |
 | P3-10 | 文档一致性与链接检查                      | S    | 本轮 handover/roadmap 暴露了多处“能力变了但文档仍是旧说法”；在提交前按 `docs` 的单一事实源原则核对，必要时增加轻量链接/命令存在性检查，但不复制事实表做会漂移的守卫                                    |
 
 ## 研究与已关闭方向
@@ -143,8 +137,8 @@ recipe 的路径检查把 `ORBIX_CUDA_DEVICE=0`、`ORBIX_PP_DEVICES=0,1,...` 这
 
 ## 推荐执行顺序
 
-1. **先让门禁可信（P0-5、P0-4、P0-3）**：修 `just skips`，清理文案/测试预期，重新核对 GPU
-   router 记录。这几项便宜，且能避免后面的性能与文档建立在错误事实上。
+1. **先让门禁可信（P0-5、P0-4、P0-3）**：`P0-5` 已完成；继续清理文案/测试预期并重新核对
+   GPU router 记录。这几项便宜，且能避免后面的性能与文档建立在错误事实上。
 2. **再补真实测量（P0-2、P0-6）**：在空闲机上跑 EP NCCL 交换（2/4 rank）和完整 GPU 套件，
    把结果写入 `.cache/rsi/` 与 `docs/performance.md`。没有这些数字之前不写“EP 更快”。
 3. **推进 EP 设备 attention（P0-1）**：这是当前功能矩阵里最明确的缺口；先写设计约束和失败/

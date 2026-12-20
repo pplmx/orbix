@@ -188,12 +188,10 @@ TinyMixtral 真模型测试会 skip。
   记录是 2026-12-15（见 `docs/performance.md`），之后又合并了 TP/EP 多批改动。接手后先按上面的
   带 `MODEL` 命令完整跑一次，再更新性能记录。
 
-`just skips` 在设置真实模型时有两点问题：它直接跑 `go test ./... -count=1 -v`，没有带上
-`-timeout 25m`，因此 4k/8k CPU reference prefill 会在默认 10m 处超时（
-`TestDecodeContextParallelLongPrompt` 的 CPU prefill 是实际触发点）；失败诊断还会把
-`ORBIX_CUDA_DEVICE=0`、`ORBIX_PP_DEVICES=0,1,...` 这类数值型门禁误报成“relative path”。
-在修好前，需要完整门禁时用带 `-timeout 25m` 的 `just gpu-test`，不要拿 `just skips` 的退出码
-当测试结论。修法记录在 `docs/roadmap.md` 的 P0 项。
+`just skips` 已改为带 `-timeout 25m` 运行全套测试（与 `just gpu-test` 一致），并且只对
+checkpoint 路径型门禁做相对路径诊断；`ORBIX_CUDA_DEVICE`、`ORBIX_PP_DEVICES`、
+`ORBIX_QUANTIZED` 等数值/布尔门禁不会再被误报为 relative path。`docs/models.md` 的
+`gates set: N of 18` 约定保持不变。
 
 ## 7. 已知限制与风险
 
@@ -282,8 +280,8 @@ curl -s http://127.0.0.1:8080/metrics | grep '^orbix_gpu_'
    `9aa8715` 的 NCCL 交换也还没有 performance 记录；先量化再写文档/性能结论。
 3. **修正 EP 文案与测试预期**：banner、文档、错误文本中“router/lm_head 在 CPU”的说法需要和
    实际 GPU 上传路径对齐；改错误文本时同步相关测试。
-4. **补齐 4-rank EP fixture/错误路径与 `just skips` 工具误报**：让后续多 rank 改动有合成回归，
-   并让本地门禁输出可信。
+4. **补齐 4-rank EP fixture/错误路径**：让后续多 rank 改动有合成回归；`just skips` 的工具缺陷
+   已在 P0-5 修复。
 5. **再谈 TP/PP/DCP 的通信重叠与 P2P**；多节点、KV 量化、speculative decoding 等排在 P2/P3，
    不要在单机基线未稳定前铺开。
 

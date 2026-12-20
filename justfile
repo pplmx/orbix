@@ -41,6 +41,14 @@ SOAK_MODEL := env("SOAK_MODEL", "")
 SOAK_API_KEY := env("SOAK_API_KEY", "")
 SOAK_PID := env("SOAK_PID", "0")
 
+# Test gates whose value names a checkpoint file. A relative path here is a real
+# mistake because `go test` runs each package from its own directory, so the
+# skips diagnostic checks exactly this set.
+PATH_GATES := "MODEL QWEN2_MODEL QWEN3_MODEL GEMMA_MODEL GEMMA2_MODEL GEMMA3_MODEL MISTRAL_MODEL MIXTRAL_MODEL MODEL_KQUANT MODEL_Q4_1 MODEL_Q5_0 MODEL_Q5_1 MODEL_IQ4_NL CODER_MODEL ORBIX_EP_MODEL"
+# Every gate that decides whether a skip is expected: the path gates above plus
+# the numeric/boolean device and quantization switches.
+GATES := PATH_GATES + " ORBIX_CUDA_DEVICE ORBIX_PP_DEVICES ORBIX_QUANTIZED"
+
 # Hosts whose default podman storage cannot be used -- several graph drivers in one root, a stale
 # database, or a build kept out of the default store -- pass the root/runroot/storage-driver flags
 # here. `gpu-image` forwards them to the build and to the verifier so both see the same image.
@@ -651,14 +659,14 @@ skips:
     # A skip count alone is unreadable -- 10 on a machine with six checkpoints and 10 on one that
     # lost a checkpoint are different news -- so the gate count is printed beside it.
     gates=0
-    for v in MODEL QWEN2_MODEL QWEN3_MODEL GEMMA_MODEL GEMMA2_MODEL GEMMA3_MODEL \
-             MISTRAL_MODEL MIXTRAL_MODEL MODEL_KQUANT MODEL_Q4_1 MODEL_Q5_0 MODEL_Q5_1 \
-             MODEL_IQ4_NL CODER_MODEL ORBIX_CUDA_DEVICE ORBIX_PP_DEVICES ORBIX_EP_MODEL \
-             ORBIX_QUANTIZED; do
+    for v in {{GATES}}; do
         if [ -n "${!v:-}" ]; then gates=$((gates + 1)); fi
     done
     printf 'gates set: %d of 18\n' "$gates"
-    go test ./... -count=1 -v >"$log" 2>&1 || status=$?
+    # -timeout 25m matches gpu-test: with a real MODEL the 4k/8k CPU reference
+    # prefills exceed the default 10m and fail the recipe before the skip count
+    # means anything.
+    go test ./... -count=1 -timeout 25m -v >"$log" 2>&1 || status=$?
     printf 'skipped: %s\n' "$(grep -aEc '^[[:space:]]*--- SKIP' "$log" || true)"
     if [ "$status" -ne 0 ]; then
         # A gate set to a relative path fails every test that opens it, because `go test`
@@ -668,10 +676,10 @@ skips:
         # same file spelled absolutely. Said as its own cause, because "the suite failed"
         # sends a reader to the tests when the path is what is wrong.
         unresolved=""
-        for v in MODEL QWEN2_MODEL QWEN3_MODEL GEMMA_MODEL GEMMA2_MODEL GEMMA3_MODEL \
-                 MISTRAL_MODEL MIXTRAL_MODEL MODEL_KQUANT MODEL_Q4_1 MODEL_Q5_0 MODEL_Q5_1 \
-                 MODEL_IQ4_NL CODER_MODEL ORBIX_CUDA_DEVICE ORBIX_PP_DEVICES ORBIX_EP_MODEL \
-                 ORBIX_QUANTIZED; do
+        # Only the path-valued gates can name a relative file. ORBIX_CUDA_DEVICE=0,
+        # ORBIX_PP_DEVICES=0,1,... and ORBIX_QUANTIZED=1 are numeric/boolean settings and
+        # must not be reported as paths.
+        for v in {{PATH_GATES}}; do
             val="${!v:-}"
             case "$val" in
                 "") continue ;;

@@ -39,7 +39,10 @@ type DeviceAttentionConfig struct {
 	MaxSeqs int
 	// Scale multiplies every q·k score, normally 1/sqrt(HeadDim).
 	Scale float32
-	NeoX  bool
+	// Softcap, when positive, bounds every scaled score with tanh(score/Softcap)*Softcap,
+	// matching kernel.SoftcapValue and the CPU attention path. Zero leaves scores uncapped.
+	Softcap float32
+	NeoX    bool
 	// SkipFFN leaves the feed-forward block to the caller. Expert parallel owns the dense
 	// attention projections on rank 0 but runs each selected expert on its owner rank, so its
 	// device-attention state needs the attention kernels and KV cache without a dense FFN.

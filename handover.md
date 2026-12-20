@@ -66,10 +66,11 @@ fixture 取前两张，DCP 在模型加载时硬性要求恰好 2 张）。GPU �
   不带时 attention/KV 在 CPU，带上时 rank 0 持有 device attention/KV（8 slot）。
 - EP rank 数为 2..`Experts`；每 rank 拿连续的 expert slice；TP rank 数为 2..`FFN`。
 - PP stage 数为 2..`Layers`；DCP 必须是 2。
-- 设备 attention 拒绝 QK normalization、attention softcap、sliding window 和 post-normalization；
-  dense 的 `validateDeviceAttentionModel` 还拒绝 MoE，因此 GPUFull 的单卡/PP/TP/DCP 只适用于
-  支持的 dense 模型；EP 的 `validateDeviceAttentionLayers` 允许 MoE（expert FFN 走 owner rank），
-  并要求 head dim ≤128 且被 4 整除。
+- 设备 attention 已支持 attention softcap（`tanh(score/cap)*cap`，由 `DeviceAttentionConfig.Softcap`
+  传入所有内核）；仍拒绝 QK normalization、sliding window 和 post-normalization；dense 的
+  `validateDeviceAttentionModel` 还拒绝 MoE，因此 GPUFull 的单卡/PP/TP/DCP 只适用于支持的 dense
+  模型；EP 的 `validateDeviceAttentionLayers` 允许 MoE（expert FFN 走 owner rank），并要求
+  head dim ≤128 且被 4 整除。
 - DCP 需要 `libnccl.so.2`（加载即失败）；EP 有 NCCL Send/Recv 时用它交换，无库时回退 host
   dispatch；TP 在没有 NCCL 时有 host 回退，但 device prefill 会退回 CPU prefill 后再 upload。
 
@@ -106,6 +107,10 @@ fixture 取前两张，DCP 在模型加载时硬性要求恰好 2 张）。GPU �
   query 32 个 float4 group），`qmat`/`llama`（含 EP）的加载守卫从 64 放宽到 128；新增
   kernel 单测（64/128 对 CPU 参考）、`TestGPUFullHeadDim128Fixture`、
   `TestExpertParallelGPUFullHeadDim128Fixture` 和 `TestDeviceAttentionRejectsHeadDimAbove128`。
+- 本轮 P1-6（softcap）：`attention_decode`、`attention_decode_batch`、`attention_prefill`
+  增加 `softcap` 参数，非正值不改变分数；`DeviceAttentionConfig.Softcap` 接线到单卡 GPUFull、
+  PP/TP/DCP/EP 的配置，加载校验不再拒绝 `AttnSoftcap`；新增 `TestAttentionSoftcapKernel`、
+  `TestGPUFullAttentionSoftcapFixture` 与 `TestExpertParallelGPUFullSoftcapFixture`。
 
 ## 5. 实现要点（并行与设备）
 
@@ -222,6 +227,10 @@ TinyMixtral 真模型测试会 skip。
   `TestExpertParallelGPUFullHeadDim128Fixture` 与 `TestDeviceAttentionRejectsHeadDimAbove128`，
   Qwen `TestGPUFullPrefillLongPrompt` 的 512/1024/4096 仍通过。日志在 `/tmp/gpu-test-p15.log`
   （临时文件，不入库）。
+- P1-6（softcap）落地后再次跑完整 `just gpu-test`：退出码 0，internal/llama 1458.9s、cuda 9.0s、
+  cublas 3.7s、qmat 13.5s，0 skip、97 个顶层 PASS；新增 `TestAttentionSoftcapKernel`、
+  `TestGPUFullAttentionSoftcapFixture`、`TestExpertParallelGPUFullSoftcapFixture`。日志在
+  `/tmp/gpu-test-p16.log`（临时文件，不入库）。
 
 `just skips` 已改为带 `-timeout 25m` 运行全套测试（与 `just gpu-test` 一致），并且只对
 checkpoint 路径型门禁做相对路径诊断；`ORBIX_CUDA_DEVICE`、`ORBIX_PP_DEVICES`、
@@ -233,7 +242,7 @@ checkpoint 路径型门禁做相对路径诊断；`ORBIX_CUDA_DEVICE`、`ORBIX_P
 1. **EP attention/KV 与 `--gpu-full`**：不带 `--gpu-full` 时 attention/KV 在 CPU；带上时
    rank 0 持有 device attention/KV，但 MoE FFN 仍在 owner rank，router、residual 加权累加和
    采样仍在 CPU；`--gpu-full` 还要求 head dim ≤128 且被 4 整除（attention_prefill kernel 约束），
-   并仍拒绝 QK norm、softcap、post-norm 和 sliding window。
+   并仍拒绝 QK norm、post-norm 和 sliding window；attention softcap 已支持。
 2. **EP 通信是 rank 0 集中式点对点**：没有 NCCL all-to-all；rank 0 持有整个 batch 并逐 owner
    Send/Recv，4+ rank 时 rank 0 是带宽/同步集中点。单机可用，不是多节点方案。
 3. **EP 专家栈为 F32**：3-D expert stack 在 loader 中 widen，不能保持 Q4_0/Q8_0 encoded；
@@ -245,8 +254,9 @@ checkpoint 路径型门禁做相对路径诊断；`ORBIX_CUDA_DEVICE`、`ORBIX_P
 6. **DCP 固定 2 rank 且 FFN/norm 复制**：每层一次 o collective；它是长上下文内存原型，不是吞吐
    路径。
 7. **PCP 是顺序 CPU 原型**：未接 CLI，不应算作并行能力。
-8. **设备 attention 能力有限**：拒绝 QK norm、softcap、sliding window、post-norm、MoE；prefill
-   head dim 受限；device KV 固定 8 slot；prefix cache 强制 CPU prefill + upload。
+8. **设备 attention 能力有限**：支持 attention softcap 与 head dim ≤128 的 prefill；仍拒绝
+   QK norm、sliding window、post-norm、dense MoE；device KV 固定 8 slot；prefix cache 强制
+   CPU prefill + upload。
 9. **低精度方向已关闭**：A100 上 FP16/TF32/BF16x9/int8/FP8 没有同时满足 1e-3 精度和 ≥10% 收益
    的路径；自写 int4 MMA 探针也不具竞争力。见 `docs/external-lessons.md` 和
    `docs/engineering-notes.md`，不要重新投入，除非精度契约或硬件前提改变。
@@ -316,8 +326,9 @@ curl -s http://127.0.0.1:8080/metrics | grep '^orbix_gpu_'
 2. **4-rank EP 性能对比**：`TestExpertParallelFixtureFourRanks` 覆盖了 4 rank 合成正确性
    （CPU-attention 与 GPUFull 两种模式），但 4 rank 吞吐还没有空闲机记录。
 3. **下一个 P1 缺口**：按 [docs/roadmap.md](docs/roadmap.md) 的 P1 表选择；P1-5 已完成
-   （prefill head dim 支持到 128），当前较明确的方向是 EP 通信重叠/rank 0 负载评估（P1-2）、
-   EP 专家栈保持编码权重（P1-3）、TP collective 重叠（P1-4）、GPUFull 模型特性补齐（P1-6）。
+   （prefill head dim 支持到 128），P1-6 的 attention softcap 已完成、其余特性（QK norm、
+   post-norm、sliding window）待做；其他方向是 EP 通信重叠/rank 0 负载评估（P1-2）、EP 专家栈
+   保持编码权重（P1-3）、TP collective 重叠（P1-4）。
 4. **不要重开已关闭方向**：GPU router（P0-3 三轮 FAIL 已回退）、低精度与 int4 方向保持关闭；
    任何性能改动先按 RSI 规则量化。
 5. **再谈 TP/PP/DCP 的通信重叠与 P2P**；多节点、KV 量化、speculative decoding 等排在 P2/P3，

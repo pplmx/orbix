@@ -125,6 +125,7 @@ func (g *GPU) DeviceAttentionPrefillLayer(seq, start, layer, rows int, x []float
 		}
 		attnOut := pf.attn.Ptr()
 		scaleArg := cfg.Scale
+		softcapArg := cfg.Softcap
 		groupArg := int32(cfg.Heads / cfg.KVHeads)
 		qStartArg := int32(ls.qStart)
 		if err := pf.attnPrefill.LaunchOn(fast.stream,
@@ -133,7 +134,8 @@ func (g *GPU) DeviceAttentionPrefillLayer(seq, start, layer, rows int, x []float
 				unsafe.Pointer(&attnOut), unsafe.Pointer(&headsArg), unsafe.Pointer(&kvHeadsArg),
 				unsafe.Pointer(&headDimArg), unsafe.Pointer(&maxPosArg), unsafe.Pointer(&rowsArg),
 				unsafe.Pointer(&startArg), unsafe.Pointer(&groupArg), unsafe.Pointer(&scaleArg),
-				unsafe.Pointer(&strideArg), unsafe.Pointer(&qStartArg)}); err != nil {
+				unsafe.Pointer(&strideArg), unsafe.Pointer(&qStartArg),
+				unsafe.Pointer(&softcapArg)}); err != nil {
 			return err
 		}
 		if err := gemmRows(fast.handle, oBuf.Ptr(), pf.attn.Ptr(), pf.o.Ptr(), rows, cfg.Hidden, qdim); err != nil {

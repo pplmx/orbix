@@ -122,13 +122,14 @@ func (st *gpuState) rowAttention(qkv, kCache, vCache, scores, out cuda.DevicePtr
 	maxPosArg, nposArg, groupArg := int32(maxPos), int32(pos+1), int32(group)
 	scaleArg := st.attn.cfg.Scale
 	qStartArg := int32(qStart)
+	softcapArg := st.attn.cfg.Softcap
 	return st.attn.attnK.LaunchOn(st.fast.stream,
 		cuda.Dim3{X: uint32(qHeads), Y: 1, Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
 		[]unsafe.Pointer{unsafe.Pointer(&qkv), unsafe.Pointer(&kCache), unsafe.Pointer(&vCache),
 			unsafe.Pointer(&scores), unsafe.Pointer(&out),
 			unsafe.Pointer(&headsArg), unsafe.Pointer(&kvHeadsArg), unsafe.Pointer(&headDimArg),
 			unsafe.Pointer(&maxPosArg), unsafe.Pointer(&nposArg), unsafe.Pointer(&groupArg),
-			unsafe.Pointer(&scaleArg), unsafe.Pointer(&qStartArg)})
+			unsafe.Pointer(&scaleArg), unsafe.Pointer(&qStartArg), unsafe.Pointer(&softcapArg)})
 }
 
 // batchAttention runs one decode attention kernel over every sequence and local query head.
@@ -137,6 +138,7 @@ func (st *gpuState) batchAttention(qkv, kCache, vCache, scores, out, seqsPtr, np
 	headsArg, kvHeadsArg, headDimArg := int32(qHeads), int32(kvHeads), int32(headDim)
 	maxPosArg, groupArg, qStartArg := int32(maxPos), int32(group), int32(qStart)
 	scaleArg := st.attn.cfg.Scale
+	softcapArg := st.attn.cfg.Softcap
 	return st.attn.attnBatchK.LaunchOn(st.fast.stream,
 		cuda.Dim3{X: uint32(qHeads), Y: uint32(rows), Z: 1}, cuda.Dim3{X: 128, Y: 1, Z: 1},
 		[]unsafe.Pointer{unsafe.Pointer(&qkv), unsafe.Pointer(&kCache), unsafe.Pointer(&vCache),
@@ -145,5 +147,5 @@ func (st *gpuState) batchAttention(qkv, kCache, vCache, scores, out, seqsPtr, np
 			unsafe.Pointer(&rowsArg), unsafe.Pointer(&strideArg),
 			unsafe.Pointer(&headsArg), unsafe.Pointer(&kvHeadsArg), unsafe.Pointer(&headDimArg),
 			unsafe.Pointer(&maxPosArg), unsafe.Pointer(&groupArg),
-			unsafe.Pointer(&scaleArg), unsafe.Pointer(&qStartArg)})
+			unsafe.Pointer(&scaleArg), unsafe.Pointer(&qStartArg), unsafe.Pointer(&softcapArg)})
 }

@@ -119,6 +119,7 @@ func (m *Model) enableDCP(devices []int) error {
 			Heads: qPer, KVHeads: kvPer, HeadDim: cfg.HeadDim, RopeDim: cfg.RopeDim,
 			FFN: cfg.FFN, MaxPos: cfg.ContextLen, MaxSeqs: deviceMaxSeqs,
 			Final: final, Scale: float32(1 / math.Sqrt(float64(cfg.HeadDim))),
+			Softcap: cfg.AttnSoftcap,
 			Epsilon: cfg.RMSNormEps, NeoX: m.rope.layout == RopeNeox,
 		}
 		if final {

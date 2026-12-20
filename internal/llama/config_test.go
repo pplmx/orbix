@@ -150,6 +150,9 @@ type tinyConfig struct {
 	// ropeFreqs, when non-nil, is written as a rope_freqs.weight tensor with these values.
 	// Its length is whatever the caller gave, so a wrong-size tensor is expressible.
 	ropeFreqs []float32
+	// softcap, when positive, writes llama.attn_logit_softcapping so a fixture can exercise the
+	// device attention score cap on an architecture whose archSpec does not default it.
+	softcap float32
 }
 
 func (c tinyConfig) headDim() int { return c.hidden / c.heads }
@@ -172,6 +175,9 @@ func (c tinyConfig) kvs() []kv {
 			kv{"llama.expert_count", u32Val(uint32(c.experts))},
 			kv{"llama.expert_used_count", u32Val(uint32(c.used))},
 		)
+	}
+	if c.softcap > 0 {
+		out = append(out, kv{"llama.attn_logit_softcapping", f32Val(c.softcap)})
 	}
 	return out
 }

@@ -247,6 +247,7 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 			mark(l, 4, 0)
 			attnOut := pf.attn.Ptr()
 			scaleArg := cfg.Scale
+			softcapArg := cfg.Softcap
 			groupArg := int32(group)
 			qStartArg := int32(ls.qStart)
 			nArg := int32(rows)
@@ -256,7 +257,8 @@ func (g *GPU) devicePrefill(seq, start int, x []float32, cos, sin [][]float32, f
 					unsafe.Pointer(&attnOut), unsafe.Pointer(&headsArg), unsafe.Pointer(&kvHeadsArg),
 					unsafe.Pointer(&headDimArg), unsafe.Pointer(&maxPosArg), unsafe.Pointer(&nArg),
 					unsafe.Pointer(&startArg), unsafe.Pointer(&groupArg), unsafe.Pointer(&scaleArg),
-					unsafe.Pointer(&strideArg), unsafe.Pointer(&qStartArg)}); err != nil {
+					unsafe.Pointer(&strideArg), unsafe.Pointer(&qStartArg),
+					unsafe.Pointer(&softcapArg)}); err != nil {
 				return err
 			}
 			mark(l, 4, 1)

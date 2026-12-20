@@ -345,9 +345,6 @@ func validateDeviceAttentionLayers(cfg Config, mode string) error {
 	if cfg.QKNorm {
 		return fmt.Errorf("llama: %s does not implement QK normalization", mode)
 	}
-	if cfg.AttnSoftcap != 0 {
-		return fmt.Errorf("llama: %s does not implement attention softcap %g", mode, cfg.AttnSoftcap)
-	}
 	if cfg.PostNorms {
 		return fmt.Errorf("llama: %s does not implement post-layer normalization", mode)
 	}
@@ -415,6 +412,7 @@ func (m *Model) enableDeviceAttention() error {
 		MaxSeqs:    deviceMaxSeqs,
 		Final:      true,
 		Scale:      float32(1 / math.Sqrt(float64(cfg.HeadDim))),
+		Softcap:    cfg.AttnSoftcap,
 		NeoX:       neoX,
 	}, layers); err != nil {
 		return fmt.Errorf("llama: %w", err)
@@ -581,6 +579,7 @@ func (m *Model) enablePP(devices []int) error {
 			MaxSeqs: deviceMaxSeqs,
 			Final:   final,
 			Scale:   float32(1 / math.Sqrt(float64(cfg.HeadDim))),
+			Softcap: cfg.AttnSoftcap,
 			Epsilon: cfg.RMSNormEps,
 			NeoX:    m.rope.layout == RopeNeox,
 		}

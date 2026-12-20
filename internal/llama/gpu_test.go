@@ -272,7 +272,6 @@ func TestValidateDeviceAttentionModelNamesEveryUnsupportedFeature(t *testing.T) 
 		want string
 	}{
 		{"qk norm", func() Config { c := base; c.QKNorm = true; return c }(), "QK normalization"},
-		{"attention softcap", func() Config { c := base; c.AttnSoftcap = 50; return c }(), "attention softcap 50"},
 		{"experts", func() Config { c := base; c.Experts = 4; return c }(), "mixed-expert"},
 		{"post norms", func() Config { c := base; c.PostNorms = true; return c }(), "post-layer normalization"},
 		{"sliding window", func() Config { c := base; c.WindowLen = 16; return c }(), "layer 0 has a sliding window"},
@@ -303,10 +302,9 @@ func TestValidateDeviceAttentionLayersForEP(t *testing.T) {
 		t.Fatalf("dense whole-layer validation = %v, want the mixed-expert refusal", err)
 	}
 	for name, mutate := range map[string]func(*Config){
-		"qk norm":           func(c *Config) { c.QKNorm = true },
-		"attention softcap": func(c *Config) { c.AttnSoftcap = 50 },
-		"post norms":        func(c *Config) { c.PostNorms = true },
-		"sliding window":    func(c *Config) { c.WindowLen = 16 },
+		"qk norm":        func(c *Config) { c.QKNorm = true },
+		"post norms":     func(c *Config) { c.PostNorms = true },
+		"sliding window": func(c *Config) { c.WindowLen = 16 },
 	} {
 		cfg := base
 		mutate(&cfg)
@@ -865,4 +863,161 @@ func TestDeviceAttentionRejectsHeadDimAbove128(t *testing.T) {
 	if !strings.Contains(err.Error(), "head dim <= 128") {
 		t.Fatalf("EP head-dim error = %v, want the <=128 requirement", err)
 	}
+}
+
+// TestGPUFullAttentionSoftcapFixture runs the whole-layer device path on a synthetic
+// llama-architecture model that declares a positive attention softcap. It pins both the kernel
+// shape (attention_decode, attention_decode_batch and attention_prefill all take the cap) and
+// the load-time gate (the feature is accepted) against the CPU reference.
+func TestGPUFullAttentionSoftcapFixture(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !cublas.Available() {
+		t.Skip("GPUFull requires libcublas.so.12")
+	}
+	// The llama archSpec does not default attn_logit_softcapping, but the config parser reads the
+	// key for every architecture, so a llama fixture with the key exercises the cap.
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64, softcap: 30}
+	path := writeQuantizedTiny(t, c, denseProjections(c.layers))
+	ref, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	if got := ref.Config().AttnSoftcap; got != 30 {
+		t.Fatalf("fixture AttnSoftcap = %v, want 30", got)
+	}
+	cfg := ref.Config()
+	prompt := make([]int32, 8)
+	for i := range prompt {
+		prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+	refCache, err := NewKVCache(cfg, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := ref.Prefill(refCache, prompt, 0)
+	if err != nil {
+		t.Fatalf("reference prefill: %v", err)
+	}
+	dev := gpuTestDevice(t)
+	m, err := NewWithOptions(path, Options{Workers: 4, GPUDevice: &dev, GPUFast: true, GPUFull: true, gpuAll: true})
+	if err != nil {
+		t.Fatalf("GPUFull softcap load: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	cache, err := NewKVCache(cfg, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := m.Prefill(cache, prompt, 0)
+	if err != nil {
+		t.Fatalf("GPUFull softcap prefill: %v", err)
+	}
+	compareLogits(t, "GPUFull attention softcap prefill", want, got)
+	token := argmax(want)
+	wantStep, err := ref.DecodeStep([]Cache{refCache}, []int32{token})
+	if err != nil {
+		t.Fatalf("reference step: %v", err)
+	}
+	out, err := m.DecodeStep([]Cache{cache}, []int32{token})
+	if err != nil {
+		t.Fatalf("GPUFull softcap step: %v", err)
+	}
+	compareLogits(t, "GPUFull attention softcap step", append([]float32(nil), wantStep...), out)
+
+	// Two sequences in one DecodeStep exercise attention_decode_batch with the cap, which the
+	// single-sequence step never reaches.
+	prompts := [][]int32{prompt, make([]int32, 8)}
+	for i := range prompts[1] {
+		prompts[1][i] = int32((i*5 + 1) % cfg.VocabSize)
+	}
+	refPair, devPair := make([]Cache, 2), make([]Cache, 2)
+	for i := range 2 {
+		refPair[i], _ = NewKVCache(cfg, 128)
+		devPair[i], _ = NewKVCache(cfg, 128)
+		if _, err := ref.Prefill(refPair[i], prompts[i], 0); err != nil {
+			t.Fatalf("reference pair prefill %d: %v", i, err)
+		}
+		if _, err := m.Prefill(devPair[i], prompts[i], 0); err != nil {
+			t.Fatalf("GPUFull pair prefill %d: %v", i, err)
+		}
+	}
+	pairTokens := []int32{argmax(want), int32(cfg.VocabSize - 1)}
+	wantPair, err := ref.DecodeStep(refPair, append([]int32(nil), pairTokens...))
+	if err != nil {
+		t.Fatalf("reference batch step: %v", err)
+	}
+	gotPair, err := m.DecodeStep(devPair, append([]int32(nil), pairTokens...))
+	if err != nil {
+		t.Fatalf("GPUFull softcap batch step: %v", err)
+	}
+	compareLogits(t, "GPUFull attention softcap batch step", append([]float32(nil), wantPair...), gotPair)
+}
+
+// TestExpertParallelGPUFullSoftcapFixture runs the EP GPUFull attention path on a synthetic
+// MoE fixture with an attention softcap, covering the per-layer prefill entry point and the
+// rank-0 device attention kernels with the cap enabled.
+func TestExpertParallelGPUFullSoftcapFixture(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !cublas.Available() {
+		t.Skip("EP fast path requires libcublas.so.12")
+	}
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64,
+		experts: 4, used: 2, softcap: 30}
+	encodings := denseProjections(c.layers)
+	for i := range c.layers {
+		encodings[fmt.Sprintf("blk.%d.ffn_gate_inp.weight", i)] = gguf.Q4_0
+	}
+	path := writeQuantizedTiny(t, c, encodings)
+	ref, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	if got := ref.Config().AttnSoftcap; got != 30 {
+		t.Fatalf("fixture AttnSoftcap = %v, want 30", got)
+	}
+	cfg := ref.Config()
+	prompt := make([]int32, 8)
+	for i := range prompt {
+		prompt[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+	refCache, err := NewKVCache(cfg, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := ref.Prefill(refCache, prompt, 0)
+	if err != nil {
+		t.Fatalf("reference prefill: %v", err)
+	}
+	devices := gpuParallelDevices(t, 2)[:2]
+	ep, err := NewWithOptions(path, Options{Workers: 4, GPUFast: true, GPUDevices: devices, Parallel: "ep", GPUFull: true})
+	if err != nil {
+		t.Fatalf("EP GPUFull softcap load: %v", err)
+	}
+	t.Cleanup(func() { _ = ep.Close() })
+	cache, err := NewKVCache(cfg, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ep.ReleaseDeviceKV(cache)
+	got, err := ep.Prefill(cache, prompt, 0)
+	if err != nil {
+		t.Fatalf("EP GPUFull softcap prefill: %v", err)
+	}
+	compareLogits(t, "EP GPUFull attention softcap prefill", want, got)
+	token := argmax(want)
+	wantStep, err := ref.DecodeStep([]Cache{refCache}, []int32{token})
+	if err != nil {
+		t.Fatalf("reference step: %v", err)
+	}
+	out, err := ep.DecodeStep([]Cache{cache}, []int32{token})
+	if err != nil {
+		t.Fatalf("EP GPUFull softcap step: %v", err)
+	}
+	compareLogits(t, "EP GPUFull attention softcap step", append([]float32(nil), wantStep...), out)
 }

@@ -1345,9 +1345,9 @@ Layouts and kernels:
 The device path is exposed as `--gpu-full` on `serve` and `bench`, with the exported
 `llama.Options.GPUFull` / `engine.Options.GPUFull` underneath. It requires `--gpu-fast` and
 `--gpu-device` (or `--gpu-devices` with a parallel mode); EP accepts it too, with rank 0 owning
-the device attention/KV and its expert FFN on the owner ranks. It refuses QK normalization,
-attention softcap, post-norms and sliding windows (and a dense mixture-of-experts model outside
-EP), and it supports up to eight live sequences: each cache gets a device KV slot, the CPU
+the device attention/KV and its expert FFN on the owner ranks. It implements attention softcap
+(`tanh(score/cap)*cap`) and refuses QK normalization, post-norms and sliding windows (and a dense
+mixture-of-experts model outside EP), and it supports up to eight live sequences: each cache gets a device KV slot, the CPU
 prefill cache is uploaded once per slot, and the device cache appends during decode. qmat exposes
 `InitDeviceAttention` and `UploadDeviceKV` on its worker; the whole-layer path drives the
 attention kernels inside it, and EP uses the per-layer
@@ -1422,13 +1422,15 @@ residual adds and sampling; the device segment is 4.45-4.94 ms.
 Correctness: with the device FFN enabled, `TestGPUDeviceAttentionMatchesFast` still compares
 eight decoded logits against the CPU-attention fast path: max absolute difference 8.2e-6,
 relative 7.7e-6, identical greedy tokens. `TestSiLUMulKernel` checks the activation against the
-same expression on the CPU; `TestAttentionKernels` covers the attention path. The exact row-dot
-and CPU paths are unchanged.
+same expression on the CPU; `TestAttentionKernels` covers the attention path, and
+`TestAttentionSoftcapKernel` plus `TestGPUFullAttentionSoftcapFixture` /
+`TestExpertParallelGPUFullSoftcapFixture` cover the `tanh(score/cap)*cap` score cap the CPU path
+applies. The exact row-dot and CPU paths are unchanged.
 
 The device path is available to users as `serve --gpu-fast --gpu-full --gpu-device N` and the same
 flags on `bench`; both print a `gpu-full:` banner line after the `gpu fast:` weights line. It
-remains non-bit-exact and refuses QK normalization, softcap, post-norms, sliding windows and
-mixture-of-experts models. The measured 167.9 tok/s median is the whole user-visible path, not
+remains non-bit-exact and refuses QK normalization, post-norms, sliding windows and
+mixture-of-experts models; attention softcap is supported. The measured 167.9 tok/s median is the whole user-visible path, not
 the unexported test hook.
 
 The next step, if the target moves again, is the whole-layer device path: keep the hidden row on

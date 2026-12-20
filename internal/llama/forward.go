@@ -253,8 +253,7 @@ type Options struct {
 	// final norm/lm_head on the device, including a batched device prefill. EP uses the same
 	// device attention/KV on rank 0, while its mixture-of-experts FFN stays on the expert ranks.
 	// GPUFull requires GPUFast, is explicitly non-bit-exact, and refuses models with QK
-	// normalization, attention softcap, post-norms or sliding windows. The exact and CPU paths do
-	// not see it.
+	// normalization, post-norms or sliding windows. The exact and CPU paths do not see it.
 	GPUFull bool
 }
 

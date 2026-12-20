@@ -242,6 +242,7 @@ func (m *Model) enableTP(devices []int) error {
 			MaxSeqs: deviceMaxSeqs,
 			Final:   final,
 			Scale:   float32(1 / math.Sqrt(float64(cfg.HeadDim))),
+			Softcap: cfg.AttnSoftcap,
 			Epsilon: cfg.RMSNormEps,
 			NeoX:    m.rope.layout == RopeNeox,
 		}

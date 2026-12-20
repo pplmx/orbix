@@ -72,7 +72,7 @@ extern "C" __global__ void attention_decode(const float* q,
                                             float* out,
                                             int heads, int kvHeads, int headDim,
                                             int maxPos, int npos, int group, float scale,
-                                            int qHeadStart) {
+                                            int qHeadStart, float softcap) {
     int h = blockIdx.x;
     if (h >= heads) {
         return;
@@ -93,6 +93,9 @@ extern "C" __global__ void attention_decode(const float* q,
             dot += qh[d] * kp[d];
         }
         dot *= scale;
+        if (softcap > 0.0f) {
+            dot = softcap * tanhf(dot / softcap);
+        }
         sh[p] = dot;
         if (dot > localMax) {
             localMax = dot;
@@ -174,7 +177,7 @@ extern "C" __global__ void attention_decode_batch(const float* q,
                                                   int n, int qStride,
                                                   int heads, int kvHeads, int headDim,
                                                   int maxPos, int group, float scale,
-                                                  int qHeadStart) {
+                                                  int qHeadStart, float softcap) {
     int si = blockIdx.y;
     int h = blockIdx.x;
     if (si >= n || h >= heads) {
@@ -199,6 +202,9 @@ extern "C" __global__ void attention_decode_batch(const float* q,
             dot += qh[d] * kp[d];
         }
         dot *= scale;
+        if (softcap > 0.0f) {
+            dot = softcap * tanhf(dot / softcap);
+        }
         sh[p] = dot;
         if (dot > localMax) {
             localMax = dot;
@@ -383,7 +389,7 @@ extern "C" __global__ void attention_prefill(const float* q, const float* kcache
                                              const float* vcache, float* out,
                                              int heads, int kvHeads, int headDim, int maxPos,
                                              int nQueries, int startPos, int group, float scale,
-                                             int qStride, int qHeadStart) {
+                                             int qStride, int qHeadStart, float softcap) {
     const int Q_TILE = 16;
     const int TILE = 32;
     // 128 dims is the widest head the prefill tile supports: the shared K/V tiles are 32 x 128
@@ -447,7 +453,11 @@ extern "C" __global__ void attention_prefill(const float* q, const float* kcache
                     dot4.z += a.z * b.z;
                     dot4.w += a.w * b.w;
                 }
-                scores[i] = (dot4.x + dot4.y + dot4.z + dot4.w) * scale;
+                float dot = (dot4.x + dot4.y + dot4.z + dot4.w) * scale;
+                if (softcap > 0.0f) {
+                    dot = softcap * tanhf(dot / softcap);
+                }
+                scores[i] = dot;
             } else {
                 scores[i] = -INFINITY;
             }

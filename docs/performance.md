@@ -2279,6 +2279,18 @@ a throughput claim. Ledger records: `ep-many2-base-r1`/`ep-many2-cand-r1`,
 `TestExpertParallelMatchesCPU`, `TestExpertParallelBatchMatchesCPU`,
 `TestExpertParallelPagedCache` and `TestGPUEPGroupedSingleAndBatchMatchCPU` pass.
 
+### EP host exchange plan scratch: no measurable gain
+
+`epExchangePlan`/`epExchangeInputs` allocate the per-rank plan and flat activation every layer.
+A candidate reused those buffers on `Model` (plan, per-rank work lists, flat activation). Clean
+same-command comparison on an idle 2xA100 host, EP2 batch 8, `-benchtime=2s -count=3`, baseline
+`3d28d35` (`ep-plan-base-r1`, median 724.3 tok/s) vs dirty candidate (`ep-plan-cand-r1`, median
+718.1 tok/s): delta -6.2 tok/s, -0.86%, RSI `FAIL` (the 5% gate was not reached). A pprof
+allocation profile of decode puts the host plan helpers (`splitEPExchange` plus
+`epExchangeInputs`) at about 3% of allocation bytes, so the reuse is below measurement noise. The
+candidate was reverted; the allocation helpers stay as they are. Record names: `ep-plan-base-r1`,
+`ep-plan-cand-r1`; the candidate record is marked dirty because the change was never committed.
+
 ### EP and context-parallel status
 
 The data-parallel, pipeline-parallel, tensor-parallel and expert-parallel paths are wired into

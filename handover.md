@@ -302,31 +302,33 @@ checkpoint 路径型门禁做相对路径诊断；`ORBIX_CUDA_DEVICE`、`ORBIX_P
 3. **EP 专家栈编码**：`--quantized-weights` 下块对齐的 3-D Q4_0/Q8_0 expert stack 会按 expert
    切分并保持编码，EP upload 复用编码矩阵并在设备端 dequantize；非 Q4_0/Q8_0 或行未块对齐的
    栈仍 widen 为 F32。
-4. **PP 阶段间走 host**：不是 P2P；单序列串行穿过 stage；batch 只有序列级重叠，没有 row-level
+4. **EP host 计划 scratch 无收益**：P1-11 的复用候选在 EP2 batch 8 上 -0.86% 且未达 5% 门槛，
+   已回退；不要把 `epExchangePlan`/`epExchangeInputs` 的分配当瓶颈（profile 占比约 3%）。
+5. **PP 阶段间走 host**：不是 P2P；单序列串行穿过 stage；batch 只有序列级重叠，没有 row-level
    micro-batch。
-5. **TP collective 在临界路径**：单流仍付每层 collective；rank 间没有 overlap；无 NCCL 时回退
+6. **TP collective 在临界路径**：单流仍付每层 collective；rank 间没有 overlap；无 NCCL 时回退
    host all-reduce 且 KV 不切分；lm_head 分片要求词表整除。
-6. **DCP 需头数整除且 FFN/norm 复制**：rank 数须整除 Heads 与 KVHeads（Qwen2.5-0.5B 为 DCP2），
+7. **DCP 需头数整除且 FFN/norm 复制**：rank 数须整除 Heads 与 KVHeads（Qwen2.5-0.5B 为 DCP2），
    每层一次 o collective；它是长上下文内存原型，不是吞吐路径。
-7. **PCP 原型已退役**：顺序 CPU 原型连同 `PrefillContextParallel2` 与专门测试已删除，`--parallel pcp`
+8. **PCP 原型已退役**：顺序 CPU 原型连同 `PrefillContextParallel2` 与专门测试已删除，`--parallel pcp`
    仍被 CLI 拒绝；位置切分的 `PlanContext`/`PlanKVHeads` 仍由 `internal/parallel` 保留给 DCP 使用。
-8. **设备 attention 能力有限**：支持 attention softcap、QK norm、post-norm、逐层 sliding
+9. **设备 attention 能力有限**：支持 attention softcap、QK norm、post-norm、逐层 sliding
    window、GELU 与 head dim ≤128 的 prefill；仍拒绝 dense MoE（EP 除外）；device KV 固定 8 slot；
    prefix cache 强制 CPU prefill + upload。
-9. **低精度方向已关闭**：A100 上 FP16/TF32/BF16x9/int8/FP8 没有同时满足 1e-3 精度和 ≥10% 收益
-   的路径；自写 int4 MMA 探针也不具竞争力。见 `docs/external-lessons.md` 和
-   `docs/engineering-notes.md`，不要重新投入，除非精度契约或硬件前提改变。
-10. **设备图（CUDA graph）**：旧的 97-dispatch 路径上收益只有约 0.1 ms 量级且要求稳定指针；在
+10. **低精度方向已关闭**：A100 上 FP16/TF32/BF16x9/int8/FP8 没有同时满足 1e-3 精度和 ≥10% 收益
+    的路径；自写 int4 MMA 探针也不具竞争力。见 `docs/external-lessons.md` 和
+    `docs/engineering-notes.md`，不要重新投入，除非精度契约或硬件前提改变。
+11. **设备图（CUDA graph）**：旧的 97-dispatch 路径上收益只有约 0.1 ms 量级且要求稳定指针；在
     whole-layer device path 和 profile 证明 launch 开销仍是瓶颈之前不启用。
-11. **服务边界**：一个进程一个 checkpoint；认证只有一个全局 key 集合、无 per-tenant 配额；
+12. **服务边界**：一个进程一个 checkpoint；认证只有一个全局 key 集合、无 per-tenant 配额；
     `/metrics` 无内存指标、无 endpoint 标签；HPA 看不到 queue depth；probe 流量计入 HTTP SLO；
     streaming 遇到 drain 可能没有 `[DONE]`（客户端应按流关闭处理）。
-12. **部署尚未闭环**：GPU 镜像未 push；K8s overlay 未在真实集群 apply；Podman 只读根 + GPU
+13. **部署尚未闭环**：GPU 镜像未 push；K8s overlay 未在真实集群 apply；Podman 只读根 + GPU
     未端到端验证；DP 池故障切换只在单机验证。
-13. **性能数字是快照**：机器共享、load 会漂；GPU router 已按三轮 RSI FAIL 回退并记录在
-    `docs/performance.md`；EP NCCL 交换尚无完整 RSI 记录，不要把代码意图当吞吐结论。Rerun 走
-    RSI 账本（`docs/rsi.md`）。
-14. **`just docs` 的版本要求**：PATH 上的 rumdl 不是 pinned 版本时按设计拒绝；CI/本地使用
+14. **性能数字是快照**：机器共享、load 会漂；GPU router 已按三轮 RSI FAIL 回退并记录在
+    `docs/performance.md`；EP NCCL 交换已有 batch 1/8 的 RSI 记录（batch 1 比 host 慢约 15%，
+    batch 8 慢约 8%），不要把代码意图当吞吐结论。Rerun 走 RSI 账本（`docs/rsi.md`）。
+15. **`just docs` 的版本要求**：PATH 上的 rumdl 不是 pinned 版本时按设计拒绝；CI/本地使用
     `0.3.4` 的 rumdl 或 `uvx --offline --from 'rumdl==0.3.4' ...`。
 
 ## 8. 停止、恢复与排查

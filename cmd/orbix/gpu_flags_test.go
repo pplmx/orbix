@@ -208,7 +208,7 @@ func TestTensorParallelFlags(t *testing.T) {
 }
 
 // TestExpertParallelFlags checks the ep strategy's lighter requirement: it needs --gpu-fast but
-// not --gpu-full, because attention/router stay on the CPU.
+// not --gpu-full, because attention and its KV stay on the CPU.
 func TestExpertParallelFlags(t *testing.T) {
 	for _, command := range []string{"serve", "bench"} {
 		t.Run(command+"/help", func(t *testing.T) {
@@ -276,7 +276,7 @@ func TestGPUFullMaxActiveRejected(t *testing.T) {
 }
 
 // TestExpertParallelRejectsGPUFull pins the combination that used to be accepted and then
-// silently ignored GPUFull: EP keeps attention and lm_head on the CPU.
+// silently ignored GPUFull: EP keeps attention and its KV on the CPU.
 func TestExpertParallelRejectsGPUFull(t *testing.T) {
 	for _, command := range []string{"serve", "bench"} {
 		t.Run(command, func(t *testing.T) {

@@ -246,7 +246,8 @@ func TestNewWithOptionsRejectsInvalidParallelCombinations(t *testing.T) {
 		{"unsupported parallel", Options{GPUDevices: []int{0, 1}, Parallel: "bogus", GPUFast: true, GPUFull: true}, "pp, tp, ep or dcp"},
 		{"devices without fast", Options{GPUDevices: []int{0, 1}, Parallel: "pp"}, "GPUDevices requires GPUFast"},
 		{"pp without full", Options{GPUDevices: []int{0, 1}, Parallel: "pp", GPUFast: true}, "PP/TP/DCP requires GPUFull"},
-		{"ep with full", Options{GPUDevices: []int{0, 1}, Parallel: "ep", GPUFast: true, GPUFull: true}, "does not support GPUFull"},
+		{"ep with full", Options{GPUDevices: []int{0, 1}, Parallel: "ep", GPUFast: true, GPUFull: true},
+			"EP does not support GPUFull: attention and KV stay on the CPU"},
 		{"one device", Options{GPUDevices: []int{0}, Parallel: "tp", GPUFast: true, GPUFull: true}, "needs at least two devices"},
 		{"parallel without devices", Options{GPUDevice: &dev, GPUFast: true, Parallel: "tp"}, "requires GPUDevices"},
 	}

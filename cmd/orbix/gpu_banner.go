@@ -84,7 +84,7 @@ func gpuBannerLines(info gpuBannerInfo, gpuFull bool) []string {
 			add("gpu-ep:     rank %d device %d experts %v, %s fast weights",
 				i, st.Device, info.epExperts[i], humanBytes(st.FastWeightBytes))
 		}
-		add("gpu-full:   expert-parallel FFN, CPU attention/router, %d ranks (%s; non-bit-exact)", len(info.ep), backend)
+		add("gpu-full:   expert-parallel FFN, CPU attention/KV, %d ranks (%s; non-bit-exact)", len(info.ep), backend)
 	case len(info.tp) > 0:
 		backend := "host all-reduce"
 		if info.tpNCCL {

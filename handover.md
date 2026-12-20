@@ -197,7 +197,7 @@ checkpoint 路径型门禁做相对路径诊断；`ORBIX_CUDA_DEVICE`、`ORBIX_P
 
 1. **EP attention/KV 在 CPU**：EP 的 attention 与缓存仍在 host；batch router logits 已走 rank 0
    GPU，但 top-k/softmax、residual、采样在 CPU；`--gpu-full` 被拒绝。`--gpu-full` 的拒绝文案和
-   部分文档仍写“attention and lm_head on CPU”，与当前 lm_head 可上传的行为不一致，需要清理。
+   相关文档和测试已统一为 attention/KV 在 CPU，dense/router 评分/lm_head 可在 rank 0 GPU。
 2. **EP 通信是 rank 0 集中式点对点**：没有 NCCL all-to-all；rank 0 持有整个 batch 并逐 owner
    Send/Recv，4+ rank 时 rank 0 是带宽/同步集中点。单机可用，不是多节点方案。
 3. **EP 专家栈为 F32**：3-D expert stack 在 loader 中 widen，不能保持 Q4_0/Q8_0 encoded；
@@ -278,8 +278,8 @@ curl -s http://127.0.0.1:8080/metrics | grep '^orbix_gpu_'
    KV 移到设备，复用 `qmat` 的 device attention，并释放 `--gpu-full` 限制。
 2. **EP NCCL 交换与 GPU router 的 RSI 复测**：现有 `0f87aa4` 的 `ep-router-*` 记录方向不一致，
    `9aa8715` 的 NCCL 交换也还没有 performance 记录；先量化再写文档/性能结论。
-3. **修正 EP 文案与测试预期**：banner、文档、错误文本中“router/lm_head 在 CPU”的说法需要和
-   实际 GPU 上传路径对齐；改错误文本时同步相关测试。
+3. **EP 文案与测试预期**：已完成对齐（CPU attention/KV，rank 0 GPU dense/router 评分/lm_head；
+   banner 与错误断言同步）。
 4. **补齐 4-rank EP fixture/错误路径**：让后续多 rank 改动有合成回归；`just skips` 的工具缺陷
    已在 P0-5 修复。
 5. **再谈 TP/PP/DCP 的通信重叠与 P2P**；多节点、KV 量化、speculative decoding 等排在 P2/P3，

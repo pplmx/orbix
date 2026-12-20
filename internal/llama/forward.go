@@ -285,7 +285,7 @@ func NewWithOptions(path string, opts Options) (*Model, error) {
 			return nil, fmt.Errorf("llama: GPUDevices requires GPUFast")
 		}
 		if opts.Parallel == "ep" && opts.GPUFull {
-			return nil, fmt.Errorf("llama: EP keeps attention and lm_head on the CPU and does not support GPUFull")
+			return nil, fmt.Errorf("llama: EP does not support GPUFull: attention and KV stay on the CPU")
 		}
 		if opts.Parallel != "ep" && !opts.GPUFull {
 			return nil, fmt.Errorf("llama: PP/TP/DCP requires GPUFull")

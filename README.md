@@ -21,8 +21,8 @@ row-dot path. `--gpu-fast` is the larger opt-in: it uses cuBLAS on FP32 device w
 explicitly not bit-exact; `--gpu-devices` with `--parallel pp` splits layers into pipeline
 stages, while `--parallel tp` splits q attention heads and the FFN across tensor-parallel ranks,
 using NCCL for the layer all-reduce when available. `--parallel ep` shards mixture-of-experts
-FFNs across GPUs while attention and routing stay on the CPU, with replicated dense projections
-on rank 0. `--parallel dcp` splits the two decode KV heads across two GPUs; prefill is split the
+FFNs across GPUs while attention and its KV stay on the CPU, with replicated dense projections,
+router scoring and lm_head on rank 0's GPU. `--parallel dcp` splits the two decode KV heads across two GPUs; prefill is split the
 same way and the FFN stays replicated. PCP is an internal, sequential CPU prefill prototype and is
 not wired to the CLI. `--gpu-full` additionally keeps the whole layer (RMSNorm/residual, device
 KV/attention, FFN and final projection) on the GPU for up to eight live sequences; the

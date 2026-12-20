@@ -2051,8 +2051,9 @@ func TestExpertParallelBatchMatchesCPU(t *testing.T) {
 }
 
 // BenchmarkExpertParallel compares the quantized CPU reference with EP2 across the two batch
-// shapes the task asks for. The numbers are a measurement record, not a speed claim: attention,
-// the router and sampling stay on the CPU and the expert exchange is point-to-point rank 0 links.
+// shapes the task asks for. The numbers are a measurement record, not a speed claim: attention
+// and its KV stay on the CPU, router selection and sampling remain on the CPU, and the expert
+// exchange is point-to-point rank 0 links.
 func BenchmarkExpertParallel(b *testing.B) {
 	path := os.Getenv("ORBIX_EP_MODEL")
 	if path == "" {

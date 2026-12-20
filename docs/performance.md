@@ -2093,9 +2093,10 @@ reference) and `TestDecodeContextParallelLongPrompt/prompt=64` pass.
 
 EP now uploads each layer's replicated dense weights (q/k/v/o) and the output projection to the
 first rank's fast state and routes `matMulTransposed` rows > 1 through the new
-`qmat.FastMatMul` / `FastGroupMatMul` cuBLAS GEMMs. Before this, EP keep attention and lm_head on
-the quantized CPU path, and a CPU profile of the batch-8 decode showed about 83% of CPU samples
-in `matMulColsRow` / `decodeQ8_0` running those replicated projections.
+`qmat.FastMatMul` / `FastGroupMatMul` cuBLAS GEMMs. Before this, EP kept the replicated dense
+projections on the quantized CPU path, and a CPU profile of the batch-8 decode showed about 83% of
+CPU samples in `matMulColsRow` / `decodeQ8_0` running those replicated projections. Attention and
+its KV remain on the CPU.
 
 Same-command 8xA100 measurement, EP2 batch 8, `-benchtime=2s -count=3`, clean baseline `12cd42d`
 (`ep-dense-batch8-baseline`) vs clean candidate `4ab7767` (`ep-dense-batch8-clean`):
@@ -2284,13 +2285,15 @@ below; the planner tests alone are not an inference speed result.
 The TinyMixtral-4x248M-MoE Q8_0 checkpoint loads on the CPU as a 12-layer, hidden-1024,
 FFN-4096 model with **4 experts and top-2 routing**; its 3-D expert stacks are widened to F32 by
 the loader (Orbix does not keep 3-D Q8_0 encoded), which is sufficient for this EP prototype.
-`--gpu-devices 4,5 --parallel ep --gpu-fast` puts experts 0/1 on GPU4 and 2/3 on GPU5. Attention,
-the router, the residual and the sampling stay on the CPU; each rank owns its expert F32
-matrices, grouped gate/up runs with cuBLAS, and the initial prototype's two-expert shape is
-recorded in the historical numbers below.
+`--gpu-devices 4,5 --parallel ep --gpu-fast` puts experts 0/1 on GPU4 and 2/3 on GPU5. Attention
+and its KV stay on the CPU; encoded dense projections, router scores and lm_head can run on
+rank 0's GPU, while the router's top-k selection, the residual and the sampling stay on the CPU.
+Each rank owns its expert F32 matrices, grouped gate/up runs with cuBLAS, and the initial
+prototype's two-expert shape is recorded in the historical numbers below.
 
-A decode step computes the router and attention on the CPU, batches rows by owner rank into
-grouped expert GEMMs, and sums the returned hidden rows with the routing weight on the host.
+A decode step computes attention on the CPU, scores router rows on rank 0's GPU when the router
+was uploaded, batches rows by owner rank into grouped expert GEMMs, and sums the returned hidden
+rows with the routing weight on the host.
 With `libnccl.so.2` present (`qmat.ExpertFFNExchangeNCCL`), rank 0 holds the batch and each
 layer's row exchange between rank 0 and the expert owners runs as grouped NCCL Send/Recv on every
 rank's primary context: a metadata group carries each owner its local-expert row counts, then a
@@ -2314,8 +2317,8 @@ repeats this for eight sequences. The model's config is checked as `Experts=4`,
 ### Memory and performance
 
 Each rank's fast weights are **1.1 GiB** (two experts, F32). While serving EP2, nvidia-smi showed
-about **+1.6 GiB per rank** including the cuBLAS/context buffers; attention/router weights and the
-full CPU model remain resident once.
+about **+1.6 GiB per rank** including the cuBLAS/context buffers; attention/KV weights and the
+full CPU model remain resident once, and rank 0 also holds the uploaded dense/router/lm_head copies.
 
 On an otherwise idle GPU pair, EP2 single-stream measured **113.0 tok/s** in a 2 s run, against
 **45.9 tok/s** for the quantized CPU path (2 s x 3: 45.86/44.92/45.98); an earlier one-second run
@@ -2325,14 +2328,14 @@ figures then fell as low as 21 tok/s and some model opens failed with CUDA out-o
 the CPU reference stayed stable. Treat the EP figures as provisional and rerun on an idle pair:
 `ORBIX_EP_MODEL=/tmp/orbix-models/tiny-mixtral-q8.gguf ORBIX_BENCH_BATCH=8 go test ./internal/llama -run '^$' -bench BenchmarkExpertParallel -benchtime=2s -count=3`.
 Those figures predate the NCCL expert exchange and reflect the older host per-expert dispatch;
-the remaining CPU work is attention and the router.
+the remaining CPU work is attention/KV plus the router's top-k selection and sampling.
 
 CLI smoke: EP2 serve answered a completion with 200 and shut down cleanly; the banner names each
 rank's devices and expert ids. Errors are explicit: EP refuses a dense model, a repeated device,
 or a rank count outside 2..Experts.
 
-Limitations and next steps: move attention and the router to the GPU, and measure again. The
-sharding and routing arithmetic is what this prototype proves; it is not a throughput claim.
+Limitations and next steps: move attention and its KV to the GPU and measure again. The sharding
+and routing arithmetic is what this prototype proves; it is not a throughput claim.
 
 ## Decode context parallel
 

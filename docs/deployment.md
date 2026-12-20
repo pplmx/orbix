@@ -977,7 +977,7 @@ flags and pod-level fields below, so a changed matrix fails the gate rather than
 
 The flag rules are the server's, not the manifest's: `--gpu-devices` is exclusive with
 `--gpu-device`, every parallel mode needs `--gpu-fast`, and all but EP also need `--gpu-full`.
-EP is the exception in the other direction -- attention and lm_head stay on the CPU, so the
+EP is the exception in the other direction -- attention and its KV stay on the CPU, so the
 engine rejects `--gpu-full` rather than silently ignoring it. The model restrictions come from
 the load path: PP/TP/DCP/single-device GPUFull refuses QK normalization, attention softcap,
 post-norms, sliding windows and mixture-of-experts layers; EP refuses a dense model
@@ -1121,7 +1121,8 @@ layers, while the KV arena stays per rank.
   not `--blocks`, drive the per-card figures in
   [Performance](performance.md#tensor-parallel).
 - **Host memory.** The widened CPU weights (the fallback and reference) and, on EP, the
-  attention/router live in host memory on every path; device prefill does not remove them.
+  attention/KV live in host memory on every path; device prefill does not remove them. The
+  replicated dense weights, router and lm_head are also uploaded to rank 0's GPU.
   `gpu-pp4` and `gpu-tp2` inherit the 0.5B base's 4-6 GiB; `gpu-ep2` raises it to 8-12 GiB
   because the expert stacks are widened to float32 before upload. Measure inside the pod the
   way [Baseline before a rollout](#baseline-before-a-rollout) says, not on the build host.
@@ -1325,7 +1326,8 @@ every PP stage is doing work rather than one rank carrying the token.
   are a material share of the denominator.
 - **No memory metric in `/metrics`.** The container rules use cAdvisor and kube-state-metrics.
 - **Authentication is one global key set.** Every key may call every endpoint; there is no
-  per-tenant model or token quota, and no certificate reload.
+  per-tenant model or token quota. Keys and certificates reload through SIGHUP and the
+  30-second file poll described under [Rotating keys and certificates](#rotating-keys-and-certificates).
 - **HPA cannot see queue depth without an adapter.** CPU is a poor proxy; see the section above.
 - **This is a learning project.** The API is pre-alpha and may change; pin the image by digest
   for anything that has to be reproducible.

@@ -394,9 +394,10 @@ curl -s http://127.0.0.1:8080/metrics | grep '^orbix_gpu_'
 1. **EP 性能复测**：已完成（`ep-full-b1-r1..r3`、`ep-full-b8-r1..r3`）：EP2 GPUFull 在空闲
    2xA100 上 b1 decode +17.6~25.2%、b8 decode +23.1~25.7%、prefill 约 2x。P1-2 已按 CPU
    profile 评估并关闭通信重叠方向（`ExpertFFNExchangeNCCL` 占 32.2%，其中 `Stream.Sync`
-   17.7% 等对端 FFN；见 `docs/performance.md`），无代码改动；下一步是 4-rank EP 性能对比。
-2. **4-rank EP 性能对比**：`TestExpertParallelFixtureFourRanks` 覆盖了 4 rank 合成正确性
-   （CPU-attention 与 GPUFull 两种模式），但 4 rank 吞吐还没有空闲机记录。
+   17.7% 等对端 FFN；见 `docs/performance.md`），无代码改动。
+2. **4-rank EP 性能对比**：已完成（`ep4-full-b1-r1..r3`、`ep4-full-b8-r1..r3`）：EP4 GPUFull
+   在空闲 4xA100 上 b1 decode +17.0~19.6%、b8 decode +30.5~38.3%、prefill +107~124%；对
+   EP2 GPUFull 是 b1 略低、b8 更高（见 `docs/performance.md`）。
 3. **下一个 P1 缺口**：按 [docs/roadmap.md](docs/roadmap.md) 的 P1 表选择；P1-5/P1-6/P1-7/
    P1-9/P1-10/P1-11 均已完成，P1-2 已评估关闭；剩余 P1 是 TP collective 重叠（P1-4）与
    PP stage 间 P2P/微批（P1-8）。

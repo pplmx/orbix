@@ -2393,9 +2393,29 @@ CLI smoke: EP2 serve answered a completion with 200 and shut down cleanly; the b
 rank's devices and expert ids. Errors are explicit: EP refuses a dense model, a repeated device,
 or a rank count outside 2..Experts.
 
-Limitations and next steps: the 4-rank performance comparison is still unmeasured; moving the
-router to the GPU was tried and reverted (see the router RSI note). The sharding, routing and
-device-attention arithmetic is what this prototype proves.
+Limitations and next steps: EP4 is measured above (faster than EP2 at batch 8, slower at batch 1,
+on this four-expert checkpoint); moving the router to the GPU was tried and reverted (see the
+router RSI note). The sharding, routing and device-attention arithmetic is what this prototype
+proves.
+
+### EP4 GPUFull versus CPU-attention EP4
+
+`ORBIX_EP_RANKS=4` runs the same benchmarks with TinyMixtral's four experts one per rank
+(`ep4` / `ep4-full`). Three rounds on the same 4xA100 set, `ORBIX_PP_DEVICES=0,1,2,3`, commit
+`01e7c58`, `-benchtime=2s -count=3`, host load average 1.2-8.8; each value is the round median:
+
+| Round | b1 EP4 | b1 EP4-full | b8 EP4 | b8 EP4-full | prefill EP4 | prefill EP4-full |
+| ----- | ------ | ----------- | ------ | ----------- | ----------- | ---------------- |
+| r1    | 189.5  | 226.7       | 751.8  | 980.9       | 1180        | 2642             |
+| r2    | 186.4  | 218.0       | 760.6  | 1052.0      | 1165        | 2508             |
+| r3    | 185.8  | 218.9       | 798.3  | 1050.0      | 1119        | 2311             |
+
+`ep4-full` beats `ep4` in all nine comparisons: batch-1 decode by 17.0-19.6%, batch-8 decode by
+30.5-38.3%, and prefill by 107-124%. The same-round quantized CPU reference was 54.4-57.9 tok/s
+for batch-1 decode, 56.2-57.2 for batch-8 decode and 127.9-129.0 tokens/s for prefill. Against
+EP2, EP4 is slower at batch 1 (218.0-226.7 vs 228.1-238.7 tok/s) but faster at batch 8
+(980.9/1052.0/1050.0 vs 942.2/924.8/915.3 tok/s). Records: `ep4-full-b1-r1..r3` and
+`ep4-full-b8-r1..r3`.
 
 ### EP exchange profile and the P1-2 overlap decision
 

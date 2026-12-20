@@ -181,7 +181,8 @@ TinyMixtral 真模型测试会 skip。
   `ORBIX_EP_MODEL=/tmp/orbix-models/tiny-mixtral-q8.gguf ORBIX_PP_DEVICES=0,1 ORBIX_CUDA_DEVICE=0 go test -count=1 -timeout 10m -run 'TestExpertParallelMatchesCPU|TestExpertParallelBatchMatchesCPU|TestExpertParallelPagedCache' ./internal/llama`
   通过。
 - `internal/qmat` 的 `TestExpertFFNExchangeNCCLMatchesLocalBatches` 通过（2/4 rank、非均匀行数、
-  空 peer/空 rank）；`TestExpertParallelFixture` 与 `TestExpertParallelHostFallback` 通过。
+  空 peer/空 rank）；`TestExpertParallelFixture`、`TestExpertParallelFixtureFourRanks`（4 卡
+  一 rank 一 expert）与 `TestExpertParallelHostFallback` 通过。
 - `TestExpertFFNExchangeNCCLMatchesLocalBatches` 是真实 NCCL 路径；无 NCCL 回退由子进程
   `TestExpertParallelHostFallback` 用缺失 `ORBIX_NCCL_LIB` 覆盖。
 - 带真实 Qwen 模型的完整 `just gpu-test` 在本次文档更新时**没有重新跑**；上一份完整真模型 GPU

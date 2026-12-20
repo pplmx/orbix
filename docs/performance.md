@@ -2337,6 +2337,29 @@ or a rank count outside 2..Experts.
 Limitations and next steps: move attention, its KV and the router to the GPU and measure again.
 The sharding and routing arithmetic is what this prototype proves; it is not a throughput claim.
 
+### EP NCCL exchange versus host dispatch
+
+The NCCL exchange is a transport change, not a speed claim: on the same TinyMixtral checkpoint
+(EP2, `ORBIX_PP_DEVICES=0,1`, `-benchtime=2s -count=3`) three interleaved rounds on 2026-12-20
+compared `ORBIX_NCCL_LIB=/nonexistent` (host dispatch) with the default NCCL Send/Recv path.
+The metric is `BenchmarkExpertParallel/ep2/batch=N tok/s`:
+
+| Batch | Host fallback tok/s (r1/r2/r3 medians) | NCCL tok/s (r1/r2/r3 medians) | Delta      |
+| ----- | -------------------------------------- | ----------------------------- | ---------- |
+| 1     | 225.2 / 230.0 / 224.5                  | 189.9 / 193.4 / 193.6         | about -15% |
+| 8     | 758.0 / 771.9 / 785.0                  | 697.3 / 700.0 / 721.7         | about -8%  |
+
+The host fallback is consistently faster at both batch sizes on this 2-rank, single-host setup;
+NCCL adds metadata/payload/return synchronizations, and the exchange stays at roughly 0.7 of the
+host throughput at batch 8. This is why the NCCL path is kept for its transport contract and
+multi-peer shape, not advertised as a speedup: the correctness record is
+`TestExpertParallelFixture`, `TestExpertParallelFixtureFourRanks` and
+`TestExpertFFNExchangeNCCLMatchesLocalBatches`; the RSI records are `ep-nccl-host-b1-r1..r3`,
+`ep-nccl-cand-b1-r1..r3`, `ep-nccl-host-b8-r1..r3` and `ep-nccl-cand-b8-r1..r3`. Note that RSI's
+compare command warns that the `ORBIX_NCCL_LIB` command differs between baseline and candidate;
+the numbers above are the per-run medians, not a PASS verdict from compare. Re-run with the
+`ORBIX_NCCL_LIB` env var set to a missing path for the host side and unset for NCCL.
+
 ### GPU router RSI check and revert
 
 Commit `0f87aa4` uploaded each layer's router with the EP replicated dense weights and scored

@@ -434,7 +434,21 @@ func TestDecodeContextParallelFixture(t *testing.T) {
 // dispatch runs and the test does not skip. It runs prefill and batch 1, 2, 4 and 8 decode steps
 // against the quantized CPU reference, and checks each EP rank's GPU calls and rows advanced so
 // a silent fallback to CPU experts cannot pass.
+//
+// TestExpertParallelFixtureFourRanks repeats it with one expert per rank on four devices, so the
+// four-rank exchange plan and the per-rank routing split are covered without a real MoE file.
 func TestExpertParallelFixture(t *testing.T) {
+	runExpertParallelFixture(t, 2)
+}
+
+// TestExpertParallelFixtureFourRanks covers the same exchange and dense paths with 4 ranks and
+// one expert per rank, where every rank owns a single expert and the rank-0 exchange plan has
+// four peer entries instead of two.
+func TestExpertParallelFixtureFourRanks(t *testing.T) {
+	runExpertParallelFixture(t, 4)
+}
+
+func runExpertParallelFixture(t *testing.T, ranks int) {
 	if !cuda.Available() {
 		t.Skip("no CUDA driver or device available")
 	}
@@ -462,14 +476,28 @@ func TestExpertParallelFixture(t *testing.T) {
 	if cfg.Experts != 4 || cfg.ExpertUsed != 2 {
 		t.Fatalf("fixture loaded Experts=%d ExpertUsed=%d, want 4/2", cfg.Experts, cfg.ExpertUsed)
 	}
-	devices := gpuParallelDevices(t, 2)[:2]
+	devices := gpuParallelDevices(t, 2)
+	if len(devices) < ranks {
+		t.Skipf("need %d devices for EP%d, ORBIX_PP_DEVICES has %d", ranks, ranks, len(devices))
+	}
+	devices = devices[:ranks]
 	ep, err := NewWithOptions(path, Options{Workers: 4, GPUFast: true, GPUDevices: devices, Parallel: "ep"})
 	if err != nil {
 		t.Fatalf("EP load: %v", err)
 	}
 	t.Cleanup(func() { _ = ep.Close() })
-	if got := ep.EPExperts(); len(got) != 2 || !slices.Equal(got[0], []int{0, 1}) || !slices.Equal(got[1], []int{2, 3}) {
-		t.Fatalf("EP expert split = %v, want [[0 1] [2 3]]", got)
+	wantSplit := [][]int{{0, 1}, {2, 3}}
+	if ranks == 4 {
+		wantSplit = [][]int{{0}, {1}, {2}, {3}}
+	}
+	if got := ep.EPExperts(); len(got) != ranks {
+		t.Fatalf("EP expert split = %v, want %v", got, wantSplit)
+	} else {
+		for r := range wantSplit {
+			if !slices.Equal(got[r], wantSplit[r]) {
+				t.Fatalf("EP expert split = %v, want %v", got, wantSplit)
+			}
+		}
 	}
 	if got, want := ep.EPNCCL(), nccl.Available(); got != want {
 		t.Fatalf("EP NCCL exchange = %v, want %v (library availability)", got, want)
@@ -513,11 +541,16 @@ func TestExpertParallelFixture(t *testing.T) {
 				}
 			}
 			beforeDecode := ep.EPGPUStats()
+			var prefillCalls, prefillRows uint64
 			for r := range beforeDecode {
-				if beforeDecode[r].Calls-beforePrefill[r].Calls == 0 || beforeDecode[r].Rows-beforePrefill[r].Rows == 0 {
-					t.Fatalf("EP prefill did not run on rank %d: calls before %+v after %+v",
-						r, beforePrefill[r], beforeDecode[r])
-				}
+				prefillCalls += beforeDecode[r].Calls - beforePrefill[r].Calls
+				prefillRows += beforeDecode[r].Rows - beforePrefill[r].Rows
+			}
+			// A rank not selected by any prompt token gets no host work (and only metadata with
+			// NCCL), so the fixture sums across ranks instead of requiring every rank to move.
+			if prefillCalls == 0 || prefillRows == 0 {
+				t.Fatalf("EP prefill ran no expert work: calls=%d rows=%d: before %+v after %+v",
+					prefillCalls, prefillRows, beforePrefill, beforeDecode)
 			}
 			// The replicated dense projections run on rank 0 once per prefill: one grouped q/k/v
 			// call and one o projection per layer, plus one output projection.
@@ -549,11 +582,17 @@ func TestExpertParallelFixture(t *testing.T) {
 				}
 			}
 			after := ep.EPGPUStats()
+			var decodeCalls, expertRows uint64
 			for r := range after {
-				if after[r].Calls-beforeDecode[r].Calls == 0 || after[r].Rows-beforeDecode[r].Rows == 0 {
-					t.Fatalf("EP decode did not run on rank %d: calls before %+v after %+v",
-						r, beforeDecode[r], after[r])
-				}
+				decodeCalls += after[r].Calls - beforeDecode[r].Calls
+				expertRows += after[r].Rows - beforeDecode[r].Rows
+			}
+			// A rank whose experts were not selected in these steps gets no calls on the host
+			// fallback (and only metadata calls with NCCL), so sum across ranks: at least one
+			// rank must have run expert rows, or the decode compared two dense paths.
+			if decodeCalls == 0 || expertRows == 0 {
+				t.Fatalf("EP decode ran no expert work: calls=%d rows=%d: before %+v after %+v",
+					decodeCalls, expertRows, beforeDecode, after)
 			}
 		})
 	}
@@ -571,13 +610,13 @@ func TestExpertParallelHostFallback(t *testing.T) {
 		t.Skip("EP fast path requires libcublas.so.12")
 	}
 	missing := filepath.Join(t.TempDir(), "missing-libnccl.so.2")
-	cmd := exec.Command(os.Args[0], "-test.run=^TestExpertParallelFixture$", "-test.v=true")
+	cmd := exec.Command(os.Args[0], "-test.run=^(TestExpertParallelFixture|TestExpertParallelFixtureFourRanks)$", "-test.v=true")
 	cmd.Env = append(os.Environ(), "ORBIX_NCCL_LIB="+missing)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("host-fallback child failed: %v\n%s", err, out)
 	}
-	if !strings.Contains(string(out), "expert exchange backend: NCCL=false") {
-		t.Fatalf("host-fallback child did not report the host dispatch backend:\n%s", out)
+	if got := strings.Count(string(out), "expert exchange backend: NCCL=false"); got < 2 {
+		t.Fatalf("host-fallback child did not report the host dispatch backend for both rank counts (got %d):\n%s", got, out)
 	}
 }

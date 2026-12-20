@@ -132,7 +132,7 @@ func gpuDevicesFlag(fs *flag.FlagSet) *string {
 }
 
 // parallelFlag registers the multi-device strategy name. PP, TP, EP and DCP are wired into the
-// engine; PCP is an internal CPU prototype and not accepted by the CLI.
+// engine; the retired PCP prototype is not accepted by the CLI.
 func parallelFlag(fs *flag.FlagSet) *string {
 	return fs.String("parallel", "",
 		"multi-device strategy: pp (pipeline), tp (q-head/FFN shards), ep (expert shards) "+

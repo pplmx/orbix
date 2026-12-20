@@ -2282,20 +2282,18 @@ a throughput claim. Ledger records: `ep-many2-base-r1`/`ep-many2-cand-r1`,
 
 The data-parallel, pipeline-parallel, tensor-parallel and expert-parallel paths are wired into
 the engine and measured (Expert parallel below uses TinyMixtral). Decode context parallel (DCP)
-has a wired two-rank prototype below; PCP is a sequential CPU prototype without CLI wiring.
+has a wired two-rank prototype below.
 
 [`internal/parallel`](../internal/parallel/plan.go) computes contiguous expert ranges
 (`PlanExperts`), routes expert ids to their owner (`Route`), and splits prefill positions or KV
 heads into contiguous context chunks (`PlanContext`, `PlanKVHeads`). EP uses `PlanExperts` for
 its rank ranges and `Route` to map each layer's distinct expert ids to owner ranks; DCP uses
-`PlanKVHeads`, and the PCP2 prototype uses `PlanContext` for its odd-position split. The planners
-reject empty ranges, duplicate expert ids and out-of-range experts, and their tests cover
-completeness and remainders without a CUDA context.
-
-PCP is a sequential CPU prototype (`PrefillContextParallel2`, not CLI-wired); `validateServeFlags`
-and `validateBenchFlags` reject `--parallel pcp`, and `TestServeRejectsFlagCombinationsThatCannotWork`
-plus `TestBenchRejectsFlagsItWouldIgnore` pin the anti-wiring. DCP's measurements are in the section
-below; the planner tests alone are not an inference speed result.
+`PlanKVHeads`. The planners reject empty ranges, duplicate expert ids and out-of-range experts,
+and their tests cover
+completeness and remainders without a CUDA context. `validateServeFlags` and `validateBenchFlags` reject `--parallel pcp`, and
+`TestServeRejectsFlagCombinationsThatCannotWork` plus `TestBenchRejectsFlagsItWouldIgnore` pin the
+anti-wiring. DCP's measurements are in the section below; the planner tests alone are not an
+inference speed result.
 
 ## Expert parallel
 
@@ -2410,7 +2408,7 @@ share of step time and a change that includes top-k/softmax or a larger batch ef
 
 ## Decode context parallel
 
-The context-parallel prototype is DCP2 (decode context parallel), not PCP. Qwen2.5-0.5B has 14 q
+The context-parallel prototype is DCP2 (decode context parallel). Qwen2.5-0.5B has 14 q
 heads and 2 KV heads; DCP2 gives each rank **one KV head** and the seven q heads that GQA maps to
 it. The q, k, v and o projections are sharded by those local heads, each rank keeps only its half
 of the KV cache, and the o partials are NCCL-all-reduced to the full attention output. RMSNorm,
@@ -2421,8 +2419,7 @@ local slots. Decode keeps the hidden row on the device and only downloads logits
 
 `--gpu-devices 4,5 --parallel dcp --gpu-fast --gpu-full` selects it; the prototype requires
 exactly two ranks, an even q/KV head split and `libnccl.so.2`. The banner prints each rank's local
-q/KV head counts and fast-weight size. PCP (position-split prefill with host KV all-gather) is not
-implemented.
+q/KV head counts and fast-weight size.
 
 ### Correctness
 
@@ -2456,40 +2453,8 @@ and stream synchronisation dominate; this prototype is about correctness and mem
 
 Limitations: the prototype is fixed to two ranks and an even q/KV split, FFN/norm are replicated,
 and long-context decode was not benchmarked cleanly while the GPU was shared. PP and DCP have
-device-prefill entry points; PCP is a sequential CPU prototype and is not CLI-wired.
-
-## Prefill context parallel
-
-PCP is a two-rank CPU prototype (`PrefillContextParallel2`, not wired into the CLI). The prompt is
-split into two contiguous position chunks. Rank 0 holds a replicated CPU model and prefills the
-first chunk into its cache; its K/V is then copied into rank 1's empty cache (the host
-all-gather), and rank 1 prefills the second chunk with that prefix and produces the last logits.
-Each rank recomputes the full model for its own positions; only the K/V crosses between ranks.
-
-The prototype is **sequential**, because the existing CPU prefill has no per-layer split: rank 1
-cannot start until rank 0's K/V is gathered. It still exercises the position split, the explicit
-K/V gather and the last-rank logits path, and it avoids the full prompt's quadratic attention on
-each chunk.
-
-### Correctness and cost
-
-`TestPrefillContextParallel2` compares the final logits with a full CPU prefill for prompts of
-512, 1,024 and 4,096 tokens; all are within the fast-path tolerance and greedy tokens agree.
-
-| prompt | full CPU | PCP2   | ratio | K/V all-gather |
-| ------ | -------- | ------ | ----- | -------------- |
-| 512    | 3.91 s   | 3.97 s | 1.02x | 6 MiB          |
-| 1,024  | 8.80 s   | 8.31 s | 0.94x | 12 MiB         |
-| 4,096  | 64.9 s   | 51.0 s | 0.79x | 50 MiB         |
-
-The 4k case is faster only because the two halves' attention is quadratic in half the positions;
-the two prefills still run one after the other. At 512/1k the all-gather and the second model's
-setup cancel the saving. There is no parallel-rank speedup to claim.
-
-Limitations: CPU-only, sequential, K/V gather via a full contiguous-cache copy (paged cache not
-supported by the helper), two replicated full models, no CLI wiring. A real PCP would split each
-layer's QKV across ranks, all-gather K/V per layer, and run the two causal attention halves
-concurrently; that is the next step, along with 8k/16k verification.
+device-prefill entry points. The PCP position-split prefill prototype was retired; only `--parallel
+pp`, `tp`, `ep` and `dcp` remain.
 
 ## DCP prefill with FlashAttention
 

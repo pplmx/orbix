@@ -163,9 +163,8 @@ NCCL-all-reduced, and the FFN/norm are replicated. DCP prefill also runs on the 
 same Q16/K32 FlashAttention kernel and a per-layer o all-reduce; [Performance](performance.md#decode-context-parallel) has the 4k/8k correctness and
 prefill numbers.
 
-PCP (`PrefillContextParallel2`) is an internal CPU prototype: it splits the prompt positions in
-two, copies rank 0's K/V to rank 1 and runs the second chunk there. It is sequential and not wired
-to `--parallel`; [Performance](performance.md#prefill-context-parallel) has the 512/1k/4k data.
+`--parallel` rejects any other value, including the retired `pcp` prototype; only `pp`, `tp`, `ep`
+and `dcp` are accepted.
 
 `--parallel ep` is the mixture-of-experts prototype: `--gpu-devices 4,5` gives each rank a
 contiguous half of the experts. Encoded dense projections and lm_head run on rank 0's GPU; the

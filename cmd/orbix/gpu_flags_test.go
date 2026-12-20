@@ -293,8 +293,8 @@ func TestExpertParallelAcceptsGPUFull(t *testing.T) {
 	}
 }
 
-// TestParallelRejectsPCP pins the explicit CLI boundary: PCP is an internal prototype and must
-// not be accepted through --parallel, even though the help no longer advertises it.
+// TestParallelRejectsPCP pins the explicit CLI boundary: the retired PCP prototype must not be
+// accepted through --parallel, even though the help never advertised it.
 func TestParallelRejectsPCP(t *testing.T) {
 	for _, command := range []string{"serve", "bench"} {
 		t.Run(command, func(t *testing.T) {

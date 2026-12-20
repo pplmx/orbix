@@ -57,7 +57,7 @@ fixture 取前两张，DCP 在模型加载时硬性要求恰好 2 张）。GPU �
 | TP                    | `--gpu-devices d0,... --parallel tp --gpu-fast --gpu-full`   | Qwen               | q-head/FFN 分片；NCCL 可用时做 all-reduce、KV head 分片与 lm_head 词表分片；无 NCCL 回退 host all-reduce                                                       |
 | EP                    | `--gpu-devices d0,... --parallel ep --gpu-fast [--gpu-full]` | MoE（TinyMixtral） | expert 分片；不带 `--gpu-full` 时 attention/KV 在 CPU，带上后 rank 0 持有 device attention/KV（8 slot）；NCCL Send/Recv 专家行交换，无 NCCL 回退 host dispatch |
 | DCP                   | `--gpu-devices d0,d1 --parallel dcp --gpu-fast --gpu-full`   | Qwen               | 固定 2 rank；按 KV head 切分；需要 NCCL；FFN/norm 复制；长上下文内存原型                                                                                       |
-| PCP                   | 仅内部函数 `PrefillContextParallel2`                         | Qwen               | 顺序 CPU 原型，未接 CLI，不是并行 rank                                                                                                                         |
+| —                     | `--parallel pcp` 已拒绝                                      | —                  | PCP 顺序原型已退役，不再保留内部入口                                                                                                                           |
 | DP                    | 多进程 replica + Caddy                                       | Qwen               | 进程间副本，不是单进程张量并行；已验证单机故障切换                                                                                                             |
 
 模式约束：
@@ -90,7 +90,7 @@ fixture 取前两张，DCP 在模型加载时硬性要求恰好 2 张）。GPU �
   -2.67%，均未达到 5% 门槛；批量 EP 的 router 重新回到 CPU，详情见
   `docs/performance.md` 的 "GPU router RSI check and revert"。
 - `8c65ef2` `refactor(parallel): route EP groups and PCP chunks through planners`：
-  `internal/parallel` 的 `PlanExperts`/`Route`/`PlanContext`/`PlanKVHeads` 接入 EP、DCP、PCP2。
+  `internal/parallel` 的 `PlanExperts`/`Route`/`PlanKVHeads` 接入 EP、DCP。
 - EP 系列优化已完成：分组 batch dispatch、并发 owner dispatch、kernel session、单行 GPU fast
   path、prefill 专家组上 GPU、同 rank 本地专家合并到一个 `ExpertFFNBatchMany`；`a53da75`
   删除了未使用的单行 EP expert 路径。
@@ -159,7 +159,7 @@ fixture 取前两张，DCP 在模型加载时硬性要求恰好 2 张）。GPU �
   单流仍有 48 次 collective 的临界路径开销。
 - `OpenGPUPrimary` 用于 NCCL；无 NCCL 时 `enableTP` 走 host all-reduce 回退。
 
-### PP / DCP / PCP
+### PP / DCP
 
 - PP 核心在 `internal/llama/gpu.go`、`batch.go`；每 stage 拥有自己的 8 个 device KV slot；
   prefill 通过 `DevicePrefillHidden`/`DevicePrefill` 逐 stage 运行，batch 只用序列级 goroutine
@@ -167,8 +167,6 @@ fixture 取前两张，DCP 在模型加载时硬性要求恰好 2 张）。GPU �
 - DCP 核心在 `internal/llama/dcp.go`、`internal/qmat/prefill.go`、`internal/qmat/tp.go`；2 rank
   各持一半 KV head 和对应 q head；prefill/decode 的 o partial 做 NCCL all-reduce；FFN/norm
   复制；prefix-indexed cache 会退回 CPU prefill 后 upload KV。
-- PCP2 只在 `internal/llama/pcp.go`；顺序复制首段 K/V 到第二个 cache，然后跑第二段；不接
-  `--parallel`，不作为并行性能路径。
 
 ### 设备 attention 与 KV 的约束
 
@@ -231,8 +229,8 @@ TinyMixtral 真模型测试会 skip。
   `MODEL=... ORBIX_EP_MODEL=... ORBIX_CUDA_DEVICE=0 ORBIX_PP_DEVICES=0,1,2,3,4,5,6,7 just gpu-test`，
   退出码 0：internal/llama 1432.0s、internal/cuda 8.3s、internal/cublas 3.7s、internal/qmat
   13.8s；0 skip、88 个顶层 PASS，包含 PP8/TP8、GPUFull、EP2/EP4 合成 fixture、真 Qwen 与真
-  TinyMixtral、DCP 长上下文、PCP2 和 NCCL EP 交换。日志在 `/tmp/gpu-test-full.log`（临时文件，
-  不入库）。
+  TinyMixtral、DCP 长上下文和 NCCL EP 交换（PCP2 当时仍在，现已退役）。日志在
+  `/tmp/gpu-test-full.log`（临时文件，不入库）。
 - P0-1 落地后在同一 8 张空闲 A100 上重跑完整 `just gpu-test`：退出码 0，internal/llama
   1463.7s、cuda 8.3s、cublas 3.7s、qmat 13.7s，0 skip、91 个顶层 PASS；新增
   `TestExpertParallelGPUFullMatchesCPU`（真 TinyMixtral batch 1/8，prefill 与 decode 均对 CPU
@@ -259,6 +257,9 @@ TinyMixtral 真模型测试会 skip。
   `TestGPUFullQKNormFixture`、`TestExpertParallelGPUFullQKNormFixture`、
   `TestDecodeContextParallelQKNormFixture`；`TestParallelQKNormFixtures`（PP/TP）在 gpu-test
   正则之外，单独跑过通过。日志在 `/tmp/gpu-test-qknorm.log`（临时文件，不入库）。
+- P1-10（PCP 退役）：删除 `internal/llama/pcp.go` 与 `TestPrefillContextParallel2`、`PlanContext` 的 PCP
+  专用测试；CLI 的 `--parallel pcp` 拒绝边界与 `TestParallelRejectsPCP` 保留；README、architecture、
+  cli、performance、roadmap、handover 中移除 PCP 原型声明。
 - P2-9 Embedding 修复后跑完整 `just gpu-test`：退出码 0，internal/llama 1488.1s、cuda 9.5s、
   cublas 3.7s、qmat 14.3s，0 skip、107 个顶层 PASS；新增 `TestGPUFullEmbedMatchesCPU`、
   `TestExpertParallelEmbedFixture`、`TestGPUFullEmbedPagedCache`（gpu-test 正则未含
@@ -286,7 +287,8 @@ checkpoint 路径型门禁做相对路径诊断；`ORBIX_CUDA_DEVICE`、`ORBIX_P
    host all-reduce 且 KV 不切分；lm_head 分片要求词表整除。
 6. **DCP 固定 2 rank 且 FFN/norm 复制**：每层一次 o collective；它是长上下文内存原型，不是吞吐
    路径。
-7. **PCP 是顺序 CPU 原型**：未接 CLI，不应算作并行能力。
+7. **PCP 原型已退役**：顺序 CPU 原型连同 `PrefillContextParallel2` 与专门测试已删除，`--parallel pcp`
+   仍被 CLI 拒绝；位置切分的 `PlanContext`/`PlanKVHeads` 仍由 `internal/parallel` 保留给 DCP 使用。
 8. **设备 attention 能力有限**：支持 attention softcap、QK norm、post-norm、逐层 sliding
    window、GELU 与 head dim ≤128 的 prefill；仍拒绝 dense MoE（EP 除外）；device KV 固定 8 slot；
    prefix cache 强制 CPU prefill + upload。
@@ -375,7 +377,7 @@ curl -s http://127.0.0.1:8080/metrics | grep '^orbix_gpu_'
 | cuBLAS / NCCL 绑定              | `internal/cublas/`、`internal/nccl/`                                                                               |
 | qmat fast weights / EP 设备计算 | `internal/qmat/ep.go`、`fast.go`、`gpu.go`、`tp.go`、`prefill.go`                                                  |
 | device attention / KV           | `internal/qmat/device_attn.go`、`internal/llama/gpu.go`                                                            |
-| 并行策略                        | `internal/llama/{ep,tp,dcp,pcp,gpu}.go`、`internal/parallel/`                                                      |
+| 并行策略                        | `internal/llama/{ep,tp,dcp,gpu}.go`、`internal/parallel/`                                                          |
 | 引擎调度与缓存                  | `internal/engine/engine.go`、`internal/llama/{batch,paged,prefix}.go`                                              |
 | 服务与 CLI                      | `internal/server/`、`cmd/orbix/`                                                                                   |
 | 部署                            | `Dockerfile.gpu`、`deploy/kubernetes/overlays/`、`deploy/gpu-parallel/Caddyfile*`                                  |

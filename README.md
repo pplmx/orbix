@@ -24,9 +24,9 @@ using NCCL for the layer all-reduce when available. `--parallel ep` shards mixtu
 FFNs across GPUs, with replicated dense projections and lm_head on rank 0's GPU; without
 `--gpu-full` attention and its KV stay on the CPU, while `--gpu-full` moves device
 attention/KV to rank 0. `--parallel dcp` splits the two decode KV heads across two GPUs; prefill
-is split the same way and the FFN stays replicated. PCP is an internal, sequential CPU prefill
-prototype and is not wired to the CLI. `--gpu-full` additionally keeps device KV/attention on the
-GPU for up to eight live sequences; the dense single-device, PP, TP and DCP paths also keep the
+is split the same way and the FFN stays replicated. `--gpu-full` additionally keeps device
+KV/attention on the GPU for up to eight live sequences; the dense single-device, PP, TP and DCP
+paths also keep the
 whole layer (RMSNorm/residual, qkv/o, FFN and final projection) on the device and run prompt
 prefill with batched GEMM and causal prefill attention (TP requires NCCL). These opt-ins are
 non-bit-exact and off by default; the exact path

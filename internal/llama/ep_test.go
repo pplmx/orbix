@@ -41,17 +41,6 @@ func TestRouteEPGroupsRejectsDuplicateExpert(t *testing.T) {
 	}
 }
 
-func TestPlanContextSplitsOddPromptLikePCP2(t *testing.T) {
-	chunks, err := parallel.PlanContext(9, 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(chunks) != 2 || chunks[0] != (parallel.ContextChunk{Rank: 0, Start: 0, End: 4}) ||
-		chunks[1] != (parallel.ContextChunk{Rank: 1, Start: 4, End: 9}) {
-		t.Fatalf("PlanContext(9,2) = %v, want 0:0-4 and 1:4-9", chunks)
-	}
-}
-
 // TestEPExchangePlanOrdersByLocalExpert checks the NCCL exchange packing: the exchange protocol
 // requires each rank's entries in ascending local expert order regardless of the work order the
 // router produced, and unpacking must put every row back on its original work entry.

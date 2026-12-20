@@ -101,9 +101,10 @@ fixture 取前两张，DCP 在模型加载时硬性要求恰好 2 张）。GPU �
 - 本轮 P0-1：EP 接入 `--gpu-full`，rank 0 用 `SkipFFN` 的 device-attention 状态持有 device
   KV（8 slot），逐层 `DeviceAttentionPrefillLayer`/`DeviceAttentionForwardLayer`/
   `DeviceAttentionForwardBatchLayer`；MoE FFN 仍在 owner rank。`Forward` 在 GPUFull 下经
-  `DecodeStep`；prefix-indexed cache 走 CPU prefill 后 `uploadEPKV`。合成 EP fixture 覆盖
+  `DecodeStep`；prefix-indexed cache 的已 adopt 整 block 上传 device slot 后走 device prefill
+  后缀，新位置写回 host paged block。合成 EP fixture 覆盖
   CPU-attention 与 GPUFull、2/4 rank；真实 TinyMixtral batch 1/8 对 CPU 参考的 prefill +
-  decode logits/greedy 通过，prefix cache 回退也有真模型测试。
+  decode logits/greedy 通过，prefix cache 复用路径也有真模型测试。
 - 本轮 P1-5：`attention_prefill` 扩到 128 head dim（shared K/V tile 32x128、`acc4` 每
   query 32 个 float4 group），`qmat`/`llama`（含 EP）的加载守卫从 64 放宽到 128；新增
   kernel 单测（64/128 对 CPU 参考）、`TestGPUFullHeadDim128Fixture`、
@@ -166,7 +167,8 @@ fixture 取前两张，DCP 在模型加载时硬性要求恰好 2 张）。GPU �
   重叠，没有 row-level micro-batch 或 P2P ring。
 - DCP 核心在 `internal/llama/dcp.go`、`internal/qmat/prefill.go`、`internal/qmat/tp.go`；2 rank
   各持一半 KV head 和对应 q head；prefill/decode 的 o partial 做 NCCL all-reduce；FFN/norm
-  复制；prefix-indexed cache 会退回 CPU prefill 后 upload KV。
+  复制；prefix-indexed cache 的已 adopt 整 block 上传 device slot 后走 device prefill 后缀，
+  新位置写回 host paged block。
 
 ### 设备 attention 与 KV 的约束
 
@@ -177,8 +179,9 @@ fixture 取前两张，DCP 在模型加载时硬性要求恰好 2 张）。GPU �
 - prefill attention kernel 要求 head dim <= 128 且能被 4 整除（`internal/qmat/prefill.go`）；
   EP 的 `--gpu-full` 在加载时也按这个约束拒绝。
 - `--prefix-cache` 使用 host KV block；device prefill 无法直接写共享 host block，所以 GPUFull/
-  PP/TP/DCP/EP 带 prefix cache 时会退回 CPU prefill，再 upload KV 到 device slots（EP 走
-  `uploadEPKV`）。
+  PP/TP/DCP/EP 带 prefix cache 时把已 adopt 的整 block 上传 device slots 后走 device prefill
+  后缀，新位置写回 host paged block（上传仍走 `uploadEPKV`
+  等既有 helper）。
 
 ## 6. 验证与门禁
 
@@ -234,7 +237,7 @@ TinyMixtral 真模型测试会 skip。
 - P0-1 落地后在同一 8 张空闲 A100 上重跑完整 `just gpu-test`：退出码 0，internal/llama
   1463.7s、cuda 8.3s、cublas 3.7s、qmat 13.7s，0 skip、91 个顶层 PASS；新增
   `TestExpertParallelGPUFullMatchesCPU`（真 TinyMixtral batch 1/8，prefill 与 decode 均对 CPU
-  参考比较 logits 和 greedy）、`TestExpertParallelGPUFullPrefixCache`（前缀缓存回退后上传
+  参考比较 logits 和 greedy）、`TestExpertParallelGPUFullPrefixCache`（前缀缓存复用路径
   device KV）和 `TestExpertParallelFixture`/`FourRanks` 的 CPU-attention + GPUFull 两个子测试。
   日志在 `/tmp/gpu-test-epfull-final.log`（临时文件，不入库）。
 - P1-5 落地后再次在同一 8 张空闲 A100 上跑完整 `just gpu-test`：退出码 0，internal/llama
@@ -280,6 +283,14 @@ TinyMixtral 真模型测试会 skip。
   cublas 3.6s、qmat 14.2s，0 skip、107 个顶层 PASS；新增
   `TestExpertParallelEncodedExpertsFixture`（EP2 GPUFull false/true）。日志在
   `/tmp/gpu-test-p13.log`（临时文件，不入库）。
+- P1-7（device prefix cache 增量 prefill）落地后跑完整 `just gpu-test`：退出码 0，
+  internal/llama 1260.3s、cuda 9.6s、cublas 3.7s、qmat 14.5s，0 skip、116 个顶层 PASS；新增
+  `TestGPUFullPrefixPartialReuseFixture`、`TestGPUFullParallelPrefixIncrementalFixtures`、
+  `TestExpertParallelPrefixIncrementalFixture`、`TestGPUFullPrefixPartialBlockUsesDevice`、
+  `TestGPUFullPrefixSecondRequestAfterReset`、`TestGPUFullPrefixResumeAfterSlotRelease`、
+  `TestDeviceAttentionKVUploadDownloadRoundTrip`，真实 Qwen `TestDevicePrefixCacheUploadsKV` 与
+  TinyMixtral `TestExpertParallelGPUFullPrefixCache` 通过。日志在 `/tmp/gpu-test-p17-final.log`
+  （临时文件，不入库）。
 - P1-9（DCP N rank）落地后跑完整 `just gpu-test`：退出码 0，internal/llama 1280.4s、cuda 9.4s、
   cublas 3.8s、qmat 14.2s，0 skip、109 个顶层 PASS；新增
   `TestDecodeContextParallelFourRanksFixture` 与
@@ -314,7 +325,8 @@ checkpoint 路径型门禁做相对路径诊断；`ORBIX_CUDA_DEVICE`、`ORBIX_P
    仍被 CLI 拒绝；位置切分的 `PlanContext`/`PlanKVHeads` 仍由 `internal/parallel` 保留给 DCP 使用。
 9. **设备 attention 能力有限**：支持 attention softcap、QK norm、post-norm、逐层 sliding
    window、GELU 与 head dim ≤128 的 prefill；仍拒绝 dense MoE（EP 除外）；device KV 固定 8 slot；
-   prefix cache 强制 CPU prefill + upload。
+   prefix cache 的整 block prefix 上传 device slot 后走 device prefill 后缀，新位置写回 host
+   paged block。
 10. **低精度方向已关闭**：A100 上 FP16/TF32/BF16x9/int8/FP8 没有同时满足 1e-3 精度和 ≥10% 收益
     的路径；自写 int4 MMA 探针也不具竞争力。见 `docs/external-lessons.md` 和
     `docs/engineering-notes.md`，不要重新投入，除非精度契约或硬件前提改变。

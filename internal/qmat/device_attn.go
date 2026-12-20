@@ -522,6 +522,55 @@ func (g *GPU) UploadDeviceKV(seq, layer, kvHead int, k, v []float32, n int) erro
 	})
 }
 
+// DownloadDeviceKV reads one layer and KV head's K/V rows for positions
+// [start, start+n) out of a sequence's device cache. The rows are returned in
+// position order, one head-width row per position; it is the inverse of
+// UploadDeviceKV and lets a host paged cache stay in sync with a device prefill.
+func (g *GPU) DownloadDeviceKV(seq, layer, kvHead, start, n int) (k, v []float32, err error) {
+	if n < 0 {
+		return nil, nil, fmt.Errorf("qmat: device attention download %d positions", n)
+	}
+	if n == 0 {
+		return nil, nil, nil
+	}
+	err = g.dispatch(func(st *gpuState) error {
+		if st.attn == nil {
+			return fmt.Errorf("qmat: device attention is not initialized")
+		}
+		cfg := st.attn.cfg
+		if seq < 0 || seq >= cfg.MaxSeqs {
+			return fmt.Errorf("qmat: device attention sequence %d outside [0,%d)", seq, cfg.MaxSeqs)
+		}
+		if layer < 0 || layer >= len(st.attn.layers) {
+			return fmt.Errorf("qmat: device attention layer %d outside [0,%d)", layer, len(st.attn.layers))
+		}
+		if kvHead < 0 || kvHead >= cfg.KVHeads {
+			return fmt.Errorf("qmat: device attention kv head %d outside [0,%d)", kvHead, cfg.KVHeads)
+		}
+		if start < 0 || start+n > cfg.MaxPos {
+			return fmt.Errorf("qmat: device attention download [%d,%d) outside the context %d",
+				start, start+n, cfg.MaxPos)
+		}
+		ls := &st.attn.layers[layer]
+		off := (((seq*cfg.KVHeads)+kvHead)*cfg.MaxPos + start) * cfg.HeadDim * 4
+		size := n * cfg.HeadDim * 4
+		outK := make([]float32, n*cfg.HeadDim)
+		outV := make([]float32, n*cfg.HeadDim)
+		if err := st.ctx.CopyFrom(ls.kKV.Slice(off, size), float32Bytes(outK)); err != nil {
+			return fmt.Errorf("qmat: download K cache layer %d head %d: %w", layer, kvHead, err)
+		}
+		if err := st.ctx.CopyFrom(ls.vKV.Slice(off, size), float32Bytes(outV)); err != nil {
+			return fmt.Errorf("qmat: download V cache layer %d head %d: %w", layer, kvHead, err)
+		}
+		k, v = outK, outV
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return k, v, nil
+}
+
 // deviceAttentionKVBytes is the device memory the per-sequence K/V caches take. The two buffers
 // are allocated per layer; the weights are already resident when the preflight runs.
 func deviceAttentionKVBytes(cfg DeviceAttentionConfig, layers []DeviceAttentionLayer) uint64 {

@@ -30,8 +30,10 @@ kernel list:
   tensor-core int4 GEMM (`gemm_w4a8_mma.cu`) are not bit-identical to its decode path; it gates
   them on prompt length, documents the numeric divergence and has tests for start-offset and
   reused-KV provenance. Orbix's device prefill uses the same FP32 fast path as decode and shares
-  its 1e-3 tolerance; a prefix-indexed cache keeps the CPU prefill, where reused-KV provenance is
-  tested. The expert-parallel path now routes prefill expert groups to the owner GPUs too;
+  its 1e-3 tolerance; a prefix-indexed cache uploads adopted whole host blocks into the device
+  slot, prefills the suffix on the device, and writes the new positions back into host blocks,
+  where reused-KV provenance is tested. The expert-parallel path now routes prefill expert
+  groups to the owner GPUs too;
   attention and the KV stay on the CPU without `--gpu-full` and move to rank 0's device with it;
   the router remains on the CPU.
 - **Parity gates are per family and counted honestly.** goinfer runs each model family through a

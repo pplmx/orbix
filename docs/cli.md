@@ -124,8 +124,9 @@ ranks. It implements attention softcap (tanh(score/cap)*cap), Qwen3's per-head Q
 Gemma's post-norms, per-layer sliding windows and the GELU gate; it refuses a dense model with
 mixture-of-experts layers outside EP; sampling remains on the host. The dense
 single-device path also prefills on the GPU, as do PP, TP, DCP and EP (EP's prefill runs each
-layer's attention on rank 0 and each selected expert on its owner); only a prefix-indexed cache
-keeps the CPU prefill because its shared blocks are host KV, then uploads the KV to the device.
+layer's attention on rank 0 and each selected expert on its owner); a prefix-indexed cache uploads
+its adopted whole host blocks into the device slot, runs the suffix on the device and writes the
+new positions back into fresh host blocks.
 TP device prefill requires NCCL; without NCCL TP prefills on the CPU and uploads KV. On the
 measured Qwen2.5-0.5B Q4_0 the dense path reaches a median 285.9 tok/s single-stream and 309.8
 tok/s for batch 8 at `--workers 32`; [Performance](performance.md#whole-layer-device-forward)
@@ -172,7 +173,8 @@ contiguous half of the experts. Encoded dense projections and lm_head run on ran
 router, residual and sampling stay on the CPU. Without `--gpu-full` attention and its KV stay on
 the CPU; with `--gpu-full` rank 0 owns the device attention kernels and up to eight device KV
 slots, and its prompt prefill runs the attention half on rank 0 before each layer's selected
-experts on the owner ranks (a prefix-indexed cache still prefills on the CPU and uploads). It
+experts on the owner ranks (a prefix-indexed cache uploads its adopted whole blocks into the
+device slot and prefills the suffix on the device). It
 requires `--gpu-fast`. With `libnccl.so.2` present, rank 0 exchanges each expert's rows with its
 owner through grouped NCCL Send/Recv on the primary context, and the banner names
 `NCCL Send/Recv`; without the library the host routes each selected expert's input to its owner

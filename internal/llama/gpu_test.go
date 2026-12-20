@@ -14,6 +14,7 @@ import (
 	"github.com/pplmx/orbix/internal/gguf"
 	"github.com/pplmx/orbix/internal/gguftest"
 	"github.com/pplmx/orbix/internal/nccl"
+	"github.com/pplmx/orbix/internal/qmat"
 )
 
 // TestModelCloseCPUPathDoesNothing pins the lifecycle contract that lets every caller defer
@@ -1702,9 +1703,9 @@ func TestExpertParallelEmbedFixture(t *testing.T) {
 	}
 }
 
-// TestGPUFullEmbedPagedCache checks Embed under GPUFull with a pooled paged cache, where the
-// prefill falls back to the CPU because shared host KV blocks cannot feed device prefill. The
-// pooled vector must still match the reference and the cache must reset cleanly.
+// TestGPUFullEmbedPagedCache checks Embed under GPUFull with a pooled prefix-indexed paged cache:
+// prefill runs on the device and writes the new positions into host blocks, the pooled vector must
+// match the reference, and a reset cache must produce the same vector again.
 func TestGPUFullEmbedPagedCache(t *testing.T) {
 	if !cuda.Available() {
 		t.Skip("no CUDA driver or device available")
@@ -1924,4 +1925,480 @@ func TestDecodeContextParallelRejectsIndivisibleHeadSplit(t *testing.T) {
 			t.Fatalf("error = %v, want substring %q", err, want)
 		}
 	}
+}
+
+func gpuCalls(stats []qmat.GPUStats) uint64 {
+	var total uint64
+	for _, st := range stats {
+		total += st.Calls
+	}
+	return total
+}
+
+// TestGPUFullPrefixPartialReuseFixture checks the device incremental prefill path: a paged prefix
+// cache that adopts whole blocks and then prefills a suffix must upload the prefix, run the
+// suffix on the device, write the new positions back into fresh host blocks, and match a plain
+// prefill both immediately and after a decode step. It runs on the single-device GPUFull path.
+func TestGPUFullPrefixPartialReuseFixture(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !cublas.Available() {
+		t.Skip("GPUFull requires libcublas.so.12")
+	}
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64}
+	path := writeQuantizedTiny(t, c, denseProjections(c.layers))
+	ref, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	cfg := ref.Config()
+	dev := gpuTestDevice(t)
+	m, err := NewWithOptions(path, Options{Workers: 4, GPUDevice: &dev, GPUFast: true, GPUFull: true, gpuAll: true})
+	if err != nil {
+		t.Fatalf("GPUFull load: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+
+	short := make([]int32, 8)
+	for i := range short {
+		short[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+	long := append(append([]int32(nil), short...), 1, 2, 3, 4, 5, 6, 7, 8)
+
+	pool, err := NewBlockPool(cfg, BlockPoolOptions{BlockSize: 4, Blocks: 32})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.EnablePrefixCache()
+	first := pool.New()
+	if _, err := m.PrefillWithPrefix(first, short, 0); err != nil {
+		t.Fatalf("first prefix prefill: %v", err)
+	}
+	plainRefCache := mustCache(t, cfg, 128)
+	wantPrefill, err := ref.Prefill(plainRefCache, long, 0)
+	if err != nil {
+		t.Fatalf("reference prefill: %v", err)
+	}
+	wantStep, err := ref.DecodeStep([]Cache{plainRefCache}, []int32{9})
+	if err != nil {
+		t.Fatalf("reference step: %v", err)
+	}
+
+	partial := pool.New()
+	before := gpuCalls(m.GPURanks())
+	got, err := m.PrefillWithPrefix(partial, long, 0)
+	if err != nil {
+		t.Fatalf("partial prefix prefill: %v", err)
+	}
+	if after := gpuCalls(m.GPURanks()); after <= before {
+		t.Fatalf("partial prefix prefill did not run on the device (GPU calls %d -> %d)", before, after)
+	}
+	if n := partial.ReusedPositions(); n != len(short) {
+		t.Fatalf("partial prefix reused %d positions, want %d", n, len(short))
+	}
+	compareLogits(t, "GPUFull partial prefix prefill", wantPrefill, got)
+	step, err := m.DecodeStep([]Cache{partial}, []int32{9})
+	if err != nil {
+		t.Fatalf("partial prefix step: %v", err)
+	}
+	compareLogits(t, "GPUFull partial prefix step", wantStep, step)
+
+	// The first cache's shared blocks must be untouched by the second request's write-back.
+	firstStep, err := m.DecodeStep([]Cache{first}, []int32{9})
+	if err != nil {
+		t.Fatalf("first cache step: %v", err)
+	}
+	refFirst := mustCache(t, cfg, 128)
+	if _, err := ref.Prefill(refFirst, short, 0); err != nil {
+		t.Fatalf("reference first prefill: %v", err)
+	}
+	wantFirst, err := ref.DecodeStep([]Cache{refFirst}, []int32{9})
+	if err != nil {
+		t.Fatalf("reference first step: %v", err)
+	}
+	compareLogits(t, "first cache after second request", wantFirst, firstStep)
+}
+
+// TestGPUFullParallelPrefixIncrementalFixtures runs the incremental-prefix device prefill path on PP,
+// TP and DCP: a shared block prefix is uploaded into the device slot, the suffix runs on the
+// device, and the new positions are written back into fresh host blocks. Every mode must match
+// the CPU reference on the suffix prefill and one decode step.
+func TestGPUFullParallelPrefixIncrementalFixtures(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !cublas.Available() {
+		t.Skip("GPUFull requires libcublas.so.12")
+	}
+	if !nccl.Available() {
+		t.Skip("parallel GPUFull modes require libnccl.so.2")
+	}
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64}
+	path := writeQuantizedTiny(t, c, denseProjections(c.layers))
+	ref, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	cfg := ref.Config()
+	short := make([]int32, 8)
+	for i := range short {
+		short[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+	long := append(append([]int32(nil), short...), 1, 2, 3, 4, 5, 6, 7, 8)
+	refCache := mustCache(t, cfg, 128)
+	wantPrefill, err := ref.Prefill(refCache, long, 0)
+	if err != nil {
+		t.Fatalf("reference prefill: %v", err)
+	}
+	wantStep, err := ref.DecodeStep([]Cache{refCache}, []int32{9})
+	if err != nil {
+		t.Fatalf("reference step: %v", err)
+	}
+	devices := gpuParallelDevices(t, 2)[:2]
+	for _, mode := range []string{"pp", "tp", "dcp"} {
+		t.Run(mode, func(t *testing.T) {
+			m, err := NewWithOptions(path, Options{Workers: 4, GPUFast: true, GPUFull: true,
+				GPUDevices: devices, Parallel: mode})
+			if err != nil {
+				t.Fatalf("%s load: %v", mode, err)
+			}
+			t.Cleanup(func() { _ = m.Close() })
+			pool, err := NewBlockPool(cfg, BlockPoolOptions{BlockSize: 4, Blocks: 32})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pool.EnablePrefixCache()
+			first := pool.New()
+			if _, err := m.PrefillWithPrefix(first, short, 0); err != nil {
+				t.Fatalf("%s first prefix prefill: %v", mode, err)
+			}
+			partial := pool.New()
+			before := gpuCalls(m.GPURanks())
+			got, err := m.PrefillWithPrefix(partial, long, 0)
+			if err != nil {
+				t.Fatalf("%s partial prefix prefill: %v", mode, err)
+			}
+			if after := gpuCalls(m.GPURanks()); after <= before {
+				t.Fatalf("%s partial prefix prefill did not run on the device (GPU calls %d -> %d)",
+					mode, before, after)
+			}
+			if n := partial.ReusedPositions(); n != len(short) {
+				t.Fatalf("%s partial prefix reused %d positions, want %d", mode, n, len(short))
+			}
+			compareLogits(t, mode+" partial prefix prefill", wantPrefill, got)
+			step, err := m.DecodeStep([]Cache{partial}, []int32{9})
+			if err != nil {
+				t.Fatalf("%s partial prefix step: %v", mode, err)
+			}
+			compareLogits(t, mode+" partial prefix step", wantStep, step)
+			m.ReleaseDeviceKV(first)
+			m.ReleaseDeviceKV(partial)
+		})
+	}
+}
+
+// TestExpertParallelPrefixIncrementalFixture checks the same incremental-prefix path under EP
+// GPUFull, where rank 0 owns the device KV and the expert FFN stays on owner ranks.
+func TestExpertParallelPrefixIncrementalFixture(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !cublas.Available() {
+		t.Skip("EP fast path requires libcublas.so.12")
+	}
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64,
+		experts: 4, used: 2}
+	encodings := denseProjections(c.layers)
+	for i := range c.layers {
+		encodings[fmt.Sprintf("blk.%d.ffn_gate_inp.weight", i)] = gguf.Q4_0
+	}
+	path := writeQuantizedTiny(t, c, encodings)
+	ref, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	cfg := ref.Config()
+	short := make([]int32, 8)
+	for i := range short {
+		short[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+	long := append(append([]int32(nil), short...), 1, 2, 3, 4, 5, 6, 7, 8)
+	refCache := mustCache(t, cfg, 128)
+	wantPrefill, err := ref.Prefill(refCache, long, 0)
+	if err != nil {
+		t.Fatalf("reference prefill: %v", err)
+	}
+	wantStep, err := ref.DecodeStep([]Cache{refCache}, []int32{9})
+	if err != nil {
+		t.Fatalf("reference step: %v", err)
+	}
+	devices := gpuParallelDevices(t, 2)[:2]
+	ep, err := NewWithOptions(path, Options{Workers: 4, GPUFast: true, GPUDevices: devices,
+		Parallel: "ep", GPUFull: true})
+	if err != nil {
+		t.Fatalf("EP load: %v", err)
+	}
+	t.Cleanup(func() { _ = ep.Close() })
+	pool, err := NewBlockPool(cfg, BlockPoolOptions{BlockSize: 4, Blocks: 32})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.EnablePrefixCache()
+	first := pool.New()
+	if _, err := ep.PrefillWithPrefix(first, short, 0); err != nil {
+		t.Fatalf("EP first prefix prefill: %v", err)
+	}
+	partial := pool.New()
+	before := gpuCalls(ep.GPURanks())
+	got, err := ep.PrefillWithPrefix(partial, long, 0)
+	if err != nil {
+		t.Fatalf("EP partial prefix prefill: %v", err)
+	}
+	if after := gpuCalls(ep.GPURanks()); after <= before {
+		t.Fatalf("EP partial prefix prefill did not run on the device (GPU calls %d -> %d)", before, after)
+	}
+	if n := partial.ReusedPositions(); n != len(short) {
+		t.Fatalf("EP partial prefix reused %d positions, want %d", n, len(short))
+	}
+	compareLogits(t, "EP partial prefix prefill", wantPrefill, got)
+	step, err := ep.DecodeStep([]Cache{partial}, []int32{9})
+	if err != nil {
+		t.Fatalf("EP partial prefix step: %v", err)
+	}
+	compareLogits(t, "EP partial prefix step", wantStep, step)
+	ep.ReleaseDeviceKV(first)
+	ep.ReleaseDeviceKV(partial)
+}
+
+// TestGPUFullPrefixPartialBlockUsesDevice checks a prompt whose tail is a partial block: the
+// adopted whole block uploads into the device slot, the suffix (including the partial block) runs
+// through device prefill, and the new positions write back into fresh host blocks without
+// touching the adopted block. Both requests must match the reference logits and decode step.
+func TestGPUFullPrefixPartialBlockUsesDevice(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !cublas.Available() {
+		t.Skip("GPUFull requires libcublas.so.12")
+	}
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64}
+	path := writeQuantizedTiny(t, c, denseProjections(c.layers))
+	ref, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	cfg := ref.Config()
+	dev := gpuTestDevice(t)
+	m, err := NewWithOptions(path, Options{Workers: 4, GPUDevice: &dev, GPUFast: true, GPUFull: true, gpuAll: true})
+	if err != nil {
+		t.Fatalf("GPUFull load: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+
+	// BlockSize 8, short prefix 12: the prompt fills one block and leaves a 4-position partial
+	// block. A longer prompt adopts the whole block (8 tokens) and writes the rest, including the
+	// partial tail, through device prefill.
+	pool, err := NewBlockPool(cfg, BlockPoolOptions{BlockSize: 8, Blocks: 32})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.EnablePrefixCache()
+	short := make([]int32, 12)
+	for i := range short {
+		short[i] = int32((i*5 + 1) % cfg.VocabSize)
+	}
+	long := append(append([]int32(nil), short...), 2, 3, 4, 5, 6, 7)
+	first := pool.New()
+	if _, err := m.PrefillWithPrefix(first, short, 0); err != nil {
+		t.Fatalf("first prefix prefill: %v", err)
+	}
+	plainRef := mustCache(t, cfg, 128)
+	wantPrefill, err := ref.Prefill(plainRef, long, 0)
+	if err != nil {
+		t.Fatalf("reference prefill: %v", err)
+	}
+	wantStep, err := ref.DecodeStep([]Cache{plainRef}, []int32{9})
+	if err != nil {
+		t.Fatalf("reference step: %v", err)
+	}
+	partial := pool.New()
+	before := gpuCalls(m.GPURanks())
+	got, err := m.PrefillWithPrefix(partial, long, 0)
+	if err != nil {
+		t.Fatalf("partial prefix prefill: %v", err)
+	}
+	if after := gpuCalls(m.GPURanks()); after <= before {
+		t.Fatalf("partial-block prefix prefill did not run on the device (GPU calls %d -> %d)", before, after)
+	}
+	if n := partial.ReusedPositions(); n != 8 {
+		t.Fatalf("partial prefix reused %d positions, want 8 (one block)", n)
+	}
+	compareLogits(t, "GPUFull partial-block prefix prefill", wantPrefill, got)
+	step, err := m.DecodeStep([]Cache{partial}, []int32{9})
+	if err != nil {
+		t.Fatalf("partial prefix step: %v", err)
+	}
+	compareLogits(t, "GPUFull partial-block prefix step", wantStep, step)
+
+	firstStep, err := m.DecodeStep([]Cache{first}, []int32{9})
+	if err != nil {
+		t.Fatalf("first cache step: %v", err)
+	}
+	refFirst := mustCache(t, cfg, 128)
+	if _, err := ref.Prefill(refFirst, short, 0); err != nil {
+		t.Fatalf("reference first prefill: %v", err)
+	}
+	wantFirst, err := ref.DecodeStep([]Cache{refFirst}, []int32{9})
+	if err != nil {
+		t.Fatalf("reference first step: %v", err)
+	}
+	compareLogits(t, "first cache after partial-block request", wantFirst, firstStep)
+}
+
+// TestGPUFullPrefixSecondRequestAfterReset covers two consecutive server-like requests: the
+// first request's cache is reset and its device slot released, and the next request adopts the
+// published prefix blocks. That cache has reused > 0 and no device slot yet, so it must upload
+// the adopted host blocks before running the suffix; both decode steps must match the reference.
+func TestGPUFullPrefixSecondRequestAfterReset(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !cublas.Available() {
+		t.Skip("GPUFull requires libcublas.so.12")
+	}
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64}
+	path := writeQuantizedTiny(t, c, denseProjections(c.layers))
+	ref, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	cfg := ref.Config()
+	dev := gpuTestDevice(t)
+	m, err := NewWithOptions(path, Options{Workers: 4, GPUDevice: &dev, GPUFast: true, GPUFull: true, gpuAll: true})
+	if err != nil {
+		t.Fatalf("GPUFull load: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+
+	short := make([]int32, 8)
+	for i := range short {
+		short[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+	long := append(append([]int32(nil), short...), 1, 2, 3, 4, 5, 6, 7, 8)
+	refCache := mustCache(t, cfg, 128)
+	wantPrefill, err := ref.Prefill(refCache, long, 0)
+	if err != nil {
+		t.Fatalf("reference prefill: %v", err)
+	}
+	wantStep, err := ref.DecodeStep([]Cache{refCache}, []int32{9})
+	if err != nil {
+		t.Fatalf("reference step: %v", err)
+	}
+	pool, err := NewBlockPool(cfg, BlockPoolOptions{BlockSize: 4, Blocks: 32})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.EnablePrefixCache()
+	first := pool.New()
+	if _, err := m.PrefillWithPrefix(first, short, 0); err != nil {
+		t.Fatalf("first prefix prefill: %v", err)
+	}
+	if err := first.Reset(); err != nil {
+		t.Fatalf("reset first cache: %v", err)
+	}
+	m.ReleaseDeviceKV(first)
+
+	second := pool.New()
+	before := gpuCalls(m.GPURanks())
+	got, err := m.PrefillWithPrefix(second, long, 0)
+	if err != nil {
+		t.Fatalf("second prefix prefill: %v", err)
+	}
+	if after := gpuCalls(m.GPURanks()); after <= before {
+		t.Fatalf("second prefix prefill did not run on the device (GPU calls %d -> %d)", before, after)
+	}
+	if n := second.ReusedPositions(); n != len(short) {
+		t.Fatalf("second request reused %d positions, want %d", n, len(short))
+	}
+	compareLogits(t, "second-request prefix prefill", wantPrefill, got)
+	step, err := m.DecodeStep([]Cache{second}, []int32{9})
+	if err != nil {
+		t.Fatalf("second-request step: %v", err)
+	}
+	compareLogits(t, "second-request prefix step", wantStep, step)
+	m.ReleaseDeviceKV(second)
+}
+
+// TestGPUFullPrefixResumeAfterSlotRelease checks the no-slot branch of prefixUploadNeeded: a
+// prefix-indexed cache whose device slot was released still holds host KV blocks, and a resumable
+// Prefill from a non-zero start must upload those blocks before device prefill. Both the resumed
+// prompt's logits and one decode step must match the CPU reference.
+func TestGPUFullPrefixResumeAfterSlotRelease(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	if !cublas.Available() {
+		t.Skip("GPUFull requires libcublas.so.12")
+	}
+	c := tinyConfig{hidden: 96, layers: 2, heads: 6, kvHeads: 2, ffn: 128, ctx: 128, vocab: 64}
+	path := writeQuantizedTiny(t, c, denseProjections(c.layers))
+	ref, err := NewWithOptions(path, Options{Workers: 4, QuantizedWeights: true})
+	if err != nil {
+		t.Fatalf("reference load: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	cfg := ref.Config()
+	dev := gpuTestDevice(t)
+	m, err := NewWithOptions(path, Options{Workers: 4, GPUDevice: &dev, GPUFast: true, GPUFull: true, gpuAll: true})
+	if err != nil {
+		t.Fatalf("GPUFull load: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+
+	short := make([]int32, 8)
+	for i := range short {
+		short[i] = int32((i*7 + 3) % cfg.VocabSize)
+	}
+	long := append(append([]int32(nil), short...), 1, 2, 3, 4, 5, 6, 7, 8)
+	refCache := mustCache(t, cfg, 128)
+	wantPrefill, err := ref.Prefill(refCache, long, 0)
+	if err != nil {
+		t.Fatalf("reference prefill: %v", err)
+	}
+	wantStep, err := ref.DecodeStep([]Cache{refCache}, []int32{9})
+	if err != nil {
+		t.Fatalf("reference step: %v", err)
+	}
+	pool, err := NewBlockPool(cfg, BlockPoolOptions{BlockSize: 4, Blocks: 32})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.EnablePrefixCache()
+	cache := pool.New()
+	if _, err := m.PrefillWithPrefix(cache, short, 0); err != nil {
+		t.Fatalf("first prefix prefill: %v", err)
+	}
+	m.ReleaseDeviceKV(cache)
+	// Resume the same cache at position 8 with its host blocks intact but no device slot.
+	before := gpuCalls(m.GPURanks())
+	got, err := m.Prefill(cache, long[8:], 8)
+	if err != nil {
+		t.Fatalf("resumed prefill: %v", err)
+	}
+	if after := gpuCalls(m.GPURanks()); after <= before {
+		t.Fatalf("resumed prefill did not run on the device (GPU calls %d -> %d)", before, after)
+	}
+	compareLogits(t, "resumed prefix prefill", wantPrefill, got)
+	step, err := m.DecodeStep([]Cache{cache}, []int32{9})
+	if err != nil {
+		t.Fatalf("resumed step: %v", err)
+	}
+	compareLogits(t, "resumed prefix step", wantStep, step)
+	m.ReleaseDeviceKV(cache)
 }

@@ -134,18 +134,27 @@ func (m *Model) PrefillWithPrefix(cache Cache, tokens []int32, startPos int) ([]
 	return out, nil
 }
 
-// hostPrefillKV reports whether this cache shares prompt KV through the host prefix index. Those
-// blocks are host buffers: a device prefill writes only each rank's device copy, so such a cache
-// has to take the CPU path and upload afterwards, or the first request fails publishing a block
-// that was never allocated and a reused prompt decodes from an empty device slot.
-func hostPrefillKV(cache Cache) bool {
+// prefixUploadNeeded reports whether a device prefill has to copy host KV into the device slot
+// before running. Host paged blocks have no device copy when they came from a prefix adoption or
+// when the cache's device slot was released and will be reassigned; otherwise an earlier device
+// pass wrote the slot and it is still authoritative.
+func (m *Model) prefixUploadNeeded(cache Cache) bool {
 	paged, ok := cache.(*PagedKVCache)
-	return ok && paged.pool != nil && paged.pool.index != nil
+	if !ok || paged.pool == nil || paged.pool.index == nil || len(paged.blocks) == 0 {
+		return false
+	}
+	if paged.reused > 0 {
+		return true
+	}
+	m.deviceSlotsMu.Lock()
+	_, hasSlot := m.deviceSlots[cache]
+	m.deviceSlotsMu.Unlock()
+	return !hasSlot
 }
 
-// uploadDeviceCache copies a CPU-prefilled cache into the device KV slots of whichever parallel
-// path the model uses. Device prefill writes those slots itself; this is for a pass that ran on
-// the CPU, which prefix reuse forces.
+// uploadDeviceCache copies a CPU-prefilled cache (or a prefix cache's adopted host blocks) into
+// the device KV slots of whichever parallel path the model uses. Device prefill writes those
+// slots itself; a CPU prefill or a prefix hit needs this one-time copy.
 func (m *Model) uploadDeviceCache(cache Cache) error {
 	if !m.deviceAttention {
 		return nil
@@ -163,6 +172,85 @@ func (m *Model) uploadDeviceCache(cache Cache) error {
 		return m.uploadDeviceKV(cache)
 	}
 	return nil
+}
+
+// writeBackDeviceKV copies the positions a device prefill wrote ([startPos,startPos+n)) from the
+// device KV slot back into the host paged cache's fresh blocks, so the prefix index can publish
+// them later. Only a prefix-indexed paged cache needs the host rows: a plain paged or contiguous
+// cache keeps device KV authoritative. Adopted prefix blocks are never written, because the new
+// range starts at the adopted block boundary.
+func (m *Model) writeBackDeviceKV(cache Cache, startPos, n int) error {
+	paged, ok := cache.(*PagedKVCache)
+	if !ok || paged.pool == nil || paged.pool.index == nil || n <= 0 {
+		return nil
+	}
+	cfg := m.W.Config
+	seq, err := m.deviceSlotFor(cache)
+	if err != nil {
+		return err
+	}
+	hidden := cfg.kvDim()
+	kRows := make([][]float32, cfg.KVHeads)
+	vRows := make([][]float32, cfg.KVHeads)
+	kRow := make([]float32, hidden)
+	vRow := make([]float32, hidden)
+	for l := range cfg.Layers {
+		for kv := range cfg.KVHeads {
+			k, v, err := m.downloadDeviceKV(seq, l, kv, startPos, n)
+			if err != nil {
+				return err
+			}
+			kRows[kv], vRows[kv] = k, v
+		}
+		for pos := startPos; pos < startPos+n; pos++ {
+			src := (pos - startPos) * cfg.HeadDim
+			for kv := range cfg.KVHeads {
+				off := kv * cfg.HeadDim
+				copy(kRow[off:off+cfg.HeadDim], kRows[kv][src:src+cfg.HeadDim])
+				copy(vRow[off:off+cfg.HeadDim], vRows[kv][src:src+cfg.HeadDim])
+			}
+			if _, _, err := paged.appendKV(l, kRow, vRow, pos); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// downloadDeviceKV returns one device-KV head's rows for a sequence under whichever parallel
+// mode owns the cache. Single-device, TP and DCP keep one copy per rank; EP keeps KV only on
+// rank 0; PP splits layers across stages. Only the model's own slot-carrying device cache is
+// read, so the layout matches the upload helpers.
+func (m *Model) downloadDeviceKV(seq, layer, kv, start, n int) (k, v []float32, err error) {
+	switch {
+	case len(m.dcp) > 0:
+		kvPer := m.W.Config.KVHeads / len(m.dcp)
+		r := kv / kvPer
+		return m.dcp[r].DownloadDeviceKV(seq, layer, kv-r*kvPer, start, n)
+	case len(m.ep) > 0:
+		return m.ep[0].DownloadDeviceKV(seq, layer, kv, start, n)
+	case len(m.pp) > 0:
+		for s, g := range m.pp {
+			lo, hi := m.ppRanges[s][0], m.ppRanges[s][1]
+			if layer >= lo && layer < hi {
+				return g.DownloadDeviceKV(seq, layer-lo, kv, start, n)
+			}
+		}
+		return nil, nil, fmt.Errorf("llama: PP layer %d outside the stage ranges", layer)
+	case len(m.tp) > 0:
+		if m.tpKVShard {
+			for r := range m.tp {
+				if kv >= m.tpKVStarts[r] && kv < m.tpKVStarts[r]+m.tpKVCounts[r] {
+					return m.tp[r].DownloadDeviceKV(seq, layer, kv-m.tpKVStarts[r], start, n)
+				}
+			}
+			return nil, nil, fmt.Errorf("llama: TP kv head %d outside the shard ranges", kv)
+		}
+		return m.tp[0].DownloadDeviceKV(seq, layer, kv, start, n)
+	case m.gpu != nil:
+		return m.gpu.DownloadDeviceKV(seq, layer, kv, start, n)
+	}
+	return nil, nil, fmt.Errorf("llama: no device cache to download layer %d kv head %d", layer, kv)
 }
 
 // rememberPrefix publishes the blocks a prefill just completed.
@@ -301,9 +389,14 @@ func (m *Model) prefill(cache Cache, tokens []int32, startPos int, residual bool
 	// The single-device whole-layer path can run the prompt itself: one batched GEMM stack and
 	// a causal prefill attention kernel keep the hidden rows and KV on the device. The CPU
 	// prefill below remains the fallback and the reference for every other mode.
-	// A cache whose prefix index shares host KV blocks stays on the CPU path and uploads: device
-	// prefill writes only the device copy, so the shared blocks would be empty for a later request.
-	if m.deviceAttention && len(m.dcp) > 0 && !hostPrefillKV(cache) {
+	// A prefix-indexed cache uploads its adopted host blocks into the device slot and writes the
+	// new positions back into fresh host blocks; a cache without an index has device KV only.
+	if m.deviceAttention && len(m.dcp) > 0 {
+		if startPos > 0 && m.prefixUploadNeeded(cache) {
+			if err := m.uploadDeviceCache(cache); err != nil {
+				return nil, err
+			}
+		}
 		seq, err := m.deviceSlotFor(cache)
 		if err != nil {
 			return nil, err
@@ -338,17 +431,28 @@ func (m *Model) prefill(cache Cache, tokens []int32, startPos int, residual bool
 			if err := m.copyResidualRows(rows, n); err != nil {
 				return nil, err
 			}
+			if err := m.writeBackDeviceKV(cache, startPos, n); err != nil {
+				return nil, err
+			}
 			cache.setLen(startPos + n)
 			return nil, nil
 		}
 		if len(logits) == 0 {
 			return nil, fmt.Errorf("llama: DCP prefill returned no logits")
 		}
+		if err := m.writeBackDeviceKV(cache, startPos, n); err != nil {
+			return nil, err
+		}
 		cache.setLen(startPos + n)
 		m.capLogits(logits)
 		return logits, nil
 	}
-	if m.deviceAttention && len(m.tp) > 0 && m.tpNCCL && !hostPrefillKV(cache) {
+	if m.deviceAttention && len(m.tp) > 0 && m.tpNCCL {
+		if startPos > 0 && m.prefixUploadNeeded(cache) {
+			if err := m.uploadDeviceCache(cache); err != nil {
+				return nil, err
+			}
+		}
 		seq, err := m.deviceSlotFor(cache)
 		if err != nil {
 			return nil, err
@@ -383,17 +487,28 @@ func (m *Model) prefill(cache Cache, tokens []int32, startPos int, residual bool
 			if err := m.copyResidualRows(rows, n); err != nil {
 				return nil, err
 			}
+			if err := m.writeBackDeviceKV(cache, startPos, n); err != nil {
+				return nil, err
+			}
 			cache.setLen(startPos + n)
 			return nil, nil
 		}
 		if len(logits) == 0 {
 			return nil, fmt.Errorf("llama: TP prefill returned no logits")
 		}
+		if err := m.writeBackDeviceKV(cache, startPos, n); err != nil {
+			return nil, err
+		}
 		cache.setLen(startPos + n)
 		m.capLogits(logits)
 		return logits, nil
 	}
-	if m.deviceAttention && len(m.pp) > 0 && !hostPrefillKV(cache) {
+	if m.deviceAttention && len(m.pp) > 0 {
+		if startPos > 0 && m.prefixUploadNeeded(cache) {
+			if err := m.uploadDeviceCache(cache); err != nil {
+				return nil, err
+			}
+		}
 		seq, err := m.deviceSlotFor(cache)
 		if err != nil {
 			return nil, err
@@ -419,6 +534,9 @@ func (m *Model) prefill(cache Cache, tokens []int32, startPos int, residual bool
 					if err := m.copyResidualRows(rows, n); err != nil {
 						return nil, err
 					}
+					if err := m.writeBackDeviceKV(cache, startPos, n); err != nil {
+						return nil, err
+					}
 					cache.setLen(startPos + n)
 					return nil, nil
 				}
@@ -426,21 +544,40 @@ func (m *Model) prefill(cache Cache, tokens []int32, startPos int, residual bool
 				if err != nil {
 					return nil, fmt.Errorf("llama: PP prefill final stage %d (local %d hidden): %w", s, len(hidden), err)
 				}
+				if err := m.writeBackDeviceKV(cache, startPos, n); err != nil {
+					return nil, err
+				}
 				cache.setLen(startPos + n)
 				m.capLogits(logits)
 				return logits, nil
 			}
 		}
 	}
-	if m.deviceAttention && len(m.ep) > 0 && !hostPrefillKV(cache) {
+	if m.deviceAttention && len(m.ep) > 0 {
+		if startPos > 0 && m.prefixUploadNeeded(cache) {
+			if err := m.uploadDeviceCache(cache); err != nil {
+				return nil, err
+			}
+		}
 		out, err := m.prefillEPDevice(b, cache, startPos, n, residual)
-		if residual {
+		if err != nil {
 			return nil, err
 		}
-		return out, err
+		if err := m.writeBackDeviceKV(cache, startPos, n); err != nil {
+			return nil, err
+		}
+		cache.setLen(startPos + n)
+		if residual {
+			return nil, nil
+		}
+		return out, nil
 	}
-	if m.deviceAttention && m.gpu != nil && len(m.pp) == 0 && len(m.tp) == 0 && len(m.dcp) == 0 &&
-		!hostPrefillKV(cache) {
+	if m.deviceAttention && m.gpu != nil && len(m.pp) == 0 && len(m.tp) == 0 && len(m.dcp) == 0 {
+		if startPos > 0 && m.prefixUploadNeeded(cache) {
+			if err := m.uploadDeviceCache(cache); err != nil {
+				return nil, err
+			}
+		}
 		seq, err := m.deviceSlotFor(cache)
 		if err != nil {
 			return nil, err
@@ -457,11 +594,17 @@ func (m *Model) prefill(cache Cache, tokens []int32, startPos int, residual bool
 			if err := m.copyResidualRows(rows, n); err != nil {
 				return nil, err
 			}
+			if err := m.writeBackDeviceKV(cache, startPos, n); err != nil {
+				return nil, err
+			}
 			cache.setLen(startPos + n)
 			return nil, nil
 		}
 		out, err := m.gpu.DevicePrefill(seq, startPos, b.x[:n*cfg.Hidden], cos, sin)
 		if err != nil {
+			return nil, err
+		}
+		if err := m.writeBackDeviceKV(cache, startPos, n); err != nil {
 			return nil, err
 		}
 		cache.setLen(startPos + n)

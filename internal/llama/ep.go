@@ -589,8 +589,8 @@ func (m *Model) uploadEPKV(cache Cache) error {
 // mixture-of-experts FFN through the EP ranks. The residual rows cross through host memory only
 // to run the CPU router and distribute selected experts; attention, RoPE, KV append and the
 // output projection stay on rank 0. The CPU cache is deliberately not appended: the device KV
-// slot is the authoritative copy while GPUFull is on, and a prefix-indexed cache takes the CPU
-// prefill fallback and then uploadEPKV.
+// slot is the authoritative copy while GPUFull is on; prefill's caller uploads adopted prefix
+// blocks before this pass and writeBackDeviceKV copies the new positions into the host blocks.
 func (m *Model) prefillEPDevice(b *batch, cache Cache, startPos, n int, residual bool) ([]float32, error) {
 	cfg := m.W.Config
 	seq, err := m.deviceSlotFor(cache)
@@ -612,9 +612,9 @@ func (m *Model) prefillEPDevice(b *batch, cache Cache, startPos, n int, residual
 			return nil, err
 		}
 	}
-	cache.setLen(startPos + n)
 	// Embedding pools the hidden rows, so the final norm and lm_head are not needed; skip
-	// them for a residual pass and leave b.x for the caller.
+	// them for a residual pass and leave b.x for the caller. The caller advances the cache
+	// only after writeBackDeviceKV succeeds, matching the other prefill branches.
 	if residual {
 		return nil, nil
 	}

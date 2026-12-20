@@ -1116,8 +1116,10 @@ layers, while the KV arena stays per rank.
 - **Paged versus contiguous.** The base passes `--blocks 2048 --block-size 16`, a paged cache:
   blocks are shared across sequences, the pool bounds memory instead of every request
   reserving a context, and `--prefix-cache` can reuse blocks. Both layouts fill the device
-  slots: device prefill writes each rank's KV directly, and the CPU-prefill fallback copies the
-  cache once before decode. Removing `--blocks` switches to the contiguous arena, where every
+  slots: device prefill writes each rank's KV directly, a reused prefix uploads its adopted host
+  blocks into the slot and writes the new positions back into fresh host blocks, and a
+  CPU-prefill fallback copies the cache once before decode. Removing `--blocks` switches to the
+  contiguous arena, where every
   sequence reserves the whole context at Submit: at `--max-active 8` a 32k checkpoint reserves
   eight 32k arenas (24 KiB per position on the example), which is why the manifests keep paging on. TP
   replicates KV on each rank without NCCL and splits it by KV head when NCCL is present, DCP

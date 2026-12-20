@@ -1441,11 +1441,11 @@ func TestTensorParallelPrefillLongPrompt(t *testing.T) {
 	}
 }
 
-// TestDevicePrefixCacheUploadsKV checks the host/device split when prefix reuse is on. The prefix
-// index shares host KV blocks, while device prefill writes only the device copy: a cache with an
-// index must take the CPU prefill path and upload, both for a partial pass and for the whole-prompt
-// hit that only runs the last position. Without that, the first request fails when it publishes a
-// block it never allocated, and a reused prompt decodes from an empty device slot.
+// TestDevicePrefixCacheUploadsKV checks the host/device split when prefix reuse is on. The first
+// request prefills on the device and writes the new positions back into fresh host blocks so the
+// prefix index can publish them; a later request uploads its adopted host blocks into the device
+// slot before the suffix prefill, and a whole-prompt hit runs the last position against that
+// prefix. Both paths must produce the same logits and decode steps as the CPU reference.
 func TestDevicePrefixCacheUploadsKV(t *testing.T) {
 	path := realModelPath(t)
 	cpu, err := NewWithOptions(path, Options{Workers: 32})
@@ -2872,10 +2872,10 @@ func TestExpertParallelGPUFullMatchesCPU(t *testing.T) {
 	}
 }
 
-// TestExpertParallelGPUFullPrefixCache checks the CPU-prefill fallback under EP GPUFull: a
-// prefix-indexed pool hands out host KV blocks, so PrefillWithPrefix must prefill on the CPU and
-// upload rank 0's device KV slot, then decode through the device attention path. The second
-// request reuses the shared prompt and must produce the same next-token logits.
+// TestExpertParallelGPUFullPrefixCache checks prefix reuse under EP GPUFull: the first request
+// prefills on the device and writes host blocks, a reused request uploads its adopted blocks into
+// rank 0's device KV slot and prefills the suffix on the device, and a whole-prompt hit only runs
+// the last position. Every path must produce the same next-token logits as the unreferenced run.
 func TestExpertParallelGPUFullPrefixCache(t *testing.T) {
 	path := os.Getenv("ORBIX_EP_MODEL")
 	if path == "" {
@@ -2927,8 +2927,8 @@ func TestExpertParallelGPUFullPrefixCache(t *testing.T) {
 	}
 
 	// A longer prompt sharing only the first whole blocks forces the partial-reuse path: the
-	// remainder runs through the CPU prefill fallback and uploads, rather than a fully cached
-	// prompt that only needs logitsForCached.
+	// adopted blocks upload into the device slot and the remainder runs through device prefill,
+	// rather than a fully cached prompt that only needs logitsForCached.
 	long := append(append([]int32(nil), prompt...), 1, 2, 3, 4, 5, 6, 7, 8)
 	partial, plain := pool.New(), mustCache(t, cfg, cfg.ContextLen)
 	defer m.ReleaseDeviceKV(partial)

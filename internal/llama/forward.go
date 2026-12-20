@@ -47,8 +47,9 @@ type Model struct {
 	// deviceAttention keeps the single-sequence qkv projection, RoPE, KV append, attention and
 	// output projection on the device. It requires GPUFast and is an unexported experiment
 	// switch: the single-device, PP, TP, DCP and EP-GPUFull paths prefill on the device too; a
-	// prompt that comes from the host prefix index stays on the CPU path and uploads its KV
-	// once. Decode uses the device cache. For EP, rank 0 owns the attention kernels and KV
+	// host prefix cache uploads its adopted whole blocks into the device slot and writes the new
+	// positions back into host blocks, keeping only a partially filled block on the CPU path.
+	// Decode uses the device cache. For EP, rank 0 owns the attention kernels and KV
 	// while the MoE FFN stays on the expert ranks. Exact and CPU paths are unaffected.
 	deviceAttention bool
 	// pp holds one pipeline stage per entry; ppRanges are the global [start,end) layer ranges

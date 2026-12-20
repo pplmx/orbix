@@ -416,11 +416,10 @@ and read the second.
   when a measurement does not match an expectation -- a reuse figure of 0 says the prompt did not
   share a prefix, whatever the throughput says.
 
-  On the TP2 GPU path the prefix is still prefilled on the CPU (the shared KV is host-resident)
-  and uploaded before decode, but the upload is cheap at moderate prompts: a 400-token prompt
-  took 3.28 s cold and 0.14-0.16 s on the next two requests, with
-  `orbix_prefix_positions_reused_total` at 800 (two hits). Long prompts still pay the CPU prefill
-  once, which is the known limit.
+  On the TP2 GPU path a reused prefix uploads its adopted whole blocks into the device slots and
+  prefills the suffix on the device; a 400-token prompt took 3.28 s cold and 0.14-0.16 s on the
+  next two requests, with `orbix_prefix_positions_reused_total` at 800 (two hits). Both numbers
+  predate the device suffix path and are kept as the host-upload baseline.
 
   This paragraph used to give "101.0 tok/s against 139.5 ... with the 96 reused positions
   reported", without saying which model, prompt or token counts produced it. Those figures could
@@ -1332,8 +1331,9 @@ bit-exactness contract.
 The merged-GEMV fast path still sent qkv to the host, ran RoPE and attention on the CPU, and sent
 the attention output back for o. Task-35 keeps that segment on the device: a single sequence's KV cache lives in device memory, qkv and o stay device-resident, and four PTX kernels do
 the bias, RoPE, KV append and decode attention. A CPU prefill still uploads its cache once after
-`Prefill`; the GPUFull path prefills on the device instead, and only a prefix-indexed cache keeps
-the CPU fallback.
+`Prefill`; the GPUFull path prefills on the device instead. A prefix-indexed cache uploads its
+adopted whole host blocks into the device slot and runs the suffix on the device, writing the new
+positions back into fresh host blocks.
 
 Layouts and kernels:
 
@@ -1507,8 +1507,9 @@ lm_head and epsilon; each layer carries its two norm weights. The whole-layer pa
 `--gpu-full` runs; the older per-layer device methods remain as internal building blocks.
 
 A GPUFull model no longer mirrors decode K/V into the CPU cache: every decode goes through the
-device forward, so there is no CPU fallback for a GPUFull sequence. The prefill still runs on the
-CPU and uploads its KV once per slot.
+device forward, so there is no CPU fallback for a GPUFull sequence. Prefill runs on the device;
+a prefix-indexed cache uploads its adopted whole host blocks into the slot first and writes only
+the new positions back into fresh host blocks.
 
 ### Correctness
 
@@ -1618,12 +1619,12 @@ during prefill, so the KV upload path is only reached by the CPU fallback.
 
 Limitations: single sequence, head dimension <=128 and divisible by four, causal prefill only
 (per-layer sliding windows are applied as a mask), no overlap for PP4, and the attention kernel
-remains the dominant single stage. A cache with a
-host prefix index keeps the CPU prefill path and uploads afterwards: the index shares host KV
-blocks, which a device prefill never writes (see the `--prefix-cache` note in
-[Configuration](configuration.md)). The batched GEMM and prefill attention are
-additive to the existing exact/CPU paths; a device failure returns an error rather than silently
-changing numerics.
+remains the dominant single stage. A cache with a host prefix index uploads its adopted whole
+blocks into the device slot, prefills the suffix on the device, and writes the new positions back
+into fresh host blocks without modifying the shared blocks (see the `--prefix-cache` note in
+[Configuration](configuration.md)). The batched GEMM and prefill attention are additive to the
+existing exact/CPU paths; a device failure returns an error rather than silently changing
+numerics.
 
 ## Pipeline parallel
 
@@ -1631,8 +1632,9 @@ changing numerics.
 CUDA context per stage. Each stage uploads only its layer range's fast projections and owns only
 that range's device KV slots; the last stage also owns the final norm and lm_head. Prefill runs on
 the device too: `DevicePrefillHidden` executes each stage's local layers and returns the hidden
-rows, and every stage writes its own local KV. A prefix-indexed cache keeps the CPU prefill and
-copies each stage's KV into its slots. Decode sends the hidden row through host memory between
+rows, and every stage writes its own local KV. A prefix-indexed cache uploads its adopted whole
+blocks into each stage's slot, runs the suffix on the device, and writes the new positions back
+into fresh host blocks. Decode sends the hidden row through host memory between
 stages and downloads logits only at the last one.
 
 Each sequence is one micro-batch. Batch decode now runs **one goroutine per sequence**, so while
@@ -1679,8 +1681,8 @@ the banner prints the stage range and fast-weight figure for each device.
 
 Limitations: the overlap is sequence-level (one goroutine per sequence), not a row-level
 micro-batch kernel; stages communicate through host memory, not P2P; each stage owns eight device
-KV slots; a prefix-indexed cache keeps the CPU prefill whole-model and uploads; and the exact/CPU
-paths remain the default. A true P2P ring and a stage scheduler that can fill the last layer with
+KV slots; a prefix-indexed cache uploads adopted whole blocks per stage and runs the suffix on the
+device; and the exact/CPU paths remain the default. A true P2P ring and a stage scheduler that can fill the last layer with
 partial micro-batches are the next steps, not more layer splitting.
 
 ## Tensor parallel
@@ -2347,7 +2349,8 @@ repeats this for eight sequences. `TestExpertParallelGPUFullMatchesCPU` runs bat
 with `--gpu-full` against the same reference, prefilling through the rank-0 device attention and
 the owner-rank experts; the synthetic `TestExpertParallelFixture`/`TestExpertParallelFixtureFourRanks`
 run 2 and 4 ranks in both modes (`GPUFull` off and on), and `TestExpertParallelGPUFullPrefixCache`
-covers the CPU-prefill-then-upload fallback for a reused prefix. The model's config is checked as `Experts=4`,
+covers prefix reuse uploading adopted blocks and prefilling the suffix on the device. The model's
+config is checked as `Experts=4`,
 `ExpertUsed=2` before either model opens.
 
 ### Memory and performance
@@ -2430,8 +2433,8 @@ The q, k, v and o projections are sharded by those local heads, each rank keeps 
 the KV cache, and the o partials are NCCL-all-reduced to the full attention output. RMSNorm, the
 residual and the full FFN are replicated on every rank (the FFN is duplicated compute, not an
 all-reduce). Prefill runs on the device with the same o all-reduce (`DevicePrefillDCP`); a
-prefix-indexed cache keeps the CPU prefill and uploads its KV split by KV head into each rank's
-local slots. Decode keeps the hidden row on the device and only downloads logits from rank 0.
+prefix-indexed cache uploads its adopted whole blocks into each rank's local slot split by KV
+head, runs the suffix on the device, and writes the new positions back into fresh host blocks. Decode keeps the hidden row on the device and only downloads logits from rank 0.
 
 `--gpu-devices 4,5 --parallel dcp --gpu-fast --gpu-full` selects it; the rank count must divide
 both Heads and KVHeads (2 or 4 for a model with enough heads) and `libnccl.so.2` is required. The

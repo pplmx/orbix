@@ -362,3 +362,110 @@ func TestGPUMatVecManyRejectsNilFirstTarget(t *testing.T) {
 		t.Fatalf("FastMatVecMany error = %v, want target 0", err)
 	}
 }
+
+// TestDeviceAttentionKVUploadDownloadRoundTrip pins the device KV copy helpers: rows uploaded for
+// one sequence, layer and KV head must download back unchanged, and another sequence's rows must
+// stay isolated. It uses a tiny attention-enabled state so it runs on one GPU in about a second.
+func TestDeviceAttentionKVUploadDownloadRoundTrip(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	const hidden, heads, kvHeads, headDim, layers, maxPos, ffn = 32, 2, 1, 16, 1, 16, 64
+	gpu := openTestGPU(t)
+	mk := func(rows, cols int, seed int) *qmat.Matrix {
+		data := make([]float32, rows*cols)
+		for i := range data {
+			data[i] = float32((i*7+seed)%19-9) * 0.01
+		}
+		m, err := qmat.NewFloat32(rows, cols, data)
+		if err != nil {
+			t.Fatalf("NewFloat32: %v", err)
+		}
+		return m
+	}
+	qkv, err := gpu.UploadFastGroup([]*qmat.Matrix{
+		mk(heads*headDim, hidden, 1),
+		mk(kvHeads*headDim, hidden, 2),
+		mk(kvHeads*headDim, hidden, 3),
+	})
+	if err != nil {
+		t.Fatalf("UploadFastGroup qkv: %v", err)
+	}
+	o := mk(hidden, heads*headDim, 4)
+	gateUp, err := gpu.UploadFastGroup([]*qmat.Matrix{
+		mk(ffn, hidden, 5),
+		mk(ffn, hidden, 6),
+	})
+	if err != nil {
+		t.Fatalf("UploadFastGroup gateUp: %v", err)
+	}
+	down := mk(hidden, ffn, 7)
+	lmHead := mk(8, hidden, 8)
+	if err := gpu.UploadFast([]*qmat.Matrix{o, down, lmHead}); err != nil {
+		t.Fatalf("UploadFast: %v", err)
+	}
+	layer := qmat.DeviceAttentionLayer{
+		QKV: qkv, O: o, GateUp: gateUp, Down: down,
+		AttnNorm: make([]float32, hidden), FFNNorm: make([]float32, hidden),
+	}
+	for i := range layer.AttnNorm {
+		layer.AttnNorm[i] = 1
+		layer.FFNNorm[i] = 1
+	}
+	cfg := qmat.DeviceAttentionConfig{
+		Layers: layers, Hidden: hidden, Heads: heads, KVHeads: kvHeads, HeadDim: headDim,
+		RopeDim: headDim, FFN: ffn, MaxPos: maxPos, MaxSeqs: 2,
+		Scale: 1.0 / 4.0, Epsilon: 1e-5, Final: true, VocabSize: 8, LMHead: lmHead,
+		OutputNorm: make([]float32, hidden),
+	}
+	for i := range cfg.OutputNorm {
+		cfg.OutputNorm[i] = 1
+	}
+	if err := gpu.InitDeviceAttention(cfg, []qmat.DeviceAttentionLayer{layer}); err != nil {
+		t.Fatalf("InitDeviceAttention: %v", err)
+	}
+	const n = 5
+	k := make([]float32, n*headDim)
+	v := make([]float32, n*headDim)
+	for i := range k {
+		k[i] = float32(i+1) * 0.25
+		v[i] = float32(i+1) * -0.5
+	}
+	if err := gpu.UploadDeviceKV(0, 0, 0, k, v, n); err != nil {
+		t.Fatalf("UploadDeviceKV: %v", err)
+	}
+	other := make([]float32, n*headDim)
+	for i := range other {
+		other[i] = -99
+	}
+	if err := gpu.UploadDeviceKV(1, 0, 0, other, other, n); err != nil {
+		t.Fatalf("UploadDeviceKV seq 1: %v", err)
+	}
+	for _, start := range []int{0, 2} {
+		count := n - start
+		gotK, gotV, err := gpu.DownloadDeviceKV(0, 0, 0, start, count)
+		if err != nil {
+			t.Fatalf("DownloadDeviceKV start %d: %v", start, err)
+		}
+		for i := range count * headDim {
+			if gotK[i] != k[start*headDim+i] {
+				t.Fatalf("start %d K[%d] = %v, want %v", start, i, gotK[i], k[start*headDim+i])
+			}
+			if gotV[i] != v[start*headDim+i] {
+				t.Fatalf("start %d V[%d] = %v, want %v", start, i, gotV[i], v[start*headDim+i])
+			}
+		}
+	}
+	gotK, _, err := gpu.DownloadDeviceKV(1, 0, 0, 0, n)
+	if err != nil {
+		t.Fatalf("DownloadDeviceKV seq 1: %v", err)
+	}
+	for i, want := range other {
+		if gotK[i] != want {
+			t.Fatalf("seq 1 K[%d] = %v, want %v", i, gotK[i], want)
+		}
+	}
+	if _, _, err := gpu.DownloadDeviceKV(0, 0, 0, maxPos-1, 2); err == nil {
+		t.Fatal("DownloadDeviceKV accepted a range past MaxPos")
+	}
+}

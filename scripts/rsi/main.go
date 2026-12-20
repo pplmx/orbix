@@ -58,7 +58,7 @@ func printUsage(w *os.File) {
 	_, _ = fmt.Fprintf(w, `rsi - local experiment ledger for Orbix
 
 Usage:
-  rsi preflight [--ledger dir] [--require-idle-gpus N] [--models]
+  rsi preflight [--ledger dir] [--require-idle-gpus N] [--require-idle-devices LIST] [--models] [--quiet]
   rsi run --label NAME [--kind test|benchmark|experiment] [--hypothesis TEXT]
           [--notes TEXT] [--tag TAG ...] [--ledger dir] [--timeout-minutes N]
           -- COMMAND [ARGS...]
@@ -97,8 +97,15 @@ func cmdPreflight(args []string, stdout, stderr *os.File) int {
 	fs.SetOutput(stderr)
 	ledgerDir := fs.String("ledger", defaultLedgerDir(), "ledger directory")
 	requireIdle := fs.Int("require-idle-gpus", 0, "fail unless at least N GPUs are idle")
+	requireDevices := fs.String("require-idle-devices", "", "fail unless these comma-separated GPU indices are idle")
 	withModels := fs.Bool("models", false, "hash configured model checkpoints")
+	quiet := fs.Bool("quiet", false, "suppress the JSON environment on stdout")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	indices, err := ParseDeviceList(*requireDevices)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "rsi preflight: --require-idle-devices: %v\n", err)
 		return 2
 	}
 	if _, err := openLedger(*ledgerDir); err != nil {
@@ -111,18 +118,24 @@ func cmdPreflight(args []string, stdout, stderr *os.File) int {
 		return 1
 	}
 	env := ProbeEnvironment(context.Background(), cwd, *withModels)
-	enc := json.NewEncoder(stdout)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(env); err != nil {
-		_, _ = fmt.Fprintf(stderr, "rsi preflight: %v\n", err)
-		return 1
+	if !*quiet {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(env); err != nil {
+			_, _ = fmt.Fprintf(stderr, "rsi preflight: %v\n", err)
+			return 1
+		}
 	}
 	if env.GPUAvailable {
 		if msg := IdleGPUError(env.GPUs, *requireIdle); msg != "" {
 			_, _ = fmt.Fprintf(stderr, "rsi preflight: %s\n", msg)
 			return 1
 		}
-	} else if *requireIdle > 0 {
+		if msg := IdleDeviceError(env.GPUs, indices); msg != "" {
+			_, _ = fmt.Fprintf(stderr, "rsi preflight: %s\n", msg)
+			return 1
+		}
+	} else if *requireIdle > 0 || len(indices) > 0 {
 		_, _ = fmt.Fprintf(stderr, "rsi preflight: no GPU available (%s)\n", env.GPUError)
 		return 1
 	}

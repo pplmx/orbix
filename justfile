@@ -54,6 +54,11 @@ GATES := PATH_GATES + " ORBIX_CUDA_DEVICE ORBIX_PP_DEVICES ORBIX_QUANTIZED"
 # here. `gpu-image` forwards them to the build and to the verifier so both see the same image.
 PODMAN_STORE_ARGS := env("PODMAN_STORE_ARGS", "")
 
+# `gpu-test` refuses to start on a host whose configured cards are busy, because the suite's
+# timings and correctness are then measured against another workload. Set ORBIX_GPU_PREFLIGHT=0
+# to skip the check; hosts without nvidia-smi skip it automatically so GPU-less suites still skip.
+GPU_PREFLIGHT := env("ORBIX_GPU_PREFLIGHT", "1")
+
 # The local gate. `just` with no arguments runs this.
 default: check
 
@@ -432,6 +437,11 @@ gpu-test:
     @# single-device card.
     @# -timeout 25m is required in practice: the default 10m fires on the 4k/8k CPU reference
     @# prefills, which is a test-runner timeout, not a failure.
+    @if [ "{{ GPU_PREFLIGHT }}" != "0" ] && command -v nvidia-smi >/dev/null 2>&1; then \
+        devices="${ORBIX_PP_DEVICES:-4,5,6,7}"; \
+        single="${ORBIX_CUDA_DEVICE:-0}"; \
+        go run ./scripts/rsi preflight --quiet --require-idle-devices "$devices,$single"; \
+    fi
     go test -count=1 -timeout 25m -v \
         -run 'Test(PipelineParallel|DecodeContextParallel|ExpertParallel|TensorParallel|PrefillContextParallel|DevicePrefixCache|GPUFull|GPUDevice|GPUFast|GPUQuantized|QuantizedMatchesWidenedOnRealModel|QuantizedLoadIsSmallerOnRealModel|DecodeStepSingleRowMatchesWidenedOnRealModel)' \
         ./internal/llama

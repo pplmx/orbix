@@ -61,8 +61,9 @@ var ModelEnvVars = []string{"MODEL", "ORBIX_MODEL", "ORBIX_EP_MODEL"}
 // ledger file.
 var TrackedEnvVars = []string{
 	"MODEL", "ORBIX_MODEL", "ORBIX_CUDA_DEVICE", "ORBIX_PP_DEVICES", "ORBIX_EP_MODEL",
-	"ORBIX_CUDA_LIB_DIR", "ORBIX_CUBLAS_LIB", "ORBIX_NCCL_LIB", "ORBIX_BENCH_BATCH",
-	"ORBIX_BENCH_WORKERS", "CGO_ENABLED", "CUDA_VISIBLE_DEVICES",
+	"ORBIX_EP_RANKS", "ORBIX_CUDA_LIB_DIR", "ORBIX_CUBLAS_LIB", "ORBIX_NCCL_LIB",
+	"ORBIX_BENCH_BATCH", "ORBIX_BENCH_WORKERS", "ORBIX_TP_PROFILE", "ORBIX_PREFILL_PROFILE",
+	"CGO_ENABLED", "CUDA_VISIBLE_DEVICES",
 }
 
 // ProbeGpus runs nvidia-smi. A host without the tool or driver is not an error for preflight:
@@ -161,11 +162,16 @@ func GitState(dir string) (commit, branch string, dirty bool) {
 }
 
 // ProbeModels stats and hashes the checkpoint selectors that are set. Hashing is only done for
-// files that exist; a set-but-missing path is still recorded so a skip is explainable.
-func ProbeModels() []ModelFile {
+// files that exist; a set-but-missing path is still recorded so a skip is explainable. values
+// is the effective environment the run's command will see, which may include assignments from
+// an explicit env wrapper that the rsi process itself did not inherit.
+func ProbeModels(values map[string]string) []ModelFile {
+	if values == nil {
+		values = currentEnv()
+	}
 	var out []ModelFile
 	for _, name := range ModelEnvVars {
-		path := os.Getenv(name)
+		path := values[name]
 		if path == "" {
 			continue
 		}
@@ -177,6 +183,38 @@ func ProbeModels() []ModelFile {
 			}
 		}
 		out = append(out, m)
+	}
+	return out
+}
+
+func currentEnv() map[string]string {
+	out := make(map[string]string)
+	for _, name := range TrackedEnvVars {
+		if v, ok := os.LookupEnv(name); ok && v != "" {
+			out[name] = v
+		}
+	}
+	return out
+}
+
+// CommandEnvAssignments returns the leading KEY=VALUE assignments of an `env` command, e.g.
+// env CGO_ENABLED=0 MODEL=/path go test ... . This is how the documented RSI commands pass their
+// settings, so the record must see them even though the rsi process does not inherit them.
+// Non-env commands, env options, and trailing command arguments are ignored.
+func CommandEnvAssignments(command []string) map[string]string {
+	out := make(map[string]string)
+	if len(command) == 0 || command[0] != "env" {
+		return out
+	}
+	for _, arg := range command[1:] {
+		if arg == "" || arg[0] == '-' || !strings.Contains(arg, "=") {
+			break
+		}
+		name, value, _ := strings.Cut(arg, "=")
+		if name == "" || strings.ContainsAny(name, " /") {
+			break
+		}
+		out[name] = value
 	}
 	return out
 }
@@ -197,12 +235,7 @@ func ProbeEnvironment(ctx context.Context, dir string, withModels bool) Environm
 		env.Hostname = host
 	}
 	env.GitCommit, env.GitBranch, env.GitDirty = GitState(dir)
-	env.Env = make(map[string]string)
-	for _, name := range TrackedEnvVars {
-		if v, ok := os.LookupEnv(name); ok && v != "" {
-			env.Env[name] = v
-		}
-	}
+	env.Env = currentEnv()
 	gpus, err := ProbeGpus(ctx)
 	if err != nil {
 		env.GPUError = err.Error()
@@ -211,9 +244,110 @@ func ProbeEnvironment(ctx context.Context, dir string, withModels bool) Environm
 		env.GPUs = gpus
 	}
 	if withModels {
-		env.Models = ProbeModels()
+		env.Models = ProbeModels(env.Env)
 	}
 	return env
+}
+
+// MergeCommandEnv overlays an env command's leading assignments onto a probed environment for
+// the tracked variables, then refreshes the checkpoint fingerprints from the merged values. It
+// returns the merged environment; env is not modified in place.
+func MergeCommandEnv(env Environment, command []string) Environment {
+	assignments := CommandEnvAssignments(command)
+	if len(assignments) == 0 {
+		return env
+	}
+	merged := make(map[string]string, len(env.Env)+len(assignments))
+	for k, v := range env.Env {
+		merged[k] = v
+	}
+	for name, value := range assignments {
+		if _, tracked := trackedEnvSet()[name]; tracked {
+			merged[name] = value
+		}
+	}
+	env.Env = merged
+	env.Models = ProbeModels(merged)
+	return env
+}
+
+func trackedEnvSet() map[string]struct{} {
+	out := make(map[string]struct{}, len(TrackedEnvVars))
+	for _, name := range TrackedEnvVars {
+		out[name] = struct{}{}
+	}
+	return out
+}
+
+// ParseDeviceList parses a comma-separated GPU index list such as "0,1,2". It trims spaces,
+// drops duplicates while keeping first-seen order, and rejects empty, negative or non-numeric
+// entries so a typo is an error rather than a subtly narrower check.
+func ParseDeviceList(spec string) ([]int, error) {
+	if strings.TrimSpace(spec) == "" {
+		return nil, nil
+	}
+	seen := make(map[int]bool)
+	var out []int
+	for _, field := range strings.Split(spec, ",") {
+		field = strings.TrimSpace(field)
+		if field == "" {
+			return nil, fmt.Errorf("empty GPU index in %q", spec)
+		}
+		index, err := strconv.Atoi(field)
+		if err != nil || index < 0 {
+			return nil, fmt.Errorf("bad GPU index %q in %q", field, spec)
+		}
+		if seen[index] {
+			continue
+		}
+		seen[index] = true
+		out = append(out, index)
+	}
+	return out, nil
+}
+
+// IdleDeviceError describes why the listed GPU indices are not all idle, or "" when they are.
+// It names missing and busy indices with their memory and utilization so a wrong device list is
+// distinguishable from a busy card.
+func IdleDeviceError(gpus []GPU, indices []int) string {
+	if len(indices) == 0 {
+		return ""
+	}
+	byIndex := make(map[int]GPU, len(gpus))
+	for _, g := range gpus {
+		byIndex[g.Index] = g
+	}
+	var missing, busy []string
+	for _, index := range indices {
+		g, ok := byIndex[index]
+		if !ok {
+			missing = append(missing, strconv.Itoa(index))
+			continue
+		}
+		if g.MemoryUsed == 0 && g.Utilization == 0 {
+			continue
+		}
+		busy = append(busy, fmt.Sprintf("%d(%dMiB,%d%%)", g.Index, g.MemoryUsed, g.Utilization))
+	}
+	if len(missing) == 0 && len(busy) == 0 {
+		return ""
+	}
+	var parts []string
+	if len(missing) > 0 {
+		parts = append(parts, "missing "+strings.Join(missing, " "))
+	}
+	if len(busy) > 0 {
+		parts = append(parts, "busy "+strings.Join(busy, " "))
+	}
+	return fmt.Sprintf("required GPU(s) %s not idle: %s", formatDeviceList(indices), strings.Join(parts, "; "))
+}
+
+func formatDeviceList(indices []int) string {
+	parts := make([]string, len(indices))
+	for i, index := range indices {
+		parts[i] = strconv.Itoa(index)
+	}
+	return strings.Join(parts, ",")
 }
 
 // IdleGPUError describes why the host does not have n idle cards, or "" when it does. A card is

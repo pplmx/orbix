@@ -66,7 +66,7 @@ func executeRun(opts runOptions) (string, int, error) {
 	if err != nil {
 		return "", 1, fmt.Errorf("rsi run: getwd: %w", err)
 	}
-	env := ProbeEnvironment(context.Background(), cwd, true)
+	env := MergeCommandEnv(ProbeEnvironment(context.Background(), cwd, true), opts.command)
 
 	timeout := time.Duration(opts.timeoutMinutes) * time.Minute
 	ctx := context.Background()

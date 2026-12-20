@@ -19,6 +19,10 @@ modified by a run, so the ledger can be deleted without losing source.
 # Check that the machine really has the cards the experiment needs.
 go run ./scripts/rsi preflight --require-idle-gpus 8 --models
 
+# Fail unless the specific device list is idle (the form `just gpu-test` uses).
+ORBIX_PP_DEVICES=0,1,2,3 ORBIX_CUDA_DEVICE=0 \
+go run ./scripts/rsi preflight --quiet --require-idle-devices "$ORBIX_PP_DEVICES,$ORBIX_CUDA_DEVICE"
+
 # Record a real-model correctness run on all eight A100s.
 MODEL=/tmp/orbix-models/qwen2.5-0.5b-instruct-q4_0.gguf \
 ORBIX_EP_MODEL=/tmp/orbix-models/tiny-mixtral-q8.gguf \
@@ -53,11 +57,19 @@ A PASS requires all of:
 - each side has at least two samples, so a single -benchtime point is INCONCLUSIVE;
 - the median delta is larger than the larger of the two observed min-max spreads;
 - the relative gain reaches `--min-gain` in the requested direction;
-- the GPU model set and the command are the same and neither tree was dirty.
+- the GPU model set and the command are the same, no record's opening GPU sample shows a busy
+  card, the checkpoint fingerprints match (by SHA-256 when both records have one, by path and
+  size for legacy records without models metadata), and neither tree was dirty.
 
 Anything else is FAIL (candidate is not better) or INCONCLUSIVE (not comparable or inside the
 noise). Warnings name the mismatch. This is deliberately conservative: a faster number from a
 cold card or another workload is not a candidate win.
+
+`rsi run` captures settings passed through the documented `env KEY=VALUE ...` form into the
+record's `environment.env` and hashes those checkpoint paths; a record saved under an existing id
+is refused rather than overwritten. `just gpu-test` runs `rsi preflight --quiet
+--require-idle-devices` over the configured device lists before the suite and can be skipped with
+`ORBIX_GPU_PREFLIGHT=0`; a host without `nvidia-smi` skips the check automatically.
 
 ## Recorded run fields
 

@@ -90,6 +90,12 @@ func compareRecords(baseline, candidate Record, metricKey, direction string, min
 	if !sameGPUModel(baseline, candidate) {
 		warnings = append(warnings, "GPU model set differs between records")
 	}
+	if !gpusIdleAtStart(baseline.Environment) || !gpusIdleAtStart(candidate.Environment) {
+		warnings = append(warnings, "a record was taken with busy GPUs")
+	}
+	if !sameModelFiles(baseline.Environment.Models, candidate.Environment.Models) {
+		warnings = append(warnings, "model checkpoints differ between records")
+	}
 	if len(baseline.Command) != len(candidate.Command) {
 		warnings = append(warnings, "command differs between records; metrics may not be comparable")
 	} else {
@@ -156,6 +162,55 @@ func sameGPUModel(a, b Record) bool {
 	}
 	for i := range a.Environment.GPUs {
 		if a.Environment.GPUs[i].Name != b.Environment.GPUs[i].Name {
+			return false
+		}
+	}
+	return true
+}
+
+// gpusIdleAtStart reports whether every card in the record's opening sample had zero memory and
+// zero utilization. Preflight now refuses to start a GPU run on a busy card, but legacy records
+// may predate that check and must not be compared as if the machine had been idle. A record with
+// no GPU availability (no nvidia-smi) has no busy card to report.
+func gpusIdleAtStart(env Environment) bool {
+	if !env.GPUAvailable {
+		return true
+	}
+	for _, g := range env.GPUs {
+		if g.MemoryUsed != 0 || g.Utilization != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// sameModelFiles compares the checkpoint fingerprints two records saw. Empty metadata on both
+// sides is comparable (legacy records); differing environments, sizes or SHA-256 digests are not.
+// When both hashes are present they are compared instead of paths, so the same checkpoint at two
+// local paths is not mistaken for a mismatch.
+func sameModelFiles(a, b []ModelFile) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	if len(a) != len(b) {
+		return false
+	}
+	byEnv := make(map[string]ModelFile, len(b))
+	for _, m := range b {
+		byEnv[m.Env] = m
+	}
+	for _, left := range a {
+		right, ok := byEnv[left.Env]
+		if !ok {
+			return false
+		}
+		if left.Hash != "" && right.Hash != "" {
+			if left.Hash != right.Hash {
+				return false
+			}
+			continue
+		}
+		if left.Path != right.Path || left.Size != right.Size {
 			return false
 		}
 	}

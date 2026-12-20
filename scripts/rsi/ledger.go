@@ -87,10 +87,26 @@ func (l *Ledger) NewRecordID(label string, now time.Time) string {
 	}
 }
 
-// Save writes the record JSON atomically via a temp file in the same directory.
+// validRecordID reports whether id is a plain file name inside the records directory. Path
+// separators and dot segments are rejected so a caller cannot read or write outside the ledger.
+func validRecordID(id string) bool {
+	return id != "" && !strings.ContainsAny(id, `/\`) && id != "." && id != ".."
+}
+
+// Save writes the record JSON atomically via a temp file in the same directory. An existing
+// record is never overwritten: records are the ledger's immutable evidence, so a duplicate id is
+// an error rather than a silent replacement.
 func (l *Ledger) Save(rec Record) error {
+	if !validRecordID(rec.ID) {
+		return fmt.Errorf("rsi: invalid record id %q", rec.ID)
+	}
 	if err := ensureDir(l.recordsDir()); err != nil {
 		return err
+	}
+	if _, err := os.Stat(l.recordPath(rec.ID)); err == nil {
+		return fmt.Errorf("rsi: record %s already exists", rec.ID)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("rsi: check record %s: %w", rec.ID, err)
 	}
 	data, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
@@ -119,7 +135,7 @@ func (l *Ledger) Save(rec Record) error {
 // Load reads one record by id. The id must be a file name in the records directory; path
 // separators are rejected so a caller cannot read outside the ledger.
 func (l *Ledger) Load(id string) (Record, error) {
-	if id == "" || strings.ContainsAny(id, `/\`) || id == "." || id == ".." {
+	if !validRecordID(id) {
 		return Record{}, fmt.Errorf("rsi: invalid record id %q", id)
 	}
 	data, err := os.ReadFile(l.recordPath(id))

@@ -317,3 +317,159 @@ func TestParseSkipsNoBenchmarkSuffix(t *testing.T) {
 		t.Fatalf("name = %q, want BenchmarkSolo", metrics[0].Name)
 	}
 }
+
+// TestLedgerRefusesOverwrite pins the immutability contract: saving a second record under an
+// existing id fails, leaves the original bytes intact, and a traversal id is rejected before any
+// file is written.
+func TestLedgerRefusesOverwrite(t *testing.T) {
+	ledger, err := openLedger(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := Record{ID: "keep", CreatedAt: "2026-12-17T00:00:00Z", Label: "first"}
+	if err := ledger.Save(first); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(ledger.recordPath("keep"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := first
+	second.Label = "second"
+	if err := ledger.Save(second); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("overwrite error = %v, want already exists", err)
+	}
+	after, err := os.ReadFile(ledger.recordPath("keep"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Fatal("existing record bytes changed after a refused overwrite")
+	}
+	for _, bad := range []string{"", "../escape", "a/b", ".."} {
+		if err := ledger.Save(Record{ID: bad}); err == nil || !strings.Contains(err.Error(), "invalid record id") {
+			t.Errorf("Save(%q) error = %v, want invalid record id", bad, err)
+		}
+	}
+}
+
+// TestParseDeviceList checks the explicit GPU list: spaces and duplicates are handled, and an
+// empty, negative or non-numeric entry is an error rather than a silently shorter list.
+func TestParseDeviceList(t *testing.T) {
+	got, err := ParseDeviceList(" 2, 0,2, 5 ")
+	if err != nil {
+		t.Fatalf("ParseDeviceList: %v", err)
+	}
+	if len(got) != 3 || got[0] != 2 || got[1] != 0 || got[2] != 5 {
+		t.Fatalf("ParseDeviceList = %v, want [2 0 5]", got)
+	}
+	if got, err := ParseDeviceList(""); err != nil || len(got) != 0 {
+		t.Fatalf("empty list = %v, %v; want nil, nil", got, err)
+	}
+	for _, spec := range []string{"0,,1", "-1", "x", "1,"} {
+		if _, err := ParseDeviceList(spec); err == nil {
+			t.Errorf("ParseDeviceList(%q) succeeded, want an error", spec)
+		}
+	}
+}
+
+// TestIdleDeviceError checks the per-index preflight: a missing card and a busy card are named
+// separately, and a list where every index is idle passes.
+func TestIdleDeviceError(t *testing.T) {
+	gpus := []GPU{
+		{Index: 0, Name: "A100", MemoryUsed: 0, Utilization: 0},
+		{Index: 1, Name: "A100", MemoryUsed: 1024, Utilization: 0},
+		{Index: 2, Name: "A100", MemoryUsed: 0, Utilization: 77},
+	}
+	if msg := IdleDeviceError(gpus, []int{0}); msg != "" {
+		t.Fatalf("idle device 0 reported %q", msg)
+	}
+	msg := IdleDeviceError(gpus, []int{0, 1, 2, 7})
+	for _, want := range []string{"required GPU(s) 0,1,2,7", "missing 7", "1(1024MiB,0%)", "2(0MiB,77%)"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("message %q missing %q", msg, want)
+		}
+	}
+	if msg := IdleDeviceError(gpus, nil); msg != "" {
+		t.Errorf("empty index list reported %q", msg)
+	}
+}
+
+// TestCompareFlagsBusyGPUsAndModelMismatch covers the preflight-era comparability guards: a
+// record captured while a card was busy, or against a different checkpoint fingerprint, must not
+// become a PASS even when the numbers look better.
+func TestCompareFlagsBusyGPUsAndModelMismatch(t *testing.T) {
+	base := recordWithSample("base", 100)
+	base.Environment.Models = []ModelFile{{Env: "MODEL", Path: "/models/a.gguf", Size: 10, Hash: "aaaa"}}
+	busy := recordWithSample("busy", 120)
+	busy.Environment.Models = base.Environment.Models
+	busy.Environment.GPUs = []GPU{{Name: "A100", MemoryUsed: 2048}}
+	got := compareRecords(base, busy, "X tok/s", "maximize", 0)
+	if got.Verdict != VerdictInconclusive || !containsWarning(got.Warnings, "busy GPUs") {
+		t.Fatalf("busy-GPU verdict = %s, warnings = %v", got.Verdict, got.Warnings)
+	}
+
+	moved := recordWithSample("moved", 120)
+	moved.Environment.Models = []ModelFile{{Env: "MODEL", Path: "/elsewhere/a.gguf", Size: 10, Hash: "aaaa"}}
+	if got := compareRecords(base, moved, "X tok/s", "maximize", 0); got.Verdict != VerdictPass {
+		t.Fatalf("same hash at a different path should stay comparable: %s (%s)", got.Verdict, got.Reason)
+	}
+	other := recordWithSample("other", 120)
+	other.Environment.Models = []ModelFile{{Env: "MODEL", Path: "/models/a.gguf", Size: 10, Hash: "bbbb"}}
+	got = compareRecords(base, other, "X tok/s", "maximize", 0)
+	if got.Verdict != VerdictInconclusive || !containsWarning(got.Warnings, "model checkpoints differ") {
+		t.Fatalf("model-mismatch verdict = %s, warnings = %v", got.Verdict, got.Warnings)
+	}
+}
+
+func containsWarning(warnings []string, want string) bool {
+	for _, w := range warnings {
+		if strings.Contains(w, want) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestCommandEnvAssignments covers the documented `env KEY=VALUE ... command` form: leading
+// assignments are captured, an option or the command itself stops the parse, and a plain
+// command returns nothing.
+func TestCommandEnvAssignments(t *testing.T) {
+	got := CommandEnvAssignments([]string{"env", "CGO_ENABLED=0", "MODEL=/tmp/a.gguf", "ORBIX_EP_RANKS=4", "go", "test", "MODEL=late"})
+	if got["CGO_ENABLED"] != "0" || got["MODEL"] != "/tmp/a.gguf" || got["ORBIX_EP_RANKS"] != "4" {
+		t.Fatalf("assignments = %v", got)
+	}
+	if _, ok := got["late"]; ok {
+		t.Fatalf("assignments leaked past the command: %v", got)
+	}
+	if got := CommandEnvAssignments([]string{"go", "test"}); len(got) != 0 {
+		t.Fatalf("plain command produced %v", got)
+	}
+	if got := CommandEnvAssignments([]string{"env", "-i", "MODEL=/tmp/a.gguf", "go", "test"}); len(got) != 0 {
+		t.Fatalf("env option produced %v", got)
+	}
+}
+
+// TestMergeCommandEnvCapturesWrappedSettings pins the gap the earlier records had: the documented
+// commands pass MODEL and ORBIX_* through an `env` wrapper, so the record must see those values
+// and hash the checkpoint even though the rsi process never inherited them.
+func TestMergeCommandEnvCapturesWrappedSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "model.gguf")
+	if err := os.WriteFile(path, []byte("checkpoint bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := Environment{Env: map[string]string{"CGO_ENABLED": "0"}}
+	merged := MergeCommandEnv(env, []string{"env", "MODEL=" + path, "ORBIX_BENCH_BATCH=8", "go", "test"})
+	if merged.Env["MODEL"] != path || merged.Env["ORBIX_BENCH_BATCH"] != "8" {
+		t.Fatalf("merged env = %v", merged.Env)
+	}
+	if _, leaked := merged.Env["go"]; leaked {
+		t.Fatalf("merged env captured the command: %v", merged.Env)
+	}
+	if len(merged.Models) != 1 || merged.Models[0].Env != "MODEL" || merged.Models[0].Hash == "" || merged.Models[0].Size != int64(len("checkpoint bytes")) {
+		t.Fatalf("models = %+v", merged.Models)
+	}
+	if env.Env["MODEL"] != "" {
+		t.Fatalf("MergeCommandEnv mutated its input: %v", env.Env)
+	}
+}

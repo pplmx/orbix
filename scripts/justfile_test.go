@@ -74,3 +74,31 @@ func TestJustSkipsSeparatesPathAndDeviceGates(t *testing.T) {
 		}
 	}
 }
+
+// TestJustGpuTestHasIdlePreflight pins the idle-GPU preflight in the gpu-test recipe. An earlier
+// version of the recipe ran tests on cards another workload was using, so the timing and memory
+// numbers were not comparable. The guard must run before the llama tests, cover the configured
+// device lists, and stay skippable for hosts with no nvidia-smi.
+func TestJustGpuTestHasIdlePreflight(t *testing.T) {
+	out := runJust(t, "--show", "gpu-test")
+	if !strings.Contains(out, `if [ "{{ GPU_PREFLIGHT }}" != "0" ] && command -v nvidia-smi >/dev/null 2>&1; then`) {
+		t.Fatalf("gpu-test has no env-gated nvidia-smi preflight:\n%s", out)
+	}
+	for _, want := range []string{
+		`devices="${ORBIX_PP_DEVICES:-4,5,6,7}"`,
+		`single="${ORBIX_CUDA_DEVICE:-0}"`,
+		`go run ./scripts/rsi preflight --quiet --require-idle-devices "$devices,$single"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("gpu-test preflight missing %q:\n%s", want, out)
+		}
+	}
+	preflight := strings.Index(out, "rsi preflight")
+	llama := strings.Index(out, "./internal/llama")
+	if preflight < 0 || llama < 0 || preflight > llama {
+		t.Fatalf("preflight must run before the llama suite: preflight=%d llama=%d\n%s", preflight, llama, out)
+	}
+	if got := strings.TrimSpace(runJust(t, "--evaluate", "GPU_PREFLIGHT")); !strings.HasSuffix(got, `"1"`) && !strings.HasSuffix(got, "1") {
+		t.Fatalf("GPU_PREFLIGHT default = %q, want 1", got)
+	}
+}

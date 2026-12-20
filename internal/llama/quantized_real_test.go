@@ -2079,13 +2079,14 @@ func BenchmarkExpertParallel(b *testing.B) {
 	}
 	devices := gpuParallelDevices(b, 2)[:2]
 	batch := decodeBatchSize(b)
-	for _, mode := range []string{"cpu", "ep2"} {
+	for _, mode := range []string{"cpu", "ep2", "ep2-full"} {
 		b.Run(fmt.Sprintf("%s/batch=%d", mode, batch), func(b *testing.B) {
 			opts := Options{Workers: 32, QuantizedWeights: true}
-			if mode == "ep2" {
+			if mode != "cpu" {
 				opts.GPUFast = true
 				opts.GPUDevices = devices
 				opts.Parallel = "ep"
+				opts.GPUFull = mode == "ep2-full"
 			}
 			m, err := NewWithOptions(path, opts)
 			if err != nil {
@@ -2715,13 +2716,14 @@ func BenchmarkExpertParallelPrefill(b *testing.B) {
 	}
 	devices := gpuParallelDevices(b, 2)[:2]
 	const promptLen = 64
-	for _, mode := range []string{"cpu", "ep2"} {
+	for _, mode := range []string{"cpu", "ep2", "ep2-full"} {
 		b.Run(mode, func(b *testing.B) {
 			opts := Options{Workers: 32, QuantizedWeights: true}
-			if mode == "ep2" {
+			if mode != "cpu" {
 				opts.GPUFast = true
 				opts.GPUDevices = devices
 				opts.Parallel = "ep"
+				opts.GPUFull = mode == "ep2-full"
 			}
 			m, err := NewWithOptions(path, opts)
 			if err != nil {

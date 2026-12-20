@@ -185,9 +185,12 @@ TinyMixtral 真模型测试会 skip。
   一 rank 一 expert）与 `TestExpertParallelHostFallback` 通过。
 - `TestExpertFFNExchangeNCCLMatchesLocalBatches` 是真实 NCCL 路径；无 NCCL 回退由子进程
   `TestExpertParallelHostFallback` 用缺失 `ORBIX_NCCL_LIB` 覆盖。
-- 带真实 Qwen 模型的完整 `just gpu-test` 在本次文档更新时**没有重新跑**；上一份完整真模型 GPU
-  记录是 2026-12-15（见 `docs/performance.md`），之后又合并了 TP/EP 多批改动。接手后先按上面的
-  带 `MODEL` 命令完整跑一次，再更新性能记录。
+- 2026-12-20 已在 8 张空闲 A100 上重跑带真实模型的完整
+  `MODEL=... ORBIX_EP_MODEL=... ORBIX_CUDA_DEVICE=0 ORBIX_PP_DEVICES=0,1,2,3,4,5,6,7 just gpu-test`，
+  退出码 0：internal/llama 1432.0s、internal/cuda 8.3s、internal/cublas 3.7s、internal/qmat
+  13.8s；0 skip、88 个顶层 PASS，包含 PP8/TP8、GPUFull、EP2/EP4 合成 fixture、真 Qwen 与真
+  TinyMixtral、DCP 长上下文、PCP2 和 NCCL EP 交换。日志在 `/tmp/gpu-test-full.log`（临时文件，
+  不入库）。
 
 `just skips` 已改为带 `-timeout 25m` 运行全套测试（与 `just gpu-test` 一致），并且只对
 checkpoint 路径型门禁做相对路径诊断；`ORBIX_CUDA_DEVICE`、`ORBIX_PP_DEVICES`、

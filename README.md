@@ -138,6 +138,7 @@ read to do something, what you look things up in, and what records how a decisio
 | -------------------------------------------- | ------------------------------------------------------------ |
 | [Architecture](docs/architecture.md)         | How the layers fit, the interfaces, and the reading order    |
 | [Performance](docs/performance.md)           | What the numbers are, the roadmap, and the design principles |
+| [Roadmap](docs/roadmap.md)                   | The GPU, model, scheduling and delivery work after v1.0      |
 | [Modern Go](docs/modern-go.md)               | Which newer language features are used, when to adopt one    |
 | [Invariants](docs/invariants.md)             | The properties the code relies on, and how each is checked   |
 | [External lessons](docs/external-lessons.md) | What goinfer and yzma teach about GPU boundaries             |
@@ -166,6 +167,7 @@ read to do something, what you look things up in, and what records how a decisio
 | [Contributing](CONTRIBUTING.md)                | Build commands, the gates, and the constraints CI enforces |
 | [Changelog](CHANGELOG.md)                      | What changed in each release                               |
 | [Local RSI ledger](docs/rsi.md)                | Recording and comparing local GPU experiments              |
+| [Handover](handover.md)                        | Current GPU/parallel state and how to resume the work      |
 
 ## At a glance
 

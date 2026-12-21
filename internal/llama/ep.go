@@ -3,7 +3,6 @@ package llama
 import (
 	"cmp"
 	"fmt"
-	"math"
 	"slices"
 	"sync"
 
@@ -80,6 +79,17 @@ func (m *Model) enableEP(devices []int, full bool) error {
 			owner[e] = r
 			local[e] = e - starts[r]
 		}
+	}
+	needs := make([]gpuMemoryNeed, len(devices))
+	for r, dev := range devices {
+		needs[r] = gpuMemoryNeed{
+			label:  fmt.Sprintf("EP rank %d", r),
+			device: dev,
+			use:    m.epRankUse(r, widths, full),
+		}
+	}
+	if err := checkGPUPreflight(needs); err != nil {
+		return err
 	}
 	ranks := make([]*qmat.GPU, 0, len(devices))
 	dense := make([]*qmat.Matrix, 0, cfg.Layers*4+1)
@@ -532,25 +542,10 @@ func (m *Model) initEPAttention(ranks []*qmat.GPU) error {
 			VBias:        layer.vBias,
 		}
 	}
-	if err := ranks[0].InitDeviceAttention(qmat.DeviceAttentionConfig{
-		Layers:    cfg.Layers,
-		Hidden:    cfg.Hidden,
-		VocabSize: cfg.VocabSize,
-		Heads:     cfg.Heads,
-		KVHeads:   cfg.KVHeads,
-		HeadDim:   cfg.HeadDim,
-		RopeDim:   cfg.RopeDim,
-		FFN:       cfg.FFN,
-		MaxPos:    cfg.ContextLen,
-		MaxSeqs:   deviceMaxSeqs,
-		Scale:     float32(1 / math.Sqrt(float64(cfg.HeadDim))),
-		Softcap:   cfg.AttnSoftcap,
-		PostNorms: cfg.PostNorms,
-		QKNorm:    cfg.QKNorm,
-		Epsilon:   cfg.RMSNormEps,
-		NeoX:      m.rope.layout == RopeNeox,
-		SkipFFN:   true,
-	}, layers); err != nil {
+	stageCfg := m.deviceAttentionConfig(cfg.Layers, cfg.Heads, cfg.KVHeads, false)
+	stageCfg.VocabSize = cfg.VocabSize
+	stageCfg.SkipFFN = true
+	if err := ranks[0].InitDeviceAttention(stageCfg, layers); err != nil {
 		return fmt.Errorf("llama: EP device attention: %w", err)
 	}
 	m.deviceAttention = true

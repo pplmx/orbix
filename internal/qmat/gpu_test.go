@@ -57,6 +57,32 @@ func testVector(cols int) []float32 {
 	return v
 }
 
+// TestProbeDeviceMemoryReleasesContext checks the load preflight's memory probe and that its
+// temporary context is closed: a leaked current context would make the second probe or the
+// worker that actually loads the model fail with "already current" on the same goroutine.
+func TestProbeDeviceMemoryReleasesContext(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("no CUDA driver or device available")
+	}
+	dev := testGPUDevice(t)
+	for i := range 2 {
+		free, total, err := qmat.ProbeDeviceMemory(dev)
+		if err != nil {
+			t.Fatalf("ProbeDeviceMemory %d: %v", i+1, err)
+		}
+		if total == 0 || free > total {
+			t.Fatalf("probe %d: free=%d total=%d, want 0 < total and free <= total", i+1, free, total)
+		}
+	}
+	gpu, err := qmat.OpenGPU(dev)
+	if err != nil {
+		t.Fatalf("OpenGPU after probes: %v", err)
+	}
+	if err := gpu.Close(); err != nil {
+		t.Fatalf("Close after probe: %v", err)
+	}
+}
+
 // TestGPUMatVecMatchesCPU is the device path's contract: the kernel must return the bits the CPU
 // row-dot path returns, for both formats and for shapes that do and do not fill a final block of
 // threads (37 rows is two partial blocks of 256).

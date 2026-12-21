@@ -131,6 +131,18 @@ GPU 测试 helper 在没有 CUDA 时 skip，而不是失败。
   行数；EP 逐层 attention 后 host 残差本来就是完整的。新增 `TestGPUFullEmbedMatchesCPU`、
   `TestParallelEmbedFixtures`（PP/TP/DCP）、`TestExpertParallelEmbedFixture`、
   `TestGPUFullEmbedPagedCache`。
+- 本轮 P3-6（GPU 加载前容量预检覆盖全部模式）：`qmat` 新增 `ProbeDeviceMemory`、
+  `DeviceMemoryUse`/`DeviceAttentionUse`/`Shortfall`（权重 + attention KV/scratch + 64 MiB
+  余量，并补齐 sharded vocab、output norm、post-norm、QK norm 估算），单卡、TP、EP、DCP、PP
+  在上传任何权重、打开各 rank worker 前逐 rank 探测空闲显存并预检；报错含模式/rank/device、
+  required/free MiB，查询失败则跳过预检交给真实分配报错。`deviceAttentionConfig` 统一各模式
+  配置，避免预检与 Init 漂移。
+  测试：`TestGPUPreflightSingleDeviceUse`/`TensorParallelUse`/`DecodeContextParallelUse`/
+  `PipelineParallelUse`/`ExpertParallelUse`、`TestGPUPreflightRefusesBeforeOpeningDevice`、
+  `TestGPUPreflightSkipsUnavailableProbe`、
+  `TestGPUPreflightEstimatesMatchUploadedBytes`，以及 qmat 的
+  `TestDeviceAttentionUseSplitsKVAndScratch`/`TestDeviceAttentionUseCountsOptionalBuffers`/
+  `TestDeviceMemoryUseShortfall`/`TestProbeDeviceMemoryReleasesContext`。
 
 ## 5. 实现要点（并行与设备）
 

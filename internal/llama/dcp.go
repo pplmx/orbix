@@ -2,7 +2,6 @@ package llama
 
 import (
 	"fmt"
-	"math"
 	"sync"
 
 	"github.com/pplmx/orbix/internal/nccl"
@@ -48,6 +47,17 @@ func (m *Model) enableDCP(devices []int) error {
 	}
 	qPer := headShards[0].End - headShards[0].Start
 	kvPer := kvShards[0].End - kvShards[0].Start
+	needs := make([]gpuMemoryNeed, len(devices))
+	for r, dev := range devices {
+		needs[r] = gpuMemoryNeed{
+			label:  fmt.Sprintf("DCP rank %d", r),
+			device: dev,
+			use:    m.dcpRankUse(qPer, kvPer, r == 0),
+		}
+	}
+	if err := checkGPUPreflight(needs); err != nil {
+		return err
+	}
 	ranks := make([]*qmat.GPU, 0, len(devices))
 	fail := func(err error) error {
 		for _, g := range ranks {
@@ -119,17 +129,7 @@ func (m *Model) enableDCP(devices []int) error {
 			})
 		}
 		final := r == 0
-		stageCfg := qmat.DeviceAttentionConfig{
-			Layers: cfg.Layers, Hidden: cfg.Hidden,
-			Heads: qPer, KVHeads: kvPer, HeadDim: cfg.HeadDim, RopeDim: cfg.RopeDim,
-			FFN: cfg.FFN, MaxPos: cfg.ContextLen, MaxSeqs: deviceMaxSeqs,
-			Final: final, Scale: float32(1 / math.Sqrt(float64(cfg.HeadDim))),
-			Softcap:   cfg.AttnSoftcap,
-			PostNorms: cfg.PostNorms,
-			GELU:      cfg.FFNAct == ffnGELU,
-			QKNorm:    cfg.QKNorm,
-			Epsilon:   cfg.RMSNormEps, NeoX: m.rope.layout == RopeNeox,
-		}
+		stageCfg := m.deviceAttentionConfig(cfg.Layers, qPer, kvPer, final)
 		if final {
 			lmHead := m.outputQuant()
 			if lmHead == nil {

@@ -353,7 +353,7 @@ func NewWithOptions(path string, opts Options) (*Model, error) {
 		return m, nil
 	}
 	if opts.GPUDevice != nil {
-		if err := m.enableGPU(*opts.GPUDevice, opts.gpuAll); err != nil {
+		if err := m.enableGPU(*opts.GPUDevice, opts.gpuAll, opts.GPUFast, opts.GPUFull); err != nil {
 			return nil, err
 		}
 	}

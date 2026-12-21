@@ -1149,12 +1149,17 @@ rank ...` or `gpu-dcp: rank ...`; a TP banner also says `(NCCL)` or `(host all-r
 the EP `gpu-full` line names `NCCL Send/Recv` or `host dispatch` and, with `--gpu-full`,
 `rank 0 device attention/KV`.
 
-**Device out of memory.** The load fails with a CUDA out-of-memory while uploading fast weights
-or allocating the eight KV slots. Because the slots are fixed, lowering `--max-active` does not
-recover that memory: reduce the model or the context, shard the weights with `gpu-tp2`/
-`gpu-pp4`, or use `gpu-dcp2` for a long-context model whose per-rank KV is halved. A host OOM
-instead shows `OOMKilled` and the container limit in `kubectl describe`; raise
-`resources.memory` (the `ep2` values are a starting point) and re-measure in the pod.
+**Device out of memory.** Each GPU mode checks every rank before uploading any weights: the
+estimate covers that rank's encoded or FP32 weights plus device-attention K/V and scratch, and
+keeps 64 MiB of runtime headroom. The refusal names the mode, rank, device, required and free
+MiB, for example `llama: TP rank 1 on device 5 needs ... MiB (...) but only ... MiB of ... MiB
+is free; reduce the model or context, or use a larger device`. The eight KV slots are fixed,
+so lowering `--max-active` does not recover memory: lower the context in the model file, shard
+the weights with `gpu-tp2`/`gpu-pp4`, or use `gpu-dcp2` for a long-context model whose per-rank
+KV is halved. A memory query the driver cannot answer skips the check and leaves the CUDA
+out-of-memory as the error. A host OOM instead shows `OOMKilled` and the container limit in
+`kubectl describe`; raise `resources.memory` (the `ep2` values are a starting point) and
+re-measure in the pod.
 
 **NCCL fails to initialize.** DCP refuses to load without the library (`llama: DCP requires
 libnccl.so.2 for the o all-reduce`); TP and EP fall back to their host paths only when the

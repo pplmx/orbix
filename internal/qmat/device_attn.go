@@ -185,12 +185,12 @@ func (g *GPU) InitDeviceAttention(cfg DeviceAttentionConfig, layers []DeviceAtte
 		if _, err := st.ensureFast(); err != nil {
 			return err
 		}
-		if need := deviceAttentionBytes(cfg, layers); need > 0 {
-			if free, total, err := st.ctx.MemInfo(); err == nil && free < need+(64<<20) {
-				return fmt.Errorf("qmat: device attention needs %d MiB (KV %d MiB, scratch %d MiB) "+
-					"but only %d MiB of %d MiB is free; reduce --max-active/--context or use a larger device",
-					need>>20, deviceAttentionKVBytes(cfg, layers)>>20, (need-deviceAttentionKVBytes(cfg, layers))>>20,
-					free>>20, total>>20)
+		if use := DeviceAttentionUse(cfg, layers); use.Total() > 0 {
+			if free, total, err := st.ctx.MemInfo(); err == nil {
+				if short := use.Shortfall(free, total); short != nil {
+					return fmt.Errorf("qmat: device attention on device %d %w; reduce the model or context, or use a larger device",
+						g.device, short)
+				}
 			}
 		}
 		state := &deviceAttentionState{cfg: cfg}
@@ -571,18 +571,30 @@ func (g *GPU) DownloadDeviceKV(seq, layer, kvHead, start, n int) (k, v []float32
 	return k, v, nil
 }
 
-// deviceAttentionKVBytes is the device memory the per-sequence K/V caches take. The two buffers
-// are allocated per layer; the weights are already resident when the preflight runs.
+// deviceAttentionKVBytes is the device memory the per-sequence K/V caches take: one K and one V
+// buffer per layer.
 func deviceAttentionKVBytes(cfg DeviceAttentionConfig, layers []DeviceAttentionLayer) uint64 {
 	perLayer := uint64(cfg.MaxSeqs) * uint64(cfg.KVHeads) * uint64(cfg.MaxPos) *
 		uint64(cfg.HeadDim) * 4 * 2
 	return perLayer * uint64(len(layers))
 }
 
-// deviceAttentionBytes is a conservative load-time estimate of the scratch the whole-layer path
-// allocates after the weights. It is deliberately an over-estimate by a small amount: refusing a
-// configuration that would have fit is recoverable (raise memory or lower --max-active), while
-// allocating half a model and failing is not.
+// DeviceAttentionUse splits the device-attention estimate into its K/V cache and scratch parts
+// so a load preflight can report them separately.
+func DeviceAttentionUse(cfg DeviceAttentionConfig, layers []DeviceAttentionLayer) DeviceMemoryUse {
+	kv := deviceAttentionKVBytes(cfg, layers)
+	total := deviceAttentionBytes(cfg, layers)
+	if total < kv {
+		return DeviceMemoryUse{KV: kv}
+	}
+	return DeviceMemoryUse{KV: kv, Scratch: total - kv}
+}
+
+// deviceAttentionBytes estimates the device memory InitDeviceAttention allocates beyond the
+// weights already uploaded: K/V caches, fixed scratch, norms/biases and final logits. It
+// deliberately rounds up the hidden-row scratch rather than risking an undercount. Runtime
+// prefill and batched-decode buffers grow after load; Shortfall keeps a fixed headroom for them
+// rather than predicting each prompt's scratch.
 func deviceAttentionBytes(cfg DeviceAttentionConfig, layers []DeviceAttentionLayer) uint64 {
 	qdim := uint64(cfg.Heads * cfg.HeadDim)
 	kvdim := uint64(cfg.KVHeads * cfg.HeadDim)
@@ -604,6 +616,15 @@ func deviceAttentionBytes(cfg DeviceAttentionConfig, layers []DeviceAttentionLay
 	if cfg.Final {
 		need += uint64(cfg.VocabSize) * 4
 	}
+	if cfg.VocabShard {
+		need += uint64(cfg.VocabCount) * 4 // local logits
+		if !cfg.Final {
+			need += uint64(cfg.VocabSize) * 4 // gathered logits
+		}
+	}
+	if cfg.Final || cfg.VocabShard {
+		need += hidden * 4 // output norm
+	}
 	for _, layer := range layers {
 		qHeads := layer.QHeads
 		if qHeads == 0 {
@@ -612,6 +633,15 @@ func deviceAttentionBytes(cfg DeviceAttentionConfig, layers []DeviceAttentionLay
 		need += uint64(qHeads*cfg.HeadDim) * 4
 		need += 2 * kvdim * 4
 		need += 2 * hidden * 4
+		if cfg.PostNorms {
+			need += hidden * 4 // attention post-norm
+			if !cfg.SkipFFN {
+				need += hidden * 4 // FFN post-norm
+			}
+		}
+		if cfg.QKNorm {
+			need += 2 * uint64(cfg.HeadDim) * 4
+		}
 	}
 	return need
 }

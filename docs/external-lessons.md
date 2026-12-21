@@ -20,8 +20,10 @@ kernel list:
 - **VRAM is checked before the model is half loaded.** goinfer computes KV bytes per position,
   compares them with the free memory at load, and fails an explicit `-ctx` that cannot fit with
   the required and available sizes in the message. A default that does not fit declines instead
-  of failing the boot. Orbix currently lets `cudaMemAlloc` discover the problem, which can leave
-  a partly initialized stage and an opaque `CUDA_ERROR_OUT_OF_MEMORY`.
+  of failing the boot. Orbix does the same before any weight upload in every GPU mode: single
+  device, TP, EP, DCP and PP each estimate per rank the uploaded weights plus device-attention
+  K/V and scratch, probe free memory, and refuse with required/free MiB and a 64 MiB runtime
+  headroom.
 - **The decode path is visible.** goinfer prints a `decode path:` line and exposes it on
   `/health`; a silent fallback is treated as an operational bug, not a convenience. Orbix's
   banner and per-rank `orbix_gpu_*` metrics serve the same purpose, but the metrics were added
@@ -62,9 +64,12 @@ or a CPU build. Its operational lessons are about the boundary:
 
 ## What Orbix adopted
 
-- Device load preflight: `cuda.Context.MemInfo` and `qmat.deviceAttentionBytes` compute the
-  whole-layer scratch plus per-sequence K/V cost before allocating it. A configuration that
-  cannot fit fails with the required and free MiB instead of an allocator error.
+- Device load preflight: `qmat.ProbeDeviceMemory` reads free memory before any weight upload,
+  and `qmat.DeviceMemoryUse` adds each rank's encoded/FP32 weights to the device-attention K/V
+  and scratch estimate. A configuration that cannot fit fails with the mode, rank, device,
+  component MiB and free/total MiB instead of an allocator error; a probe that cannot report
+  memory is ignored so the real load error still surfaces. `InitDeviceAttention` keeps the same
+  check as a fallback for direct callers.
 - Configurable GPU libraries: `ORBIX_CUDA_LIB_DIR`, `ORBIX_CUBLAS_LIB` and `ORBIX_NCCL_LIB`
   resolve the two optional images; the error names the path that failed.
 - `orbix gpu-info` reports `libraries: cublas=... nccl=...` in text and under `libraries` in

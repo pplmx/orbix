@@ -2,7 +2,6 @@ package llama
 
 import (
 	"fmt"
-	"math"
 	"sync"
 
 	"github.com/pplmx/orbix/internal/nccl"
@@ -102,13 +101,30 @@ func (m *Model) enableTP(devices []int) error {
 	// vocabulary divides evenly. Otherwise rank 0 keeps the whole lm_head as before.
 	shardFinal := nccl.Available() && cfg.VocabSize > 0 && cfg.VocabSize%len(devices) == 0
 	vocabPer := 0
-	var lmFull []float32
 	if shardFinal {
 		vocabPer = cfg.VocabSize / len(devices)
-		lm := m.outputQuant()
-		if lm == nil {
+		if m.outputQuant() == nil {
 			return fmt.Errorf("llama: TP has no encoded output projection to shard")
 		}
+	}
+	needs := make([]gpuMemoryNeed, len(devices))
+	for r, dev := range devices {
+		kvCount := cfg.KVHeads
+		if kvShard {
+			kvCount = 1
+		}
+		needs[r] = gpuMemoryNeed{
+			label:  fmt.Sprintf("TP rank %d", r),
+			device: dev,
+			use:    m.tpRankUse(headWidths[r], widths[r], kvCount, kvShard, shardFinal, r == 0, vocabPer),
+		}
+	}
+	if err := checkGPUPreflight(needs); err != nil {
+		return err
+	}
+	var lmFull []float32
+	if shardFinal {
+		lm := m.outputQuant()
 		lmFull = make([]float32, lm.Rows()*lm.Cols())
 		if err := lm.Dequantize(lmFull); err != nil {
 			return fmt.Errorf("llama: TP dequantize lm_head: %w", err)
@@ -235,25 +251,7 @@ func (m *Model) enableTP(devices []int) error {
 		if kvShard {
 			stageHeads, stageKVHeads = qHeads, kvCount
 		}
-		stageCfg := qmat.DeviceAttentionConfig{
-			Layers:    cfg.Layers,
-			Hidden:    cfg.Hidden,
-			Heads:     stageHeads,
-			KVHeads:   stageKVHeads,
-			HeadDim:   cfg.HeadDim,
-			RopeDim:   cfg.RopeDim,
-			FFN:       cfg.FFN,
-			MaxPos:    cfg.ContextLen,
-			MaxSeqs:   deviceMaxSeqs,
-			Final:     final,
-			Scale:     float32(1 / math.Sqrt(float64(cfg.HeadDim))),
-			Softcap:   cfg.AttnSoftcap,
-			PostNorms: cfg.PostNorms,
-			GELU:      cfg.FFNAct == ffnGELU,
-			QKNorm:    cfg.QKNorm,
-			Epsilon:   cfg.RMSNormEps,
-			NeoX:      m.rope.layout == RopeNeox,
-		}
+		stageCfg := m.deviceAttentionConfig(cfg.Layers, stageHeads, stageKVHeads, final)
 		switch {
 		case shardFinal:
 			start := r * vocabPer

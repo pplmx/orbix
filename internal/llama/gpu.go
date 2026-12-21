@@ -3,7 +3,6 @@ package llama
 import (
 	"errors"
 	"fmt"
-	"math"
 
 	"github.com/pplmx/orbix/internal/qmat"
 )
@@ -15,7 +14,7 @@ import (
 // a device and silently got the CPU would be measuring something it did not ask for. The zero
 // matrices case is an error for the same reason -- it can only happen when the checkpoint kept
 // nothing this build can put on the device.
-func (m *Model) enableGPU(device int, all bool) error {
+func (m *Model) enableGPU(device int, all, fast, full bool) error {
 	if !m.W.Quantized() {
 		return fmt.Errorf("llama: GPU device %d requested, but the checkpoint kept no Q4_0/Q8_0 matrices encoded", device)
 	}
@@ -25,6 +24,13 @@ func (m *Model) enableGPU(device int, all bool) error {
 	}
 	if len(mats) == 0 {
 		return fmt.Errorf("llama: GPU device %d requested, but no encoded matrix is selected for the device path", device)
+	}
+	if err := checkGPUPreflight([]gpuMemoryNeed{{
+		label:  "single GPU",
+		device: device,
+		use:    m.singleGPUUse(all, fast, full),
+	}}); err != nil {
+		return err
 	}
 	// Session state on m.run is only wrong when every encoded matrix lives on the device; with
 	// the selective upload the q/k/v and attention-output projections still run in the CPU
@@ -389,29 +395,11 @@ func (m *Model) enableDeviceAttention() error {
 	if lmHead == nil {
 		return fmt.Errorf("llama: deviceAttention whole-layer path needs an encoded output projection")
 	}
-	neoX := m.rope.layout == RopeNeox
-	if err := m.gpu.InitDeviceAttention(qmat.DeviceAttentionConfig{
-		Layers:     cfg.Layers,
-		Hidden:     cfg.Hidden,
-		VocabSize:  cfg.VocabSize,
-		Epsilon:    cfg.RMSNormEps,
-		OutputNorm: m.W.OutputNorm,
-		LMHead:     lmHead,
-		Heads:      cfg.Heads,
-		KVHeads:    cfg.KVHeads,
-		HeadDim:    cfg.HeadDim,
-		RopeDim:    cfg.RopeDim,
-		FFN:        cfg.FFN,
-		MaxPos:     cfg.ContextLen,
-		MaxSeqs:    deviceMaxSeqs,
-		Final:      true,
-		Scale:      float32(1 / math.Sqrt(float64(cfg.HeadDim))),
-		Softcap:    cfg.AttnSoftcap,
-		PostNorms:  cfg.PostNorms,
-		GELU:       cfg.FFNAct == ffnGELU,
-		QKNorm:     cfg.QKNorm,
-		NeoX:       neoX,
-	}, layers); err != nil {
+	stageCfg := m.deviceAttentionConfig(cfg.Layers, cfg.Heads, cfg.KVHeads, true)
+	stageCfg.VocabSize = cfg.VocabSize
+	stageCfg.OutputNorm = m.W.OutputNorm
+	stageCfg.LMHead = lmHead
+	if err := m.gpu.InitDeviceAttention(stageCfg, layers); err != nil {
 		return fmt.Errorf("llama: %w", err)
 	}
 	m.deviceAttention = true
@@ -521,6 +509,21 @@ func (m *Model) enablePP(devices []int) error {
 	}
 	base, rem := cfg.Layers/len(devices), cfg.Layers%len(devices)
 	start := 0
+	needs := make([]gpuMemoryNeed, len(devices))
+	for s, dev := range devices {
+		count := base
+		if s < rem {
+			count++
+		}
+		needs[s] = gpuMemoryNeed{
+			label:  fmt.Sprintf("PP stage %d", s),
+			device: dev,
+			use:    m.ppStageUse(count, s == len(devices)-1),
+		}
+	}
+	if err := checkGPUPreflight(needs); err != nil {
+		return err
+	}
 	for s, dev := range devices {
 		count := base
 		if s < rem {
@@ -569,25 +572,7 @@ func (m *Model) enablePP(devices []int) error {
 			})
 		}
 		final := s == len(devices)-1
-		stageCfg := qmat.DeviceAttentionConfig{
-			Layers:    count,
-			Hidden:    cfg.Hidden,
-			Heads:     cfg.Heads,
-			KVHeads:   cfg.KVHeads,
-			HeadDim:   cfg.HeadDim,
-			RopeDim:   cfg.RopeDim,
-			FFN:       cfg.FFN,
-			MaxPos:    cfg.ContextLen,
-			MaxSeqs:   deviceMaxSeqs,
-			Final:     final,
-			Scale:     float32(1 / math.Sqrt(float64(cfg.HeadDim))),
-			Softcap:   cfg.AttnSoftcap,
-			PostNorms: cfg.PostNorms,
-			GELU:      cfg.FFNAct == ffnGELU,
-			QKNorm:    cfg.QKNorm,
-			Epsilon:   cfg.RMSNormEps,
-			NeoX:      m.rope.layout == RopeNeox,
-		}
+		stageCfg := m.deviceAttentionConfig(count, cfg.Heads, cfg.KVHeads, final)
 		if final {
 			lmHead := m.outputQuant()
 			if lmHead == nil {

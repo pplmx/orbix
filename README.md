@@ -46,7 +46,9 @@ directory` until one is there. Any GGUF the architecture table in
 is 19 MB and enough to see a reply come back.
 
 `orbix gpu-info` lists the CUDA devices the driver reports, with their memory and compute
-capability; `--json` makes it readable by a script. The device backend itself is opt-in and
+capability; `--json` makes it readable by a script. `orbix model inspect --gpu <path>` prints
+which GPU modes a checkpoint accepts and which model features each mode refuses, so the mode
+matrix does not have to be inferred from the flag descriptions. The device backend itself is opt-in and
 measured, not assumed faster: on Qwen2.5-0.5B Q4_0 the output projection it selects measured
 about 15% faster for a single stream, while moving the feed-forward or attention projections to
 the device is slower because each dispatch pays an upload, a launch, a synchronization and a

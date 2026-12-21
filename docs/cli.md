@@ -54,19 +54,20 @@ The Status column names the release each command ships in. Four have been tagged
 exists; `gpu-info` arrived after the last tag and is marked `unreleased`. Every command in it
 works today, and the marker says when it arrived rather than whether it is usable.
 
-| Command                      | Description                                                                                                  | Status     |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------ | ---------- |
-| `orbix model inspect <path>` | Print GGUF metadata, tensor types, quantization, and whether this build reproduces the model's pre-tokenizer | v0.1       |
-| `orbix run "<prompt>"`       | One-shot inference                                                                                           | v0.1       |
-| `orbix version`              | Print version and build info; `--json` for a machine-readable object                                         | v0.1       |
-| `orbix chat`                 | Interactive REPL with conversation history                                                                   | v0.3       |
-| `orbix serve`                | Start the OpenAI-compatible inference server                                                                 | v0.3       |
-| `orbix healthcheck`          | Probe a running server's `/healthz`; the probe for a container that has no curl                              | v0.3       |
-| `orbix bench`                | Run a built-in throughput/latency benchmark                                                                  | v0.2       |
-| `orbix gpu-info`             | Print the CUDA driver version and the devices it reports; `--json` for a machine-readable object             | unreleased |
+| Command                      | Description                                                                                                                                                   | Status     |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
+| `orbix model inspect <path>` | Print GGUF metadata, tensor types, quantization, and whether this build reproduces the model's pre-tokenizer; `--gpu` adds the per-mode GPU capability matrix | v0.1       |
+| `orbix run "<prompt>"`       | One-shot inference                                                                                                                                            | v0.1       |
+| `orbix version`              | Print version and build info; `--json` for a machine-readable object                                                                                          | v0.1       |
+| `orbix chat`                 | Interactive REPL with conversation history                                                                                                                    | v0.3       |
+| `orbix serve`                | Start the OpenAI-compatible inference server                                                                                                                  | v0.3       |
+| `orbix healthcheck`          | Probe a running server's `/healthz`; the probe for a container that has no curl                                                                               | v0.3       |
+| `orbix bench`                | Run a built-in throughput/latency benchmark                                                                                                                   | v0.2       |
+| `orbix gpu-info`             | Print the CUDA driver version and the devices it reports; `--json` for a machine-readable object                                                              | unreleased |
 
-`orbix gpu-info` is an inventory command, not a capability: it reports what the driver exposes
-and runs no inference itself. The optional device path is `--gpu-device` on `serve` and `bench`.
+`orbix gpu-info` is an inventory command, not a model capability report: it reports what the
+driver exposes and runs no inference itself; `orbix model inspect --gpu` (below) prints which
+GPU modes a checkpoint passes. The optional device path is `--gpu-device` on `serve` and `bench`.
 It prints one line per device -- index, product name, total memory and compute
 capability -- and `--json` prints the same fields as an object. The memory figure is
 `cuDeviceTotalMem`, which is the memory the driver makes available rather than the capacity on
@@ -94,8 +95,26 @@ orbix bench --model ./model.gguf --concurrency 4 --max-tokens 32
 orbix bench --model ./model.gguf --suite     # every scenario in one table
 
 orbix model inspect ./model.gguf
-orbix model inspect --json ./model.gguf   # machine-readable; see the note on arrays below
+orbix model inspect --gpu ./model.gguf          # per-mode GPU capability matrix
+orbix model inspect --json ./model.gguf         # machine-readable; see the note on arrays below
+orbix model inspect --gpu --json ./model.gguf   # adds gpu_modes and gpu_model_features
 ```
+
+`orbix model inspect --gpu` is the capability matrix. It reads the checkpoint and reports one
+row per GPU mode -- `gpu-device`, `gpu-fast`, `gpu-full`, `pp`, `tp`, `dcp`, `ep` and
+`ep-full` -- with the CLI flags that select it, the checkpoint properties the mode refuses, and
+whether this checkpoint passes those model gates. The refusal list and the verdict are built
+from the same rules the load path runs, so a `compatible` row means the model gates pass and a
+`refused` row names the first gate that fails; devices, `libcublas`/`libnccl` and free device
+memory are checked at load and are not part of the matrix. The common feature set (attention
+softcap, QK norm, post-norms, sliding windows, GELU) is printed once. `--json` adds `gpu_modes`
+(each entry has `mode`, `flags`, `refuses`, `compatible` and, when refused, `reason`) and
+`gpu_model_features`; without `--gpu` the JSON document keeps its five top-level keys. The
+flags and per-mode behavior are described under `--gpu-full` below and
+[Performance](performance.md#whole-layer-device-forward),
+[PP](performance.md#pipeline-parallel), [TP](performance.md#tensor-parallel),
+[DCP](performance.md#decode-context-parallel) and
+[EP](performance.md#expert-parallel).
 
 `bench --gpu-device N` prices the same run with the single-row Q4_0/Q8_0 projections on CUDA
 device `N`; `serve --gpu-device N` serves them the same way. `-1`, the default, is the CPU path.
@@ -121,8 +140,11 @@ to eight live sequences, and is explicitly **not bit-exact**. On the dense singl
 PP/TP/DCP it also keeps the whole layer (RMSNorm/residual, qkv/o, FFN and final norm/lm_head) on
 the device; on EP rank 0 owns the device attention/KV while the expert FFN stays on the owner
 ranks. It implements attention softcap (tanh(score/cap)*cap), Qwen3's per-head QK normalization,
-Gemma's post-norms, per-layer sliding windows and the GELU gate; it refuses a dense model with
-mixture-of-experts layers outside EP; sampling remains on the host. The dense
+Gemma's post-norms, per-layer sliding windows and the GELU gate; sampling remains on the host.
+`orbix model inspect --gpu` lists which model features each mode refuses -- a dense
+mixture-of-experts model outside EP, a head dim above 128 or not divisible by 4, and the
+per-mode layer, FFN, expert and encoding requirements -- and whether a checkpoint passes them.
+The dense
 single-device path also prefills on the GPU, as do PP, TP, DCP and EP (EP's prefill runs each
 layer's attention on rank 0 and each selected expert on its owner); a prefix-indexed cache uploads
 its adopted whole host blocks into the device slot, runs the suffix on the device and writes the

@@ -220,22 +220,16 @@ func loadTensors(l *quant.Loader, names []string, quantized bool) (map[string]lo
 // the row above it.
 func materialize(name string, raw quant.RawTensor) (loadedTensor, error) {
 	ti := raw.Info
-	if quantizedTensor(ti.Type) {
-		if rows, cols, ok := matrixDims(ti); ok {
-			if codec, ok := quant.BlockCodecFor(ti.Type); ok && cols%codec.Block == 0 {
-				m, err := qmat.New(rows, cols, ti.Type, raw.Bytes)
-				if err != nil {
-					return loadedTensor{}, fmt.Errorf("llama: weight %q: %w", name, err)
-				}
-				return loadedTensor{q: m}, nil
+	if enc, ok := keptEncodedShape(ti); ok {
+		if enc.experts == 0 {
+			m, err := qmat.New(enc.rows, enc.cols, ti.Type, raw.Bytes)
+			if err != nil {
+				return loadedTensor{}, fmt.Errorf("llama: weight %q: %w", name, err)
 			}
+			return loadedTensor{q: m}, nil
 		}
-		if experts, rows, cols, ok := stackDims(ti); ok {
-			if codec, ok := quant.BlockCodecFor(ti.Type); ok && cols%codec.Block == 0 {
-				if mats, err := splitEncodedExperts(rows, cols, experts, ti.Type, raw.Bytes); err == nil {
-					return loadedTensor{qExperts: mats}, nil
-				}
-			}
+		if mats, err := splitEncodedExperts(enc.rows, enc.cols, enc.experts, ti.Type, raw.Bytes); err == nil {
+			return loadedTensor{qExperts: mats}, nil
 		}
 	}
 	if !quant.Supported(ti.Type) {
@@ -254,6 +248,31 @@ func materialize(name string, raw quant.RawTensor) (loadedTensor, error) {
 		return loadedTensor{}, fmt.Errorf("llama: weight %q: %w", name, err)
 	}
 	return loadedTensor{f32: values}, nil
+}
+
+// encodedShape is the shape the quantized loader keeps for one tensor: experts is zero for a
+// 2-D matrix and the stack height for a 3-D expert stack.
+type encodedShape struct {
+	experts, rows, cols int
+}
+
+// keptEncodedShape reports the shape materialize keeps encoded for ti, or ok=false when it
+// widens the tensor.
+func keptEncodedShape(ti gguf.TensorInfo) (encodedShape, bool) {
+	if !quantizedTensor(ti.Type) {
+		return encodedShape{}, false
+	}
+	codec, ok := quant.BlockCodecFor(ti.Type)
+	if !ok {
+		return encodedShape{}, false
+	}
+	if rows, cols, ok := matrixDims(ti); ok && cols%codec.Block == 0 {
+		return encodedShape{rows: rows, cols: cols}, true
+	}
+	if experts, rows, cols, ok := stackDims(ti); ok && cols%codec.Block == 0 {
+		return encodedShape{experts: experts, rows: rows, cols: cols}, true
+	}
+	return encodedShape{}, false
 }
 
 // quantizedTensor reports whether the fused path keeps t encoded.

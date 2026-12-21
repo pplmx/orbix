@@ -23,6 +23,9 @@ func (m *Model) enableDCP(devices []int) error {
 	if len(devices) < 2 {
 		return fmt.Errorf("llama: DCP needs at least two devices, got %d", len(devices))
 	}
+	if err := validateDCPHeadSplit(cfg); err != nil {
+		return err
+	}
 	if cfg.KVHeads%len(devices) != 0 || cfg.Heads%len(devices) != 0 {
 		return fmt.Errorf("llama: DCP needs an even q/KV head split across %d ranks, got Heads=%d KVHeads=%d",
 			len(devices), cfg.Heads, cfg.KVHeads)

@@ -50,8 +50,11 @@ func expertMatrix(f [][]float32, q []*qmat.Matrix, e, rows, cols int, name strin
 // context; without it the host dispatches the owner GPUs directly.
 func (m *Model) enableEP(devices []int, full bool) error {
 	cfg := m.W.Config
-	if cfg.Experts <= 0 {
-		return fmt.Errorf("llama: EP requires a mixture-of-experts model, got Experts=%d", cfg.Experts)
+	if err := validateEPRequiresMoE(cfg); err != nil {
+		return err
+	}
+	if err := validateEPMinExperts(cfg); err != nil {
+		return err
 	}
 	if len(devices) < 2 || len(devices) > cfg.Experts {
 		return fmt.Errorf("llama: EP needs 2..%d devices, got %d", cfg.Experts, len(devices))
@@ -512,9 +515,6 @@ func (m *Model) initEPAttention(ranks []*qmat.GPU) error {
 	cfg := m.W.Config
 	if err := validateDeviceAttentionLayers(cfg, "expert parallel"); err != nil {
 		return err
-	}
-	if cfg.HeadDim > 128 || cfg.HeadDim%4 != 0 {
-		return fmt.Errorf("llama: EP device attention prefill needs head dim <= 128 and divisible by 4, got %d", cfg.HeadDim)
 	}
 	layers := make([]qmat.DeviceAttentionLayer, cfg.Layers)
 	for l := range cfg.Layers {

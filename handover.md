@@ -47,6 +47,8 @@ GPU 测试 helper 在没有 CUDA 时 skip，而不是失败。
 
 ## 3. 功能矩阵
 
+各 GPU 模式拒绝的模型特性与当前 checkpoint 的判定以 `orbix model inspect --gpu <path>` 为准（`docs/cli.md` 为权威说明；下表只列路径与运行边界）。
+
 | 路径                  | CLI                                                            | 模型               | 当前状态与边界                                                                                                                                                 |
 | --------------------- | -------------------------------------------------------------- | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | CPU exact             | 默认                                                           | 任意支持架构       | 稳定、逐位精确；GPU 的参考路径                                                                                                                                 |
@@ -131,6 +133,24 @@ GPU 测试 helper 在没有 CUDA 时 skip，而不是失败。
   行数；EP 逐层 attention 后 host 残差本来就是完整的。新增 `TestGPUFullEmbedMatchesCPU`、
   `TestParallelEmbedFixtures`（PP/TP/DCP）、`TestExpertParallelEmbedFixture`、
   `TestGPUFullEmbedPagedCache`。
+- 本轮 P3-7（能力矩阵命令与文档单一来源）：`llama.GPUModes`/`GPUMode` 与
+  `GPUModelFeatures` 报告 `gpu-device`/`gpu-fast`/`gpu-full`/`pp`/`tp`/`dcp`/`ep`/`ep-full`
+  的拒绝列表与当前 checkpoint 的模型门槛判定；规则表复用加载校验（head dim 两条限制进入
+  `validateDeviceAttentionLayers`，PP/TP/DCP/EP 数量门槛进入 `validatePPMinLayers`/
+  `validateTPMinFFN`/`validateDCPHeadSplit`/`validateEPMinExperts`，编码权重检查用
+  `keptEncodedShape` 与加载的 `materialize` 同源）。`model inspect --gpu` 打印矩阵（含
+  CLI flags、拒绝列表、当前判定与公共支持特性），`--gpu --json` 增加 `gpu_modes`/
+  `gpu_model_features`，默认 JSON 五键不变；`docs/cli.md` 为权威说明，configuration/
+  deployment/performance/external-lessons 改为指针。测试：`TestGPUModesReportsPerModeRefusals`/
+  `TestGPUModesHeadDimRefusal`/`TestGPUModesEncodedProjectionRequirements`/
+  `TestGPUModesTiedEmbeddingUsesTheEmbeddingAsOutput`/`TestGPUModesReportsDCPHeadDivisibility`/
+  `TestGPUModesReportsShortModelShapeChecks`/`TestGPUModesRefusesListFollowsTheGate`/
+  `TestValidateDeviceHeadDimRules`、`TestInspectGPUPrintsModeMatrix`/
+  `TestInspectGPUReportsUnsupportedArchitecture`。验证：无 GPU 的 `just check`、`just cross`、
+  `just hooks` 与 pinned rumdl 通过；8 张 A100 空闲时的 llama/CLI GPU 测试通过（另一次全量
+  `go test ./...` 在 GPU 被外部作业占满时出现 `TestExpertParallelFixtureFourRanks` 超时，属环境
+  因素）；真实 `qwen2.5-0.5b-instruct-q4_0.gguf` 与 `tiny-mixtral-q8.gguf` 的
+  `model inspect --gpu` 输出已核对（dense 的 EP 两行拒绝，MoE 的 EP/EP-full 接受）。
 - 本轮 P3-6（GPU 加载前容量预检覆盖全部模式）：`qmat` 新增 `ProbeDeviceMemory`、
   `DeviceMemoryUse`/`DeviceAttentionUse`/`Shortfall`（权重 + attention KV/scratch + 64 MiB
   余量，并补齐 sharded vocab、output norm、post-norm、QK norm 估算），单卡、TP、EP、DCP、PP
@@ -187,11 +207,12 @@ GPU 测试 helper 在没有 CUDA 时 skip，而不是失败。
 ### 设备 attention 与 KV 的约束
 
 - `validateDeviceAttentionModel` 在 `internal/llama/gpu.go`；单卡 GPUFull、PP、TP、DCP、EP 共用
-  其中的 `validateDeviceAttentionLayers`，dense 路径额外拒绝 MoE。
+  其中的 `validateDeviceAttentionLayers`（head dim ≤128 且 %4==0 在加载前统一拒绝），dense
+  路径额外拒绝 MoE。`orbix model inspect --gpu` 用同一组规则报告各模式的模型门槛。
 - `deviceMaxSeqs = 8`（`MaxDeviceSequences`）；`--max-active` 超过 8 时 engine 在启动阶段拒绝
   （EP 带 `--gpu-full` 同样受限，不带时用 CPU KV，不受此限制）。
 - prefill attention kernel 要求 head dim <= 128 且能被 4 整除（`internal/qmat/prefill.go`）；
-  EP 的 `--gpu-full` 在加载时也按这个约束拒绝。
+  该约束现在由 `validateDeviceAttentionLayers` 在单卡 GPUFull/PP/TP/DCP/EP 加载前统一拒绝。
 - `--prefix-cache` 使用 host KV block；device prefill 无法直接写共享 host block，所以 GPUFull/
   PP/TP/DCP/EP 带 prefix cache 时把已 adopt 的整 block 上传 device slots 后走 device prefill
   后缀，新位置写回 host paged block（上传走 `uploadDeviceCache` 的按模式分派）。

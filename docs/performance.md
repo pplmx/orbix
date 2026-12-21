@@ -1346,10 +1346,9 @@ Layouts and kernels:
 The device path is exposed as `--gpu-full` on `serve` and `bench`, with the exported
 `llama.Options.GPUFull` / `engine.Options.GPUFull` underneath. It requires `--gpu-fast` and
 `--gpu-device` (or `--gpu-devices` with a parallel mode); EP accepts it too, with rank 0 owning
-the device attention/KV and its expert FFN on the owner ranks. It implements attention softcap
-(`tanh(score/cap)*cap`), QK normalization, post-norms, per-layer sliding windows and the GELU
-gate, and refuses a dense mixture-of-experts model outside EP; it supports up to eight live
-sequences: each cache gets a device KV slot, the CPU
+the device attention/KV and its expert FFN on the owner ranks. It supports up to eight live
+sequences, and `orbix model inspect --gpu` lists the model features each mode refuses (see
+[CLI](cli.md#cli-reference)); each cache gets a device KV slot, the CPU
 prefill cache is uploaded once per slot, and the device cache appends during decode. qmat exposes
 `InitDeviceAttention` and `UploadDeviceKV` on its worker; the whole-layer path drives the
 attention kernels inside it, and EP uses the per-layer
@@ -1434,9 +1433,8 @@ CPU reference. The exact row-dot and CPU paths are unchanged.
 
 The device path is available to users as `serve --gpu-fast --gpu-full --gpu-device N` and the same
 flags on `bench`; both print a `gpu-full:` banner line after the `gpu fast:` weights line. It
-remains non-bit-exact and refuses mixture-of-experts models; attention softcap, QK
-normalization, post-norms, sliding windows and the GELU gate are supported. The measured 167.9 tok/s median is the whole user-visible path, not
-the unexported test hook.
+remains non-bit-exact; the model-feature gate is listed by `orbix model inspect --gpu`. The
+measured 167.9 tok/s median is the whole user-visible path, not the unexported test hook.
 
 The next step, if the target moves again, is the whole-layer device path: keep the hidden row on
 the device across attention and FFN, add RMSNorm and residual kernels, and download only logits.

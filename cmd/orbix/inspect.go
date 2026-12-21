@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/pplmx/orbix/internal/gguf"
+	"github.com/pplmx/orbix/internal/llama"
 	"github.com/pplmx/orbix/internal/tokenize"
 )
 
@@ -19,6 +20,8 @@ import (
 type inspectOptions struct {
 	// JSON switches to machine-readable output.
 	JSON bool
+	// GPU adds the per-mode GPU capability matrix for this checkpoint.
+	GPU bool
 }
 
 // inspect writes a summary of a GGUF file to w.
@@ -28,14 +31,22 @@ type inspectOptions struct {
 // silently dropped, and it lets the tests capture output without touching the
 // process's real stdout.
 func inspect(w io.Writer, f *gguf.File, path string, opts inspectOptions) error {
-	if opts.JSON {
-		return writeJSON(w, f)
+	var modes []llama.GPUMode
+	if opts.GPU {
+		var err error
+		modes, err = llama.GPUModes(f)
+		if err != nil {
+			return fmt.Errorf("model inspect --gpu: %w", err)
+		}
 	}
-	return writeHuman(w, f, path)
+	if opts.JSON {
+		return writeJSON(w, f, modes, opts.GPU)
+	}
+	return writeHuman(w, f, path, modes, opts.GPU)
 }
 
 // writeHuman renders the human-readable summary.
-func writeHuman(w io.Writer, f *gguf.File, path string) error {
+func writeHuman(w io.Writer, f *gguf.File, path string, modes []llama.GPUMode, showGPU bool) error {
 	// tabwriter buffers until Flush, so an error can surface on either the
 	// Fprintf calls or the Flush. Accumulate into a checked writer and report
 	// the first failure once, instead of ignoring each one.
@@ -73,7 +84,13 @@ func writeHuman(w io.Writer, f *gguf.File, path string) error {
 	if err := printQuantization(tw, ew, f); err != nil {
 		return err
 	}
-	return printTensors(tw, ew, f)
+	if err := printTensors(tw, ew, f); err != nil {
+		return err
+	}
+	if showGPU {
+		printGPUModes(tw, ew, modes)
+	}
+	return ew.err
 }
 
 // printHyperparams prints the architecture-specific keys a reader needs to
@@ -218,6 +235,33 @@ func printQuantization(tw *tabwriter.Writer, ew *errWriter, f *gguf.File) error 
 	return ew.err
 }
 
+// printGPUModes prints the per-mode GPU capability matrix for `model inspect --gpu`.
+//
+// The matrix answers what a reader otherwise infers from mode prose: which model features each
+// mode refuses and whether this checkpoint passes its gates. Hardware availability is not part
+// of it, so the answer is the same on a host without a GPU.
+func printGPUModes(tw *tabwriter.Writer, ew *errWriter, modes []llama.GPUMode) {
+	fmt.Fprintln(tw)
+	fmt.Fprintln(tw, "GPU modes")
+	fmt.Fprintln(tw, "  Mode\tFlags\tRefuses\tThis checkpoint")
+	for _, m := range modes {
+		refuses := "(none)"
+		if len(m.Refuses) > 0 {
+			refuses = strings.Join(m.Refuses, "; ")
+		}
+		status := "compatible"
+		if !m.Compatible {
+			status = "refused: " + m.Reason
+		}
+		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n",
+			m.Mode, sanitizeCell(m.Flags), sanitizeCell(refuses), sanitizeCell(status))
+	}
+	fmt.Fprintf(tw, "\nModel features accepted by every GPU mode\t%s\n",
+		strings.Join(llama.GPUModelFeatures(), ", "))
+	fmt.Fprintln(tw, "Model gates only: devices, libcublas/libnccl and free device memory are checked at load.")
+	tw.Flush()
+}
+
 // printTensors lists each tensor with its shape, type, and encoded size.
 func printTensors(tw *tabwriter.Writer, ew *errWriter, f *gguf.File) error {
 	if f.TensorCount() == 0 {
@@ -254,7 +298,7 @@ func printTensors(tw *tabwriter.Writer, ew *errWriter, f *gguf.File) error {
 // hundreds of thousands with no one reading them; the type and length are what a script needs
 // to know the array is there, and a script that needs the contents reads the file with the
 // loader.
-func writeJSON(w io.Writer, f *gguf.File) error {
+func writeJSON(w io.Writer, f *gguf.File, modes []llama.GPUMode, showGPU bool) error {
 	type tensor struct {
 		Name   string   `json:"name"`
 		Dims   []uint64 `json:"dims"`
@@ -262,18 +306,37 @@ func writeJSON(w io.Writer, f *gguf.File) error {
 		Offset uint64   `json:"offset"`
 		Bytes  *int64   `json:"bytes,omitempty"`
 	}
+	type gpuMode struct {
+		Mode       string   `json:"mode"`
+		Flags      string   `json:"flags"`
+		Compatible bool     `json:"compatible"`
+		Reason     string   `json:"reason,omitempty"`
+		Refuses    []string `json:"refuses"`
+	}
 	out := struct {
-		Version       uint32         `json:"version"`
-		Alignment     int64          `json:"alignment"`
-		TensorDataLoc int64          `json:"tensor_data_offset"`
-		Metadata      map[string]any `json:"metadata"`
-		Tensors       []tensor       `json:"tensors"`
+		Version          uint32         `json:"version"`
+		Alignment        int64          `json:"alignment"`
+		TensorDataLoc    int64          `json:"tensor_data_offset"`
+		Metadata         map[string]any `json:"metadata"`
+		Tensors          []tensor       `json:"tensors"`
+		GPUModes         []gpuMode      `json:"gpu_modes,omitempty"`
+		GPUModelFeatures []string       `json:"gpu_model_features,omitempty"`
 	}{
 		Version:       f.Version,
 		Alignment:     f.Alignment,
 		TensorDataLoc: f.TensorDataLoc,
 		Metadata:      make(map[string]any, f.MetadataCount()),
 		Tensors:       make([]tensor, 0, f.TensorCount()),
+	}
+	if showGPU {
+		out.GPUModes = make([]gpuMode, 0, len(modes))
+		for _, m := range modes {
+			out.GPUModes = append(out.GPUModes, gpuMode{
+				Mode: m.Mode, Flags: m.Flags, Compatible: m.Compatible,
+				Reason: m.Reason, Refuses: m.Refuses,
+			})
+		}
+		out.GPUModelFeatures = llama.GPUModelFeatures()
 	}
 	for k, v := range f.Metadata {
 		out.Metadata[k] = jsonValue(v)

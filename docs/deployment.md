@@ -979,15 +979,13 @@ flags and pod-level fields below, so a changed matrix fails the gate rather than
 The flag rules are the server's, not the manifest's: `--gpu-devices` is exclusive with
 `--gpu-device` and every parallel mode needs `--gpu-fast`; pp/tp/dcp also require `--gpu-full`,
 and ep accepts it to keep attention and its KV on rank 0's device (without it they stay on the
-CPU). The model restrictions come from the load path: GPUFull implements attention softcap, QK
-normalization, post-norms, per-layer sliding windows and GELU, and refuses a dense model with
-mixture-of-experts layers outside EP; EP refuses a dense model (`llama: EP requires a
-mixture-of-experts model`);
-DCP accepts any rank count that divides the q and KV heads (two for Qwen2.5-0.5B, four for a
-model with four or more KV heads) and requires NCCL. TP device prefill
-requires NCCL; without NCCL TP prefills on the CPU and uploads KV. EP exchanges rows between
-rank 0 and the expert owners with grouped NCCL Send/Recv when `libnccl.so.2` is present and
-falls back to the host dispatch without it.
+CPU). The model restrictions come from the load path; `orbix model inspect --gpu <path>` prints
+the per-mode refusal list and whether a checkpoint passes it, and
+[CLI](cli.md#cli-reference) is its reference. DCP accepts any rank count that divides the q and
+KV heads (two for Qwen2.5-0.5B, four for a model with four or more KV heads) and requires NCCL.
+TP device prefill requires NCCL; without NCCL TP prefills on the CPU and uploads KV. EP
+exchanges rows between rank 0 and the expert owners with grouped NCCL Send/Recv when
+`libnccl.so.2` is present and falls back to the host dispatch without it.
 [Performance](performance.md#pipeline-parallel) has the measured throughput and per-card memory
 for each path. The shapes are Qwen2.5-0.5B Q4_0 (EP: TinyMixtral Q8_0) on A100-SXM4-80GB, so
 they size a deployment; they do not promise it.

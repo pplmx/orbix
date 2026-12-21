@@ -22,6 +22,7 @@ func cmdModel(args []string) error {
   orbix model inspect [flags] <path.gguf>
 
 Flags:
+  --gpu     Print the per-mode GPU capability matrix for this checkpoint
   --json    Print metadata and the tensor directory as JSON
 `)
 		return nil
@@ -38,6 +39,7 @@ func cmdModelInspect(args []string) error {
 	fs := flag.NewFlagSet("model inspect", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	asJSON := fs.Bool("json", false, "print metadata and the tensor directory as JSON")
+	asGPU := fs.Bool("gpu", false, "print the per-mode GPU capability matrix for this checkpoint")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -67,5 +69,5 @@ func cmdModelInspect(args []string) error {
 	if err != nil {
 		return err
 	}
-	return inspect(os.Stdout, f, path, inspectOptions{JSON: *asJSON})
+	return inspect(os.Stdout, f, path, inspectOptions{JSON: *asJSON, GPU: *asGPU})
 }

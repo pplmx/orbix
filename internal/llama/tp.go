@@ -21,6 +21,9 @@ func (m *Model) enableTP(devices []int) error {
 	if err := validateDeviceAttentionModel(cfg, "tensor parallel"); err != nil {
 		return err
 	}
+	if err := validateTPMinFFN(cfg); err != nil {
+		return err
+	}
 	if len(devices) < 2 || len(devices) > cfg.FFN {
 		return fmt.Errorf("llama: tensor parallel needs 2..%d ranks, got %d", cfg.FFN, len(devices))
 	}

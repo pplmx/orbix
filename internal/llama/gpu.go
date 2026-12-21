@@ -338,6 +338,11 @@ func validateDeviceAttentionModel(cfg Config, mode string) error {
 	if err := validateDeviceAttentionLayers(cfg, mode); err != nil {
 		return err
 	}
+	return validateDenseFFN(cfg, mode)
+}
+
+// validateDenseFFN refuses the mixture-of-experts feed-forward for the dense whole-layer modes.
+func validateDenseFFN(cfg Config, mode string) error {
 	if cfg.Experts > 0 {
 		return fmt.Errorf("llama: %s does not implement the mixed-expert feed-forward", mode)
 	}
@@ -348,6 +353,28 @@ func validateDeviceAttentionModel(cfg Config, mode string) error {
 // and the expert-parallel attention path: EP supplies its own MoE FFN, so only the layer features
 // the device attention kernels cannot express are refused there.
 func validateDeviceAttentionLayers(cfg Config, mode string) error {
+	if err := validateDeviceHeadDimLimit(cfg, mode); err != nil {
+		return err
+	}
+	return validateDeviceHeadDimDivisible(cfg, mode)
+}
+
+// validateDeviceHeadDimLimit refuses a head wider than the device attention kernel's block.
+func validateDeviceHeadDimLimit(cfg Config, mode string) error {
+	if cfg.HeadDim > 128 {
+		return fmt.Errorf("llama: %s device attention head dim %d exceeds the kernel limit (head dim <= 128)",
+			mode, cfg.HeadDim)
+	}
+	return nil
+}
+
+// validateDeviceHeadDimDivisible refuses a head width the device prefill kernels' float4 loads
+// cannot cover; every whole-layer mode prefills on the device, so the load path refuses it
+// rather than failing on the first prompt.
+func validateDeviceHeadDimDivisible(cfg Config, mode string) error {
+	if cfg.HeadDim%4 != 0 {
+		return fmt.Errorf("llama: %s device attention head dim %d is not divisible by 4", mode, cfg.HeadDim)
+	}
 	return nil
 }
 
@@ -481,6 +508,9 @@ func (m *Model) uploadDeviceKV(cache Cache) error {
 func (m *Model) enablePP(devices []int) error {
 	cfg := m.W.Config
 	if err := validateDeviceAttentionModel(cfg, "pipeline parallel"); err != nil {
+		return err
+	}
+	if err := validatePPMinLayers(cfg); err != nil {
 		return err
 	}
 	if len(devices) < 2 {

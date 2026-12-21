@@ -266,13 +266,15 @@ func TestNewWithOptionsRejectsInvalidParallelCombinations(t *testing.T) {
 // TestValidateDeviceAttentionModelNamesEveryUnsupportedFeature keeps each refusal distinct so a
 // future mode cannot silently inherit a check that no longer names what it rejects.
 func TestValidateDeviceAttentionModelNamesEveryUnsupportedFeature(t *testing.T) {
-	base := Config{Layers: 2, Hidden: 4, Heads: 2, KVHeads: 1, HeadDim: 2, VocabSize: 8}
+	base := Config{Layers: 2, Hidden: 4, Heads: 2, KVHeads: 1, HeadDim: 16, VocabSize: 8}
 	tests := []struct {
 		name string
 		cfg  Config
 		want string
 	}{
 		{"experts", func() Config { c := base; c.Experts = 4; return c }(), "mixed-expert"},
+		{"head dim above the kernel limit", func() Config { c := base; c.HeadDim = 256; return c }(), "head dim 256"},
+		{"head dim not divisible by four", func() Config { c := base; c.HeadDim = 6; return c }(), "divisible by 4"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -288,10 +290,10 @@ func TestValidateDeviceAttentionModelNamesEveryUnsupportedFeature(t *testing.T) 
 }
 
 // TestValidateDeviceAttentionLayersForEP pins the shared feature gate: EP supplies its own MoE
-// FFN, so the layer validator must accept Experts>0 while still refusing QK norm and the other
-// features the attention kernels cannot express.
+// FFN, so the layer validator must accept Experts>0 and the attention features the kernels now
+// implement, while the dense whole-layer validator still refuses MoE.
 func TestValidateDeviceAttentionLayersForEP(t *testing.T) {
-	base := Config{Layers: 2, Hidden: 4, Heads: 2, KVHeads: 1, HeadDim: 2, VocabSize: 8, Experts: 4}
+	base := Config{Layers: 2, Hidden: 4, Heads: 2, KVHeads: 1, HeadDim: 16, VocabSize: 8, Experts: 4}
 	if err := validateDeviceAttentionLayers(base, "expert parallel"); err != nil {
 		t.Fatalf("EP MoE config rejected: %v", err)
 	}

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -792,7 +793,7 @@ func TestInspectCannotBeMadeToPrintExtraRows(t *testing.T) {
 		"general.architecture": {Type: gguf.TypeString, Str: "llama"},
 	}}
 	var cleanBuf bytes.Buffer
-	if err := writeHuman(&cleanBuf, clean, "/x.gguf"); err != nil {
+	if err := writeHuman(&cleanBuf, clean, "/x.gguf", nil, false); err != nil {
 		t.Fatalf("writeHuman: %v", err)
 	}
 	wantLines := bytes.Count(cleanBuf.Bytes(), []byte("\n"))
@@ -812,7 +813,7 @@ func TestInspectCannotBeMadeToPrintExtraRows(t *testing.T) {
 				"general.architecture": {Type: gguf.TypeString, Str: "llama"},
 			}}
 			var buf bytes.Buffer
-			if err := writeHuman(&buf, f, "/x.gguf"); err != nil {
+			if err := writeHuman(&buf, f, "/x.gguf", nil, false); err != nil {
 				t.Fatalf("writeHuman: %v", err)
 			}
 			if got := bytes.Count(buf.Bytes(), []byte("\n")); got != wantLines {
@@ -837,7 +838,7 @@ func TestInspectCannotBeMadeToPrintExtraRows(t *testing.T) {
 			"general.architecture": {Type: gguf.TypeString, Str: "llama"},
 		}}
 		var buf bytes.Buffer
-		if err := writeHuman(&buf, f, "/x.gguf"); err != nil {
+		if err := writeHuman(&buf, f, "/x.gguf", nil, false); err != nil {
 			t.Fatalf("writeHuman: %v", err)
 		}
 		if !strings.Contains(buf.String(), "Evil Architecture fake") {
@@ -1033,7 +1034,7 @@ func TestInspectQuantizationTableSumsTensorBytes(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	var buf bytes.Buffer
-	if err := writeHuman(&buf, f, path); err != nil {
+	if err := writeHuman(&buf, f, path, nil, false); err != nil {
 		t.Fatalf("writeHuman: %v", err)
 	}
 
@@ -1083,5 +1084,222 @@ func TestInspectQuantizationTableSumsTensorBytes(t *testing.T) {
 		if strings.Contains(line, "-") {
 			t.Errorf("row for %s carries a negative size: %q", q, line)
 		}
+	}
+}
+
+// gpuModeHeaderFile builds a header-only GGUF image in memory for the GPU matrix tests: the
+// matrix reads metadata and tensor types only, so a 64M-weight output projection needs no data
+// section. The shapes and types are what decide each mode's verdict.
+func gpuModeHeaderFile(t *testing.T) *gguf.File {
+	t.Helper()
+	const hidden, layers, heads, kvHeads, ffn, vocab = 64, 2, 4, 2, 128, 1 << 20
+	str := func(s string) gguf.Value { return gguf.Value{Type: gguf.TypeString, Str: s} }
+	u32 := func(v uint32) gguf.Value { return gguf.Value{Type: gguf.TypeUint32, Uint: uint64(v)} }
+	f32 := func(v float32) gguf.Value { return gguf.Value{Type: gguf.TypeFloat32, Float: float64(v)} }
+	f := &gguf.File{
+		Version: 3,
+		Metadata: map[string]gguf.Value{
+			"general.architecture":                   str("llama"),
+			"llama.embedding_length":                 u32(hidden),
+			"llama.block_count":                      u32(layers),
+			"llama.attention.head_count":             u32(heads),
+			"llama.attention.head_count_kv":          u32(kvHeads),
+			"llama.feed_forward_length":              u32(ffn),
+			"llama.context_length":                   u32(64),
+			"llama.rope.dimension_count":             u32(hidden / heads),
+			"llama.attention.layer_norm_rms_epsilon": f32(1e-5),
+			"tokenizer.ggml.model":                   str("llama"),
+		},
+	}
+	add := func(name string, dims []uint64, typ gguf.QuantType) {
+		f.TensorInfos = append(f.TensorInfos, gguf.TensorInfo{Name: name, Dims: dims, Type: typ})
+	}
+	q4 := gguf.Q4_0
+	add("token_embd.weight", []uint64{hidden, vocab}, q4)
+	add("output.weight", []uint64{hidden, vocab}, q4)
+	add("output_norm.weight", []uint64{hidden}, gguf.F32)
+	for l := range layers {
+		p := "blk." + strconv.Itoa(l) + "."
+		add(p+"attn_norm.weight", []uint64{hidden}, gguf.F32)
+		add(p+"attn_q.weight", []uint64{hidden, heads * (hidden / heads)}, q4)
+		add(p+"attn_k.weight", []uint64{hidden, kvHeads * (hidden / heads)}, q4)
+		add(p+"attn_v.weight", []uint64{hidden, kvHeads * (hidden / heads)}, q4)
+		add(p+"attn_output.weight", []uint64{heads * (hidden / heads), hidden}, q4)
+		add(p+"ffn_norm.weight", []uint64{hidden}, gguf.F32)
+		add(p+"ffn_gate.weight", []uint64{hidden, ffn}, q4)
+		add(p+"ffn_up.weight", []uint64{hidden, ffn}, q4)
+		add(p+"ffn_down.weight", []uint64{ffn, hidden}, q4)
+	}
+	return f
+}
+
+// TestInspectGPUPrintsModeMatrix covers `model inspect --gpu` on a model that passes every dense
+// mode and is refused by both EP modes: the human table names every mode, the CLI flags and the
+// refusal list; the JSON adds the matrix under documented keys and leaves the default document's
+// five top-level keys untouched.
+func TestInspectGPUPrintsModeMatrix(t *testing.T) {
+	f := gpuModeHeaderFile(t)
+	var buf bytes.Buffer
+	if err := inspect(&buf, f, "/x.gguf", inspectOptions{GPU: true}); err != nil {
+		t.Fatalf("inspect --gpu: %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"GPU modes",
+		"gpu-device",
+		"gpu-fast",
+		"gpu-full",
+		"ep-full",
+		"--parallel dcp --gpu-fast --gpu-full",
+		"mixture-of-experts model",
+		"head dim > 128",
+		"head dim not divisible by 4",
+		"dense model (requires mixture-of-experts layers)",
+		"refused: EP requires a mixture-of-experts model, got Experts=0",
+		"Model features accepted by every GPU mode",
+		"attention softcap",
+		"Model gates only: devices, libcublas/libnccl and free device memory are checked at load.",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("inspect --gpu output does not contain %q:\n%s", want, out)
+		}
+	}
+	rows := map[string]string{}
+	for line := range strings.SplitSeq(out, "\n") {
+		trimmed := strings.TrimSpace(line)
+		mode, _, ok := strings.Cut(trimmed, " ")
+		if ok && (mode == "gpu-device" || mode == "gpu-fast" || mode == "gpu-full" || mode == "pp" || mode == "tp" || mode == "dcp") {
+			rows[mode] = trimmed
+		}
+	}
+	for _, mode := range []string{"gpu-device", "gpu-fast", "gpu-full", "pp", "tp", "dcp"} {
+		if !strings.Contains(rows[mode], "compatible") {
+			t.Errorf("%s row = %q, want compatible", mode, rows[mode])
+		}
+	}
+	if !strings.Contains(rows["gpu-full"], "mixture-of-experts model") {
+		t.Errorf("gpu-full row does not list its refused features: %q", rows["gpu-full"])
+	}
+
+	// Human output stays without the matrix unless --gpu is asked for.
+	buf.Reset()
+	if err := inspect(&buf, f, "/x.gguf", inspectOptions{}); err != nil {
+		t.Fatalf("inspect: %v", err)
+	}
+	if strings.Contains(buf.String(), "GPU modes") {
+		t.Errorf("default inspect output includes the GPU matrix:\n%s", buf.String())
+	}
+
+	// The default JSON contract stays exactly five top-level keys.
+	buf.Reset()
+	if err := inspect(&buf, f, "/x.gguf", inspectOptions{JSON: true}); err != nil {
+		t.Fatalf("inspect --json: %v", err)
+	}
+	var defaultDoc map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &defaultDoc); err != nil {
+		t.Fatalf("default --json is not valid JSON: %v", err)
+	}
+	if len(defaultDoc) != 5 {
+		t.Errorf("default --json has %d top-level keys, want 5: %v", len(defaultDoc), sortedKeys(defaultDoc))
+	}
+	if _, ok := defaultDoc["gpu_modes"]; ok {
+		t.Error("the default --json output grew a gpu_modes key")
+	}
+
+	// With --gpu the same document carries the machine-readable matrix.
+	buf.Reset()
+	if err := inspect(&buf, f, "/x.gguf", inspectOptions{JSON: true, GPU: true}); err != nil {
+		t.Fatalf("inspect --gpu --json: %v", err)
+	}
+	var gpuDoc map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &gpuDoc); err != nil {
+		t.Fatalf("--gpu --json is not valid JSON: %v\n%s", err, buf.String())
+	}
+	rawModes, ok := gpuDoc["gpu_modes"].([]any)
+	if !ok {
+		t.Fatalf("gpu_modes is %T, want an array; keys %v", gpuDoc["gpu_modes"], sortedKeys(gpuDoc))
+	}
+	modes := map[string]map[string]any{}
+	for _, raw := range rawModes {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			t.Fatalf("gpu_modes entry is %T, want an object", raw)
+		}
+		mode, _ := m["mode"].(string)
+		modes[mode] = m
+	}
+	for _, mode := range []string{"gpu-device", "gpu-fast", "gpu-full", "pp", "tp", "dcp", "ep", "ep-full"} {
+		if _, ok := modes[mode]; !ok {
+			t.Errorf("gpu_modes has no %q entry: %v", mode, sortedKeysAny(modes))
+		}
+	}
+	if modes["gpu-full"]["compatible"] != true {
+		t.Errorf("gpu-full compatible = %v, want true", modes["gpu-full"]["compatible"])
+	}
+	if modes["ep"]["compatible"] != false {
+		t.Errorf("ep compatible = %v, want false for a dense model", modes["ep"]["compatible"])
+	}
+	if reason, _ := modes["ep"]["reason"].(string); !strings.Contains(reason, "Experts=0") {
+		t.Errorf("ep reason = %q, want the Experts=0 refusal", reason)
+	}
+	if got, _ := modes["pp"]["refuses"].([]any); len(got) != 5 {
+		t.Errorf("pp refuses has %d entries, want 5: %v", len(got), got)
+	}
+	features, ok := gpuDoc["gpu_model_features"].([]any)
+	if !ok || len(features) != 5 {
+		t.Errorf("gpu_model_features = %v (%T), want 5 entries", gpuDoc["gpu_model_features"], gpuDoc["gpu_model_features"])
+	}
+
+	// The command path wires the flag all the way through.
+	path := gguftest.Model{Arch: "llama", Layers: 2, Hidden: 32, Heads: 4, KVHeads: 2, FFN: 64, ContextLen: 64}.
+		Write(t, t.TempDir())
+	var runErr error
+	cliOut := captureStdout(t, func() { runErr = run([]string{"model", "inspect", "--gpu", path}) })
+	if runErr != nil {
+		t.Fatalf("model inspect --gpu: %v", runErr)
+	}
+	if !strings.Contains(cliOut, "GPU modes") || !strings.Contains(cliOut, "refused: layer 0 has no encoded attn_q projection") {
+		t.Errorf("model inspect --gpu output =\n%s", cliOut)
+	}
+	jsonOut := captureStdout(t, func() { runErr = run([]string{"model", "inspect", "--gpu", "--json", path}) })
+	if runErr != nil {
+		t.Fatalf("model inspect --gpu --json: %v", runErr)
+	}
+	if !strings.Contains(jsonOut, "\"gpu_modes\"") {
+		t.Errorf("--gpu --json output has no gpu_modes: %s", jsonOut)
+	}
+}
+
+func sortedKeysAny(m map[string]map[string]any) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// TestInspectGPUReportsUnsupportedArchitecture checks the failure mode of --gpu on a file the
+// llama loader does not accept: the error comes from the loader and names the architecture.
+func TestInspectGPUReportsUnsupportedArchitecture(t *testing.T) {
+	path := gguftest.Model{Arch: "gemma4", Layers: 2, Hidden: 32, Heads: 4, KVHeads: 2, FFN: 64, ContextLen: 64}.
+		Write(t, t.TempDir())
+	var runErr error
+	captureStdout(t, func() { runErr = run([]string{"model", "inspect", "--gpu", path}) })
+	if runErr == nil {
+		t.Fatal("inspect --gpu accepted an unsupported architecture")
+	}
+	for _, want := range []string{"model inspect --gpu", "gemma4", "unsupported architecture"} {
+		if !strings.Contains(runErr.Error(), want) {
+			t.Errorf("error = %v, want %q", runErr, want)
+		}
+	}
+	// Without --gpu the same file is still inspectable.
+	out := captureStdout(t, func() { runErr = run([]string{"model", "inspect", path}) })
+	if runErr != nil {
+		t.Fatalf("inspect without --gpu refused the file: %v", runErr)
+	}
+	if !strings.Contains(out, "gemma4") {
+		t.Errorf("inspect without --gpu did not print the architecture:\n%s", out)
 	}
 }

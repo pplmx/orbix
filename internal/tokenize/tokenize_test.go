@@ -3,6 +3,7 @@ package tokenize
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"maps"
 	"math"
 	"slices"
@@ -757,6 +758,68 @@ func TestNewRejectsParallelArraysOfTheWrongLength(t *testing.T) {
 			t.Fatalf("New refused a matching file: %v", err)
 		}
 	})
+}
+
+// TestNewRejectsNonFiniteScores covers the corrupted vocabulary case: tokenizer.ggml.scores is a
+// parallel float array, and a NaN or infinity there makes the merge heap's comparator neither
+// strict nor total. The encoder used to accept the file and silently reorder corrupt scores
+// instead of naming the bad entry, so the loader refuses it and names the index.
+func TestNewRejectsNonFiniteScores(t *testing.T) {
+	tokens := func() []gguf.Value {
+		return []gguf.Value{
+			{Type: gguf.TypeString, Str: "a"},
+			{Type: gguf.TypeString, Str: "b"},
+			{Type: gguf.TypeString, Str: "c"},
+		}
+	}
+	build := func(scores []gguf.Value) *gguf.File {
+		return &gguf.File{Metadata: map[string]gguf.Value{
+			"tokenizer.ggml.tokens": {Type: gguf.TypeArray, ElemType: gguf.TypeString, Array: tokens()},
+			"tokenizer.ggml.scores": {Type: gguf.TypeArray, ElemType: gguf.TypeFloat32, Array: scores},
+		}}
+	}
+	cases := []struct {
+		name  string
+		index int
+		value float32
+		want  string
+	}{
+		{"NaN", 1, float32(math.NaN()), "NaN"},
+		{"positive infinity", 2, float32(math.Inf(1)), "+Inf"},
+		{"negative infinity", 0, float32(math.Inf(-1)), "-Inf"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			scores := make([]gguf.Value, 3)
+			for i := range scores {
+				scores[i] = gguf.Value{Type: gguf.TypeFloat32, Float: 0.5}
+			}
+			scores[c.index].Float = float64(c.value)
+			_, err := New(build(scores))
+			if err == nil {
+				t.Fatal("New accepted a non-finite score")
+			}
+			for _, want := range []string{
+				fmt.Sprintf("tokenizer.ggml.scores[%d]", c.index),
+				"not a finite number",
+				c.want,
+			} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not name %q", err, want)
+				}
+			}
+		})
+	}
+
+	// A parallel array of ordinary log probabilities must still load, so the check is not
+	// refusing the file for merely carrying scores.
+	scores := make([]gguf.Value, 3)
+	for i := range scores {
+		scores[i] = gguf.Value{Type: gguf.TypeFloat32, Float: -0.25 * float64(i)}
+	}
+	if _, err := New(build(scores)); err != nil {
+		t.Fatalf("New refused finite scores: %v", err)
+	}
 }
 
 // TestEncodeAddsTheDummyPrefixUnconditionally pins a rule that looks wrong until it is

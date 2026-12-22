@@ -432,6 +432,15 @@ func loadTokenMetadata(f *gguf.File, t *Tokenizer) error {
 		if len(scores) != len(t.tokens) {
 			return fmt.Errorf("tokenize: %d scores for %d tokens", len(scores), len(t.tokens))
 		}
+		// A NaN or an infinity in the score array makes the merge heap's comparator
+		// non-strict-weak: a NaN entry can pop in a deterministic order that is not a property
+		// of the vocabulary. Refuse the file and name the entry so the corruption is visible.
+		for i, score := range scores {
+			if math.IsNaN(float64(score)) || math.IsInf(float64(score), 0) {
+				return fmt.Errorf("tokenize: tokenizer.ggml.scores[%d] is %v, not a finite number;"+
+					" the file is corrupt", i, score)
+			}
+		}
 		t.scores = scores
 	} else {
 		t.scores = make([]float32, len(t.tokens))
@@ -860,17 +869,11 @@ func (q *bigramQueue) pop() (bigram, bool) {
 // is what a unigram vocabulary means by it. Ties go to the leftmost pair, which is what
 // makes the result deterministic rather than heap-order dependent.
 //
-// A NaN score makes ">" answer false in both directions, so less(a,b) and less(b,a) are both
-// false and the ordering is not strict-weak. Measured through push, the effect is bounded
-// and deterministic rather than random: the NaN entry pops last in every arrangement tried
-// ({NaN,5,9} -> lefts [0 2 1], {5,9,NaN} -> [1 2 0], {9,5,NaN} -> [0 2 1], {5,NaN,9} ->
-// [2 0 1]), because it can never satisfy the "score greater than" half of the comparison and
-// falls through to the leftmost-first tie-break from below everything.
-//
-// Not defended against: the values come from tokenizer.ggml.scores, which every real
-// vocabulary fills with log probabilities, and a file carrying a NaN there is corrupt in a
-// way this package cannot diagnose better than the merge order it produces. A test would
-// record the behaviour of a corrupt file rather than of the encoder.
+// Scores loaded from the file are finite -- New refuses a NaN or infinity in
+// tokenizer.ggml.scores, naming the index -- so the score comparison cannot see the
+// non-strict-weak ordering a NaN produces. A NaN would also pop last in every arrangement
+// through the leftmost tie-break, turning the merge order into a record of corrupt data rather
+// than of the vocabulary's scores.
 //
 // The two `<` comparisons survive a mutation sweep as `<=`: a queued pair's left index is
 // unique (a bigram is (i, i+1)), and equal ranks mean two occurrences of the same rule, whose

@@ -259,6 +259,14 @@ func (r *reader) array() (Value, error) {
 		return Value{}, err
 	}
 	et := ValueType(elemType)
+	// Check the element type before the element loop: with zero elements the loop never runs,
+	// and value(et) is only where an unknown type would previously have been refused. An empty
+	// array still declares the type its elements would have, so an undefined one is corrupt
+	// even when there is nothing to decode.
+	if !et.isKnown() {
+		return Value{}, fmt.Errorf("gguf: unknown metadata value type %d for the array element type",
+			uint32(et))
+	}
 	// GGUF's metadata section forbids an array of arrays: "Arrays can contain other types
 	// but not other arrays" (gguf-spec.md, section III). Accepting one would give the value
 	// a shape the rest of this package has no meaning for -- GetArray compares each element's

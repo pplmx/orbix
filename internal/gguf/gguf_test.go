@@ -2660,44 +2660,51 @@ var (
 	docStringBound = regexp.MustCompile(`one string or byte run\s*\n?//\s*at (\d+ ?MiB)`)
 )
 
-// TestUnknownArrayElementTypeIsRefused covers the wrapper around an array element's error.
+// TestUnknownArrayElementTypeIsRefused covers both a non-empty and an empty array whose
+// declared element type is not one of the format's values.
 //
-// array() refuses a nested array before reading any element, so the unknown-type path is
-// reached from the element loop instead: value(et) falls through to its default arm and the loop
-// wraps that with the index. The wrapper is what makes the message usable -- a file whose element
-// names type 99 has to say which element -- and nothing exercised it.
+// The non-empty case used to be caught only in the element loop, through value(et)'s default
+// arm, while an empty array was accepted with the undefined type on the Value and no error.
+// The array header is where the type is declared, so it is checked there and both cases fail
+// with the same message.
 func TestUnknownArrayElementTypeIsRefused(t *testing.T) {
-	var b bytes.Buffer
-	u32 := func(v uint32) {
-		var x [4]byte
-		binary.LittleEndian.PutUint32(x[:], v)
-		b.Write(x[:])
-	}
-	u64 := func(v uint64) {
-		var x [8]byte
-		binary.LittleEndian.PutUint64(x[:], v)
-		b.Write(x[:])
-	}
+	for _, count := range []uint64{0, 1} {
+		t.Run(strconv.FormatUint(count, 10)+" elements", func(t *testing.T) {
+			var b bytes.Buffer
+			u32 := func(v uint32) {
+				var x [4]byte
+				binary.LittleEndian.PutUint32(x[:], v)
+				b.Write(x[:])
+			}
+			u64 := func(v uint64) {
+				var x [8]byte
+				binary.LittleEndian.PutUint64(x[:], v)
+				b.Write(x[:])
+			}
 
-	b.WriteString(Magic)
-	u32(Version)
-	u64(0) // no tensors
-	u64(1) // one metadata entry
-	u64(uint64(len("odd")))
-	b.WriteString("odd")
-	u32(uint32(TypeArray)) // value type: array
-	u32(99)                // element type: not in the enum
-	u64(1)                 // one element
+			b.WriteString(Magic)
+			u32(Version)
+			u64(0) // no tensors
+			u64(1) // one metadata entry
+			u64(uint64(len("odd")))
+			b.WriteString("odd")
+			u32(uint32(TypeArray)) // value type: array
+			u32(99)                // element type: not in the enum
+			u64(count)
+			if count > 0 {
+				b.WriteByte(0) // one byte the unknown element type would have described
+			}
 
-	_, err := Read(bytes.NewReader(b.Bytes()))
-	if err == nil {
-		t.Fatal("Read accepted an array whose element type is not in the enum")
-	}
-	if !strings.Contains(err.Error(), "unknown metadata value type 99") {
-		t.Errorf("error %q does not name the unknown type", err)
-	}
-	if !strings.Contains(err.Error(), "array element 0") {
-		t.Errorf("error %q does not say which element", err)
+			_, err := Read(bytes.NewReader(b.Bytes()))
+			if err == nil {
+				t.Fatalf("Read accepted an array with %d elements whose element type is not in the enum", count)
+			}
+			for _, want := range []string{"odd", "unknown metadata value type 99", "array element"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not name %q", err, want)
+				}
+			}
+		})
 	}
 }
 

@@ -81,6 +81,20 @@ func (t ValueType) String() string {
 	}
 }
 
+// isKnown reports whether t is one of the value types the format defines.
+//
+// A value read from a file is arbitrary bits, so an unknown id must be refused explicitly
+// rather than inferred from a range that a future enum could extend.
+func (t ValueType) isKnown() bool {
+	switch t {
+	case TypeUint8, TypeInt8, TypeUint16, TypeInt16, TypeUint32, TypeInt32,
+		TypeFloat32, TypeBool, TypeString, TypeArray, TypeUint64, TypeInt64, TypeFloat64:
+		return true
+	default:
+		return false
+	}
+}
+
 // QuantType is a ggml tensor data type.
 //
 // The numbering is ggml's, not Orbix's: it comes from the enum in ggml.h and

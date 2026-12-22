@@ -64,8 +64,11 @@ A request-validation error carries a `code`, and `param` names the field at faul
 one. Branch on `code`, not on message text -- OpenAI's guidance, and the reason is that the codes
 cover the bodies a client hits before any field parses (`invalid_json`, `body_too_large`) as well
 as the ones it understands and refuses (`context_length_exceeded`, `unsupported_parameter`).
-A request body must hold exactly one JSON value followed only by whitespace: trailing garbage or a
-second document is refused with `invalid_json` rather than served from the first value alone.
+A request body must hold exactly one JSON object followed only by whitespace: trailing garbage or
+a second document is refused with `invalid_json` rather than served from the first value alone,
+and a top-level value that is not an object (an array, a string, a number or JSON `null`) is
+refused with `invalid_type` and the body-not-an-object message rather than being read as an
+empty request.
 
 `invalid_type` is its own code, with the field in `param`, because the fix differs from a body
 that did not parse: `{"max_tokens": "8"}` has to be edited rather than re-sent, and the answer

@@ -249,6 +249,7 @@ func TestNonObjectBodySaysWhatArrived(t *testing.T) {
 		{`[1, 2]`, "array"},
 		{`"hi"`, "string"},
 		{`42`, "number"},
+		{`null`, "null"},
 	} {
 		resp := post(t, srv.Handler(), "/v1/completions", c.body)
 		defer func() { _ = resp.Body.Close() }()
@@ -263,6 +264,34 @@ func TestNonObjectBodySaysWhatArrived(t *testing.T) {
 		if out.Error.Code != "invalid_type" {
 			t.Errorf("body %s: code = %q, want invalid_type", c.body, out.Error.Code)
 		}
+	}
+}
+
+// TestNullRequestBodiesOnEveryEndpoint pins the null body on the endpoints that share the
+// decoder. encoding/json treats null as a no-op for a pointer destination, so a body of just
+// `null` decoded successfully into a zero request and each handler then answered with its
+// own missing-field error ("prompt is required", "messages is required", "input is
+// required"). It is a non-object body like [] or a string, and must say so with invalid_type.
+func TestNullRequestBodiesOnEveryEndpoint(t *testing.T) {
+	srv, _ := newTestServer(t)
+	for _, path := range []string{"/v1/completions", "/v1/chat/completions", "/v1/embeddings"} {
+		t.Run(path, func(t *testing.T) {
+			resp := post(t, srv.Handler(), path, "null")
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", resp.StatusCode)
+			}
+			out := decodeBody[errorBody](t, resp)
+			if out.Error.Code != "invalid_type" {
+				t.Errorf("code = %q, want invalid_type", out.Error.Code)
+			}
+			if out.Error.Param != "" {
+				t.Errorf("param = %q, want empty for a body that is not an object", out.Error.Param)
+			}
+			want := "the request body must be a JSON object, but it is null"
+			if out.Error.Message != want {
+				t.Errorf("message = %q, want %q", out.Error.Message, want)
+			}
+		})
 	}
 }
 

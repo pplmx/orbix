@@ -3291,11 +3291,42 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any, limit int64) er
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	dec := json.NewDecoder(r.Body)
 	// Unknown fields are ignored on purpose: see chatRequest.
-	if err := dec.Decode(dst); err != nil {
+	//
+	// Read the top-level value as raw JSON and unmarshal it into dst afterwards, rather than
+	// decoding straight into dst: encoding/json treats a JSON null as a no-op for a pointer
+	// destination, so a body of just `null` decoded successfully into a zero request and every
+	// endpoint then reported a missing field ("prompt is required"). Arrays, strings and
+	// numbers already reach the body-not-an-object path; null must land on it too.
+	var raw json.RawMessage
+	if err := dec.Decode(&raw); err != nil {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
 			return fmt.Errorf("%w: body exceeds %d bytes", errBodyTooLarge, tooBig.Limit)
 		}
+		return fmt.Errorf("invalid JSON: %w", err)
+	}
+	// Decode stops at the end of the first JSON value, so a body carrying a second document
+	// or trailing garbage used to be served from its first value alone: `{...} {"prompt":"x"}`
+	// and `{...} garbage` both answered 200. Two readers of the same request body can then
+	// disagree about what was sent, and the malformed second half says nothing. Read once
+	// more: only whitespace (which ends in io.EOF) may follow the top-level value.
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); err == nil {
+		return fmt.Errorf("invalid JSON: unexpected data after the top-level JSON value")
+	} else if !errors.Is(err, io.EOF) {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			return fmt.Errorf("%w: body exceeds %d bytes", errBodyTooLarge, tooBig.Limit)
+		}
+		return fmt.Errorf("invalid JSON: %w", err)
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 && string(trimmed) == "null" {
+		return &typeMismatchError{
+			typeErr: &json.UnmarshalTypeError{Value: "null", Type: reflect.TypeOf(dst)},
+		}
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
 		// A value of the wrong type is not a malformed body: the client wrote valid JSON
 		// and named a field, so it can be told which one. Reporting it as invalid_json
 		// sends a caller looking for a syntax error in a body that parses, and it is the
@@ -3314,21 +3345,6 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any, limit int64) er
 		var pe *paramError
 		if errors.As(err, &pe) {
 			return pe
-		}
-		return fmt.Errorf("invalid JSON: %w", err)
-	}
-	// Decode stops at the end of the first JSON value, so a body carrying a second document
-	// or trailing garbage used to be served from its first value alone: `{...} {"prompt":"x"}`
-	// and `{...} garbage` both answered 200. Two readers of the same request body can then
-	// disagree about what was sent, and the malformed second half says nothing. Read once
-	// more: only whitespace (which ends in io.EOF) may follow the top-level value.
-	var extra json.RawMessage
-	if err := dec.Decode(&extra); err == nil {
-		return fmt.Errorf("invalid JSON: unexpected data after the top-level JSON value")
-	} else if !errors.Is(err, io.EOF) {
-		var tooBig *http.MaxBytesError
-		if errors.As(err, &tooBig) {
-			return fmt.Errorf("%w: body exceeds %d bytes", errBodyTooLarge, tooBig.Limit)
 		}
 		return fmt.Errorf("invalid JSON: %w", err)
 	}

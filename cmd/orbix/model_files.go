@@ -120,7 +120,15 @@ func planCache(prefix string, cfg llama.Config, flags cacheFlags, autoBlocks, pr
 		// Size a pool for one full context. That is the workload paging plus prefix reuse
 		// exists for: every turn re-sends the history, so the pool must hold one conversation
 		// and the prefix index must be able to hand back the previous turn's blocks.
-		plan.blocks = (cfg.ContextLen + plan.blockSize - 1) / plan.blockSize
+		//
+		// (ContextLen + blockSize - 1) overflows for a block size near MaxInt -- reachable from
+		// --block-size -- and the wrapped value was zero or negative, which the next branch read
+		// as "no pool requested": chat ran on the contiguous cache with prefix reuse silently
+		// off instead of refusing a block wider than the context. Divide before adding so the
+		// ceiling needs no sum that can leave int.
+		if cfg.ContextLen > 0 {
+			plan.blocks = (cfg.ContextLen-1)/plan.blockSize + 1
+		}
 	}
 	if plan.blocks <= 0 {
 		// No pool, so no block can fail to fill.

@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"math"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -189,6 +191,47 @@ func TestPlanCacheSkipsTheBlockGuardWhenThereIsNoPool(t *testing.T) {
 	})
 }
 
+// TestPlanCacheBlockCountDoesNotOverflowNearMaxInt pins the ceiling division against the
+// block size flag's whole int range.
+//
+// planCache computed (ContextLen + blockSize - 1) / blockSize. For a --block-size within
+// ContextLen-1 of MaxInt the sum wrapped negative (or to 0), so the plan reported 0 or a
+// negative block count; the "no pool" branch then returned it as though no pool had been
+// requested, and chat ran on the contiguous cache with prefix reuse silently off instead of
+// refusing a block wider than the context. Measured before the fix with a 64-position context
+// and --block-size 9223372036854775745 (MaxInt-62): blocks = -1, err = nil.
+func TestPlanCacheBlockCountDoesNotOverflowNearMaxInt(t *testing.T) {
+	const ctx = 64
+	for _, blockSize := range []int{math.MaxInt, math.MaxInt - 62} {
+		bs, blocks := blockSize, 0
+		plan, err := planCache("chat", llama.Config{ContextLen: ctx},
+			cacheFlags{blockSize: &bs, blocks: &blocks}, true, true)
+		if err == nil {
+			t.Errorf("block-size %d was accepted; blocks = %d", blockSize, plan.blocks)
+			continue
+		}
+		if plan.blocks != 1 {
+			t.Errorf("block-size %d: blocks = %d, want 1 (one block spans the context)", blockSize, plan.blocks)
+		}
+		for _, want := range []string{"--block-size", strconv.Itoa(blockSize), strconv.Itoa(ctx)} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("block-size %d: error %q does not mention %q", blockSize, err, want)
+			}
+		}
+	}
+	// The ordinary arithmetic still holds: 127 positions at 16 is 8 blocks, not 7.
+	bs, blocks := 16, 0
+	plan, err := planCache("chat", llama.Config{ContextLen: 128},
+		cacheFlags{blockSize: &bs, blocks: &blocks}, true, false)
+	if err != nil {
+		t.Fatalf("planCache: %v", err)
+	}
+	if plan.blocks != 8 {
+		t.Errorf("128 positions at block size 16: blocks = %d, want 8", plan.blocks)
+	}
+}
+
+// TestRunStillOpensTheModelSeparately records a known gap rather than hiding it.
 // TestRunStillOpensTheModelSeparately records a known gap rather than hiding it.
 //
 // `run` was not moved onto openModel: it generates through llama.Model directly instead of

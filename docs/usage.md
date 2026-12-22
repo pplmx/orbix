@@ -268,7 +268,10 @@ the arguments match that function's schema exactly; the JSON constraint can make
 parse, and matching a named schema is the same work `json_schema` needs), and the deprecated
 `functions`/`function_call` pair (a different schema; translating it would drop fields while
 looking like it worked). Empty forms are served, because they ask for what the server would do
-anyway -- `tools: []` and `tool_choice: "none"` answer normally.
+anyway -- `tools: []` and `tool_choice: "none"` answer normally. The string `"none"` is a value
+only for `tool_choice` and the deprecated `function_call`; `tools: "none"` and `tool_calls: "none"`
+are not arrays and are refused with "must be an array", so a misspelled empty form is not silently
+treated as asking for nothing.
 
 Everything else that used to be refused has been implemented instead -- `n`, `logprobs`,
 `top_logprobs`, `echo` on completions, `max_completion_tokens`, `best_of` and `suffix` -- each

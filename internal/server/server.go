@@ -1488,15 +1488,16 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// jsonAsks reports whether a raw JSON value asks for something, given that "no" is spelled four
-// ways in practice: an absent field, an explicit null, an empty array, and the string "none"
-// that tool_choice and function_call use.
+// jsonAsks reports whether a raw JSON value asks for something, given that "no" is spelled three
+// ways for these fields: an absent field, an explicit null, and an empty array. The string
+// "none" is not handled here: only tool_choice and function_call accept that spelling, so each
+// of those checks it explicitly while tools/functions/tool_calls refuse it as the wrong type.
 //
 // It is a string test rather than a decode because the fields carry structures this server does
 // not model, and the only question here is whether the caller asked for them.
 func jsonAsks(raw json.RawMessage) bool {
 	switch strings.TrimSpace(string(raw)) {
-	case "", "null", "[]", `"none"`:
+	case "", "null", "[]":
 		return false
 	}
 	return true
@@ -1518,6 +1519,12 @@ func (s *Server) legacyToolFields(w http.ResponseWriter, req *chatRequest) bool 
 		{"function_call", req.FunctionCall},
 	} {
 		if !jsonAsks(f.raw) {
+			continue
+		}
+		// function_call is the one legacy field that accepts the string "none" as a real,
+		// inert value; functions is an array, so the same string there is the wrong type and
+		// falls through to the deprecated-spelling refusal.
+		if f.name == "function_call" && strings.TrimSpace(string(f.raw)) == `"none"` {
 			continue
 		}
 		writeRequestError(w, http.StatusBadRequest, newParamError(f.name, "unsupported_parameter",

@@ -5773,6 +5773,52 @@ func TestChatServesTheEmptyFormsOfTheToolFields(t *testing.T) {
 	}
 }
 
+// TestNonArrayToolFieldsRefuseTheStringNone pins that "none" is only a tool_choice and
+// function_call value. tools, tool_calls and functions are arrays, so the string "none" there
+// is the wrong type and must not be treated as asking for nothing.
+func TestNonArrayToolFieldsRefuseTheStringNone(t *testing.T) {
+	srv, _ := newTestServer(t)
+	const userTurn = `{"role": "user", "content": "hi"}`
+	refused := []struct{ name, body, param, want string }{
+		{"tools", `{"messages": [` + userTurn + `], "max_tokens": 1, "tools": "none"}`,
+			"tools", "must be an array"},
+		{"functions", `{"messages": [` + userTurn + `], "max_tokens": 1, "functions": "none"}`,
+			"functions", "deprecated spelling"},
+		{"tool_calls",
+			`{"messages": [{"role": "assistant", "content": "", "tool_calls": "none"}],
+			  "max_tokens": 1}`, "messages[0].tool_calls", "must be an array"},
+	}
+	for _, c := range refused {
+		t.Run(c.name, func(t *testing.T) {
+			resp := post(t, srv.Handler(), "/v1/chat/completions", c.body)
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusBadRequest {
+				out := decodeBody[errorBody](t, resp)
+				t.Fatalf("status = %d, want 400: %s", resp.StatusCode, out.Error.Message)
+			}
+			out := decodeBody[errorBody](t, resp)
+			if out.Error.Param != c.param {
+				t.Errorf("param = %q, want %q", out.Error.Param, c.param)
+			}
+			if !strings.Contains(out.Error.Message, c.want) {
+				t.Errorf("message %q does not contain %q", out.Error.Message, c.want)
+			}
+		})
+	}
+	// The two fields that really do accept "none" keep accepting it.
+	for _, body := range []string{
+		`{"messages": [` + userTurn + `], "max_tokens": 1, "tool_choice": "none"}`,
+		`{"messages": [` + userTurn + `], "max_tokens": 1, "function_call": "none"}`,
+	} {
+		resp := post(t, srv.Handler(), "/v1/chat/completions", body)
+		if resp.StatusCode != http.StatusOK {
+			out := decodeBody[errorBody](t, resp)
+			t.Errorf("%s answered %d: %s", body, resp.StatusCode, out.Error.Message)
+		}
+		_ = resp.Body.Close()
+	}
+}
+
 // TestTracingEmitsOneSpanPerChoice checks what actually arrives at the collector for a request with
 // several choices, and keeps the trace and the response body in agreement.
 //

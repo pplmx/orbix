@@ -192,7 +192,7 @@ func (s *Server) embeddingInputs(raw json.RawMessage) (texts []string, tokens []
 	if err := json.Unmarshal(raw, &list); err != nil {
 		return nil, nil, newParamError("input", "invalid_type",
 			"input must be a string, a list of strings, a token-id array, or a list of "+
-				"token-id arrays")
+				"token-id arrays, but it is %s", jsonValueTypeName(raw))
 	}
 	if len(list) == 0 {
 		return nil, nil, newParamError("input", "invalid_value",
@@ -259,7 +259,8 @@ func (s *Server) embeddingInputs(raw json.RawMessage) (texts []string, tokens []
 		var rawIDs []json.RawMessage
 		if err := json.Unmarshal(entry, &rawIDs); err != nil {
 			return nil, nil, newParamError("input", "invalid_type",
-				"input entry %d is neither a string nor an array of token ids", i)
+				"input entry %d is neither a string nor an array of token ids, but it is %s",
+				i, jsonValueTypeName(entry))
 		}
 		if !allTokens {
 			return nil, nil, newParamError("input", "invalid_type",

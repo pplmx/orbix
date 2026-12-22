@@ -430,6 +430,10 @@ func TestEmbeddingsRefusals(t *testing.T) {
 		{"null entry", `{"model": "` + model + `", "input": ["ok", null]}`, "input", "invalid_type"},
 		{"empty token array", `{"model": "` + model + `", "input": [[]]}`, "input", "invalid_value"},
 		{"mixed forms", `{"model": "` + model + `", "input": ["ok", [1, 2]]}`, "input", "invalid_type"},
+		{"input is an object", `{"model": "` + model + `", "input": {"a": 1}}`, "input", "invalid_type"},
+		{"input is a number", `{"model": "` + model + `", "input": 5}`, "input", "invalid_type"},
+		{"input is a boolean", `{"model": "` + model + `", "input": true}`, "input", "invalid_type"},
+		{"entry is a number", `{"model": "` + model + `", "input": ["ok", 5]}`, "input", "invalid_type"},
 		{"token out of range", `{"model": "` + model + `", "input": [[999999999]]}`, "input", "invalid_value"},
 		{"bad entry type", `{"model": "` + model + `", "input": [3.5]}`, "input", "invalid_type"},
 		{"unknown encoding", `{"model": "` + model + `", "input": "x", "encoding_format": "hex"}`, "encoding_format", "invalid_value"},
@@ -460,6 +464,50 @@ func TestEmbeddingsRefusals(t *testing.T) {
 			}
 			if e.Error.Message == "" {
 				t.Error("the error carries no message")
+			}
+		})
+	}
+}
+
+// TestEmbeddingsNamesTheJSONTypeOfAMistypedInput covers the part of the refusal a caller
+// cannot see from the status: the JSON type that arrived. The message used to list only the
+// accepted shapes; now it ends with the type, both for the whole input and for a list entry
+// that is neither a string nor a token array.
+func TestEmbeddingsNamesTheJSONTypeOfAMistypedInput(t *testing.T) {
+	srv, _ := newTestServer(t)
+	for _, c := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"number input", `{"input":5}`,
+			"input must be a string, a list of strings, a token-id array, or a list of " +
+				"token-id arrays, but it is number"},
+		{"boolean input", `{"input":true}`,
+			"input must be a string, a list of strings, a token-id array, or a list of " +
+				"token-id arrays, but it is boolean"},
+		{"object input", `{"input":{"a":1}}`,
+			"input must be a string, a list of strings, a token-id array, or a list of " +
+				"token-id arrays, but it is object"},
+		{"boolean entry", `{"input":["ok",true]}`,
+			"input entry 1 is neither a string nor an array of token ids, but it is boolean"},
+		{"number entry", `{"input":["ok",5]}`,
+			"input entry 1 is neither a string nor an array of token ids, but it is number"},
+		{"object entry", `{"input":["ok",{"a":1}]}`,
+			"input entry 1 is neither a string nor an array of token ids, but it is object"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := embedRequest(t, srv, c.body)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body: %s", w.Code, w.Body.String())
+			}
+			body := decodeBody[errorBody](t, w.Result())
+			if body.Error.Code != "invalid_type" || body.Error.Param != "input" {
+				t.Errorf("param/code = %q/%q, want input/invalid_type", body.Error.Param,
+					body.Error.Code)
+			}
+			if !strings.Contains(body.Error.Message, c.want) {
+				t.Errorf("message %q, want it to contain %q", body.Error.Message, c.want)
 			}
 		})
 	}

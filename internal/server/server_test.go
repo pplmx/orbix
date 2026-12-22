@@ -1337,6 +1337,22 @@ func TestChatAcceptsContentParts(t *testing.T) {
 			body: `{"messages":[{"role":"user","content":[{"type":"text","text":5}]}]}`,
 			code: "invalid_type",
 		},
+		{
+			name: "text part without a text member",
+			body: `{"messages":[{"role":"user","content":[{"type":"text"}]}]}`,
+			code: "missing_required_parameter",
+		},
+		{
+			name: "text part with null text",
+			body: `{"messages":[{"role":"user","content":[{"type":"text","text":null}]}]}`,
+			code: "invalid_type",
+		},
+		{
+			name: "second part without a text member",
+			body: `{"messages":[{"role":"user","content":[
+				{"type":"text","text":"ok"},{"type":"text"}]}]}`,
+			code: "missing_required_parameter",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := post(t, srv.Handler(), "/v1/chat/completions", tc.body)
@@ -1352,6 +1368,20 @@ func TestChatAcceptsContentParts(t *testing.T) {
 				t.Errorf("param = %q, want messages.content", env.Error.Param)
 			}
 		})
+	}
+
+	// The controls the checks above must not refuse: an explicit empty text is a real empty
+	// part, and a normal text part still works.
+	for _, body := range []string{
+		`{"messages":[{"role":"user","content":[{"type":"text","text":""}]}],"max_tokens":1}`,
+		`{"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}],"max_tokens":1}`,
+	} {
+		resp := post(t, srv.Handler(), "/v1/chat/completions", body)
+		if resp.StatusCode != http.StatusOK {
+			env := decodeBody[errorBody](t, resp)
+			t.Errorf("%s answered %d: %s", body, resp.StatusCode, env.Error.Message)
+		}
+		_ = resp.Body.Close()
 	}
 }
 

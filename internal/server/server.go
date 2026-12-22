@@ -710,10 +710,13 @@ type chatContent string
 const chatContentParam = "messages.content"
 
 // chatContentPart is one entry of the array form. Both members are strings, so a part that
-// arrives with the wrong types is reported as such rather than silently becoming "".
+// arrives with the wrong types is reported as such rather than silently becoming "". Text is
+// a pointer because encoding/json maps both a missing member and a null one to "", and the
+// two need different answers: a text part without "text" is incomplete, while an explicit
+// "text": "" is a legitimate empty part.
 type chatContentPart struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	Type string  `json:"type"`
+	Text *string `json:"text"`
 }
 
 // UnmarshalJSON accepts either spelling and keeps the text.
@@ -743,10 +746,8 @@ func (c *chatContent) UnmarshalJSON(b []byte) error {
 		*c = chatContent(s)
 		return nil
 	}
-	var parts []chatContentPart
-	if err := json.Unmarshal(b, &parts); err != nil {
-		// The entries are typed, so the decoder knows which member went wrong but not how
-		// to say it without naming a Go struct. want is the shape the caller has to write.
+	var rawParts []json.RawMessage
+	if err := json.Unmarshal(b, &rawParts); err != nil {
 		var te *json.UnmarshalTypeError
 		if errors.As(err, &te) {
 			return unmarshalTypeFailure(chatContentParam,
@@ -756,10 +757,41 @@ func (c *chatContent) UnmarshalJSON(b []byte) error {
 			"%s must be a string or an array of text parts: %s", chatContentParam, err)
 	}
 	var text strings.Builder
-	for i, p := range parts {
+	for i, rawPart := range rawParts {
+		var p chatContentPart
+		if err := json.Unmarshal(rawPart, &p); err != nil {
+			// The entries are typed, so the decoder knows which member went wrong but not how
+			// to say it without naming a Go struct. want is the shape the caller has to write.
+			var te *json.UnmarshalTypeError
+			if errors.As(err, &te) {
+				return unmarshalTypeFailure(chatContentParam,
+					"an array of objects with a string \"type\" and a string \"text\"", te)
+			}
+			return newParamError(chatContentParam, "invalid_value",
+				"%s must be a string or an array of text parts: %s", chatContentParam, err)
+		}
 		switch p.Type {
 		case "text":
-			text.WriteString(p.Text)
+			if p.Text == nil {
+				// Tell a missing member from a null one. A non-nil pointer means some
+				// occurrence carried a string, so nil with a matching key present can only
+				// be the last occurrence being null: encoding/json overwrites the field in
+				// document order.
+				present, err := hasMember(rawPart, "text")
+				if err != nil {
+					return newParamError(chatContentParam, "invalid_value",
+						"%s must be an array of text parts: %s", chatContentParam, err)
+				}
+				if !present {
+					return newParamError(chatContentParam, "missing_required_parameter",
+						"content part %d of %s has no \"text\"; a text part is "+
+							"{\"type\": \"text\", \"text\": ...}", i, chatContentParam)
+				}
+				return unmarshalTypeFailure(chatContentParam,
+					"an array of objects with a string \"type\" and a string \"text\"",
+					&json.UnmarshalTypeError{Value: "null"})
+			}
+			text.WriteString(*p.Text)
 		case "":
 			// A part with no type is not a text part this server can recognise, and
 			// reading its "text" anyway would be guessing at the caller's intent.
@@ -775,6 +807,21 @@ func (c *chatContent) UnmarshalJSON(b []byte) error {
 	}
 	*c = chatContent(text.String())
 	return nil
+}
+
+// hasMember reports whether a JSON object names a member, matching keys the way
+// encoding/json matches struct fields (case-insensitively for this ASCII name).
+func hasMember(raw json.RawMessage, name string) (present bool, err error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return false, err
+	}
+	for key := range fields {
+		if strings.EqualFold(key, name) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 type completionRequest struct {

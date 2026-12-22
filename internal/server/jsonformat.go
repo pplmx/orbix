@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 
 	"github.com/pplmx/orbix/internal/jsongrammar"
 )
@@ -127,6 +128,20 @@ func checkJSONObjectResponse(raw json.RawMessage) error {
 		Type string `json:"type"`
 	}
 	if err := json.Unmarshal(raw, &f); err != nil {
+		var te *json.UnmarshalTypeError
+		if errors.As(err, &te) {
+			if te.Field == "" {
+				// The value itself is not an object: a number, array, string, boolean or null.
+				return newParamError("response_format", "invalid_type",
+					"response_format must be an object, but it is %s",
+					jsonValueTypeName(raw))
+			}
+			// The object's "type" member arrived with the wrong JSON type. A null there
+			// decodes to the empty string with no error, so this only names a non-string.
+			return newParamError("response_format."+te.Field, "invalid_type",
+				"response_format.%s must be a string, but it is %s",
+				te.Field, jsonTypeName(te.Value))
+		}
 		return newParamError("response_format", "invalid_value",
 			"response_format must be an object with a \"type\", so %s is not one", raw)
 	}

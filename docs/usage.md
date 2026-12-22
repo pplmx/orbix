@@ -179,7 +179,10 @@ closes. A caller can `json.loads` the message without a fence-stripping step. Me
 270M without the constraint, a reply asked for as JSON came back as a markdown fence, which is
 what a client then fails on far from the request that caused it. `response_format: null` is the
 absent field (no constraint), matching every other optional member; `{}` and `{"type": null}` are
-still `invalid_value` because they omit the required type.
+still `invalid_value` because they omit the required type. A value that is not an object is
+`invalid_type` on `response_format` naming the JSON type that arrived, and a non-string `"type"`
+member is `invalid_type` on `response_format.type` (`response_format.type must be a string, but it
+is number`).
 
 Three things about it are worth knowing before relying on it:
 

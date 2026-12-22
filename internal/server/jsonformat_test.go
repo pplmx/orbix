@@ -391,10 +391,29 @@ func TestNullResponseFormatIsAbsent(t *testing.T) {
 		})
 	}
 
-	refused := []struct{ name, body string }{
-		{"empty object", `{"prompt": "hi", "max_tokens": 1, "response_format": {}}`},
-		{"null type", `{"prompt": "hi", "max_tokens": 1, "response_format": {"type": null}}`},
-		{"wrong type", `{"prompt": "hi", "max_tokens": 1, "response_format": 5}`},
+	refused := []struct {
+		name, body, param, code, want string
+	}{
+		{"empty object", `{"prompt": "hi", "max_tokens": 1, "response_format": {}}`,
+			"response_format", "invalid_value", `response_format type "" is not one`},
+		{"null type", `{"prompt": "hi", "max_tokens": 1, "response_format": {"type": null}}`,
+			"response_format", "invalid_value", `response_format type "" is not one`},
+		{"wrong type", `{"prompt": "hi", "max_tokens": 1, "response_format": 5}`,
+			"response_format", "invalid_type", "response_format must be an object, but it is number"},
+		{"array value", `{"prompt": "hi", "max_tokens": 1, "response_format": []}`,
+			"response_format", "invalid_type", "response_format must be an object, but it is array"},
+		{"string value", `{"prompt": "hi", "max_tokens": 1, "response_format": "json_object"}`,
+			"response_format", "invalid_type", "response_format must be an object, but it is string"},
+		{"boolean value", `{"prompt": "hi", "max_tokens": 1, "response_format": true}`,
+			"response_format", "invalid_type", "response_format must be an object, but it is boolean"},
+		{"numeric type member",
+			`{"prompt": "hi", "max_tokens": 1, "response_format": {"type": 5}}`,
+			"response_format.type", "invalid_type",
+			"response_format.type must be a string, but it is number"},
+		{"boolean type member",
+			`{"prompt": "hi", "max_tokens": 1, "response_format": {"type": true}}`,
+			"response_format.type", "invalid_type",
+			"response_format.type must be a string, but it is boolean"},
 	}
 	for _, c := range refused {
 		t.Run(c.name+" still refused", func(t *testing.T) {
@@ -404,9 +423,12 @@ func TestNullResponseFormatIsAbsent(t *testing.T) {
 				t.Fatalf("status = %d, want 400", resp.StatusCode)
 			}
 			e := decodeBody[errorBody](t, resp)
-			if e.Error.Param != "response_format" || e.Error.Code != "invalid_value" {
-				t.Errorf("param/code = %q/%q, want response_format/invalid_value",
-					e.Error.Param, e.Error.Code)
+			if e.Error.Param != c.param || e.Error.Code != c.code {
+				t.Errorf("param/code = %q/%q, want %s/%s", e.Error.Param, e.Error.Code,
+					c.param, c.code)
+			}
+			if !strings.Contains(e.Error.Message, c.want) {
+				t.Errorf("message = %q, want it to contain %q", e.Error.Message, c.want)
 			}
 		})
 	}

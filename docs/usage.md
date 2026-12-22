@@ -832,7 +832,9 @@ curl http://localhost:8080/v1/embeddings \
 
 `input` is a string, a list of strings, or a list of token-id arrays (the single-array form is
 accepted too). A list may not mix the two kinds: the schema allows either, and an entry-by-entry
-mix has no defined meaning, so it is refused by index rather than guessed at. Token ids are used
+mix has no defined meaning, so it is refused by index rather than guessed at. A `null` list entry
+is `invalid_type` naming its index, not an empty string; an empty string entry is still
+`invalid_value`. Token ids are used
 as sent, not re-encoded, and `usage.prompt_tokens` counts them -- which is also how a caller can
 tell which path ran.
 

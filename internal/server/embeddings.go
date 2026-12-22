@@ -225,6 +225,15 @@ func (s *Server) embeddingInputs(raw json.RawMessage) (texts []string, tokens []
 	var ids [][]int32
 	allTokens := true
 	for i, entry := range list {
+		// encoding/json decodes a JSON null into "" for a string destination, so a null list
+		// entry used to look like an empty string: `["ok", null]` reported "entry 1 is an
+		// empty string" (invalid_value) and `[[1], null]` was blamed for mixing forms. Null
+		// is not a string or a token array, so name it as the type error it is before either
+		// arm can read it as something the caller never sent.
+		if trimmed := bytes.TrimSpace(entry); len(trimmed) > 0 && string(trimmed) == "null" {
+			return nil, nil, newParamError("input", "invalid_type",
+				"input entry %d is null; an input must be a string or an array of token ids", i)
+		}
 		var one string
 		if err := json.Unmarshal(entry, &one); err == nil {
 			if allTokens && ids != nil {

@@ -427,6 +427,7 @@ func TestEmbeddingsRefusals(t *testing.T) {
 		{"empty string", `{"model": "` + model + `", "input": ""}`, "input", "invalid_value"},
 		{"empty list", `{"model": "` + model + `", "input": []}`, "input", "invalid_value"},
 		{"empty entry", `{"model": "` + model + `", "input": ["ok", ""]}`, "input", "invalid_value"},
+		{"null entry", `{"model": "` + model + `", "input": ["ok", null]}`, "input", "invalid_type"},
 		{"empty token array", `{"model": "` + model + `", "input": [[]]}`, "input", "invalid_value"},
 		{"mixed forms", `{"model": "` + model + `", "input": ["ok", [1, 2]]}`, "input", "invalid_type"},
 		{"token out of range", `{"model": "` + model + `", "input": [[999999999]]}`, "input", "invalid_value"},
@@ -461,6 +462,75 @@ func TestEmbeddingsRefusals(t *testing.T) {
 				t.Error("the error carries no message")
 			}
 		})
+	}
+}
+
+// TestEmbeddingsListRefusesNullEntries pins the null case in the string/token-array list.
+//
+// encoding/json decodes JSON null into "" for a string destination, so a null entry used to
+// be reported as an empty string (invalid_value) or, after a token array, as a mixed-form
+// string -- both answers about a value the caller never sent. It is invalid_type naming the
+// entry and null; the empty-string and mixed-form controls keep their old answers.
+func TestEmbeddingsListRefusesNullEntries(t *testing.T) {
+	srv, _ := newTestServer(t)
+	for _, c := range []struct {
+		name  string
+		body  string
+		wants []string
+	}{
+		{"only null", `{"input":[null]}`, []string{"entry 0", "null"}},
+		{"null after a string", `{"input":["ok",null]}`, []string{"entry 1", "null"}},
+		{"null after a token array", `{"input":[[1],null]}`, []string{"entry 1", "null"}},
+		{"null before a token array", `{"input":[null,[1]]}`, []string{"entry 0", "null"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := embedRequest(t, srv, c.body)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body: %s", w.Code, w.Body.String())
+			}
+			var e struct {
+				Error struct {
+					Message string `json:"message"`
+					Param   string `json:"param"`
+					Code    string `json:"code"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &e); err != nil {
+				t.Fatalf("decoding the error: %v; body: %s", err, w.Body.String())
+			}
+			if e.Error.Param != "input" || e.Error.Code != "invalid_type" {
+				t.Errorf("param/code = %q/%q, want input/invalid_type (message %q)",
+					e.Error.Param, e.Error.Code, e.Error.Message)
+			}
+			for _, want := range c.wants {
+				if !strings.Contains(e.Error.Message, want) {
+					t.Errorf("message %q does not contain %q", e.Error.Message, want)
+				}
+			}
+		})
+	}
+
+	// The controls the null check must not blur.
+	for _, c := range []struct {
+		body string
+		code string
+	}{
+		{`{"input":["ok",""]}`, "invalid_value"},
+		{`{"input":["ok",[1,2]]}`, "invalid_type"},
+		{`{"input":[3.5]}`, "invalid_type"},
+	} {
+		w := embedRequest(t, srv, c.body)
+		var e struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &e); err != nil {
+			t.Fatalf("%s: decoding the error: %v; body: %s", c.body, err, w.Body.String())
+		}
+		if e.Error.Code != c.code {
+			t.Errorf("%s: code = %q, want %q", c.body, e.Error.Code, c.code)
+		}
 	}
 }
 

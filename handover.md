@@ -378,10 +378,13 @@ checkpoint 路径型门禁做相对路径诊断；`ORBIX_CUDA_DEVICE`、`ORBIX_P
     `docs/engineering-notes.md`，不要重新投入，除非精度契约或硬件前提改变。
 11. **设备图（CUDA graph）**：旧的 97-dispatch 路径上收益只有约 0.1 ms 量级且要求稳定指针；在
     whole-layer device path 和 profile 证明 launch 开销仍是瓶颈之前不启用。
-12. **服务边界**：一个进程一个 checkpoint；认证只有一个全局 key 集合、无 per-tenant 配额；
-    `/metrics` 只导出计划内存（weights + pool，非 RSS）且有界 endpoint 标签（路由 pattern、
-    probe、`other`），实际 working set 仍看 cAdvisor；HPA 看不到 queue depth（需要 adapter）；
-    probe 流量计入 HTTP SLO；streaming 遇到 drain 以 `finish_reason: "error"` 且无 `[DONE]` 结束（客户端应按流关闭处理并重试）。
+12. **服务边界**：一个进程一个 checkpoint；认证只有一个全局 key 集合、无 per-tenant 配额或
+    scope（评估结论见 `docs/deployment.md#authentication-tls-and-rate-limiting`）；已认证请求
+    的访问日志带 `key_fingerprint`（SHA-256 前 8 字节，16 hex），限流桶也按该指纹而非密钥
+    建 key，密钥不写日志/配置；`/metrics` 只导出计划内存（weights + pool，非 RSS）且有界
+    endpoint 标签（路由 pattern、probe、`other`），实际 working set 仍看 cAdvisor；HPA 看不到
+    queue depth（需要 adapter）；probe 流量计入 HTTP SLO；streaming 遇到 drain 以
+    `finish_reason: "error"` 且无 `[DONE]` 结束（客户端应按流关闭处理并重试）。
 13. **部署尚未闭环**：GPU 镜像未 push；K8s overlay 未在真实集群 apply；Podman 只读根 + GPU
     未端到端验证；DP 池故障切换只在单机验证。
 14. **性能数字是快照**：机器共享、load 会漂；GPU router 已按三轮 RSI FAIL 回退并记录在

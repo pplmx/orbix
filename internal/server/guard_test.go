@@ -259,7 +259,7 @@ func TestRateLimitIdentityIsTheKeyOrTheAddress(t *testing.T) {
 		}
 		// A different address must not buy a new bucket for the same key.
 		if got := request("key-one", "192.0.2.31:1"); got != http.StatusTooManyRequests {
-			t.Fatalf("key-one from another address = %d, want 429 -- the key is the identity", got)
+			t.Fatalf("key-one from another address = %d, want 429 -- the key's fingerprint is the identity", got)
 		}
 		// A different key is a different caller.
 		if got := request("key-two", "192.0.2.30:1"); got != http.StatusOK {

@@ -1018,7 +1018,8 @@ envelope with `code=invalid_api_key` and a `WWW-Authenticate: Bearer` challenge.
 `/readyz` are exempt because an orchestrator probes them before it can project a Secret;
 `/metrics` is **not** exempt, so a Prometheus scrape has to carry the bearer token. Auth runs
 before the limiter: an unauthenticated flood is refused but not throttled, which is the price of
-keying the bucket on the authenticated key rather than on an attacker-controlled header.
+keying the bucket on the authenticated key's fingerprint rather than on an attacker-controlled
+header.
 
 `--tls-cert` and `--tls-key` serve HTTPS from Go's `crypto/tls` with TLS 1.2 as the floor. The
 pair is loaded and validated at startup and reloaded on SIGHUP and every 30 seconds; a
@@ -1033,7 +1034,14 @@ rather than finished.
 
 The access log and `/metrics` record `orbix_auth_failures_total` and `orbix_rate_limited_total`
 only while the corresponding feature is on: a counter that is present but always zero because
-the feature is disabled is a number an alert would trust and nobody should.
+the feature is disabled is a number an alert would trust and nobody should. An authenticated
+request's access-log record carries `key_fingerprint`, the first 16 hex characters of the
+accepted key's SHA-256; the raw key is never logged, and the rate limiter keys its bucket on the
+same fingerprint so the bucket table holds no secret material. There is no per-key scope or
+token quota: every configured key may call every endpoint and shares one process-wide engine,
+and the per-key bucket is a rate bound rather than a tenant quota. Put per-tenant quotas in a
+gateway or run separate processes if that boundary is required; see
+[Deployment](deployment.md#authentication-tls-and-rate-limiting) for the evaluation.
 
 Re-checked 2026-12-03 on a fresh server, because a security note that stops matching the code
 is worse than none: the request above answers `200` and generates text, the response carries no

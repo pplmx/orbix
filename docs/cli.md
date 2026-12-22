@@ -457,7 +457,14 @@ naming the access log is gone, because there is no log for it to point at.
 ```
 
 Five fields answer "what happened to that request": the method, the path, the status, the
-duration and the body's byte count. Two details are worth knowing before charting it.
+duration and the body's byte count. A sixth, `key_fingerprint`, appears only when the request
+authenticated: the first eight bytes of SHA-256 of the accepted key, as 16 lowercase hex
+characters. It is the same identifier the rate limiter uses for a caller's bucket, stable across
+reloads and restarts, and never the key itself or a prefix of it. A 401 has no fingerprint
+because no key matched, and a server without authentication has none because there is no key.
+The fingerprint is an identifier, not a secrecy guarantee: a short or guessable key's digest can
+be found by guessing, so keys still have to be high-entropy secrets. Two details are worth
+knowing before charting the rest of the record.
 
 `duration` is **nanoseconds**, as a bare integer. That is `slog.Duration`'s JSON encoding,
 not a choice made here, and it is the field most likely to be misread -- a dashboard that

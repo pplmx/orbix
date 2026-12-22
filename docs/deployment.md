@@ -448,7 +448,7 @@ deployment reading.
 | `--api-key`               | empty   | require `Authorization: Bearer <key>`; repeatable or comma-separated; `ORBIX_API_KEY` is the fallback only when neither key flag is set |
 | `--api-key-file`          | empty   | file of keys, newline or comma separated; mutually exclusive with `--api-key`; reloaded on SIGHUP and every 30s                         |
 | `--tls-cert`, `--tls-key` | empty   | serve HTTPS (TLS 1.2+); both or neither; reloaded on SIGHUP and every 30s                                                               |
-| `--rate-limit`            | 0       | token bucket in requests per second, per API key or per client IP                                                                       |
+| `--rate-limit`            | 0       | token bucket in requests per second, per API-key fingerprint or per client IP                                                           |
 | `--rate-burst`            | 0       | bucket size; 0 means one second of the rate, at least one                                                                               |
 | `--request-timeout`       | 0       | per-request deadline; non-streaming answers 504, a stream ends in band                                                                  |
 
@@ -471,7 +471,17 @@ env:
 
 The manifests in this repository leave authentication off and terminate TLS at an ingress: the
 server has no built-in authorization model (one key grants every endpoint) and no per-key quota
-beyond the global bucket. If the ingress is not an option, use `--tls-cert`/`--tls-key` and change
+beyond the per-key rate bucket. For an audit trail, each authenticated access-log record carries
+`key_fingerprint` (the first 8 bytes of the key's SHA-256, 16 hex characters); the raw key is
+never logged, a rejected request has no fingerprint, and the limiter keys its buckets on the
+same fingerprint rather than on the secret. That identifier is stable across reloads and
+restarts, so it correlates one key's requests without exposing the key; it is still a digest of
+the key, so use high-entropy keys rather than passwords.
+Per-key scopes and token quotas are a deliberate non-goal of the current server: they would
+need a key/tenant configuration format and a per-tenant share of the single engine, and the
+existing `--api-key-file` only lists keys. Use a gateway for tenant quotas or give each tenant
+its own process and Service; treat the per-key rate bucket as a rate bound, not a quota. If the
+ingress is not an option, use `--tls-cert`/`--tls-key` and change
 the Service protocol and the probes' scheme together, then test the pair on a staging cluster; a
 probe that speaks HTTP to a TLS port fails closed and a restart loop follows.
 
@@ -879,7 +889,7 @@ only the proxy holds the certificate.
 
 Two consequences of putting a proxy in front are worth knowing before choosing the rate limit:
 
-- The bucket is keyed by the authenticated key when auth is on, else by the peer address
+- The bucket is keyed by the authenticated key's fingerprint when auth is on, else by the peer address
   (`internal/server/guard.go`). Behind Caddy every unauthenticated request appears to come from
   `127.0.0.1`, so a proxied pool must require keys if it wants per-client limits; otherwise all
   clients share one bucket per replica.
@@ -1371,8 +1381,11 @@ every PP stage is doing work rather than one rank carrying the token.
   `orbix_kv_pool_bytes` are the configured footprint; the Go runtime and transient batches are
   invisible there, so live working-set pressure still comes from cAdvisor and kube-state-metrics.
 - **Authentication is one global key set.** Every key may call every endpoint; there is no
-  per-tenant model or token quota. Keys and certificates reload through SIGHUP and the
-  30-second file poll described under [Rotating keys and certificates](#rotating-keys-and-certificates).
+  per-tenant model or token quota (see the evaluation under [Authentication, TLS and rate
+  limiting](#authentication-tls-and-rate-limiting)). Authenticated requests are identified in
+  the access log by `key_fingerprint`, a non-secret SHA-256 prefix, and the per-key rate bucket
+  is keyed on it. Keys and certificates reload through SIGHUP and the 30-second file poll
+  described under [Rotating keys and certificates](#rotating-keys-and-certificates).
 - **HPA cannot see queue depth without an adapter.** CPU is a poor proxy; see the section above.
 - **This is a learning project.** The API is pre-alpha and may change; pin the image by digest
   for anything that has to be reproducible.

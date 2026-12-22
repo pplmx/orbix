@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"time"
@@ -26,6 +27,18 @@ func (s *Server) Logger() *slog.Logger {
 	return s.log
 }
 
+// requestAudit collects per-request facts the middleware chain learns and the access log needs.
+//
+// The value is created by logRequest and reaches the inner middlewares through the request
+// context; withAPIKey fills it in after authentication. It is read on the same goroutine after
+// the handler returns, so it needs no lock. A server without a logger allocates none.
+type requestAudit struct {
+	keyFingerprint string
+}
+
+// requestAuditKey is the context key for *requestAudit.
+type requestAuditKey struct{}
+
 // logRequest wraps a handler with one record per request.
 //
 // It records the method, path, status, and duration, and logs at Warn for a 5xx and Info
@@ -43,6 +56,8 @@ func (s *Server) logRequest(next http.Handler) http.Handler {
 			return
 		}
 		start := time.Now()
+		audit := &requestAudit{}
+		r = r.WithContext(context.WithValue(r.Context(), requestAuditKey{}, audit))
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
 
@@ -54,6 +69,12 @@ func (s *Server) logRequest(next http.Handler) http.Handler {
 			// The byte count distinguishes "answered" from "answered with nothing",
 			// which a status code alone cannot.
 			slog.Int("bytes", rec.written),
+		}
+		// A request that authenticated gets an audit identity: the key's fingerprint, never
+		// the key. A 401 has no fingerprint because no key matched, and an unauthenticated
+		// server has none because there is no key to identify.
+		if audit.keyFingerprint != "" {
+			attrs = append(attrs, slog.String("key_fingerprint", audit.keyFingerprint))
 		}
 		// A 4xx is the client's mistake rather than the server's, so only a 5xx is a
 		// warning: logging bad requests as errors trains a reader to ignore the level.

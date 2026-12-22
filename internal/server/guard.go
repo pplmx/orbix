@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"net"
@@ -27,13 +28,26 @@ import (
 // refused but not throttled. A limiter in front of auth would have to key on the presented
 // header or the IP -- either is trivially rotated by the same attacker who does not have a key.
 
-// apiKeyContextKey carries the presented API key from withAPIKey to withRateLimit.
+// apiKeyContextKey carries the accepted key's fingerprint from withAPIKey to withRateLimit.
 //
 // A context value rather than a second comparison in the limiter: the limiter needs to know
-// which key was accepted, and recomputing the compare would make the two middlewares able to
-// disagree about the same request. It is only stored when auth is on, so a server without keys
-// allocates nothing here.
+// which caller was accepted, and recomputing the compare would make the two middlewares able to
+// disagree about the same request. The value is the fingerprint, not the key: the limiter's
+// bucket table then never retains the secret. It is only stored when auth is on, so a server
+// without keys allocates nothing here.
 type apiKeyContextKey struct{}
+
+// keyFingerprint is the non-secret identifier used in the access log and as the limiter's
+// caller identity: the first eight bytes of SHA-256(key) as 16 lowercase hex digits. It is
+// deterministic across processes and reloads, so one key can be followed through logs without
+// the key itself appearing, and 64 bits make a collision between configured keys negligible.
+//
+// It is an identifier, not a secrecy guarantee: a short or guessable key's digest can be found
+// by guessing, so keys must still be high-entropy secrets. The raw key is never returned.
+func keyFingerprint(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:8])
+}
 
 // apiKeySnapshot is one immutable set of accepted key hashes. A reload builds a whole new
 // snapshot and publishes it with a single atomic store; requests read the pointer once, so a
@@ -108,7 +122,15 @@ func (s *Server) withAPIKey(next http.Handler) http.Handler {
 		}
 		key, ok := bearerToken(r.Header.Get("Authorization"))
 		if ok && s.authenticate(key) {
-			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), apiKeyContextKey{}, key)))
+			fingerprint := keyFingerprint(key)
+			// The access-log wrapper allocated this before the middleware chain ran; setting
+			// the field here is safe because the same request goroutine owns both ends. A
+			// direct call to withAPIKey (as some tests make) has no wrapper and no audit.
+			if audit, ok := r.Context().Value(requestAuditKey{}).(*requestAudit); ok {
+				audit.keyFingerprint = fingerprint
+			}
+			next.ServeHTTP(w, r.WithContext(context.WithValue(
+				r.Context(), apiKeyContextKey{}, fingerprint)))
 			return
 		}
 		s.authFailures.Add(1)
@@ -201,10 +223,10 @@ func authenticateKey(hashes [][sha256.Size]byte, presented string) bool {
 
 // withRateLimit refuses a request whose token bucket is empty.
 //
-// The bucket belongs to the caller rather than to the process: the authenticated key when auth
-// is on, and the peer address otherwise. A per-process bucket would let one client spend the
-// whole allowance, and the point of the limiter is to keep one caller from crowding out the
-// others.
+// The bucket belongs to the caller rather than to the process: the authenticated key's
+// fingerprint when auth is on, and the peer address otherwise. A per-process bucket would let
+// one client spend the whole allowance, and the point of the limiter is to keep one caller from
+// crowding out the others.
 func (s *Server) withRateLimit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// The probes are not requests this limiter is protecting the engine from: they never
@@ -233,12 +255,15 @@ func (s *Server) withRateLimit(next http.Handler) http.Handler {
 
 // rateLimitIdentity names the bucket a request draws from.
 //
-// The key rather than the address once auth has accepted it, so a caller behind a proxy is not
-// confused with every other caller behind the same proxy -- and so a deployment whose --addr is
-// fronted by an ingress does not end up with one bucket for the whole internet.
+// The fingerprint rather than the address once auth has accepted the key, so a caller behind a
+// proxy is not confused with every other caller behind the same proxy -- and so a deployment
+// whose --addr is fronted by an ingress does not end up with one bucket for the whole internet.
+// Using the fingerprint rather than the key also keeps the limiter's bucket table free of
+// secret material, while the identity stays stable across key reloads and process restarts
+// because it is derived from the key itself.
 func (s *Server) rateLimitIdentity(r *http.Request) string {
-	if key, ok := r.Context().Value(apiKeyContextKey{}).(string); ok {
-		return "key:" + key
+	if fingerprint, ok := r.Context().Value(apiKeyContextKey{}).(string); ok {
+		return "key:" + fingerprint
 	}
 	return "ip:" + remoteIP(r.RemoteAddr)
 }

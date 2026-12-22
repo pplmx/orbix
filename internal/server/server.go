@@ -114,8 +114,9 @@ type Config struct {
 	// terminates auth at a proxy does not need a second key here.
 	//
 	// The values are secrets. Nothing in this package logs or echoes them: the 401 body
-	// names the header to send and never the value presented, and the rate-limit identity
-	// derived from an accepted key is the key itself, held only in the limiter's table.
+	// names the header to send and never the value presented; the rate-limit identity and
+	// the access log's key_fingerprint are derived from an accepted key's SHA-256 digest,
+	// not the key itself.
 	APIKeys []string
 
 	// RateLimit is requests per second allowed per caller; 0 disables limiting. See

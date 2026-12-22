@@ -2,6 +2,8 @@ package server
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -88,6 +90,112 @@ func TestNilLoggerIsSilent(t *testing.T) {
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("status = %d with no logger configured", resp.StatusCode)
+	}
+}
+
+// TestAccessLogCarriesTheKeyFingerprintNeverTheKey covers the audit identity for an
+// authenticated request. The record has to let an operator tie requests to one key without the
+// log ever containing the secret or a prefix of it.
+func TestAccessLogCarriesTheKeyFingerprintNeverTheKey(t *testing.T) {
+	const key = "sk-audit-secret-0123456789"
+	var buf bytes.Buffer
+	srv, _ := newTestServerConfig(t, gguftest.Default(), Config{
+		APIKeys: []string{key},
+		Logger:  slog.New(slog.NewJSONHandler(&buf, nil)),
+	})
+	resp := guardRequest(t, srv.Handler(), http.MethodGet, "/v1/models", "", "Bearer "+key, "")
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	rec := firstRecord(t, &buf)
+	sum := sha256.Sum256([]byte(key))
+	want := hex.EncodeToString(sum[:8])
+	if rec["key_fingerprint"] != want {
+		t.Errorf("key_fingerprint = %v, want %q (first 16 hex of SHA-256)", rec["key_fingerprint"], want)
+	}
+	line := buf.String()
+	for _, leak := range []string{key, key[:8], key[len(key)-8:]} {
+		if strings.Contains(line, leak) {
+			t.Errorf("the access log contains secret material %q: %s", leak, line)
+		}
+	}
+}
+
+// TestAccessLogKeyFingerprintIsAbsentOnRejectionAndWithoutAuth pins the two cases that must not
+// carry the field: a 401 has no matched key to identify, and a server with authentication off
+// has no key at all.
+func TestAccessLogKeyFingerprintIsAbsentOnRejectionAndWithoutAuth(t *testing.T) {
+	var buf bytes.Buffer
+	srv, _ := newTestServerConfig(t, gguftest.Default(), Config{
+		APIKeys: []string{"wrong-key"},
+		Logger:  slog.New(slog.NewJSONHandler(&buf, nil)),
+	})
+	resp := guardRequest(t, srv.Handler(), http.MethodGet, "/v1/models", "", "Bearer not-it", "")
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", resp.StatusCode)
+	}
+	rec := firstRecord(t, &buf)
+	if _, ok := rec["key_fingerprint"]; ok {
+		t.Errorf("a 401 record carries key_fingerprint: %s", buf.String())
+	}
+
+	buf.Reset()
+	plain, _ := newTestServerConfig(t, gguftest.Default(), Config{
+		Logger: slog.New(slog.NewJSONHandler(&buf, nil)),
+	})
+	resp = guardRequest(t, plain.Handler(), http.MethodGet, "/v1/models", "", "", "")
+	_ = resp.Body.Close()
+	rec = firstRecord(t, &buf)
+	if _, ok := rec["key_fingerprint"]; ok {
+		t.Errorf("a server without auth carries key_fingerprint: %s", buf.String())
+	}
+}
+
+// TestKeyFingerprintIsStableAndHidesTheKey pins the derivation: the same key gives the same
+// identifier across calls and processes, different keys differ, and the output never contains
+// the key.
+func TestKeyFingerprintIsStableAndHidesTheKey(t *testing.T) {
+	a := keyFingerprint("key-one")
+	if a != keyFingerprint("key-one") {
+		t.Fatal("keyFingerprint is not deterministic")
+	}
+	if len(a) != 16 {
+		t.Errorf("fingerprint length = %d, want 16 hex characters", len(a))
+	}
+	if a == keyFingerprint("key-two") {
+		t.Errorf("two different keys share fingerprint %q", a)
+	}
+	if strings.Contains(a, "key-one") {
+		t.Errorf("fingerprint %q contains the key", a)
+	}
+}
+
+// TestRateLimitIdentityUsesTheFingerprintNotTheKey covers the limiter's caller identity. The
+// bucket key is what the limiter retains in its table, so it must be derived, not the secret.
+func TestRateLimitIdentityUsesTheFingerprintNotTheKey(t *testing.T) {
+	key := "sk-limiter-secret-0123456789"
+	clock := newFakeClock()
+	srv, _ := newTestServerConfig(t, gguftest.Default(), Config{
+		APIKeys:   []string{key},
+		RateLimit: 1, RateBurst: 1, Clock: clock.Now,
+	})
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer "+key)
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	srv.limiter.mu.Lock()
+	defer srv.limiter.mu.Unlock()
+	if _, ok := srv.limiter.buckets["key:"+key]; ok {
+		t.Errorf("the limiter bucket table contains the raw key %q", key)
+	}
+	want := "key:" + keyFingerprint(key)
+	if _, ok := srv.limiter.buckets[want]; !ok {
+		t.Errorf("the limiter has no bucket for %q; buckets=%v", want, len(srv.limiter.buckets))
 	}
 }
 

@@ -799,7 +799,9 @@ chat endpoint are worth knowing before pointing a client at it:
   the vLLM-spelled member that sets them, so a field like Qwen3's `enable_thinking` reaches the
   template. Values are the ones JSON carries -- booleans, numbers, strings, null, and lists or
   objects of those -- and they render as Jinja2 would render what `json.loads` gives it, so an
-  integer prints `3` and a fraction `2.5` rather than every number printing as a float.
+  integer prints `3` and a fraction `2.5` rather than every number printing as a float. A `null`
+  value is bound as `none`: `is none` is true, the value is false in a condition, and `tojson`
+  emits `null` (printing it produces no text, the documented divergence from Jinja2's `None`).
 
   Three cases are refused with a 400 naming `chat_template_kwargs` and the variable, because each
   would otherwise produce a prompt that ignored what the caller sent:

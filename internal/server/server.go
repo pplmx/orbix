@@ -1728,12 +1728,16 @@ func (s *Server) renderChatTurns(turns []engine.Turn, tools []engine.ToolSpec, v
 	return prompt, err
 }
 
-// chatTemplateVars normalises the request's chat_template_kwargs into the map the renderer
-// takes, refusing the forms that cannot mean anything.
+// chatTemplateVars copies the request's chat_template_kwargs into the map the renderer takes.
 //
-// The two refusals here are about shape, not about the model: a null value, or an empty object,
-// says nothing to set. Whether the model's template reads a name is decided by the renderer,
-// which is the only place that knows -- see engine.ChatRenderer.RenderWith.
+// A null value is a real JSON value and is passed through: the renderer binds it as a none,
+// which is false in a condition, true for `is none`, and serialises to null with tojson. It used
+// to be refused here as "sets nothing", which contradicted both the renderer and the documented
+// value set -- a template that branches on `is none` is precisely what a caller sets null for.
+// An empty object still maps to nil so a request with no variables takes the ordinary path.
+//
+// Whether the model's template reads a name is decided by the renderer, which is the only place
+// that knows -- see engine.ChatRenderer.RenderWith.
 //
 // Nothing is silently dropped. That is the difference between this field and an unknown member:
 // a client that sends {"enable_thinking": false} expects the prompt to change, and a server that
@@ -1744,11 +1748,6 @@ func chatTemplateVars(raw map[string]any) (map[string]any, error) {
 	}
 	out := make(map[string]any, len(raw))
 	for name, v := range raw {
-		if v == nil {
-			return nil, newParamError("chat_template_kwargs", "invalid_value",
-				"chat_template_kwargs.%s is null, which sets nothing; send a value or omit the "+
-					"variable", name)
-		}
 		out[name] = v
 	}
 	return out, nil

@@ -10257,24 +10257,32 @@ func newTemplateServer(t *testing.T, tmpl string) (*Server, *tokenize.Tokenizer)
 // cannot act on is a request whose effect the caller will look for in the reply and not find.
 // The status is 400 with param naming the field, so an SDK surfaces it at the call site.
 func TestChatTemplateKwargsRefusedWhenUnusable(t *testing.T) {
-	t.Run("a null value sets nothing", func(t *testing.T) {
-		// JSON null is not a value: it names a variable and gives it none, so the template
-		// would read a hole. Refused rather than passed through, and this is the only branch
-		// of chatTemplateVars that had no test -- replacing the refusal with `out[name] = nil`
-		// left every package green.
-		srv, _ := newTemplateServer(t, `{{ enable_thinking }}{% for m in messages %}{{ m.content }}{% endfor %}`)
+	t.Run("a null value reaches the template as none", func(t *testing.T) {
+		// JSON null is a value the renderer binds as none: `x is none` is true, the condition
+		// is false and tojson prints null. The server used to refuse it as "sets nothing",
+		// which contradicted both the renderer and the documented JSON value set -- a
+		// template guarding a switch with `is none` is what a caller sets null for.
+		srv, _ := newTemplateServer(t,
+			`{% if enable_thinking is none %}NONE{% elif enable_thinking %}ON{% else %}OFF{% endif %}`+
+				`{% for m in messages %}{{ m.content }}{% endfor %}`)
 		resp := post(t, srv.Handler(), "/v1/chat/completions",
 			`{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,
 			  "chat_template_kwargs":{"enable_thinking":null}}`)
 		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode != http.StatusBadRequest {
-			t.Fatalf("status = %d, want 400", resp.StatusCode)
+		if resp.StatusCode != http.StatusOK {
+			body := readBody(t, resp)
+			t.Fatalf("status = %d, want 200 (a null variable is a none, not a refusal): %s",
+				resp.StatusCode, body)
 		}
-		body := readBody(t, resp)
-		for _, want := range []string{"chat_template_kwargs", "enable_thinking", "is null"} {
-			if !strings.Contains(body, want) {
-				t.Errorf("the refusal does not mention %q: %s", want, body)
-			}
+		// Reaching the prompt itself, not just the status: the branch taken proves the null
+		// was bound as none rather than dropped or stringified.
+		prompt, err := srv.renderChat([]chatMessage{{Role: "user", Content: "hi"}},
+			map[string]any{"enable_thinking": nil})
+		if err != nil {
+			t.Fatalf("renderChat with a null variable: %v", err)
+		}
+		if !strings.HasPrefix(prompt, "NONE") {
+			t.Errorf("a null variable did not take the is none branch: %q", prompt)
 		}
 	})
 

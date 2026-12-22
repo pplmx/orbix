@@ -38,6 +38,27 @@ func resolveModel(fs *flag.FlagSet, model *string) error {
 	return fmt.Errorf("%s: --model is required (or set ORBIX_MODEL)", fs.Name())
 }
 
+// rejectStrayArgs refuses positional arguments a command does not take.
+//
+// Go's flag package stops parsing at the first non-flag word, so `bench --model m extra
+// --max-tokens 1` silently ignored every flag after "extra" and ran with the defaults. The
+// commands below accept only flags; the argument and any flag stranded behind it are both
+// named, because "unexpected argument" alone leaves the caller editing the wrong token.
+func rejectStrayArgs(fs *flag.FlagSet) error {
+	if fs.NArg() == 0 {
+		return nil
+	}
+	args := fs.Args()
+	for _, a := range args[1:] {
+		if strings.HasPrefix(a, "-") {
+			return fmt.Errorf("%s: unexpected argument %q; %s landed after it and was read "+
+				"as an argument rather than a flag -- flags must come before it",
+				fs.Name(), args[0], a)
+		}
+	}
+	return fmt.Errorf("%s: unexpected argument %q", fs.Name(), args[0])
+}
+
 // checkFlagURLPort rejects an explicit port outside 1..65535 on a URL-shaped flag.
 //
 // url.Parse accepts any digits in the port position, including 0 and 99999, and the transport

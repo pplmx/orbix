@@ -49,6 +49,9 @@ func cmdBench(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if err := rejectStrayArgs(fs); err != nil {
+		return err
+	}
 	if err := resolveModel(fs, model); err != nil {
 		return err
 	}

@@ -136,7 +136,10 @@ parsed pair replaces the certificate for new connections, and a bad pair keeps t
 
 Every one of these is registered once in `cmd/orbix/flags.go` when several commands share it, so
 the wording is the same wherever it appears. `orbix <command> -h` prints the same list with the
-per-command defaults.
+per-command defaults. `chat`, `serve` and `bench` take no positional argument: a stray word is
+refused before the model is loaded, and the error also names any flag that landed behind it,
+because Go's flag parser stops at the first non-flag and would otherwise run the command with
+the defaults for everything after it.
 
 `--block-size` above the model's context is refused when reuse is on: prefix reuse matches whole
 blocks, so a block the context can never fill is never published and `--prefix-cache` would reuse

@@ -1246,6 +1246,53 @@ func TestRunRefusesFlagsAfterThePrompt(t *testing.T) {
 	}
 }
 
+// TestCommandsThatTakeOnlyFlagsRefuseAStrayArgument covers the commands whose whole input
+// is flags: chat, serve and bench have no positional argument, yet flag.Parse stops at the
+// first non-flag word, so a stray word silently discarded every flag after it.
+//
+// Measured before this check: `bench --model m extra --max-tokens 1 --requests 1` ran with
+// the default 32 tokens and 1 request, ignoring both flags after "extra", and exited 0;
+// `bench --model m --max-tokens 1 --requests 1 extra` also exited 0. The refusal names the
+// argument, and when a flag was stranded behind it also names that flag and where it belongs.
+func TestCommandsThatTakeOnlyFlagsRefuseAStrayArgument(t *testing.T) {
+	const m = "unused.gguf"
+	for _, c := range []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{"chat trailing", []string{"chat", "--model", m, "hello"},
+			[]string{"chat:", `unexpected argument "hello"`}},
+		{"serve trailing", []string{"serve", "--model", m, "--addr", "127.0.0.1:0", "extra"},
+			[]string{"serve:", `unexpected argument "extra"`}},
+		{"bench trailing", []string{"bench", "--model", m, "--max-tokens", "1", "extra"},
+			[]string{"bench:", `unexpected argument "extra"`}},
+		{"bench flag stranded behind it", []string{"bench", "--model", m, "extra", "--max-tokens", "1"},
+			[]string{"bench:", `unexpected argument "extra"`, "--max-tokens", "before it"}},
+		{"chat flag stranded behind it", []string{"chat", "--model", m, "hello", "--max-tokens", "1"},
+			[]string{"chat:", `unexpected argument "hello"`, "--max-tokens", "before it"}},
+		{"serve flag stranded behind it", []string{"serve", "--model", m, "extra", "--addr", "127.0.0.1:0"},
+			[]string{"serve:", `unexpected argument "extra"`, "--addr", "before it"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			err := run(c.args)
+			if err == nil {
+				t.Fatalf("run(%v) = nil; a stray argument must be refused", c.args)
+			}
+			msg := err.Error()
+			for _, want := range c.want {
+				if !strings.Contains(msg, want) {
+					t.Errorf("error %q does not mention %q", msg, want)
+				}
+			}
+			if strings.Contains(msg, m) {
+				t.Errorf("error %q names the model file, so validation ran after the open", msg)
+			}
+		})
+	}
+}
+
+// TestRunPromptIsEveryRemainingWord covers the other half: a prompt typed without quotes.
 // TestRunPromptIsEveryRemainingWord covers the other half: a prompt typed without quotes.
 //
 // `orbix run Once upon a time` used to prefill only "Once" and discard the rest, which shows

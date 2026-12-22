@@ -4494,6 +4494,72 @@ func TestLogprobsCountIsValidated(t *testing.T) {
 	}
 }
 
+// TestTopLogprobsRequiresLogprobs pins OpenAI's pairing rule for the chat endpoint.
+//
+// top_logprobs describes per-token alternatives, and the response only reports them when
+// logprobs is true. A positive count sent without that switch used to be accepted and silently
+// dropped: the reply carried "logprobs": null, which reads like the server measured no
+// alternatives rather than like the request omitted the switch. It is now invalid_value on
+// top_logprobs naming both fields; a zero count and logprobs:true (with or without a count)
+// still work, and completions' numeric logprobs is unaffected.
+func TestTopLogprobsRequiresLogprobs(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"top_logprobs without logprobs",
+			`{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"top_logprobs":5}`},
+		{"logprobs false",
+			`{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"logprobs":false,"top_logprobs":5}`},
+		{"logprobs null",
+			`{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"logprobs":null,"top_logprobs":5}`},
+		{"top_logprobs one",
+			`{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"top_logprobs":1}`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			resp := post(t, srv.Handler(), "/v1/chat/completions", c.body)
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", resp.StatusCode)
+			}
+			env := decodeBody[errorBody](t, resp)
+			if env.Error.Code != "invalid_value" {
+				t.Errorf("code = %q, want invalid_value", env.Error.Code)
+			}
+			if env.Error.Param != "top_logprobs" {
+				t.Errorf("param = %q, want top_logprobs", env.Error.Param)
+			}
+			for _, want := range []string{"top_logprobs", "requires logprobs: true", "logprobs"} {
+				if !strings.Contains(env.Error.Message, want) {
+					t.Errorf("message %q does not contain %q", env.Error.Message, want)
+				}
+			}
+		})
+	}
+
+	// The value controls: top_logprobs=0 asks for nothing, and logprobs:true with a count
+	// already has its own coverage in TestLogprobsOnBothEndpoints; this is the minimal
+	// pairing control on the same fixture.
+	for _, body := range []string{
+		`{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"top_logprobs":0}`,
+		`{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"logprobs":true,"top_logprobs":1}`,
+		`{"prompt":"hi","max_tokens":1,"logprobs":2}`,
+	} {
+		path := "/v1/completions"
+		if strings.Contains(body, "messages") {
+			path = "/v1/chat/completions"
+		}
+		resp := post(t, srv.Handler(), path, body)
+		if resp.StatusCode != http.StatusOK {
+			e := decodeBody[errorBody](t, resp)
+			t.Errorf("%s answered %d: %s", body, resp.StatusCode, e.Error.Message)
+		}
+		_ = resp.Body.Close()
+	}
+}
+
 // eachSSEChunk calls fn with each data payload before [DONE].
 func eachSSEChunk(body io.ReadCloser, fn func([]byte)) error {
 	defer func() { _ = body.Close() }()

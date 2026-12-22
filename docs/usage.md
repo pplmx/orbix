@@ -249,8 +249,11 @@ arrays (`tokens`, `token_logprobs`, `text_offset`, `top_logprobs`), chat with a 
 carrying `token`, `bytes`, `logprob` and `top_logprobs`. The count of alternatives differs by
 endpoint because OpenAI documents different maxima -- `logprobs` at most 5 on completions,
 `top_logprobs` at most 20 on chat -- and a count past either is refused with `invalid_value`
-naming the bound rather than clamped. Streaming carries a logprobs object on each delta chunk,
-and the streamed and non-streaming lists are equal for the same request, offsets included.
+naming the bound rather than clamped. On chat, a positive `top_logprobs` also requires
+`logprobs: true`: without the switch no alternatives are reported, so the pair is refused with
+`invalid_value` on `top_logprobs` rather than accepted with `"logprobs": null`; a zero count is
+fine without it. Streaming carries a logprobs object on each delta chunk, and the streamed and
+non-streaming lists are equal for the same request, offsets included.
 
 **A row with no distribution reports zero and no alternatives.** A NaN or +Inf logit, or a row
 where every logit is -Inf, leaves nothing a probability can be computed from, and JSON cannot

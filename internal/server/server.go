@@ -1189,6 +1189,22 @@ func checkLogprobs(count *int, max int, name string) (string, bool) {
 	return "", false
 }
 
+// checkTopLogprobsRequiresLogprobs enforces OpenAI's pairing rule for chat: top_logprobs
+// describes alternatives only when logprobs is true. A positive count sent without it is
+// refused rather than ignored, because the caller asked for per-token alternatives and a
+// response with "logprobs": null would look like the server measured none rather than like
+// the request left out the switch. A zero count asks for no alternatives, which is what an
+// absent logprobs already returns, so it stays accepted.
+func checkTopLogprobsRequiresLogprobs(logprobs *bool, topLogprobs *int) error {
+	if topLogprobs == nil || *topLogprobs <= 0 || (logprobs != nil && *logprobs) {
+		return nil
+	}
+	return newParamError("top_logprobs", "invalid_value",
+		"top_logprobs %d requires logprobs: true; alternatives are only reported when token "+
+			"log probabilities are requested, so set logprobs true or drop top_logprobs",
+		*topLogprobs)
+}
+
 // maxChoices is the largest n this server honours.
 //
 // Every choice is a separate engine sequence with its own KV cache, and they are all in
@@ -1289,6 +1305,10 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.rejectShapeFields(w, chatShapeFields, &req) {
+		return
+	}
+	if err := checkTopLogprobsRequiresLogprobs(req.Logprobs, req.TopLogprobs); err != nil {
+		writeRequestError(w, http.StatusBadRequest, err)
 		return
 	}
 	if s.legacyToolFields(w, &req) {

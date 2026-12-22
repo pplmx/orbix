@@ -1694,6 +1694,39 @@ func TestWindowLargerThanTheContextIsAccepted(t *testing.T) {
 	}
 }
 
+// TestVocabularyWidthMustFitInAnInt covers a token_embd.weight whose vocabulary dimension is
+// larger than an int can hold. The uint64-to-int cast wrapped to a negative VocabSize and the
+// config loaded, so every later logits allocation and token check would reason about a negative
+// vocabulary instead of the file being refused at load time. The message names the tensor, the
+// dimension value and the int limit.
+func TestVocabularyWidthMustFitInAnInt(t *testing.T) {
+	c := defaultTiny()
+	tensors := c.tensors()
+	const width = uint64(1) << 63 // above MaxInt on every target, and not the zero-width case
+	for i := range tensors {
+		if tensors[i].Name == "token_embd.weight" || tensors[i].Name == "output.weight" {
+			tensors[i].Dims = []uint64{uint64(c.hidden), width}
+		}
+	}
+	f, err := gguf.Read(bytes.NewReader(buildFile(c.kvs(), tensors, nil)))
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	_, err = LoadConfig(f)
+	if err == nil {
+		t.Fatal("LoadConfig accepted a vocabulary width that overflows int")
+	}
+	for _, want := range []string{
+		"token_embd.weight",
+		"9223372036854775808",
+		strconv.FormatUint(uint64(math.MaxInt), 10),
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %q", err, want)
+		}
+	}
+}
+
 // TestLoadConfigRejectsBadEmbeddingShape covers the two checks on token_embd.weight.
 //
 // The embedding table is the one tensor whose shape the config file itself determines, so a

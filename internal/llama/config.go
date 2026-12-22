@@ -851,6 +851,13 @@ func (p configParser) vocabulary(cfg *Config) error {
 	if emb.Dims[1] == 0 {
 		return fmt.Errorf("llama: token_embd.weight has a zero-width vocabulary")
 	}
+	// The width is a uint64 in the file and an int in Config, so it must fit before the cast.
+	// Without this, a width above MaxInt wrapped negative and the config loaded with a negative
+	// VocabSize -- which every logits allocation and token bound check would then trust.
+	if emb.Dims[1] > uint64(math.MaxInt) {
+		return fmt.Errorf("llama: token_embd.weight vocabulary width %d exceeds the %d this build "+
+			"can index", emb.Dims[1], uint64(math.MaxInt))
+	}
 	cfg.VocabSize = int(emb.Dims[1])
 
 	_, hasOutput := f.Tensor("output.weight")

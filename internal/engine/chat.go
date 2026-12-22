@@ -273,6 +273,15 @@ func (r *ChatRenderer) RenderConversation(turns []Turn, tools []ToolSpec, vars m
 					"setting it would change nothing about the prompt", name)
 			}
 		}
+		// The reserved-name and value checks live in the template's Render, but Render's errors
+		// are treated as render failures below and replaced by the neutral transcript. A variable
+		// the renderer refuses must be a request refusal instead: chat_template_kwargs sets a
+		// name the request already owns (messages, tools, ...), and answering 200 with a
+		// fallback silently ignored what the caller asked for -- the exact failure the vars
+		// branch above exists to prevent. Checked here, where the caller still gets the error.
+		if err := r.tmpl.CheckVariables(vars); err != nil {
+			return "", err
+		}
 	}
 	if r == nil || r.tmpl == nil {
 		return RenderChatPrompt(turns), nil

@@ -820,7 +820,10 @@ chat endpoint are worth knowing before pointing a client at it:
     - a model whose template this project cannot evaluate, where no variable can reach anything;
     - a name the template never reads;
     - a name the renderer binds itself: `messages`, `bos_token`, `eos_token`,
-      `add_generation_prompt`, `tools`.
+      `add_generation_prompt`, `tools` -- and any value that cannot be rendered as a template
+      variable, such as a struct or a value nested past the renderer's depth bound. These two
+      are checked before the template renders: left to the render, its error would be swallowed
+      by the neutral-transcript fallback and the request answered 200 with the variable ignored.
 
   This is the opposite of how an unknown member is treated, and the distinction is the one the
   rest of this page draws: an unknown member asks for nothing the server claims to provide, while

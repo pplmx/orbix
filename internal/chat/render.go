@@ -158,13 +158,9 @@ func (t *Template) Render(msgs []Message, in Inputs) (string, error) {
 	// Iterated in sorted order so a request carrying two bad names always reports the same one:
 	// an error that changes between identical requests is one a client cannot reproduce.
 	for _, name := range slices.Sorted(maps.Keys(in.Variables)) {
-		if reservedVariables[name] {
-			return "", fmt.Errorf("chat: variable %q is bound by the renderer and cannot be set "+
-				"as a template variable", name)
-		}
-		v, err := variableValue(in.Variables[name])
+		v, err := bindVariable(name, in.Variables[name])
 		if err != nil {
-			return "", fmt.Errorf("variable %q: %w", name, err)
+			return "", err
 		}
 		vars[name] = v
 	}
@@ -461,6 +457,34 @@ var reservedVariables = map[string]bool{
 	"eos_token":             true,
 	"add_generation_prompt": true,
 	"tools":                 true,
+}
+
+// CheckVariables reports whether every caller-supplied variable can be bound: a name the
+// renderer owns is refused rather than shadowed, and each value must convert to a renderable
+// one. Render performs the same checks, but a caller that falls back on template render
+// errors cannot tell a bad variable from a template that cannot render the conversation --
+// so it asks first and refuses the request instead of quietly using the neutral transcript.
+func (t *Template) CheckVariables(vars map[string]any) error {
+	for _, name := range slices.Sorted(maps.Keys(vars)) {
+		if _, err := bindVariable(name, vars[name]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// bindVariable refuses a reserved name and converts a caller's value, naming the variable in
+// either failure. Shared by CheckVariables and Render so the two cannot drift.
+func bindVariable(name string, raw any) (value, error) {
+	if reservedVariables[name] {
+		return value{}, fmt.Errorf("variable %q is bound by the renderer and cannot be set "+
+			"as a template variable", name)
+	}
+	v, err := variableValue(raw)
+	if err != nil {
+		return value{}, fmt.Errorf("variable %q: %w", name, err)
+	}
+	return v, nil
 }
 
 // variableValue converts one caller-supplied variable into a renderable value.

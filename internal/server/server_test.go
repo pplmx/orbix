@@ -10384,6 +10384,40 @@ func TestChatTemplateKwargsRefusedWhenUnusable(t *testing.T) {
 		}
 	})
 
+	t.Run("a name the renderer binds itself", func(t *testing.T) {
+		// The template reads every reserved name, so the "never reads" refusal cannot answer
+		// first. The reserved-variable refusal used to happen inside the template render, whose
+		// errors RenderConversation falls back on: the request answered 200 from the neutral
+		// transcript while the caller believed the variable had been set.
+		srv, _ := newTemplateServer(t,
+			`{{ messages|length }}{{ bos_token }}{{ eos_token }}{{ add_generation_prompt }}`+
+				`{% if tools %}T{% endif %}`)
+		for _, name := range []string{"messages", "bos_token", "eos_token", "add_generation_prompt", "tools"} {
+			resp := post(t, srv.Handler(), "/v1/chat/completions",
+				`{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,
+				  "chat_template_kwargs":{"`+name+`":"x"}}`)
+			if resp.StatusCode != http.StatusBadRequest {
+				_ = resp.Body.Close()
+				t.Errorf("reserved variable %q answered %d, want 400", name, resp.StatusCode)
+				continue
+			}
+			env := decodeBody[errorBody](t, resp)
+			_ = resp.Body.Close()
+			if env.Error.Param != "chat_template_kwargs" || env.Error.Code != "unsupported_parameter" {
+				t.Errorf("%q: param/code = %q/%q, want chat_template_kwargs/unsupported_parameter",
+					name, env.Error.Param, env.Error.Code)
+			}
+			if !strings.Contains(env.Error.Message, name) {
+				t.Errorf("%q: message %q does not name the variable", name, env.Error.Message)
+			}
+			// The refusal comes from the template package, so its own "chat:" prefix must not
+			// leak into an API error; the neighbouring refusals read as sentences about the request.
+			if strings.Contains(env.Error.Message, "chat:") || strings.Contains(env.Error.Message, "engine:") {
+				t.Errorf("%q: message %q names an internal package", name, env.Error.Message)
+			}
+		}
+	})
+
 	t.Run("the model has no template", func(t *testing.T) {
 		// The default fixture declares none, so no variable can reach anything.
 		srv, _ := newTestServer(t)

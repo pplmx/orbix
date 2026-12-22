@@ -51,3 +51,42 @@ func TestRenderWithRefusesAVariableTheTemplateNeverReads(t *testing.T) {
 		t.Error("rendered nothing")
 	}
 }
+
+// TestRenderWithRefusesAReservedVariable covers the names the template package owns.
+//
+// RenderConversation treats a template's render error as a fallback to the neutral transcript,
+// so a reserved variable (messages, tools, bos_token, ...) was answered 200 with the fallback
+// and the log as its only trace -- a setting the caller asked for that never reached the prompt.
+// The check must run before the render, as a refusal, and it must name the variable.
+func TestRenderWithRefusesAReservedVariable(t *testing.T) {
+	// The template reads every reserved name, so the "never reads" guard cannot answer first.
+	path := gguftest.Model{
+		NoEOS:      true,
+		ContextLen: 128,
+		ChatTemplate: `{{ messages|length }}{{ bos_token }}{{ eos_token }}` +
+			`{{ add_generation_prompt }}{% if tools %}T{% endif %}`,
+	}.Write(t, t.TempDir())
+	f, err := gguf.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	r, err := NewChatRenderer(f)
+	if err != nil {
+		t.Fatalf("NewChatRenderer: %v", err)
+	}
+	turns := []Turn{{Role: "user", Text: "hi"}}
+	for _, name := range []string{"messages", "bos_token", "eos_token", "add_generation_prompt", "tools"} {
+		_, err := r.RenderWith(turns, map[string]any{name: "x"})
+		if err == nil {
+			t.Errorf("%q was accepted as a template variable", name)
+			continue
+		}
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf("the refusal for %q does not name it: %v", name, err)
+		}
+		if r.FallbackReason() != "" {
+			t.Errorf("the reserved variable %q fell back to the neutral transcript instead of "+
+				"refusing: %q", name, r.FallbackReason())
+		}
+	}
+}

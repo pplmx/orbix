@@ -561,3 +561,35 @@ func TestVariableDepthBoundIsInclusive(t *testing.T) {
 		t.Errorf("error %q does not name the bound (%q)", err, want)
 	}
 }
+
+// TestCheckVariablesRefusesReservedNamesAndBadValues covers the pre-render check a caller that
+// falls back on render errors uses: it must report the same refusals Render does, without
+// rendering, and name the variable in each.
+func TestCheckVariablesRefusesReservedNamesAndBadValues(t *testing.T) {
+	tmpl, err := Parse(`{{ x }}`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if err := tmpl.CheckVariables(map[string]any{"x": 1}); err != nil {
+		t.Errorf("a good variable was refused: %v", err)
+	}
+	if err := tmpl.CheckVariables(nil); err != nil {
+		t.Errorf("no variables were refused: %v", err)
+	}
+	for _, name := range []string{"messages", "bos_token", "eos_token", "add_generation_prompt", "tools"} {
+		err := tmpl.CheckVariables(map[string]any{name: "x"})
+		if err == nil {
+			t.Errorf("reserved variable %q was accepted", name)
+			continue
+		}
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf("the refusal for %q does not name it: %v", name, err)
+		}
+		if strings.HasPrefix(err.Error(), "chat:") {
+			t.Errorf("the refusal for %q keeps the package prefix: %v", name, err)
+		}
+	}
+	if err := tmpl.CheckVariables(map[string]any{"x": make(chan int)}); err == nil {
+		t.Error("an unrenderable value was accepted")
+	}
+}

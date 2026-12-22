@@ -1130,7 +1130,10 @@ pair is loaded and validated at startup and reloaded on SIGHUP and every 30 seco
 successful reload affects new connections, while a pair that fails to parse leaves the old
 certificate serving. `--rate-limit` (requests per second) and `--rate-burst` install a token bucket per
 authenticated key, or per client address when auth is off; an over-limit request answers 429
-with `Retry-After`. `--request-timeout` applies a context deadline to one request: a blocking
+with `Retry-After`. Extremes saturate rather than wrap: a rate above the largest `int` gives a
+burst of the largest `int`, and a rate so small that one token's wait is longer than a
+`time.Duration` can hold reports the largest whole-second wait in `Retry-After` and the message.
+`--request-timeout` applies a context deadline to one request: a blocking
 reply or an embeddings call that expires answers 504 with `code=request_timeout` and cancels the
 engine sequence. A stream that has already sent 200 cannot change its status; it ends in band
 with `finish_reason: "error"` and deliberately **without** `[DONE]`, because the reply was cut

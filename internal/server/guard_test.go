@@ -384,11 +384,66 @@ func TestDefaultRateBurst(t *testing.T) {
 		{1.5, 2},
 		{2.5, 3},
 		{100, 100},
+		// A rate past the int range used to wrap in int(math.Ceil(rate)) and then be rescued
+		// by max(1, ...) into a burst of one, so the default bucket held a single request
+		// where one second of the configured rate was asked for. Saturating keeps the burst
+		// as large as the type allows, the same answer the engine's queue uses.
+		{1e19, math.MaxInt},
+		{math.MaxFloat64, math.MaxInt},
 	}
 	for _, c := range cases {
 		if got := DefaultRateBurst(c.rate); got != c.want {
 			t.Errorf("DefaultRateBurst(%v) = %d, want %d", c.rate, got, c.want)
 		}
+	}
+}
+
+// TestTinyRateSaturatesRetryAfterInsteadOfWrapping covers the other end of the rate range.
+//
+// A rate small enough that the wait for one token exceeds time.Duration's range used to convert
+// the float to an integer duration, multiply by a second and wrap, then be floored to one
+// second: the 429 told a client "retry in 1s" when the next token was years away, inviting a
+// retry loop that could never succeed. The wait is clamped to the largest representable seconds
+// instead, and the header and message both say the same figure.
+func TestTinyRateSaturatesRetryAfterInsteadOfWrapping(t *testing.T) {
+	clock := newFakeClock()
+	srv, _ := newTestServerConfig(t, gguftest.Default(), Config{
+		RateLimit: 1e-18,
+		RateBurst: 1,
+		Clock:     clock.Now,
+	})
+	h := srv.Handler()
+	first := guardRequest(t, h, http.MethodGet, "/v1/models", "", "", "192.0.2.40:1")
+	_ = first.Body.Close()
+	if first.StatusCode != http.StatusOK {
+		t.Fatalf("first request = %d, want 200", first.StatusCode)
+	}
+	resp := guardRequest(t, h, http.MethodGet, "/v1/models", "", "", "192.0.2.40:1")
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("second request = %d, want 429", resp.StatusCode)
+	}
+	// 9223372036 seconds is math.MaxInt64 / 1e9: the largest whole-second wait a Duration
+	// holds. The wrapped value used to be "1".
+	if got := resp.Header.Get("Retry-After"); got != "9223372036" {
+		t.Errorf("Retry-After = %q, want the saturated 9223372036 seconds", got)
+	}
+	body := decodeBody[errorBody](t, resp)
+	if !strings.Contains(body.Error.Message, "retry in 9223372036s") {
+		t.Errorf("message %q does not report the saturated wait", body.Error.Message)
+	}
+
+	// And the limiter itself, so the clamp is pinned where the arithmetic lives.
+	limiter := newBucketLimiter(1e-18, 1, clock.Now)
+	if _, ok := limiter.allow("k"); !ok {
+		t.Fatal("the first token was refused")
+	}
+	retry, ok := limiter.allow("k")
+	if ok {
+		t.Fatal("a second token was admitted from an empty bucket")
+	}
+	if retry != time.Duration(9223372036)*time.Second {
+		t.Errorf("retry = %v, want the largest whole-second Duration", retry)
 	}
 }
 

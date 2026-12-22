@@ -292,7 +292,14 @@ func DefaultRateBurst(rate float64) int {
 	if rate <= 0 {
 		return 0
 	}
-	return max(1, int(math.Ceil(rate)))
+	// A rate past the largest int saturates rather than converting: int(math.Ceil(rate)) for a
+	// rate like 1e19 exceeds MaxInt and wraps negative, and max(1, that) made the default burst
+	// 1 -- a bucket of one request where one second of the configured rate was asked for.
+	ceil := math.Ceil(rate)
+	if ceil >= float64(math.MaxInt) {
+		return math.MaxInt
+	}
+	return max(1, int(ceil))
 }
 
 // withRequestTimeout gives every request a deadline.
@@ -379,7 +386,17 @@ func (l *bucketLimiter) allow(key string) (time.Duration, bool) {
 		l.store(key, b, now)
 		return 0, true
 	}
-	retry := time.Duration(math.Ceil((1-b.tokens)/l.rate)) * time.Second
+	// A small enough rate makes the wait exceed what a time.Duration can hold. Converting the
+	// float to an integer duration and multiplying by a second then wraps, and the one-second
+	// floor below turns the whole thing into "retry in 1s" -- a header that invites a client to
+	// come back immediately and meet the same 429 for years. Clamp to the largest representable
+	// wait instead, so the header and the message still say the next token is far away.
+	seconds := math.Ceil((1 - b.tokens) / l.rate)
+	maxWait := time.Duration(math.MaxInt64)
+	if math.IsNaN(seconds) || seconds > float64(maxWait/time.Second) {
+		seconds = float64(maxWait / time.Second)
+	}
+	retry := time.Duration(seconds) * time.Second
 	if retry < time.Second {
 		retry = time.Second
 	}

@@ -726,9 +726,14 @@ func resolveToolCallMessages(msgs []chatMessage) error {
 			}
 			args, err := argumentsText(c.Function.Arguments)
 			if err != nil {
+				code := "invalid_value"
+				var shape *argumentsShapeError
+				if errors.As(err, &shape) {
+					code = "invalid_type"
+				}
 				return &paramError{
 					message: fmt.Sprintf("%s.function.arguments %v", field, err),
-					param:   field + ".function.arguments", code: "invalid_value",
+					param:   field + ".function.arguments", code: code,
 				}
 			}
 			calls[j] = engine.ToolCall{ID: c.ID, Name: c.Function.Name, Arguments: args}
@@ -803,6 +808,20 @@ func toolFieldPath(prefix, field string) string {
 	return b.String()
 }
 
+// argumentsShapeError is an arguments value whose JSON type is neither an object nor a string.
+//
+// The caller turns this into invalid_type with the JSON type that arrived: a number, array,
+// boolean or null is the wrong type, not a string whose value is malformed. The two cases need
+// different codes because a client branches on `code` to know whether to rewrite the shape or
+// fix the text inside it.
+type argumentsShapeError struct {
+	kind string
+}
+
+func (e *argumentsShapeError) Error() string {
+	return fmt.Sprintf("must be a JSON object or a string containing one, but it is %s", e.kind)
+}
+
 // argumentsText normalises a call's arguments to the JSON object text a template prints.
 //
 // Both spellings the response can carry are accepted: an object (what Qwen2.5 emits and what an
@@ -825,8 +844,7 @@ func argumentsText(raw json.RawMessage) (string, error) {
 		}
 		return s, nil
 	default:
-		return "", fmt.Errorf("must be a JSON object or a string containing one, got %s",
-			strings.TrimSpace(string(raw)))
+		return "", &argumentsShapeError{kind: jsonValueTypeName(raw)}
 	}
 }
 

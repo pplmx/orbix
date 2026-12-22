@@ -248,7 +248,9 @@ implemented now, and the model's own template is what renders it:
   must hold exactly one JSON object: `"{not json"`, `"{} trailing"` and `"{}{}"` are refused on
   both the reply parser and a conversation's `tool_calls` (the latter as `invalid_value` on
   `messages[i].tool_calls[j].function.arguments`), while whitespace around one valid object is
-  accepted verbatim.
+  accepted verbatim. An arguments member that is neither an object nor a string (a number, array,
+  boolean or `null`) is `invalid_type` on the same field with the JSON type that arrived, because
+  the shape is wrong rather than the text inside it.
 - A conversation's `tool_calls` on an assistant turn and its `role: "tool"` results are rendered
   back, so a multi-turn exchange works. Each call's `type` must be `"function"`: the renderer
   prints every call with that type, so a missing one is `missing_required_parameter` and any other

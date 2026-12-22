@@ -751,6 +751,7 @@ func TestResolveToolCallMessages(t *testing.T) {
 		want  string
 		param string
 		msg   string
+		code  string
 	}{
 		{
 			name: "arguments as an object",
@@ -772,25 +773,50 @@ func TestResolveToolCallMessages(t *testing.T) {
 			name:  "a number argument is refused",
 			raw:   `[{"id": "c", "type": "function", "function": {"name": "f", "arguments": 42}}]`,
 			param: "messages[0].tool_calls[0].function.arguments",
-			msg:   "must be a JSON object or a string containing one",
+			msg:   "must be a JSON object or a string containing one, but it is number",
+			code:  "invalid_type",
+		},
+		{
+			name:  "an array argument is refused",
+			raw:   `[{"id": "c", "type": "function", "function": {"name": "f", "arguments": ["x"]}}]`,
+			param: "messages[0].tool_calls[0].function.arguments",
+			msg:   "must be a JSON object or a string containing one, but it is array",
+			code:  "invalid_type",
+		},
+		{
+			name:  "a boolean argument is refused",
+			raw:   `[{"id": "c", "type": "function", "function": {"name": "f", "arguments": true}}]`,
+			param: "messages[0].tool_calls[0].function.arguments",
+			msg:   "must be a JSON object or a string containing one, but it is boolean",
+			code:  "invalid_type",
+		},
+		{
+			name:  "a null argument is refused",
+			raw:   `[{"id": "c", "type": "function", "function": {"name": "f", "arguments": null}}]`,
+			param: "messages[0].tool_calls[0].function.arguments",
+			msg:   "must be a JSON object or a string containing one, but it is null",
+			code:  "invalid_type",
 		},
 		{
 			name:  "a string that is not an object is refused",
 			raw:   `[{"id": "c", "type": "function", "function": {"name": "f", "arguments": "text"}}]`,
 			param: "messages[0].tool_calls[0].function.arguments",
 			msg:   "does not contain a JSON object",
+			code:  "invalid_value",
 		},
 		{
 			name:  "a string starting with a brace but not JSON is refused",
 			raw:   `[{"id": "c", "type": "function", "function": {"name": "f", "arguments": "{not json"}}]`,
 			param: "messages[0].tool_calls[0].function.arguments",
 			msg:   "does not contain a JSON object",
+			code:  "invalid_value",
 		},
 		{
 			name:  "a string object with trailing text is refused",
 			raw:   `[{"id": "c", "type": "function", "function": {"name": "f", "arguments": "{} trailing"}}]`,
 			param: "messages[0].tool_calls[0].function.arguments",
 			msg:   "does not contain a JSON object",
+			code:  "invalid_value",
 		},
 		{
 			name:  "a call with no name is refused",
@@ -862,6 +888,9 @@ func TestResolveToolCallMessages(t *testing.T) {
 				}
 				if pe.param != c.param {
 					t.Errorf("param = %q, want %q", pe.param, c.param)
+				}
+				if c.code != "" && pe.code != c.code {
+					t.Errorf("code = %q, want %q", pe.code, c.code)
 				}
 				if !strings.Contains(pe.message, c.msg) {
 					t.Errorf("message %q does not contain %q", pe.message, c.msg)
@@ -1134,6 +1163,24 @@ func TestToolTypeFailuresNameJSONTypes(t *testing.T) {
 			want:  `messages[0].tool_calls[0].type is "retrieval"; function is the only tool type`,
 			param: "messages[0].tool_calls[0].type",
 			code:  "unsupported_parameter",
+		},
+		{
+			name: "a tool_calls arguments is a number",
+			body: `{"messages": [{"role": "assistant", "content": "",
+			  "tool_calls": [{"id": "c1", "type": "function",
+			    "function": {"name": "f", "arguments": 42}}]}], "max_tokens": 1}`,
+			want:  `messages[0].tool_calls[0].function.arguments must be a JSON object or a string containing one, but it is number`,
+			param: "messages[0].tool_calls[0].function.arguments",
+			code:  "invalid_type",
+		},
+		{
+			name: "a tool_calls arguments is a malformed string",
+			body: `{"messages": [{"role": "assistant", "content": "",
+			  "tool_calls": [{"id": "c1", "type": "function",
+			    "function": {"name": "f", "arguments": "{not json"}}]}], "max_tokens": 1}`,
+			want:  `messages[0].tool_calls[0].function.arguments is a string that does not contain a JSON object`,
+			param: "messages[0].tool_calls[0].function.arguments",
+			code:  "invalid_value",
 		},
 		{
 			name: "a tool_calls entry with no id",

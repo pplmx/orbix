@@ -500,7 +500,11 @@ type chatRequest struct {
 	// choice at the extremes OpenAI documents (-100 and 100). It is honoured rather than
 	// ignored for that reason: a client that bans a token is relying on it not appearing, and
 	// silence would break that reliance without saying so.
-	LogitBias map[string]float64 `json:"logit_bias"`
+	//
+	// The values are pointers so a JSON null is distinguishable from 0. Decoding straight
+	// into float64 turned null into a silent 0 -- a ban the caller asked for with no effect
+	// and no error -- so logitBias refuses a nil entry by name instead.
+	LogitBias map[string]*float64 `json:"logit_bias"`
 	// PresencePenalty and FrequencyPenalty discourage repetition over the tokens already seen.
 	// Honoured for the same reason: they change what the text says, and ignoring them produces
 	// a plausible answer to a request the caller did not make.
@@ -710,7 +714,7 @@ type completionRequest struct {
 	MaxTokens *int   `json:"max_tokens"`
 	// LogitBias is honoured: it is a constraint rather than a preference. See the note on
 	// chatRequest for why that distinction decides between honouring and ignoring a field.
-	LogitBias map[string]float64 `json:"logit_bias"`
+	LogitBias map[string]*float64 `json:"logit_bias"`
 	// PresencePenalty and FrequencyPenalty are honoured for the same reason logit_bias is: a
 	// caller who sets them is asking for different text, and the request is the only place the
 	// setting can come from. See the class comment.
@@ -3626,15 +3630,18 @@ func (s *Server) responseID(prefix string, unixNano int64) string {
 // logitBias converts the request's map into the sampler's list.
 //
 // The keys are token ids as strings, which is the JSON shape the schema uses because a token id
-// is an object key. Two things are refused rather than skipped: a key that is not a non-negative
-// integer, and a bias outside OpenAI's documented [-100, 100]. A skipped key would be a ban the
-// caller believed in and the server never applied, which is the failure mode this whole path
-// exists to avoid.
+// is an object key. Several things are refused rather than skipped: a null value (which would
+// otherwise decode to 0 and silently apply no bias), a key that is not a non-negative integer in
+// its canonical decimal spelling, and a bias outside OpenAI's documented [-100, 100]. Refusing
+// all three is the same rule: a request that names a token must either apply what it says or be
+// told why it cannot, never be answered with a silently different bias. In particular
+// `{"1": -100, "01": -100}` has two JSON keys naming one token, and applying each would double
+// the bias while claiming both were honoured.
 //
 // A bias whose id is past the vocabulary is refused too, for the same reason: the caller has the
 // wrong id -- probably a tokenizer's id from another model -- and applying it to nothing is
 // indistinguishable from ignoring the request.
-func logitBias(raw map[string]float64, vocab int) ([]engine.TokenBias, error) {
+func logitBias(raw map[string]*float64, vocab int) ([]engine.TokenBias, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
@@ -3646,16 +3653,26 @@ func logitBias(raw map[string]float64, vocab int) ([]engine.TokenBias, error) {
 				"logit_bias keys are token ids written as strings, so %q is not one; send "+
 					"{\"50256\": -100} rather than a token's text", key)
 		}
+		if strconv.FormatInt(id, 10) != key {
+			return nil, newParamError("logit_bias", "invalid_value",
+				"logit_bias key %q is not the canonical decimal spelling of token %d; "+
+					"use %q so one token cannot be named by two keys", key, id,
+				strconv.FormatInt(id, 10))
+		}
 		if int(id) >= vocab {
 			return nil, newParamError("logit_bias", "invalid_value",
 				"logit_bias names token %d but this model's vocabulary ends at %d", id, vocab-1)
 		}
-		if bias < -100 || bias > 100 {
+		if bias == nil {
+			return nil, newParamError("logit_bias."+key, "invalid_type",
+				"logit_bias.%s must be a number, but it is null", key)
+		}
+		if *bias < -100 || *bias > 100 {
 			return nil, newParamError("logit_bias", "invalid_value",
 				"logit_bias values are between -100 and 100, so token %d's %v is outside it",
-				id, bias)
+				id, *bias)
 		}
-		out = append(out, engine.TokenBias{ID: int32(id), Bias: float32(bias)})
+		out = append(out, engine.TokenBias{ID: int32(id), Bias: float32(*bias)})
 	}
 	// Sorted so the sampler's work is deterministic: a map's range order is randomised, and
 	// two biases on the same id would then be applied in either order -- which matters once

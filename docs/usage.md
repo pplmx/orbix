@@ -131,7 +131,10 @@ Unsupported fields split by what a client does with the answer, and the split is
 section originally drew. `logit_bias`, `presence_penalty` and `frequency_penalty` were listed as
 ignorable sampling knobs and are now honoured: a caller who bans a token or asks for less repetition
 is asking for different text, not expressing a tolerance, and all three measured byte-identical
-output with and without them. Fields describing the *response* are refused with a 400 naming every
+output with and without them. `logit_bias` keys must be canonical non-negative integers in decimal
+(no `"01"`, `"+1"` or `"-0"`), and a `null` value is refused with `invalid_type` rather than read as
+a zero bias -- otherwise two keys could name one token and apply the bias twice, or a ban could
+quietly become no bias at all. Fields describing the *response* are refused with a 400 naming every
 one, since a client that sent `n: 3` indexes `choices[2]`.
 
 The two penalties count occurrences differently, which is the distinction the fields themselves

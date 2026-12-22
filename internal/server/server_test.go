@@ -11665,6 +11665,95 @@ func TestLogitBiasAcceptsTokenZero(t *testing.T) {
 	}
 }
 
+// TestLogitBiasRefusesNullAndNonCanonicalKeys covers two values that used to be accepted and
+// then silently applied something other than what the caller wrote.
+//
+// A map[string]float64 decodes JSON null to 0, so `{"1": null}` answered 200 with the ban
+// replaced by "no bias at all". And ParseInt accepts "01" and "+1" as token 1, so a request
+// naming token 1 twice under two keys applied both biases while claiming both were honoured.
+// Both are refused by name now; canonical keys, including 0 and two different tokens, still
+// work.
+func TestLogitBiasRefusesNullAndNonCanonicalKeys(t *testing.T) {
+	srv, _ := newTestServer(t)
+	h := srv.Handler()
+	vocab := srv.eng.Model().Config().VocabSize
+
+	cases := []struct {
+		name  string
+		path  string
+		body  string
+		param string
+		wants []string
+	}{
+		{
+			name: "null on completions", path: "/v1/completions",
+			body:  `{"prompt":"x","max_tokens":1,"logit_bias":{"1":null}}`,
+			param: "logit_bias.1", wants: []string{"logit_bias.1", "null", "must be a number"},
+		},
+		{
+			name: "null on chat", path: "/v1/chat/completions",
+			body:  `{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"logit_bias":{"2":null}}`,
+			param: "logit_bias.2", wants: []string{"logit_bias.2", "null", "must be a number"},
+		},
+		{
+			name: "leading zero key", path: "/v1/completions",
+			body:  `{"prompt":"x","max_tokens":1,"logit_bias":{"01":-100}}`,
+			param: "logit_bias", wants: []string{`"01"`, "token 1", `"1"`, "canonical"},
+		},
+		{
+			name: "plus sign key", path: "/v1/completions",
+			body:  `{"prompt":"x","max_tokens":1,"logit_bias":{"+1":-100}}`,
+			param: "logit_bias", wants: []string{`"+1"`, "token 1", `"1"`, "canonical"},
+		},
+		{
+			name: "duplicate spellings of one token", path: "/v1/completions",
+			body:  `{"prompt":"x","max_tokens":1,"logit_bias":{"1":-100,"01":-100}}`,
+			param: "logit_bias", wants: []string{"token 1", "canonical"},
+		},
+		{
+			name: "negative zero key", path: "/v1/completions",
+			body:  `{"prompt":"x","max_tokens":1,"logit_bias":{"-0":-100}}`,
+			param: "logit_bias", wants: []string{"token 0", "canonical"},
+		},
+		{
+			name: "vocabulary size key", path: "/v1/completions",
+			body:  fmt.Sprintf(`{"prompt":"x","max_tokens":1,"logit_bias":{"%d":-100}}`, vocab),
+			param: "logit_bias", wants: []string{"vocabulary ends at", fmt.Sprintf("%d", vocab-1)},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			resp := post(t, h, c.path, c.body)
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", resp.StatusCode)
+			}
+			env := decodeBody[errorBody](t, resp)
+			if env.Error.Param != c.param {
+				t.Errorf("param = %q, want %q (message %q)", env.Error.Param, c.param,
+					env.Error.Message)
+			}
+			for _, want := range c.wants {
+				if !strings.Contains(env.Error.Message, want) {
+					t.Errorf("message %q does not contain %q", env.Error.Message, want)
+				}
+			}
+		})
+	}
+
+	// Canonical keys survive the stricter check, including token 0 and several distinct
+	// tokens in one request.
+	for _, body := range []string{
+		`{"prompt":"hi","max_tokens":1,"logit_bias":{"0":0,"1":-100,"2":100}}`,
+		`{"prompt":"hi","max_tokens":1,"logit_bias":{}}`,
+	} {
+		resp := post(t, h, "/v1/completions", body)
+		if resp.StatusCode != http.StatusOK {
+			e := decodeBody[errorBody](t, resp)
+			t.Errorf("%s answered %d: %s", body, resp.StatusCode, e.Error.Message)
+		}
+	}
+}
+
 // TestStreamChoicesReportsAnyCancelledChoice covers the aggregation of the per-choice verdict.
 //
 // `cancelled` decides whether the stream ends with [DONE]. It is the one signal a client reads as

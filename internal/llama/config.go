@@ -652,21 +652,26 @@ func (p configParser) experts(cfg *Config) error {
 	}
 	if v, ok, err := metadataValue[int](f, arch+".expert_used_count"); err != nil {
 		return err
-	} else if ok && v > 0 {
-		cfg.ExpertUsed = v
-		// A file that routes to more experts than it has is corrupt, and the failure is
-		// silent without this check: selectExperts clamps k to the router's width, so a
-		// used_count of 8 against 4 experts runs every expert and produces plausible text
-		// from a model that was never trained to combine them all. The clamp stays -- it is
-		// what keeps the kernel from indexing past the end -- but the file is refused here,
-		// where the numbers can still be named.
-		//
-		// Checked against Experts rather than against the tensor shape because the shape is
-		// what established Experts, in validate; this runs before that and its message
-		// carries both numbers.
-		if cfg.Experts > 0 && cfg.ExpertUsed > cfg.Experts {
-			return fmt.Errorf("llama: %s.expert_used_count %d exceeds expert_count %d",
-				arch, cfg.ExpertUsed, cfg.Experts)
+	} else if ok {
+		if v < 0 {
+			return fmt.Errorf("llama: %s.expert_used_count = %d, must not be negative", arch, v)
+		}
+		if v > 0 {
+			cfg.ExpertUsed = v
+			// A file that routes to more experts than it has is corrupt, and the failure is
+			// silent without this check: selectExperts clamps k to the router's width, so a
+			// used_count of 8 against 4 experts runs every expert and produces plausible text
+			// from a model that was never trained to combine them all. The clamp stays -- it is
+			// what keeps the kernel from indexing past the end -- but the file is refused here,
+			// where the numbers can still be named.
+			//
+			// Checked against Experts rather than against the tensor shape because the shape is
+			// what established Experts, in validate; this runs before that and its message
+			// carries both numbers.
+			if cfg.Experts > 0 && cfg.ExpertUsed > cfg.Experts {
+				return fmt.Errorf("llama: %s.expert_used_count %d exceeds expert_count %d",
+					arch, cfg.ExpertUsed, cfg.Experts)
+			}
 		}
 	}
 
@@ -700,10 +705,21 @@ func (p configParser) window(cfg *Config) error {
 	// normally.
 	if v, ok, err := metadataValue[int](f, arch+".attention.sliding_window"); err != nil {
 		return err
-	} else if ok && v > 0 {
-		cfg.WindowLen = v
+	} else if ok {
+		if v < 0 {
+			return fmt.Errorf("llama: %s.attention.sliding_window = %d, must not be negative", arch, v)
+		}
+		if v > 0 {
+			cfg.WindowLen = v
+		} else if p.spec.defaultWindow > 0 {
+			// A zero window is the file's way of saying "no window" (published Mistral fine-tunes
+			// set it to 0), and for Gemma 2 it still falls back to the architecture's own 4096
+			// rather than disabling the window. A negative window is not a window at all and is
+			// refused above instead of being read as absent.
+			cfg.WindowLen = p.spec.defaultWindow
+		}
 	} else if p.spec.defaultWindow > 0 {
-		// No window key: the architecture's own window, which for Gemma 2 is 4096 and is part of
+		// Missing key: the architecture's own window, which for Gemma 2 is 4096 and is part of
 		// what the architecture is rather than an optional refinement. Its absence in a file is a
 		// converter that predates the key, not a checkpoint trained without a window.
 		cfg.WindowLen = p.spec.defaultWindow

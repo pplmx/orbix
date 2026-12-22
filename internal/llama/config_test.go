@@ -354,6 +354,70 @@ func TestExpertUsedCountMustNotExceedExpertCount(t *testing.T) {
 	}
 }
 
+func hasKey(kvs []kv, key string) bool {
+	for _, e := range kvs {
+		if e.key == key {
+			return true
+		}
+	}
+	return false
+}
+
+// TestExpertUsedCountMustNotBeNegative covers a negative used count that used to be read as
+// absent. `ok && v > 0` dropped it, so a MoE file reported "expert_used_count 0 against
+// expert_count 4" instead of naming the -1 it carried, and a dense file ignored the key
+// silently. Zero keeps its meaning (a dense file ignores the stray key; a MoE file still
+// refuses to route to none), but a negative number is not a count and is refused by key and
+// value.
+func TestExpertUsedCountMustNotBeNegative(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		experts int
+	}{
+		{"moE", 4},
+		{"dense", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, n := range []int64{-1, -8} {
+				c := tinyConfig{hidden: 8, layers: 1, heads: 2, kvHeads: 2, ffn: 16, ctx: 32, vocab: 11,
+					experts: tc.experts, used: 2}
+				if tc.experts == 0 {
+					c.used = 0
+				}
+				kvs := replaceKey(c.kvs(), "llama.expert_used_count", gguf.Value{Type: gguf.TypeInt32, Int: n})
+				if !hasKey(kvs, "llama.expert_used_count") {
+					kvs = append(kvs, kv{"llama.expert_used_count", gguf.Value{Type: gguf.TypeInt32, Int: n}})
+				}
+				f, err := gguf.Read(bytes.NewReader(buildFile(kvs, c.tensors(), nil)))
+				if err != nil {
+					t.Fatalf("Read: %v", err)
+				}
+				_, err = LoadConfig(f)
+				if err == nil {
+					t.Fatalf("LoadConfig accepted expert_used_count = %d", n)
+				}
+				for _, want := range []string{"expert_used_count", strconv.FormatInt(n, 10)} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("error %q does not name %q", err, want)
+					}
+				}
+			}
+			// Zero still loads on a dense file, where the stray key has no routing meaning.
+			if tc.experts == 0 {
+				c := tinyConfig{hidden: 8, layers: 1, heads: 2, kvHeads: 2, ffn: 16, ctx: 32, vocab: 11}
+				kvs := append(c.kvs(), kv{"llama.expert_used_count", u32Val(0)})
+				f, err := gguf.Read(bytes.NewReader(buildFile(kvs, c.tensors(), nil)))
+				if err != nil {
+					t.Fatalf("Read: %v", err)
+				}
+				if _, err := LoadConfig(f); err != nil {
+					t.Errorf("LoadConfig refused expert_used_count 0 on a dense file: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func (c tinyConfig) tensors() []gguf.TensorInfo {
 	h := uint64(c.hidden)
 	out := []gguf.TensorInfo{
@@ -1221,7 +1285,7 @@ func TestLoadConfigWindowLenDefaultsToUnbounded(t *testing.T) {
 	}
 }
 
-func TestLoadConfigWindowLenIgnoresNonPositive(t *testing.T) {
+func TestLoadConfigWindowLenIgnoresZero(t *testing.T) {
 	// Published Mistral fine-tunes exist with sliding_window set to 0 to mean "no
 	// window", which is the same thing as omitting it.
 	c := defaultTiny()
@@ -1236,6 +1300,50 @@ func TestLoadConfigWindowLenIgnoresNonPositive(t *testing.T) {
 	}
 	if cfg.WindowLen != 0 {
 		t.Errorf("WindowLen = %d, want 0", cfg.WindowLen)
+	}
+}
+
+// TestLoadConfigRejectsNegativeWindow covers the negative sliding window that used to be read
+// as absent. Get[int] converted the int32 -1 without complaint, and `ok && v > 0` then dropped
+// it: a llama file loaded unbounded and a gemma2 file silently got its 4096 default, so the
+// window the file declared was never applied and nothing named the key. A negative distance is
+// not "no window" (0 is) and is refused with the key and the value.
+func TestLoadConfigRejectsNegativeWindow(t *testing.T) {
+	for _, arch := range []string{"llama", "gemma2"} {
+		t.Run(arch, func(t *testing.T) {
+			c := defaultTiny()
+			kvs := c.kvs()
+			if arch == "gemma2" {
+				for i := range kvs {
+					if kvs[i].key == "general.architecture" {
+						kvs[i].val = strVal("gemma2")
+						continue
+					}
+					if rest, ok := strings.CutPrefix(kvs[i].key, "llama."); ok {
+						kvs[i].key = "gemma2." + rest
+					}
+				}
+			}
+			for _, n := range []int64{-1, -4096} {
+				t.Run(strconv.FormatInt(n, 10), func(t *testing.T) {
+					kvs := append(append([]kv(nil), kvs...),
+						kv{arch + ".attention.sliding_window", gguf.Value{Type: gguf.TypeInt32, Int: n}})
+					f, err := gguf.Read(bytes.NewReader(buildFile(kvs, c.tensors(), nil)))
+					if err != nil {
+						t.Fatalf("Read: %v", err)
+					}
+					_, err = LoadConfig(f)
+					if err == nil {
+						t.Fatalf("LoadConfig accepted %s.attention.sliding_window = %d", arch, n)
+					}
+					for _, want := range []string{arch + ".attention.sliding_window", strconv.FormatInt(n, 10)} {
+						if !strings.Contains(err.Error(), want) {
+							t.Errorf("error %q does not name %q", err, want)
+						}
+					}
+				})
+			}
+		})
 	}
 }
 

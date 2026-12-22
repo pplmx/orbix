@@ -1044,6 +1044,23 @@ func TestChatSaysWhenTheWindowCutTheBudgetOnce(t *testing.T) {
 	}
 }
 
+// TestChatSaysWhenTheWindowCutTheBudgetAgainAfterClear covers the other half of the once rule.
+//
+// The note is announced once per conversation rather than once per session, because that is
+// what the message itself promises: it tells the reader "/clear or lower --max-tokens". /clear
+// reset notedStuck but not notedCut, so a fresh conversation that hit the window again was
+// silent -- and the advice pointed at a command the user had already used. Here two short
+// conversations, each cut by the 32-position window, must each print the note.
+func TestChatSaysWhenTheWindowCutTheBudgetAgainAfterClear(t *testing.T) {
+	path := gguftest.Model{ContextLen: 32, NoEOS: true}.Write(t, t.TempDir())
+	out := runChat(t, chatOptions{model: path, maxTokens: 32},
+		"One two three\n/clear\nOne two three\n/exit\n")
+	if got, want := strings.Count(out, "window is full"), 2; got != want {
+		t.Errorf("the cut note appeared %d times across two conversations, want %d:\n%s",
+			got, want, out)
+	}
+}
+
 // TestChatRefusesABadModelBeforePrompting covers chat's two startup failures.
 //
 // Both return before the first prompt is printed, which is the property worth asserting: a session

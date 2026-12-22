@@ -117,9 +117,12 @@ func chatSession(in io.Reader, out io.Writer, opts chatOptions) error {
 	// Keyed by the sentinel rather than kept as two booleans, because these are the same
 	// defect and the next repeating failure should join them rather than grow a third flag.
 	notedStuck := map[error]bool{}
-	// notedCut records that the session has already explained a turn the window stopped.
-	// Separate from notedFallback because the two are unrelated: a session can hit either
-	// without the other, and sharing one flag would silence the second explanation.
+	// notedCut records that this conversation has already explained a turn the window stopped.
+	// Reset by /clear with notedStuck: the limit is a property of the conversation rather than
+	// of the session, and the note's own advice is "/clear or lower --max-tokens", so a fresh
+	// conversation that gets cut again has to say so again. Separate from notedFallback because
+	// the two are unrelated: a session can hit either without the other, and sharing one flag
+	// would silence the second explanation.
 	notedCut := false
 	var systemTurn string
 	if opts.system != "" {
@@ -166,6 +169,7 @@ func chatSession(in io.Reader, out io.Writer, opts chatOptions) error {
 				// "(unchanged; /clear starts over)", so after a /clear the next overflow has to
 				// be described in full again or the advice points at a command already used.
 				notedStuck = map[error]bool{}
+				notedCut = false
 			}
 			continue
 		}
@@ -197,9 +201,10 @@ func chatSession(in io.Reader, out io.Writer, opts chatOptions) error {
 		// is the one front end that was silent about it. Measured on the 128-position stories
 		// model: `chat --max-tokens 128` generated 104 of a requested 128 with nothing said.
 		//
-		// Announced once per session, like the render fallback below: the limit is a property
-		// of the conversation rather than of each turn, and a note under every reply would be
-		// noise in exactly the session that has already read it.
+		// Announced once per conversation: the limit is a property of the conversation rather
+		// than of each turn, and a note under every reply would be noise in exactly the
+		// conversation that has already read it. /clear resets this along with notedStuck,
+		// because the note tells the user to try /clear.
 		if !notedCut && windowCutTheBudget(turn, opts.maxTokens) {
 			notedCut = true
 			if _, werr := fmt.Fprintf(out, "(the %d-token window is full, so the %d-token "+

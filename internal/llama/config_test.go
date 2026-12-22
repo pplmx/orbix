@@ -1362,6 +1362,59 @@ func TestConfigRejectsUnreadableIntegerMetadata(t *testing.T) {
 	}
 }
 
+// TestConfigRejectsWrongTypedName covers general.name present with a non-string value.
+//
+// LoadConfig read it with Get[string], so a uint32 or array name reported ok=false and the
+// config kept its empty Name. The server then fell back to a default model id and nothing said
+// the file's name was corrupt; a present key with an unreadable type is an error naming the key,
+// its stored type and value and the string the loader wants.
+func TestConfigRejectsWrongTypedName(t *testing.T) {
+	c := defaultTiny()
+	cases := []struct {
+		name  string
+		value gguf.Value
+	}{
+		{"uint32", u32Val(7)},
+		{"array", gguf.Value{Type: gguf.TypeArray, ElemType: gguf.TypeString,
+			Array: []gguf.Value{strVal("tiny")}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kvs := replaceKey(c.kvs(), "general.name", tc.value)
+			f, err := gguf.Read(bytes.NewReader(buildFile(kvs, c.tensors(), nil)))
+			if err != nil {
+				t.Fatalf("Read: %v", err)
+			}
+			_, err = LoadConfig(f)
+			if err == nil {
+				t.Fatalf("LoadConfig accepted a %s general.name", tc.name)
+			}
+			for _, want := range []string{"general.name", tc.value.Type.String(), tc.value.String(), "string"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not name %q", err, want)
+				}
+			}
+		})
+	}
+
+	// A missing name keeps its empty default, and a string still loads.
+	kvs := removeKey(c.kvs(), "general.name")
+	f, err := gguf.Read(bytes.NewReader(buildFile(kvs, c.tensors(), nil)))
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if cfg, err := LoadConfig(f); err != nil || cfg.Name != "" {
+		t.Errorf("missing general.name = %q, %v; want empty and no error", cfg.Name, err)
+	}
+	f, err = gguf.Read(bytes.NewReader(buildFile(c.kvs(), c.tensors(), nil)))
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if cfg, err := LoadConfig(f); err != nil || cfg.Name != "tiny" {
+		t.Errorf("string general.name = %q, %v; want tiny", cfg.Name, err)
+	}
+}
+
 // TestConfigStringVariants covers the two flags Config.String appends.
 //
 // The summary is the first thing a user reads -- bench and serve both print it -- and it is where

@@ -353,7 +353,9 @@ func LoadConfig(f *gguf.File) (Config, error) {
 		EmbedScale: 1,
 		PostNorms:  spec.postNorms, SlidingPattern: spec.slidingPattern, QKNorm: spec.qkNorm,
 	}
-	if name, ok := f.Get[string]("general.name"); ok {
+	if name, ok, err := metadataValue[string](f, "general.name"); err != nil {
+		return Config{}, err
+	} else if ok {
 		cfg.Name = name
 	}
 

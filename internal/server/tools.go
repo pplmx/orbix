@@ -638,9 +638,13 @@ func resolveToolCallMessages(msgs []chatMessage) error {
 			}
 		}
 		var wire []struct {
-			ID       string `json:"id"`
-			Type     string `json:"type"`
-			Function struct {
+			ID   string `json:"id"`
+			Type string `json:"type"`
+			// A pointer, as on toolRequest: Function is nil when the member is absent or
+			// null, and was decoded as a zero struct before, so a call missing its function
+			// was reported as one whose function.name was missing -- a member the caller
+			// never sent.
+			Function *struct {
 				Name string `json:"name"`
 				// Kept raw so the object form and the string form can both be checked; see
 				// argumentsText.
@@ -703,6 +707,14 @@ func resolveToolCallMessages(msgs []chatMessage) error {
 						"\"function\", so accepting this one would rewrite what the caller sent",
 						field, c.Type),
 					param: field + ".type", code: "unsupported_parameter",
+				}
+			}
+			if c.Function == nil {
+				return &paramError{
+					message: fmt.Sprintf("%s.function is required: a call names the function "+
+						"it invokes, so a call with no function object cannot be rendered",
+						field),
+					param: field + ".function", code: "missing_required_parameter",
 				}
 			}
 			if strings.TrimSpace(c.Function.Name) == "" {

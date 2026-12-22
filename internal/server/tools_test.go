@@ -799,6 +799,18 @@ func TestResolveToolCallMessages(t *testing.T) {
 			msg:   "names no tool",
 		},
 		{
+			name:  "a call with no function member is refused",
+			raw:   `[{"id": "c", "type": "function"}]`,
+			param: "messages[0].tool_calls[0].function",
+			msg:   "function is required",
+		},
+		{
+			name:  "a call with a null function is refused",
+			raw:   `[{"id": "c", "type": "function", "function": null}]`,
+			param: "messages[0].tool_calls[0].function",
+			msg:   "function is required",
+		},
+		{
 			name:  "a null call is refused",
 			raw:   `[null]`,
 			param: "messages[0].tool_calls[0]",
@@ -1130,6 +1142,22 @@ func TestToolTypeFailuresNameJSONTypes(t *testing.T) {
 			    "function": {"name": "f", "arguments": "{}"}}]}], "max_tokens": 1}`,
 			want:  `messages[0].tool_calls[0].id is required`,
 			param: "messages[0].tool_calls[0].id",
+			code:  "missing_required_parameter",
+		},
+		{
+			name: "a tool_calls entry with no function",
+			body: `{"messages": [{"role": "assistant", "content": "",
+			  "tool_calls": [{"id": "c1", "type": "function"}]}], "max_tokens": 1}`,
+			want:  `messages[0].tool_calls[0].function is required`,
+			param: "messages[0].tool_calls[0].function",
+			code:  "missing_required_parameter",
+		},
+		{
+			name: "a tool_calls entry with a null function",
+			body: `{"messages": [{"role": "assistant", "content": "",
+			  "tool_calls": [{"id": "c1", "type": "function", "function": null}]}], "max_tokens": 1}`,
+			want:  `messages[0].tool_calls[0].function is required`,
+			param: "messages[0].tool_calls[0].function",
 			code:  "missing_required_parameter",
 		},
 	}

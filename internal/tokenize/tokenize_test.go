@@ -1391,6 +1391,15 @@ func TestNewValidatesMergeEntries(t *testing.T) {
 			t.Errorf("error %q does not name the entry's position", err)
 		}
 	})
+
+	t.Run("a pair whose piece is not in the vocabulary is accepted", func(t *testing.T) {
+		// New checks only the "left right" shape; the encoder consults the rank table only
+		// when the combined span is a vocabulary piece, so this entry cannot corrupt the
+		// tokenization of the vocabulary's own pieces.
+		if _, err := New(build([]string{"x y"})); err != nil {
+			t.Errorf("New refused a merge pair with a piece outside the vocabulary: %v", err)
+		}
+	})
 }
 
 // TestUnescapeBytesAgreesWithUnescape pins the claim bpeUnescapeBytes makes about itself.

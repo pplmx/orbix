@@ -985,14 +985,37 @@ func (p configParser) vocabulary(cfg *Config) error {
 	if v, ok, err := metadataValue[int](f, "tokenizer.ggml.eos_token_id"); err != nil {
 		return err
 	} else if ok {
+		if err := checkTokenID("tokenizer.ggml.eos_token_id", v); err != nil {
+			return err
+		}
 		cfg.EOSID = v
 	}
 	if v, ok, err := metadataValue[int](f, "tokenizer.ggml.bos_token_id"); err != nil {
 		return err
 	} else if ok {
+		if err := checkTokenID("tokenizer.ggml.bos_token_id", v); err != nil {
+			return err
+		}
 		cfg.BOSID = v
 	}
 
+	return nil
+}
+
+// checkTokenID refuses a special-token id that cannot be an index.
+//
+// The id is consumed as int32 throughout the package: Generate and the engine convert
+// Config.EOSID with int32(v) before comparing sampled tokens, and a negative value means
+// "the file defines no such token". A present key was therefore allowed to claim that
+// meaning: 2147483648 and 4294967295 truncated to a negative int32 and silently disabled
+// EOS, and a literal -8 was stored as-is and read the same way. Ids outside the vocabulary
+// stay legal on purpose -- gguftest's NoEOSSentinel is one -- so the bound is the int32
+// range, not VocabSize.
+func checkTokenID(key string, v int) error {
+	if v < 0 || v > math.MaxInt32 {
+		return fmt.Errorf("llama: %s = %d, outside the 0..%d range a token id can occupy",
+			key, v, math.MaxInt32)
+	}
 	return nil
 }
 

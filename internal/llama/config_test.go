@@ -1523,6 +1523,96 @@ func TestConfigRejectsWrongTypedName(t *testing.T) {
 	}
 }
 
+// TestTokenIDsMustBeValidIndexes covers the eos_token_id and bos_token_id values that
+// LoadConfig used to accept unconditionally. The ids are consumed as int32 by Generate and
+// the engine, where a negative value means "the file defines no such token"; a present
+// uint32 above MaxInt32 truncated to a negative int32 and silently disabled EOS, while a
+// literal negative was stored and read the same way. The refusal names the key and the
+// value; 0 and IDs outside the vocabulary stay legal, because the package deliberately
+// allows a sentinel such as gguftest's NoEOSSentinel.
+func TestTokenIDsMustBeValidIndexes(t *testing.T) {
+	c := defaultTiny()
+	build := func(t *testing.T, key string, v gguf.Value) Config {
+		t.Helper()
+		kvs := append(c.kvs(), kv{key, v})
+		f, err := gguf.Read(bytes.NewReader(buildFile(kvs, c.tensors(), nil)))
+		if err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+		cfg, err := LoadConfig(f)
+		if err != nil {
+			t.Fatalf("LoadConfig refused %s = %s: %v", key, v, err)
+		}
+		return cfg
+	}
+
+	for _, key := range []string{
+		"tokenizer.ggml.eos_token_id",
+		"tokenizer.ggml.bos_token_id",
+	} {
+		t.Run(key, func(t *testing.T) {
+			for _, bad := range []gguf.Value{
+				{Type: gguf.TypeInt32, Int: -1},
+				{Type: gguf.TypeInt32, Int: -8},
+				{Type: gguf.TypeUint32, Uint: 1 << 31},
+				{Type: gguf.TypeUint32, Uint: 0xFFFFFFFF},
+			} {
+				kvs := append(c.kvs(), kv{key, bad})
+				f, err := gguf.Read(bytes.NewReader(buildFile(kvs, c.tensors(), nil)))
+				if err != nil {
+					t.Fatalf("Read: %v", err)
+				}
+				_, err = LoadConfig(f)
+				if err == nil {
+					t.Fatalf("LoadConfig accepted %s = %s", key, bad)
+				}
+				for _, want := range []string{key, bad.String(), strconv.Itoa(math.MaxInt32)} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("error %q does not name %q", err, want)
+					}
+				}
+			}
+
+			// 0 is a legal token id, and an ID above a small vocabulary is legal too:
+			// gguftest's NoEOSSentinel is the searched-for case. MaxInt32 is the inclusive
+			// upper bound the int32 conversion allows.
+			for _, good := range []gguf.Value{
+				{Type: gguf.TypeUint32, Uint: 0},
+				{Type: gguf.TypeUint32, Uint: 100},
+				{Type: gguf.TypeUint32, Uint: math.MaxInt32},
+			} {
+				cfg := build(t, key, good)
+				want := int(good.Uint)
+				got := cfg.EOSID
+				if key == "tokenizer.ggml.bos_token_id" {
+					got = cfg.BOSID
+				}
+				if got != want {
+					t.Errorf("%s = %d, want %d", key, got, want)
+				}
+			}
+
+			// An absent key keeps the -1 sentinel.
+			kvs := removeKey(c.kvs(), key)
+			f, err := gguf.Read(bytes.NewReader(buildFile(kvs, c.tensors(), nil)))
+			if err != nil {
+				t.Fatalf("Read: %v", err)
+			}
+			cfg, err := LoadConfig(f)
+			if err != nil {
+				t.Fatalf("LoadConfig with %s absent: %v", key, err)
+			}
+			got := cfg.EOSID
+			if key == "tokenizer.ggml.bos_token_id" {
+				got = cfg.BOSID
+			}
+			if got != -1 {
+				t.Errorf("absent %s loaded as %d, want -1", key, got)
+			}
+		})
+	}
+}
+
 // TestConfigStringVariants covers the two flags Config.String appends.
 //
 // The summary is the first thing a user reads -- bench and serve both print it -- and it is where

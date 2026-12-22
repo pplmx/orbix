@@ -389,9 +389,15 @@ func looksByteLevel(tokens []string) bool {
 // It is the only entry point: a Tokenizer's behaviour is fixed by the file's
 // tokenizer.ggml.model, so there is nothing to configure afterwards. Every error it returns
 // means the file cannot be tokenized faithfully -- a vocabulary whose parallel arrays differ
-// in length, a merge table referring to a piece that is not in the vocabulary, or a model
-// name this package has no implementation for -- and the message names the field, because the
-// fix is on the conversion side rather than in the caller.
+// in length, a merge entry that is not a "left right" pair, a token type outside the seven
+// roles the format defines, or a model name this package has no implementation for -- and
+// the message names the field, because the fix is on the conversion side rather than in the
+// caller.
+//
+// A merge entry whose pieces are not themselves vocabulary entries is not refused at load:
+// the table is a rank map keyed by the two pieces, and the encoder consults a pair only when
+// the combined span is in the vocabulary. A file whose remaining rules tokenize correctly
+// should not fail because one entry names a piece the vocabulary omits.
 func New(f *gguf.File) (*Tokenizer, error) {
 	tokens, ok, err := metadataArray[string](f, "tokenizer.ggml.tokens")
 	if err != nil {

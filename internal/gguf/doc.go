@@ -102,6 +102,11 @@
 // be valid UTF-8, because the alternative is a replacement character appearing silently in
 // metadata the caller reads.
 //
+// Names in the two directories are unique. A duplicate metadata key or tensor name is refused
+// while its directory is read, naming the key or tensor and the entry index: two entries under
+// one name would let a reader of the file disagree with another reader about what it says, and
+// the second tensor would otherwise be silently unreachable.
+//
 // None of this is reachable from a well-formed file. The point is that the parser is the
 // boundary between a network download and the rest of the program, and a failure here is
 // supposed to be an error naming the field rather than a panic or an allocation.

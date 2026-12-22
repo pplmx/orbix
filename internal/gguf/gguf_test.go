@@ -2178,7 +2178,7 @@ func TestReadBoundsTheTensorCountAgainstTheDirectory(t *testing.T) {
 		u32(8) // string
 		str("llama")
 		for i := uint64(0); i < entries; i++ {
-			str("t")
+			str(fmt.Sprintf("t%d", i))
 			u32(1) // one dimension
 			u64(4)
 			u32(0) // F32
@@ -2297,6 +2297,41 @@ func TestReadRejectsDuplicateMetadataKeys(t *testing.T) {
 	}
 	if v, ok := f.Get[uint32]("llama.context_length"); !ok || v != 4096 {
 		t.Errorf("context_length = %d, %v; want 4096", v, ok)
+	}
+}
+
+// TestReadRejectsDuplicateTensorNames covers a tensor directory that states one name twice.
+//
+// The directory is indexed by name: File.Tensor returns the first entry, and quant and llama
+// read tensors through it, so a second copy with the same name is silently unreachable -- a
+// generator could point one reader at a different matrix than another reader of the same file.
+// Duplicate metadata keys are refused for the same reason, and the message names the tensor and
+// where the second copy is so a reader can find it.
+func TestReadRejectsDuplicateTensorNames(t *testing.T) {
+	data := buildFile(nil, []TensorInfo{
+		{Name: "blk.0.attn_q.weight", Dims: []uint64{32, 2}, Type: F32, Offset: 0},
+		{Name: "blk.0.attn_q.weight", Dims: []uint64{32, 2}, Type: F32, Offset: 256},
+	}, 32, make([]byte, 512))
+	_, err := Read(bytes.NewReader(data))
+	if err == nil {
+		t.Fatal("Read accepted the same tensor name twice; the second entry would be unreachable")
+	}
+	for _, want := range []string{"duplicate tensor", "blk.0.attn_q.weight", "entry 1"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %q", err, want)
+		}
+	}
+
+	// Distinct names must still load, so the check cannot be satisfied by refusing everything.
+	f, err := Read(bytes.NewReader(buildFile(nil, []TensorInfo{
+		{Name: "a.weight", Dims: []uint64{4}, Type: F32, Offset: 0},
+		{Name: "b.weight", Dims: []uint64{4}, Type: F32, Offset: 16},
+	}, 32, make([]byte, 32))))
+	if err != nil {
+		t.Fatalf("Read rejected distinct tensor names: %v", err)
+	}
+	if got := f.TensorCount(); got != 2 {
+		t.Errorf("TensorCount = %d, want 2", got)
 	}
 }
 

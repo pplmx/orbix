@@ -223,11 +223,20 @@ func Read(r io.Reader) (*File, error) {
 	}
 
 	file.TensorInfos = make([]TensorInfo, 0, min(count, maxPreallocEntries))
+	seenTensors := make(map[string]struct{}, min(count, maxPreallocEntries))
 	for i := uint64(0); i < count; i++ {
 		ti, err := readTensorInfo(rr)
 		if err != nil {
 			return nil, fmt.Errorf("gguf: read tensor info %d: %w", i, err)
 		}
+		if _, seen := seenTensors[ti.Name]; seen {
+			// The directory is looked up by name, so a second entry with the same name is
+			// unreachable and a reader could resolve the two differently. Refuse it for the
+			// same reason duplicate metadata keys are refused: a file should not be able to
+			// say two things under one name.
+			return nil, fmt.Errorf("gguf: duplicate tensor name %q at entry %d", ti.Name, i)
+		}
+		seenTensors[ti.Name] = struct{}{}
 		file.TensorInfos = append(file.TensorInfos, ti)
 	}
 

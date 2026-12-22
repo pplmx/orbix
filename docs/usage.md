@@ -843,7 +843,8 @@ chat endpoint are worth knowing before pointing a client at it:
   only `serve` can see it, so it reports one `WARN` record on the first such conversation,
   carrying the same reason. It is logged once rather than per request, since such a template
   fails every time, and it is suppressed when the banner already named the fallback -- the
-  caller sets that flag, because only the caller knows what it printed.
+  caller sets that flag, because only the caller knows what it printed. Earlier conversations
+  that rendered fine do not consume that one warning.
   If you would rather control the prompt, send it to `/v1/completions`, which passes
   text through verbatim.
 

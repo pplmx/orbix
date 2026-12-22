@@ -1766,13 +1766,18 @@ func (s *Server) renderChatTurns(turns []engine.Turn, tools []engine.ToolSpec, v
 	// process would be noise. What still warns is a fallback the caller could not have
 	// announced -- a template that renders the startup probe and then fails on a real
 	// conversation, which only the server sees.
+	//
+	// The reason is read before the once runs. A request whose render succeeded leaves
+	// FallbackReason empty, and calling Do unconditionally there spent the once on a healthy
+	// request: a template that rendered the first conversation and failed a later one never
+	// warned at all. The once belongs to the fallback, not to the first request.
 	if s.cfg.ChatRenderer != nil && !s.cfg.ChatFallbackAnnounced {
-		s.chatFallbackOnce.Do(func() {
-			if reason := s.cfg.ChatRenderer.FallbackReason(); reason != "" {
+		if reason := s.cfg.ChatRenderer.FallbackReason(); reason != "" {
+			s.chatFallbackOnce.Do(func() {
 				s.Logger().Warn("the model's chat template is not in use; prompts are using "+
 					"the neutral transcript instead", slog.String("reason", reason))
-			}
-		})
+			})
+		}
 	}
 	return prompt, err
 }

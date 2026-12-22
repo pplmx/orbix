@@ -9584,6 +9584,58 @@ func TestRenderFallbackIsWarnedOnce(t *testing.T) {
 	}
 }
 
+// TestRenderFallbackWarnsAfterAnEarlierSuccessfulRequest covers the once being burned by a
+// request that did not fall back.
+//
+// chatFallbackOnce was consumed by the first request regardless of its outcome: a template that
+// renders a one-message conversation fine and then fails on a longer one logged the warning on
+// the healthy request (nothing to warn about), and the real fallback on the next request was
+// silent. Here the first request must not warn, the second must warn exactly once, and a third
+// fallback must stay silent.
+func TestRenderFallbackWarnsAfterAnEarlierSuccessfulRequest(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	const tmpl = `{% if messages | length > 2 %}{{ messages[9].content }}{% endif %}` +
+		`{% for m in messages %}{{ m.content }}{% endfor %}`
+	model := gguftest.Model{NoEOS: true, ContextLen: 256, ChatTemplate: tmpl}
+	path := model.Write(t, t.TempDir())
+	gf, err := gguf.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	renderer, err := engine.NewChatRenderer(gf)
+	if err != nil {
+		t.Fatalf("NewChatRenderer: %v", err)
+	}
+	if !renderer.HasTemplate() {
+		t.Fatal("the template did not compile, so this test would not reach the render failure")
+	}
+	srv, _ := newTestServerConfig(t, model, Config{Logger: logger, ChatRenderer: renderer})
+
+	one := `{"messages":[{"role":"user","content":"hi"}],"max_tokens":1}`
+	three := `{"messages":[{"role":"user","content":"a"},{"role":"user","content":"b"},` +
+		`{"role":"user","content":"c"}],"max_tokens":1}`
+	for i, body := range []string{one, three, three} {
+		resp := post(t, srv.Handler(), "/v1/chat/completions", body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("request %d = %d, want 200: a render fallback must not fail the request",
+				i, resp.StatusCode)
+		}
+		if i == 0 && strings.Contains(buf.String(), "chat template is not in use") {
+			t.Fatalf("the healthy first request warned about a fallback:\n%s", buf.String())
+		}
+	}
+	const want = "chat template is not in use"
+	if got := strings.Count(buf.String(), want); got != 1 {
+		t.Errorf("logged the fallback warning %d times after one healthy and two failing requests, "+
+			"want 1:\n%s", got, buf.String())
+	}
+	if !strings.Contains(buf.String(), "index 9 outside a sequence") {
+		t.Errorf("the warning does not carry the renderer's reason:\n%s", buf.String())
+	}
+}
+
 // TestRenderFallbackIsNotRepeatedByRequest covers a caller that already announced the fallback.
 //
 // cmd/orbix's serve probes the template before printing its banner, so a template that cannot

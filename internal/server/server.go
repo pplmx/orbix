@@ -647,7 +647,10 @@ type chatMessage struct {
 // encoding/json decodes a JSON null into the zero value of a struct, so `"messages":[null]`
 // was accepted as an empty chatMessage and rendered as a default user turn -- a conversation
 // with a turn the caller never wrote. A non-object string element was already refused with a
-// type mismatch; this gives null the same answer, naming messages.<i>.
+// type mismatch; this gives null the same answer, naming messages[i]. The path uses brackets
+// like every other member of this request (messages[0].role, messages[i].tool_calls[j]), not
+// the decoder's dotted messages.0 spelling: one body cannot have two vocabularies for the same
+// position.
 type chatMessages []chatMessage
 
 func (ms *chatMessages) UnmarshalJSON(data []byte) error {
@@ -665,8 +668,8 @@ func (ms *chatMessages) UnmarshalJSON(data []byte) error {
 	for i, raw := range list {
 		trimmed := bytes.TrimSpace(raw)
 		if len(trimmed) == 0 || string(trimmed) == "null" {
-			return newParamError(fmt.Sprintf("messages.%d", i), "invalid_type",
-				"messages.%d must be a JSON object, but it is null", i)
+			return newParamError(fmt.Sprintf("messages[%d]", i), "invalid_type",
+				"messages[%d] must be a JSON object, but it is null", i)
 		}
 		var m chatMessage
 		if err := json.Unmarshal(trimmed, &m); err != nil {
@@ -674,15 +677,15 @@ func (ms *chatMessages) UnmarshalJSON(data []byte) error {
 			if errors.As(err, &pe) {
 				return pe
 			}
-			// A nested field with the wrong type would otherwise lose its messages.<i>
+			// A nested field with the wrong type would otherwise lose its messages[i]
 			// prefix when this custom decoder hands the error back from a nested element.
-			// Rebuild the path here so messages.<i>.<field> stays the param a client finds.
+			// Rebuild the path here so messages[i].<field> stays the param a client finds.
 			var te *json.UnmarshalTypeError
 			if errors.As(err, &te) {
-				field := fmt.Sprintf("messages.%d", i)
+				field := fmt.Sprintf("messages[%d]", i)
 				want := ""
 				if te.Field != "" {
-					field += "." + te.Field
+					field = toolFieldPath(field, te.Field)
 				} else {
 					// The element itself is not an object: say so in JSON's words rather
 					// than naming the Go struct type a chatMessage is declared as.
@@ -3633,7 +3636,7 @@ func (e *typeMismatchError) Error() string {
 // param is the request field at fault, as the path the caller can find in their body.
 //
 // The decoder builds it from the JSON keys it walked, so it is already the caller's
-// vocabulary: "max_tokens" for a top-level field and "messages.0.role" for one inside an
+// vocabulary: "max_tokens" for a top-level field and "messages[0].role" for one inside an
 // array element. It is empty only when the body was not an object at all, where there is no
 // field to name.
 func (e *typeMismatchError) param() string {

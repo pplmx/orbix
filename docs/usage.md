@@ -83,7 +83,7 @@ decoder's Go declaration wording (`[]server.toolRequest`, an anonymous struct wi
 reaches the client. A `null` entry is refused the same way on `tools[i]` or
 `messages[i].tool_calls[j]` rather than decoded as an empty tool or call and blamed on a member
 the caller never sent. A chat `messages` entry must be an object: a `null`
-element is refused with `invalid_type` on `messages.<i>` rather than decoded as an empty message
+element is refused with `invalid_type` on `messages[i]` rather than decoded as an empty message
 and rendered as a default user turn. A chat message's `content` accepts both spellings
 OpenAI defines -- a string, or an array of `{"type": "text", "text": ...}` parts -- and a part of
 any other type, an image for instance, is refused with `unsupported_parameter` on

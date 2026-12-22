@@ -1512,12 +1512,12 @@ func TestTypeMismatchIsNotMalformedJSON(t *testing.T) {
 		},
 		{
 			name: "role as a number", path: "/v1/chat/completions",
-			body: `{"messages":[{"role":5,"content":"hi"}]}`, param: "messages.0.role",
+			body: `{"messages":[{"role":5,"content":"hi"}]}`, param: "messages[0].role",
 			want: "must be a string, but it is number",
 		},
 		{
 			name: "message element as a string", path: "/v1/chat/completions",
-			body: `{"messages":["x"]}`, param: "messages.0",
+			body: `{"messages":["x"]}`, param: "messages[0]",
 			want: "must be a JSON object, but it is string",
 		},
 		{
@@ -1581,11 +1581,11 @@ func TestChatMessagesRefusesNullElements(t *testing.T) {
 		param string
 		want  string
 	}{
-		{"null only", `{"messages":[null],"max_tokens":1}`, "messages.0",
+		{"null only", `{"messages":[null],"max_tokens":1}`, "messages[0]",
 			"must be a JSON object, but it is null"},
 		{"null after a valid message",
 			`{"messages":[{"role":"user","content":"hi"},null],"max_tokens":1}`,
-			"messages.1", "must be a JSON object, but it is null"},
+			"messages[1]", "must be a JSON object, but it is null"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

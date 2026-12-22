@@ -823,6 +823,97 @@ func TestNewRejectsNonFiniteScores(t *testing.T) {
 	}
 }
 
+// TestNewRejectsWrongTypedMetadata covers the optional tokenizer keys that used to treat
+// "present but the wrong type" as "absent". A string where a score array belongs, an integer
+// where the model name belongs, or a special id too large for uint32 silently fell back to the
+// tokenizer's defaults, so a corrupt file tokenized as a different vocabulary without an error.
+// Each case names the key, its stored type and value, and the type the loader needed.
+func TestNewRejectsWrongTypedMetadata(t *testing.T) {
+	base := func() map[string]gguf.Value {
+		return map[string]gguf.Value{
+			"tokenizer.ggml.tokens": {Type: gguf.TypeArray, ElemType: gguf.TypeString, Array: []gguf.Value{
+				{Type: gguf.TypeString, Str: "a"},
+				{Type: gguf.TypeString, Str: "b"},
+			}},
+		}
+	}
+	strArray := func(vals ...string) gguf.Value {
+		arr := make([]gguf.Value, len(vals))
+		for i, v := range vals {
+			arr[i] = gguf.Value{Type: gguf.TypeString, Str: v}
+		}
+		return gguf.Value{Type: gguf.TypeArray, ElemType: gguf.TypeString, Array: arr}
+	}
+	u32Array := func(vals ...uint32) gguf.Value {
+		arr := make([]gguf.Value, len(vals))
+		for i, v := range vals {
+			arr[i] = gguf.Value{Type: gguf.TypeUint32, Uint: uint64(v)}
+		}
+		return gguf.Value{Type: gguf.TypeArray, ElemType: gguf.TypeUint32, Array: arr}
+	}
+	u32 := func(v uint32) gguf.Value { return gguf.Value{Type: gguf.TypeUint32, Uint: uint64(v)} }
+	cases := []struct {
+		name  string
+		key   string
+		value gguf.Value
+		want  []string
+	}{
+		{"tokens as a string", "tokenizer.ggml.tokens",
+			gguf.Value{Type: gguf.TypeString, Str: "a"}, []string{"string", "[]string"}},
+		{"model as an integer", "tokenizer.ggml.model", u32(7), []string{"uint32", "7", "string"}},
+		{"pre as an integer", "tokenizer.ggml.pre", u32(3), []string{"uint32", "3", "string"}},
+		{"scores as a string array", "tokenizer.ggml.scores",
+			strArray("x", "y"), []string{"[2 string]", "[]float32"}},
+		{"token types as a string array", "tokenizer.ggml.token_type",
+			strArray("x", "y"), []string{"[2 string]", "[]int32"}},
+		{"merges as an integer array", "tokenizer.ggml.merges",
+			u32Array(1), []string{"[1 uint32]", "[]string"}},
+		{"add_bos_token as a string", "tokenizer.ggml.add_bos_token",
+			gguf.Value{Type: gguf.TypeString, Str: "yes"}, []string{"string", "bool"}},
+		{"add_space_prefix as a string", "tokenizer.ggml.add_space_prefix",
+			gguf.Value{Type: gguf.TypeString, Str: "yes"}, []string{"string", "bool"}},
+		{"unknown token id as a string", "tokenizer.ggml.unknown_token_id",
+			gguf.Value{Type: gguf.TypeString, Str: "zero"}, []string{"string", "uint32"}},
+		{"bos token id as a string", "tokenizer.ggml.bos_token_id",
+			gguf.Value{Type: gguf.TypeString, Str: "one"}, []string{"string", "uint32"}},
+		{"eos token id too large for uint32", "tokenizer.ggml.eos_token_id",
+			gguf.Value{Type: gguf.TypeUint64, Uint: 1 << 40}, []string{"uint64", "1099511627776", "uint32"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			md := base()
+			md[c.key] = c.value
+			_, err := New(&gguf.File{Metadata: md})
+			if err == nil {
+				t.Fatalf("New accepted %s = %v", c.key, c.value)
+			}
+			for _, want := range append([]string{c.key}, c.want...) {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not name %q", err, want)
+				}
+			}
+		})
+	}
+
+	// A representable value stored under a different numeric type must still load: Get's
+	// conversion is intentional, and this refuses only values that cannot be read at all.
+	md := base()
+	md["tokenizer.ggml.bos_token_id"] = gguf.Value{Type: gguf.TypeUint64, Uint: 1}
+	tok, err := New(&gguf.File{Metadata: md})
+	if err != nil {
+		t.Fatalf("New refused a uint64 BOS id it can convert: %v", err)
+	}
+	if tok.bosID != 1 {
+		t.Errorf("bosID = %d, want 1", tok.bosID)
+	}
+
+	// The unchanged vocabulary still loads, so the refusals are about the values rather than
+	// about the keys being read now.
+	if _, err := New(&gguf.File{Metadata: base()}); err != nil {
+		t.Fatalf("New refused the unchanged vocabulary: %v", err)
+	}
+}
+
 // TestEncodeAddsTheDummyPrefixUnconditionally pins a rule that looks wrong until it is
 // checked against SentencePiece itself.
 //

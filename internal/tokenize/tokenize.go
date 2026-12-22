@@ -393,7 +393,10 @@ func looksByteLevel(tokens []string) bool {
 // name this package has no implementation for -- and the message names the field, because the
 // fix is on the conversion side rather than in the caller.
 func New(f *gguf.File) (*Tokenizer, error) {
-	tokens, ok := f.Strings("tokenizer.ggml.tokens")
+	tokens, ok, err := metadataArray[string](f, "tokenizer.ggml.tokens")
+	if err != nil {
+		return nil, err
+	}
 	if !ok {
 		return nil, fmt.Errorf("tokenize: missing tokenizer.ggml.tokens")
 	}
@@ -424,11 +427,57 @@ func New(f *gguf.File) (*Tokenizer, error) {
 	return t, nil
 }
 
+// metadataValue reads key as T and separates "absent" from "present but unreadable".
+//
+// File.Get collapses both into ok=false. A key stored with the wrong type, or a number that
+// cannot narrow to T, would then silently fall back to the tokenizer's default and the model
+// would tokenize as a different vocabulary with no error. The error names the key, its stored
+// type and value, and the type this loader needs.
+func metadataValue[T gguf.Scalar](f *gguf.File, key string) (T, bool, error) {
+	var zero T
+	v, ok := f.Lookup(key)
+	if !ok {
+		return zero, false, nil
+	}
+	out, ok := f.Get[T](key)
+	if !ok {
+		return zero, false, fmt.Errorf("tokenize: %s is %s (%s), which cannot be read as %T",
+			key, v.Type, v, zero)
+	}
+	return out, true, nil
+}
+
+// metadataArray is metadataValue for an array key.
+//
+// An array whose declared element type is wrong reads as absent through GetArray, so the stored
+// element type is what the error names; a non-array value names its own type.
+func metadataArray[T gguf.Scalar](f *gguf.File, key string) ([]T, bool, error) {
+	var zero T
+	v, ok := f.Lookup(key)
+	if !ok {
+		return nil, false, nil
+	}
+	if v.Type != gguf.TypeArray {
+		return nil, false, fmt.Errorf("tokenize: %s is %s (%s), which cannot be read as []%T",
+			key, v.Type, v, zero)
+	}
+	out, ok := f.GetArray[T](key)
+	if !ok {
+		return nil, false, fmt.Errorf("tokenize: %s is %s (%s), which cannot be read as []%T",
+			key, v.ElemType, v, zero)
+	}
+	return out, true, nil
+}
+
 // loadTokenMetadata reads the per-token arrays and the special-token ids.
 func loadTokenMetadata(f *gguf.File, t *Tokenizer) error {
 	// Scores are optional: a vocabulary without them still encodes, using
 	// insertion order as the tie-break, which is what llama.cpp does.
-	if scores, ok := f.Float32s("tokenizer.ggml.scores"); ok {
+	scores, hasScores, err := metadataArray[float32](f, "tokenizer.ggml.scores")
+	if err != nil {
+		return err
+	}
+	if hasScores {
 		if len(scores) != len(t.tokens) {
 			return fmt.Errorf("tokenize: %d scores for %d tokens", len(scores), len(t.tokens))
 		}
@@ -447,7 +496,11 @@ func loadTokenMetadata(f *gguf.File, t *Tokenizer) error {
 		t.scores = make([]float32, len(t.tokens))
 	}
 
-	if types, ok := f.Int32s("tokenizer.ggml.token_type"); ok {
+	types, hasTypes, err := metadataArray[int32](f, "tokenizer.ggml.token_type")
+	if err != nil {
+		return err
+	}
+	if hasTypes {
 		if len(types) != len(t.tokens) {
 			return fmt.Errorf("tokenize: %d token types for %d tokens", len(types), len(t.tokens))
 		}
@@ -494,13 +547,17 @@ func loadTokenMetadata(f *gguf.File, t *Tokenizer) error {
 		return len(b.text) - len(a.text)
 	})
 
-	if id, ok := f.Uint32("tokenizer.ggml.unknown_token_id"); ok {
+	if id, ok, err := metadataValue[uint32](f, "tokenizer.ggml.unknown_token_id"); err != nil {
+		return err
+	} else if ok {
 		if err := checkSpecialID("tokenizer.ggml.unknown_token_id", id); err != nil {
 			return err
 		}
 		t.unknownID = int32(id)
 	}
-	if id, ok := f.Uint32("tokenizer.ggml.bos_token_id"); ok {
+	if id, ok, err := metadataValue[uint32](f, "tokenizer.ggml.bos_token_id"); err != nil {
+		return err
+	} else if ok {
 		if err := checkSpecialID("tokenizer.ggml.bos_token_id", id); err != nil {
 			return err
 		}
@@ -509,10 +566,14 @@ func loadTokenMetadata(f *gguf.File, t *Tokenizer) error {
 	// The family default is the pre-tokenizer's, so the file's explicit answer is read
 	// after it. A false here must not only stop the default; it has to suppress a BOS the
 	// family would otherwise have added.
-	if v, ok := f.Get[bool]("tokenizer.ggml.add_bos_token"); ok {
+	if v, ok, err := metadataValue[bool](f, "tokenizer.ggml.add_bos_token"); err != nil {
+		return err
+	} else if ok {
 		t.addBOS = &v
 	}
-	if id, ok := f.Uint32("tokenizer.ggml.eos_token_id"); ok {
+	if id, ok, err := metadataValue[uint32](f, "tokenizer.ggml.eos_token_id"); err != nil {
+		return err
+	} else if ok {
 		if err := checkSpecialID("tokenizer.ggml.eos_token_id", id); err != nil {
 			return err
 		}
@@ -520,7 +581,9 @@ func loadTokenMetadata(f *gguf.File, t *Tokenizer) error {
 	}
 	// The vocab family decides both the space marker and whether a leading space is
 	// added at all, so it is read before either is decided.
-	if model, ok := f.Get[string]("tokenizer.ggml.model"); ok {
+	if model, ok, err := metadataValue[string](f, "tokenizer.ggml.model"); err != nil {
+		return err
+	} else if ok {
 		switch model {
 		case "gpt2":
 			t.byteLevel = true
@@ -545,7 +608,9 @@ func loadTokenMetadata(f *gguf.File, t *Tokenizer) error {
 
 // loadPreTokenization reads the pre-tokenizer family and the merge table.
 func loadPreTokenization(f *gguf.File, t *Tokenizer) error {
-	if name, ok := f.Get[string]("tokenizer.ggml.pre"); ok {
+	if name, ok, err := metadataValue[string](f, "tokenizer.ggml.pre"); err != nil {
+		return err
+	} else if ok {
 		t.preName = name
 		switch name {
 		case "qwen2", "deepseek-r1-qwen", "kormo", "f2llmv2", "hunyuan", "solar-open",
@@ -671,7 +736,11 @@ func loadPreTokenization(f *gguf.File, t *Tokenizer) error {
 		}
 	}
 
-	if raw, ok := f.GetArray[string]("tokenizer.ggml.merges"); ok && len(raw) > 0 {
+	raw, hasMerges, err := metadataArray[string](f, "tokenizer.ggml.merges")
+	if err != nil {
+		return err
+	}
+	if hasMerges && len(raw) > 0 {
 		// Each entry is "left right". The pieces can themselves contain spaces -- "Ġ Ġ"
 		// is the real first merge of a byte-level vocabulary -- so the split is on the
 		// first space: the left piece is an escaped single character or a merged run with
@@ -689,13 +758,10 @@ func loadPreTokenization(f *gguf.File, t *Tokenizer) error {
 		}
 	}
 
-	// The type is checked, not just the key: a file carrying the key as something else is not
-	// declaring the flag, and reading its Bool word would take the wrong-typed value's zero for
-	// an answer. A mutation sweep leaves `&&` as `||` alive here, because no fixture can build
-	// the shape -- gguftest writes this key as a bool for the SentencePiece family, where the
-	// fallback differs, and a byte-level family's fallback is false either way.
-	if v, ok := f.Lookup("tokenizer.ggml.add_space_prefix"); ok && v.Type == gguf.TypeBool {
-		t.addSpacePrefix = v.Bool
+	if v, ok, err := metadataValue[bool](f, "tokenizer.ggml.add_space_prefix"); err != nil {
+		return err
+	} else if ok {
+		t.addSpacePrefix = v
 	} else {
 		// SentencePiece always prepends a space during training, and a model
 		// that omits the key is following that convention. A byte-level BPE

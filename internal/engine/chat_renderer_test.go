@@ -205,6 +205,64 @@ func TestChatRendererReportsARenderFailure(t *testing.T) {
 	}
 }
 
+// TestChatRendererClearsARenderFailureWhenTheTemplateRenders pins the state to the most
+// recent render.
+//
+// A template can fail on one conversation and render the next: `{{ messages[1].content }}`
+// fails on a one-message conversation and renders a two-message one. The failure used to be
+// recorded forever, so after the success UsesModelTemplate still said false and
+// FallbackReason still carried the old error -- a caller reading them after a successful
+// turn reported a fallback that did not happen. Both now track the latest render.
+func TestChatRendererClearsARenderFailureWhenTheTemplateRenders(t *testing.T) {
+	f := buildFileWithMeta([]kvPair{
+		{name: "tokenizer.chat_template", kind: gguf.TypeString, str: `{{ messages[1].content }}`},
+	})
+	r, err := NewChatRenderer(f)
+	if err != nil {
+		t.Fatalf("NewChatRenderer: %v", err)
+	}
+	one := []Turn{{Role: "user", Text: "hi"}}
+	two := []Turn{{Role: "user", Text: "hi"}, {Role: "assistant", Text: "there"}}
+
+	out, err := r.RenderConversation(one, nil, nil)
+	if err != nil {
+		t.Fatalf("RenderConversation(one): %v", err)
+	}
+	if out != RenderChatPrompt(one) {
+		t.Errorf("failed render = %q, want the neutral transcript", out)
+	}
+	if r.UsesModelTemplate() {
+		t.Error("UsesModelTemplate = true after a render failure")
+	}
+	if r.FallbackReason() == "" {
+		t.Error("FallbackReason is empty after a render failure")
+	}
+
+	out, err = r.RenderConversation(two, nil, nil)
+	if err != nil {
+		t.Fatalf("RenderConversation(two): %v", err)
+	}
+	if out != "there" {
+		t.Errorf("successful render = %q, want the template's own output %q", out, "there")
+	}
+	if !r.UsesModelTemplate() {
+		t.Errorf("UsesModelTemplate = false after a successful render: %s", r.FallbackReason())
+	}
+	if reason := r.FallbackReason(); reason != "" {
+		t.Errorf("FallbackReason = %q after a successful render, want empty", reason)
+	}
+
+	// And a later failure is recorded again.
+	if _, err := r.RenderConversation(one, nil, nil); err != nil {
+		t.Fatalf("RenderConversation(one) again: %v", err)
+	}
+	if r.UsesModelTemplate() || r.FallbackReason() == "" {
+		t.Errorf("after a second failure UsesModelTemplate=%v FallbackReason=%q",
+			r.UsesModelTemplate(), r.FallbackReason())
+	}
+}
+
+// TestChatRendererHasTemplateSeparatesTheTwoFallbacks pins the pair the REPL needs.
 // TestChatRendererHasTemplateSeparatesTheTwoFallbacks pins the pair the REPL needs.
 //
 // UsesModelTemplate answers "is the template in use", which is false both for a model that

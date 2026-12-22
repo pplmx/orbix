@@ -9531,8 +9531,8 @@ func TestStopListBeyondFourStillMatches(t *testing.T) {
 //
 // A template that compiles but cannot render every conversation is the case neither the
 // startup banner nor the renderer's own return value makes visible: the banner reads
-// UsesModelTemplate before any request has rendered, and renderReason is only written when a
-// render fails. Measured end to end with a template of "{{ messages[99].content }}": the banner
+// UsesModelTemplate before any request has rendered, and renderReason only changes when a
+// request renders. Measured end to end with a template of "{{ messages[99].content }}": the banner
 // said "chat: model template", every request answered 200 out of the neutral transcript, and
 // nothing in the log said so.
 //

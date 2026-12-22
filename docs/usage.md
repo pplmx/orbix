@@ -822,7 +822,7 @@ chat endpoint are worth knowing before pointing a client at it:
   value is bound as `none`: `is none` is true, the value is false in a condition, and `tojson`
   emits `null` (printing it produces no text, the documented divergence from Jinja2's `None`).
 
-  Three cases are refused with a 400 naming `chat_template_kwargs` and the variable, because each
+  Four cases are refused with a 400 naming `chat_template_kwargs` and the variable, because each
   would otherwise produce a prompt that ignored what the caller sent:
 
     - a model whose template this project cannot evaluate, where no variable can reach anything;
@@ -850,6 +850,14 @@ chat endpoint are worth knowing before pointing a client at it:
   fails every time, and it is suppressed when the banner already named the fallback -- the
   caller sets that flag, because only the caller knows what it printed. Earlier conversations
   that rendered fine do not consume that one warning.
+
+  The render-time reason describes the most recent render, not the first failure: a later
+  conversation that the template renders clears it, so `UsesModelTemplate`/`FallbackReason`
+  and the REPL's note refer to the latest turn rather than to an error that has stopped
+  happening; the REPL announces a later failure again after a successful turn. The one
+  exception is a request refused for its declared `tools` or `chat_template_kwargs`, which
+  records nothing because no fallback happened. Concurrent requests share the renderer, so a
+  check right after a render may describe another request that finished last.
   If you would rather control the prompt, send it to `/v1/completions`, which passes
   text through verbatim.
 

@@ -1753,9 +1753,9 @@ func (s *Server) renderChatTurns(turns []engine.Turn, tools []engine.ToolSpec, v
 	// ordinary case.
 	prompt, err := s.cfg.ChatRenderer.RenderConversation(turns, tools, vars)
 	// The fallback is silent otherwise, and the startup banner cannot catch this case: it
-	// reads UsesModelTemplate before any request has rendered, and renderReason is only
-	// written when a render fails. Measured with a template of "{{ messages[99].content }}":
-	// the banner said "chat: model template", every request answered 200 from the neutral
+	// reads UsesModelTemplate before any request has rendered, and renderReason only changes
+	// when a request renders. Measured with a template of "{{ messages[99].content }}": the
+	// banner said "chat: model template", every request answered 200 from the neutral
 	// transcript, and nothing in the log said so.
 	//
 	// Warned once because such a template fails on every conversation, and a line per request

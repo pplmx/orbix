@@ -105,6 +105,39 @@ func TestChatReportsARealRenderTimeFallback(t *testing.T) {
 	}
 }
 
+// TestChatSaysAgainWhenATemplateFailsAnotherConversation pins the renderer state and the
+// note to the latest render.
+//
+// A template can fail for one conversation and render the next; the renderer used to keep
+// the first failure forever, so the session went on reporting a fallback after a turn the
+// template had rendered, and a second failure could never be reported. Here the template
+// fails for conversations of length 2 or longer than 4 (with a system prompt), so the three
+// turns are fail, render, fail: the note must appear twice, describing the two failures, and
+// not after the successful middle turn.
+func TestChatSaysAgainWhenATemplateFailsAnotherConversation(t *testing.T) {
+	const tmpl = `{% if messages | length == 2 or messages | length > 4 %}{{ messages[99].content }}{% endif %}` +
+		`OK:{% for m in messages %}{{ m.content }}{% endfor %}`
+	path := gguftest.Model{NoEOS: true, ContextLen: 512, ChatTemplate: tmpl}.Write(t, t.TempDir())
+	out := runChat(t, chatOptions{
+		model:     path,
+		maxTokens: 2,
+		system:    "sys",
+		sampling:  samplingFlags{topK: 40},
+	}, "alpha\nbeta\ngamma\n/exit\n")
+	if got := strings.Count(out, "could not render this conversation"); got != 2 {
+		t.Errorf("the fallback note appeared %d times over three turns (fail, render, fail), "+
+			"want 2:\n%s", got, out)
+	}
+	if strings.Contains(out, "outside a sequence of 4") {
+		t.Errorf("the fallback note describes the successful middle conversation:\n%s", out)
+	}
+	for _, want := range []string{"outside a sequence of 2", "outside a sequence of 6"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output does not carry the failure %q:\n%s", want, out)
+		}
+	}
+}
+
 func TestChatRepliesAndExits(t *testing.T) {
 	out := runChat(t, chatOptions{
 		model:     chatModel(t),

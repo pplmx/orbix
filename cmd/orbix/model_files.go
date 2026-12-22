@@ -63,11 +63,11 @@ func openModel(prefix, path string) (*modelFiles, error) {
 	}
 	// Probe the template once, here, so a caller that prints a banner can trust it.
 	//
-	// UsesModelTemplate reads renderReason, which only a failed render writes, so without this
-	// probe the banner said "the model's own chat template" for a template that could never
-	// render -- and then printed the correction after the first answer, leaving two lines that
-	// disagreed. Measured with a template of "{{ messages[99].content }}": banner first,
-	// correction after the reply.
+	// UsesModelTemplate reads renderReason, which a render sets or clears and nothing else
+	// writes, so without this probe the banner said "the model's own chat template" for a
+	// template that could never render -- and then printed the correction after the first
+	// answer, leaving two lines that disagreed. Measured with a template of
+	// "{{ messages[99].content }}": banner first, correction after the reply.
 	//
 	// A real render rather than a check, because a render is what records the reason. It costs
 	// one template evaluation at startup, which every command can afford.

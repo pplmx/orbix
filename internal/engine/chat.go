@@ -112,7 +112,10 @@ type ChatRenderer struct {
 	// fallbackReason is empty when the model's template is in use.
 	fallbackReason string
 	// mu guards renderReason, which Render sets from whichever goroutine is serving a
-	// request. It holds the first render failure, or "" while rendering succeeds.
+	// request. It holds the reason the most recent render fell back, or "" when the most
+	// recent render succeeded. Two concurrent renders leave whichever finished last, so
+	// the state is advisory -- a check after a render may describe another request's
+	// outcome -- not a per-request verdict.
 	mu           sync.Mutex
 	renderReason string
 	// bos and eos are the vocabulary's special pieces as text, which a template
@@ -167,11 +170,13 @@ func NewChatRenderer(f *gguf.File) (*ChatRenderer, error) {
 	return r, nil
 }
 
-// UsesModelTemplate reports whether the model's own format is in use.
+// UsesModelTemplate reports whether the model's own format is in use for the most recent
+// render.
 //
-// A template that failed to render is not in use: the prompts it produces are the neutral
-// transcript. Reporting true there would tell a caller its sessions use the model's format
-// when every one of them has fallen back.
+// A template whose render failed is not in use: the prompt it produced is the neutral
+// transcript. Reporting true there would tell a caller its session uses the model's format
+// when it has fallen back. A later successful render clears the failure and reports true
+// again, so the answer describes the latest render rather than the first failure.
 func (r *ChatRenderer) UsesModelTemplate() bool {
 	if r == nil || r.tmpl == nil {
 		return false
@@ -195,6 +200,10 @@ func (r *ChatRenderer) HasTemplate() bool {
 }
 
 // FallbackReason explains why the model's format is not in use, or is empty when it is.
+//
+// The parse-time reason (no template, or one this package cannot evaluate) never changes.
+// A render-time reason describes the most recent render: a later successful render clears
+// it, and a later failure replaces it.
 func (r *ChatRenderer) FallbackReason() string {
 	if r == nil {
 		return ""
@@ -368,6 +377,14 @@ func (r *ChatRenderer) RenderConversation(turns []Turn, tools []ToolSpec, vars m
 		r.mu.Unlock()
 		return RenderChatPrompt(turns), nil
 	}
+	// The template rendered this conversation, so it is in use again. Leaving an earlier
+	// failure in place made UsesModelTemplate and FallbackReason describe the first
+	// failure forever: a template that failed for one conversation and rendered the next
+	// still reported the neutral transcript, and the REPL announced a fallback after a turn
+	// the template had rendered.
+	r.mu.Lock()
+	r.renderReason = ""
+	r.mu.Unlock()
 	return out, nil
 }
 

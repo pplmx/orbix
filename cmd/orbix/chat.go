@@ -105,7 +105,10 @@ func chatSession(in io.Reader, out io.Writer, opts chatOptions) error {
 	defer func() { _ = eng.Close() }()
 
 	var history []chatTurn
-	// notedFallback records that the session has already explained a render-time fallback.
+	// notedFallback records that a render-time fallback has been explained since the
+	// template last rendered a conversation. It resets on a successful render, so a later
+	// failure is news again, and it stays separate from notedCut: a session can hit either
+	// without the other.
 	notedFallback := false
 	// notedStuck records which repeating failures the session has already explained. A
 	// conversation that no longer fits its window, and one that outgrew the pool, both fail
@@ -219,21 +222,26 @@ func chatSession(in io.Reader, out io.Writer, opts chatOptions) error {
 		)
 		// The template can parse and still fail to render this conversation -- an
 		// unsupported field on a message, for instance. That fallback happens inside the
-		// renderer, so the banner printed above cannot know about it; say it once, the
-		// first time it happens, rather than leaving the session silently on the neutral
-		// transcript.
+		// renderer, so the banner printed above cannot know about it; say it when it
+		// happens rather than leaving the session silently on the neutral transcript.
 		// Only a template that parsed and then failed to render *this* conversation is news.
 		// A model with no template was already explained by the banner, and checking only
 		// UsesModelTemplate made the REPL announce a render-time fallback on the first
 		// successful turn of every such session -- contradicting the banner it had just
 		// printed, and describing a failure that never happened.
-		if !notedFallback && opts.renderer != nil && opts.renderer.HasTemplate() &&
-			!opts.renderer.UsesModelTemplate() {
-			notedFallback = true
-			if _, werr := fmt.Fprintf(out, "(the model's template could not render this "+
-				"conversation: %s; using a neutral transcript)\n",
-				opts.renderer.FallbackReason()); werr != nil {
-				return werr
+		if opts.renderer != nil && opts.renderer.HasTemplate() {
+			if opts.renderer.UsesModelTemplate() {
+				// The template rendered this conversation, so a later failure is news again:
+				// the renderer's reason describes the latest render, and the note has to
+				// match it the same way.
+				notedFallback = false
+			} else if !notedFallback {
+				notedFallback = true
+				if _, werr := fmt.Fprintf(out, "(the model's template could not render this "+
+					"conversation: %s; using a neutral transcript)\n",
+					opts.renderer.FallbackReason()); werr != nil {
+					return werr
+				}
 			}
 		}
 	}

@@ -828,7 +828,10 @@ chat endpoint are worth knowing before pointing a client at it:
   This is the opposite of how an unknown member is treated, and the distinction is the one the
   rest of this page draws: an unknown member asks for nothing the server claims to provide, while
   a variable this model cannot act on is a request whose effect the caller will look for in the
-  reply and not find. The refusal names the variable, so a client learns which one to drop.
+  reply and not find. The refusal names the variable, so a client learns which one to drop. A
+  request that also sends `tools` still reports the variable refusal on `chat_template_kwargs`
+  when the model has a usable template; `tools` is named only when the model cannot take tools at
+  all.
 
   A template that survives the probe and then fails on a real conversation still exists, and
   only `serve` can see it, so it reports one `WARN` record on the first such conversation,

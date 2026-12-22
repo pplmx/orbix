@@ -1499,10 +1499,15 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		// one of them reported chat_template_kwargs: a field the caller had not sent. A client
 		// highlighting e.param was sent to the wrong part of its own request.
 		//
-		// tools wins when both were sent, because that is checked first inside the renderer and
-		// so is what the message is about.
+		// The renderer checks declared tools first, then variables, then renders; a render
+		// failure falls back internally and cannot reach this branch. So tools is the field at
+		// fault only when it cannot be declared at all -- tools sent against a model with no
+		// usable template. When the model has a template, a tools list is fine and every error
+		// that reaches here is about a variable: an unread name, a name the renderer binds, or a
+		// value that cannot be rendered. Keying only on "tools was sent" attributed both
+		// variable refusals to tools, with a message that talked about variables.
 		param := "chat_template_kwargs"
-		if len(tools) > 0 {
+		if len(tools) > 0 && !s.cfg.ChatRenderer.HasTemplate() {
 			param = "tools"
 		}
 		writeRequestError(w, http.StatusBadRequest, &paramError{

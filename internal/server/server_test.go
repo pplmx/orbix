@@ -10259,6 +10259,66 @@ func TestBestOfRanksOnTheTokensItReports(t *testing.T) {
 	}
 }
 
+// TestChatRenderRefusalNamesTheFieldAtFault pins the param on the render error branch.
+//
+// The branch used to say "tools wins when both were sent", so any request carrying tools sent
+// the refusal to param tools even when the message was about an unread or reserved
+// chat_template_kwargs variable -- a client highlighting e.param was pointed at a valid tools
+// list. The renderer checks tools before variables and only refuses tools when the model has no
+// usable template, so the field at fault is tools only in that case.
+func TestChatRenderRefusalNamesTheFieldAtFault(t *testing.T) {
+	const tmpl = `{% for m in messages %}{{ m.content }}{% endfor %}{% if tools %}T{% endif %}`
+	srv := newTestServerWithTemplate(t, tmpl, Config{})
+	const tool = `{"type": "function", "function": {"name": "f"}}`
+	cases := []struct {
+		name  string
+		body  string
+		param string
+	}{
+		{"unread variable beside tools",
+			`{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"tools":[` + tool + `],
+			  "chat_template_kwargs":{"temperature_mode":"hot"}}`,
+			"chat_template_kwargs"},
+		{"reserved variable beside tools",
+			`{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"tools":[` + tool + `],
+			  "chat_template_kwargs":{"messages":[]}}`,
+			"chat_template_kwargs"},
+		{"unread variable without tools",
+			`{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,
+			  "chat_template_kwargs":{"temperature_mode":"hot"}}`,
+			"chat_template_kwargs"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			resp := post(t, srv.Handler(), "/v1/chat/completions", c.body)
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", resp.StatusCode)
+			}
+			env := decodeBody[errorBody](t, resp)
+			if env.Error.Param != c.param {
+				t.Errorf("param = %q, want %q (message %q)", env.Error.Param, c.param, env.Error.Message)
+			}
+		})
+	}
+
+	// And with no usable template, tools is still the field at fault even when the request also
+	// sends a variable -- the renderer refuses tools first in that case.
+	bare, _ := newTestServer(t)
+	resp := post(t, bare.Handler(), "/v1/chat/completions",
+		`{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"tools":[`+tool+`],
+		  "chat_template_kwargs":{"enable_thinking":false}}`)
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", resp.StatusCode)
+	}
+	env := decodeBody[errorBody](t, resp)
+	if env.Error.Param != "tools" {
+		t.Errorf("param = %q, want tools when the model has no usable template (message %q)",
+			env.Error.Param, env.Error.Message)
+	}
+}
+
 // TestChatTemplateKwargsReachTheTemplate is the end-to-end case for a checkpoint switch.
 //
 // Qwen3's template branches its prompt on enable_thinking, and before this field was honoured

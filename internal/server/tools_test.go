@@ -404,6 +404,20 @@ func TestCheckToolsRefusesWhatItCannotHonour(t *testing.T) {
 			wantMsg:   `"retrieval"`,
 		},
 		{
+			name:      "a tool with no type",
+			raw:       `[{"function": {"name": "f"}}]`,
+			wantParam: "tools[0].type",
+			wantCode:  "missing_required_parameter",
+			wantMsg:   "type is required",
+		},
+		{
+			name:      "a tool with a null type",
+			raw:       `[{"type": null, "function": {"name": "f"}}]`,
+			wantParam: "tools[0].type",
+			wantCode:  "missing_required_parameter",
+			wantMsg:   "type is required",
+		},
+		{
 			name:      "a type with no function member",
 			raw:       `[{"type": "function"}]`,
 			wantParam: "tools[0].function",
@@ -1211,6 +1225,11 @@ func TestChatRefusesToolsItCannotHonour(t *testing.T) {
 			name:  "a non-function tool type",
 			tools: `[{"type": "retrieval", "function": {"name": "r"}}]`,
 			param: "tools[0].type", code: "unsupported_parameter",
+		},
+		{
+			name:  "a tool with no type",
+			tools: `[{"function": {"name": "f"}}]`,
+			param: "tools[0].type", code: "missing_required_parameter",
 		},
 	}
 	for _, c := range cases {

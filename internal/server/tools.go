@@ -121,6 +121,17 @@ func checkTools(raw json.RawMessage) ([]toolRequest, []engine.ToolSpec, error) {
 	seen := make(map[string]bool, len(tools))
 	for i, t := range tools {
 		field := fmt.Sprintf("tools[%d]", i)
+		// A missing type decodes to "", which used to take the unsupported-type branch and
+		// answer `type is ""`. It is the required member that is absent, so name that, the way
+		// a conversation's tool_calls entries do.
+		if t.Type == "" {
+			return nil, nil, &paramError{
+				message: fmt.Sprintf("%s.type is required: function is the only tool type the "+
+					"chat schema defines, and a tool with no type cannot be rendered as a "+
+					"function tool", field),
+				param: field + ".type", code: "missing_required_parameter",
+			}
+		}
 		if t.Type != "function" {
 			return nil, nil, &paramError{
 				message: fmt.Sprintf("%s.type is %q; function is the only tool type the "+

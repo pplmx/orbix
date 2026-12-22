@@ -3448,6 +3448,102 @@ func isNumberType(name string) bool {
 	return false
 }
 
+// isIntegerType reports whether a want string names an integer destination.
+func isIntegerType(name string) bool {
+	return strings.TrimPrefix(name, "an ") == "integer"
+}
+
+// integerLiteralProblem is why a JSON number could not decode into an integer field.
+//
+// encoding/json reports all three cases below as one UnmarshalTypeError whose Value starts
+// with "number", so without parsing the literal this branch cannot tell "2.5 is not an
+// integer" from "1e999 does not fit". Saying "out of range" for 2.5 told the caller to change
+// its magnitude when the value has no integer reading at all, and 5.0 is in range but not an
+// integer literal the decoder accepts.
+type integerLiteralProblem int
+
+const (
+	// integerLiteralFits means the value is an integer in range, written with a fraction or
+	// exponent (5.0, 1e3) that encoding/json refuses for an integer field.
+	integerLiteralFits integerLiteralProblem = iota
+	// integerLiteralFractional means the value has a nonzero fractional part (2.5, 1.5e-9).
+	integerLiteralFractional
+	// integerLiteralOutOfRange means the value is an integer that the destination cannot hold.
+	integerLiteralOutOfRange
+)
+
+// classifyIntegerLiteral inspects a JSON number literal (already validated by the decoder) and
+// says whether its failure into an integer field is about its value being fractional, about
+// its spelling alone, or about its magnitude. bits is the destination's width (32 or 64).
+//
+// The work is on the decimal text rather than math/big because a short literal like
+// `1e999999999` has a huge exponent but only nine characters: expanding it into a big.Int to
+// compare magnitudes would allocate for an input the caller never sent. Trailing-zero
+// stripping gives the value's significant digits and a shift; if the shift is non-negative
+// the value is an integer whose decimal length is len(digits)+shift, which rejects out-of-
+// range literals without materialising them.
+func classifyIntegerLiteral(literal string, bits int) integerLiteralProblem {
+	neg := strings.HasPrefix(literal, "-")
+	s := strings.TrimPrefix(literal, "-")
+	expPart := ""
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		expPart = s[i+1:]
+		s = s[:i]
+	}
+	fracLen := 0
+	if i := strings.IndexByte(s, '.'); i >= 0 {
+		fracLen = len(s) - i - 1
+		s = s[:i] + s[i+1:]
+	}
+	s = strings.TrimLeft(s, "0")
+	if s == "" {
+		return integerLiteralFits // zero, however it is spelled, fits every integer type
+	}
+	trailingZeros := 0
+	for strings.HasSuffix(s, "0") {
+		s = s[:len(s)-1]
+		trailingZeros++
+	}
+	exp := 0
+	if expPart != "" {
+		v, err := strconv.Atoi(expPart)
+		if err != nil {
+			if strings.HasPrefix(expPart, "-") {
+				return integerLiteralFractional
+			}
+			return integerLiteralOutOfRange
+		}
+		exp = v
+	}
+	shift := exp - fracLen + trailingZeros
+	if shift < 0 {
+		return integerLiteralFractional
+	}
+	maxDigits := 19
+	var limit uint64 = math.MaxInt64
+	if bits <= 32 {
+		maxDigits = 10
+		limit = math.MaxInt32
+	}
+	if len(s)+shift > maxDigits {
+		return integerLiteralOutOfRange
+	}
+	var v uint64
+	for i := 0; i < len(s); i++ {
+		v = v*10 + uint64(s[i]-'0')
+	}
+	for i := 0; i < shift; i++ {
+		v *= 10
+	}
+	if neg {
+		limit++
+	}
+	if v > limit {
+		return integerLiteralOutOfRange
+	}
+	return integerLiteralFits
+}
+
 func (e *typeMismatchError) Error() string {
 	if e.param() == "" {
 		return fmt.Sprintf("the request body must be a JSON object, but it is %s",
@@ -3458,6 +3554,21 @@ func (e *typeMismatchError) Error() string {
 		want = goTypeName(e.typeErr.Type)
 	}
 	got := jsonTypeName(e.typeErr.Value)
+	// An integer field that received a JSON number reaches the same type error for three
+	// reasons; only one of them is a range problem. Tell them apart from the literal before
+	// the number-to-number branch below calls all of them out of range.
+	if got == "number" && isIntegerType(want) && e.typeErr.Type != nil {
+		if literal, ok := strings.CutPrefix(e.typeErr.Value, "number "); ok {
+			switch classifyIntegerLiteral(literal, e.typeErr.Type.Bits()) {
+			case integerLiteralFractional:
+				return fmt.Sprintf("%s must be an integer, got %s; a fractional value has no "+
+					"integer reading", e.param(), literal)
+			case integerLiteralFits:
+				return fmt.Sprintf("%s must be an integer written without a fraction or "+
+					"exponent, got %s", e.param(), literal)
+			}
+		}
+	}
 	// A number too large for its field reports "number" as the value it saw, so both halves of this
 	// sentence name the same type and it reads as nonsense: measured, temperature 1e999 answered
 	// "temperature must be a number, but it is number", and max_tokens 1e999 said "must be an
@@ -3707,14 +3818,9 @@ type paramError struct {
 }
 
 // Error renders the failure the way the caller has to read it: the field, the type it sent
-// and the type it should have sent.
-//
-// One case reads badly and is left that way: a number outside the range of the Go type it was
-// being decoded into -- {"max_tokens": 1e20} -- reaches this through the same UnmarshalTypeError
-// as a string in a number field, so the message is "max_tokens must be an integer, but it is
-// number", which is true and unhelpful. Telling the two apart means parsing the raw token again
-// to see whether it is a number at all; the caller still gets a 400 naming the field, and a
-// request with a 10^20 token budget is not one with a plausible intended answer.
+// and the type it should have sent. A number that failed to decode into an integer field is
+// classified by classifyIntegerLiteral in typeMismatchError.Error, which says whether the
+// value is fractional, merely spelled with a fraction or exponent, or out of range.
 func (e *paramError) Error() string { return e.message }
 
 // newParamError builds a validation failure naming the field at fault.

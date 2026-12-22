@@ -1410,6 +1410,25 @@ func TestTypeMismatchIsNotMalformedJSON(t *testing.T) {
 			want: "must be an integer, but it is string",
 		},
 		{
+			// A fraction is not an integer at all: calling it "out of range" would tell
+			// the caller to change the magnitude rather than the value.
+			name: "max_tokens as a fraction", path: "/v1/completions",
+			body: `{"prompt":"hi","max_tokens":2.5}`, param: "max_tokens",
+			want: "must be an integer, got 2.5; a fractional value has no integer reading",
+		},
+		{
+			// 5.0 is an integer in value, but encoding/json refuses the fraction spelling
+			// for an integer field; saying out of range for it was wrong on both counts.
+			name: "max_tokens with a fraction spelling of an integer", path: "/v1/completions",
+			body: `{"prompt":"hi","max_tokens":5.0}`, param: "max_tokens",
+			want: "must be an integer written without a fraction or exponent, got 5.0",
+		},
+		{
+			name: "n in exponent spelling", path: "/v1/completions",
+			body: `{"prompt":"hi","max_tokens":1,"n":1e3}`, param: "n",
+			want: "must be an integer written without a fraction or exponent, got 1e3",
+		},
+		{
 			name: "temperature as an object", path: "/v1/chat/completions",
 			body:  `{"messages":[{"role":"user","content":"hi"}],"temperature":{"a":1}}`,
 			param: "temperature", want: "must be a number, but it is object",
@@ -7478,6 +7497,41 @@ func TestJSONTypeName(t *testing.T) {
 	} {
 		if got := jsonTypeName(c.in); got != c.want {
 			t.Errorf("jsonTypeName(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+// TestClassifyIntegerLiteral covers the three readings of a JSON number that failed to decode
+// into an integer field, at the widths request fields actually use and at the ends of int64.
+func TestClassifyIntegerLiteral(t *testing.T) {
+	for _, c := range []struct {
+		literal string
+		bits    int
+		want    integerLiteralProblem
+	}{
+		{"2.5", 64, integerLiteralFractional},
+		{"-2.5", 64, integerLiteralFractional},
+		{"1.5e-9", 64, integerLiteralFractional},
+		{"5.0", 64, integerLiteralFits},
+		{"1e3", 64, integerLiteralFits},
+		{"1.5e2", 64, integerLiteralFits},
+		{"-0.0", 64, integerLiteralFits},
+		{"0e999", 64, integerLiteralFits},
+		{"1e-999", 64, integerLiteralFractional},
+		{"1e999", 64, integerLiteralOutOfRange},
+		{"1e999999999999999999999", 64, integerLiteralOutOfRange},
+		{"9223372036854775807", 64, integerLiteralFits},
+		{"9223372036854775807.0", 64, integerLiteralFits},
+		{"9223372036854775808", 64, integerLiteralOutOfRange},
+		{"-9223372036854775808", 64, integerLiteralFits},
+		{"-9223372036854775809", 64, integerLiteralOutOfRange},
+		{"2147483647", 32, integerLiteralFits},
+		{"2147483648", 32, integerLiteralOutOfRange},
+		{"-2147483648", 32, integerLiteralFits},
+		{"-2147483649", 32, integerLiteralOutOfRange},
+	} {
+		if got := classifyIntegerLiteral(c.literal, c.bits); got != c.want {
+			t.Errorf("classifyIntegerLiteral(%q, %d) = %v, want %v", c.literal, c.bits, got, c.want)
 		}
 	}
 }

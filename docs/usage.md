@@ -87,6 +87,11 @@ any other type, an image for instance, is refused with `unsupported_parameter` o
 `messages.content` rather than silently dropped. A `type: "text"` part must carry `text`: an
 absent member is `missing_required_parameter` and `"text": null` is `invalid_type`, both naming
 `messages.content` and the part index; an explicit `"text": ""` remains a valid empty part.
+An integer field that receives a JSON number separates three cases that the decoder reports
+the same way: `2.5` is fractional (`must be an integer, got 2.5; a fractional value has no
+integer reading`), `5.0` and `1e3` are integers in value but use a fraction or exponent spelling
+the integer field does not accept (`must be an integer written without a fraction or exponent,
+got 5.0`), and a value beyond the field's width is the `out of range` message.
 
 A body sent compressed without being decompressed is the one answer whose status is not 400:
 `Content-Encoding: gzip` on a request this server will not expand is refused with

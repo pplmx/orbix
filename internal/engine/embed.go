@@ -20,9 +20,10 @@ import (
 // waits forever, exactly as Submit does, because nothing else can advance the queue.
 //
 // Rejection happens before queueing so a refused call costs no memory: a job needs one cache per
-// sequence, and each is either a whole-context arena or blocks from the shared pool. The bound is
-// MaxActive, the same one a generation request meets, because both ask the pump for a round's
-// worth of work.
+// sequence, and each is either a whole-context arena or blocks from the shared pool. A call carries
+// at most MaxActive sequences -- the same round's worth of work a generation round advances -- and
+// the queue holds at most MaxActive jobs, so the caches an embedding reserves stay bounded. A
+// larger batch is split by the caller; the HTTP handler does so in chunks of MaxActive.
 func (e *Engine) Embed(ctx context.Context, sequences [][]int32) ([][]float32, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -39,6 +40,16 @@ func (e *Engine) Embed(ctx context.Context, sequences [][]int32) ([][]float32, e
 			return nil, fmt.Errorf("engine: embed sequence %d is %d tokens, context is %d",
 				i, len(seq), cfg.ContextLen)
 		}
+	}
+
+	// A batch wider than MaxActive is refused here rather than queued: each sequence holds its
+	// own cache, and one call with an unbounded input list would reserve that many whole-context
+	// arenas before the pump ever ran -- for a contiguous cache the memory of a request grew with
+	// its input count, with no bound at all. Larger batches are the caller's to split; the HTTP
+	// handler does so in chunks of MaxActive.
+	if len(sequences) > e.maxActive {
+		return nil, fmt.Errorf("engine: embed has %d sequences, more than MaxActive %d; "+
+			"split the batch or raise --max-active", len(sequences), e.maxActive)
 	}
 
 	// One cache per sequence, built before the queue is consulted for the same reason Submit

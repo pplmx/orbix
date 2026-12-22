@@ -316,3 +316,63 @@ func TestReleaseAllToleratesANilCache(t *testing.T) {
 		t.Errorf("the non-nil cache still holds %d positions; releaseAll skipped it", got)
 	}
 }
+
+// TestEmbedRefusesABatchWiderThanMaxActive covers the per-call bound.
+//
+// Each sequence in a batch holds its own KV cache, built before the pump runs, so an unbounded
+// input list let one Embed reserve an arena per input -- with the contiguous layout, memory grew
+// with the number of inputs and not with MaxActive at all. The bound is MaxActive, the same
+// round's worth of work a generation round advances, and the refusal names both numbers so a
+// caller knows to split the batch. A batch of exactly MaxActive is still served, which is the
+// control that pins the comparison as > rather than >=.
+func TestEmbedRefusesABatchWiderThanMaxActive(t *testing.T) {
+	path := gguftest.Model{NoEOS: true, ContextLen: 64}.Write(t, t.TempDir())
+	e, tok := loadModelAt(t, path, Options{MaxActive: 2})
+	ids := tok.Encode("hi", true)
+
+	// Bounded rather than inline: a regression that admits the batch leaves the call waiting for
+	// a pump this test never starts, which is a hang instead of a failure.
+	over := [][]int32{ids, ids, ids}
+	refused := make(chan error, 1)
+	go func() {
+		_, err := e.Embed(context.Background(), over)
+		refused <- err
+	}()
+	select {
+	case err := <-refused:
+		if err == nil {
+			t.Fatal("Embed accepted 3 sequences with MaxActive 2")
+		}
+		if errors.Is(err, ErrQueueFull) {
+			t.Errorf("the batch refusal reports ErrQueueFull (%v); a too-wide batch is not a full queue", err)
+		}
+		for _, want := range []string{"3 sequences", "MaxActive 2", "split"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not name %q", err, want)
+			}
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Embed neither refused the too-wide batch nor returned within 5s: it was " +
+			"admitted and is now waiting for a pump that never runs")
+	}
+	if got := e.queuedEmbeds(); got != 0 {
+		t.Errorf("queue holds %d jobs after a refused batch, want 0", got)
+	}
+
+	// Exactly MaxActive is the inclusive side and must reach the model.
+	done := make(chan error, 1)
+	var vectors [][]float32
+	go func() {
+		v, err := e.Embed(context.Background(), [][]int32{ids, ids})
+		vectors = v
+		done <- err
+	}()
+	waitFor(t, func() bool { return e.queuedEmbeds() == 1 })
+	e.Pump()
+	if err := <-done; err != nil {
+		t.Fatalf("Embed refused a batch of exactly MaxActive: %v", err)
+	}
+	if len(vectors) != 2 {
+		t.Errorf("Embed returned %d vectors for 2 sequences, want 2", len(vectors))
+	}
+}

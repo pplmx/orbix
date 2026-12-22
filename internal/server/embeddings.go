@@ -129,10 +129,21 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	vectors, err := s.eng.Embed(r.Context(), sequences)
-	if err != nil {
-		s.writeEmbedError(w, r, err)
-		return
+	// Submitted in chunks of MaxActive. The engine refuses a wider batch (each sequence holds its
+	// own KV cache, so one call with every input would reserve a cache per input before the pump
+	// ran), and a request with more inputs than that is split into consecutive calls rather than
+	// refused: one request then holds at most MaxActive caches at a time, and a smaller paged pool
+	// can still serve it over several rounds.
+	chunk := max(1, s.eng.MaxActive())
+	vectors := make([][]float32, 0, len(sequences))
+	for start := 0; start < len(sequences); start += chunk {
+		end := min(start+chunk, len(sequences))
+		v, err := s.eng.Embed(r.Context(), sequences[start:end])
+		if err != nil {
+			s.writeEmbedError(w, r, err)
+			return
+		}
+		vectors = append(vectors, v...)
 	}
 
 	// Applied after the pass rather than inside it: truncation is a property of the response,

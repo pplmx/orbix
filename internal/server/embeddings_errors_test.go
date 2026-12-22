@@ -86,6 +86,66 @@ func idsExceeding(n int) string {
 	return strings.Join(out, ",")
 }
 
+// TestEmbeddingsLargerThanMaxActiveAreChunked covers a request with more inputs than --max-active.
+//
+// Each sequence in one Embed call holds its own KV cache, so the engine refuses a batch wider
+// than MaxActive: with a small paged pool that used to answer 503 with Retry-After for a request
+// whose every input fits the pool one at a time, and with the contiguous layout one request could
+// reserve an arena per input with no bound. The handler now splits the input list into chunks of
+// MaxActive, so two 8-token inputs against one 16-position block and MaxActive 1 succeed in two
+// consecutive rounds, each vector in input order.
+func TestEmbeddingsLargerThanMaxActiveAreChunked(t *testing.T) {
+	path := gguftest.Model{NoEOS: true, ContextLen: 64}.Write(t, t.TempDir())
+	gf, err := gguf.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	tok, err := tokenize.New(gf)
+	if err != nil {
+		t.Fatalf("tokenize.New: %v", err)
+	}
+	eng, err := engine.New(path, engine.Options{
+		MaxActive: 1, MaxQueued: 4, Blocks: 1, BlockSize: 16,
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	cfg := eng.Model().Config()
+	srv, err := New(eng, tok, Config{ModelName: cfg.Name, ContextLen: cfg.ContextLen})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	srv.StartPump(ctx)
+
+	one := `[` + idsExceeding(8) + `]`
+	w := embedRequest(t, srv, `{"input": [`+one+`, `+one+`]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d for two inputs with MaxActive 1, want 200; body: %s",
+			w.Code, w.Body.String())
+	}
+	got := decodeBody[struct {
+		Data []struct {
+			Index int `json:"index"`
+		} `json:"data"`
+		Usage struct {
+			PromptTokens int `json:"prompt_tokens"`
+		} `json:"usage"`
+	}](t, w.Result())
+	if len(got.Data) != 2 {
+		t.Fatalf("data has %d entries, want 2 (one per input)", len(got.Data))
+	}
+	for i, d := range got.Data {
+		if d.Index != i {
+			t.Errorf("data[%d].index = %d, want %d (input order must survive chunking)", i, d.Index, i)
+		}
+	}
+	if got.Usage.PromptTokens != 16 {
+		t.Errorf("usage.prompt_tokens = %d, want 16 (the sum over both chunks)", got.Usage.PromptTokens)
+	}
+}
+
 // TestWriteEmbedErrorMapsTheQueueFullArm covers the other arm by calling it directly.
 //
 // It is called rather than driven through the endpoint on purpose. Reaching this arm over HTTP

@@ -935,12 +935,14 @@ caused it.
 **The cost of an embedding is a full prefill.** Nothing is generated, so there is no decode
 phase, but every prompt position still runs through every layer. Inputs are embedded one at a
 time on the engine's single pump goroutine -- the model has one set of scratch buffers -- so a
-caller sending many inputs should expect them to queue rather than to run in parallel. The queue
-is bounded by `--max-active`, and a full queue answers 503 with `Retry-After` rather than making
-the caller wait indefinitely. A paged KV pool can also run out while an embedding batch prefills
--- several inputs share the pool even when each fits the window -- and that is capacity too: 503
-with `Retry-After`, counted in `orbix_requests_refused_pool_total`, naming `--blocks` and
-`--block-size`.
+caller sending many inputs should expect them to queue rather than to run in parallel. A batch is
+submitted in chunks of `--max-active` inputs, so one request keeps at most that many KV caches
+alive and a request with more inputs than `--max-active` is served over consecutive rounds rather
+than refused. Each chunk is one queue entry and the queue holds `--max-active` entries; a full
+queue answers 503 with `Retry-After` rather than making the caller wait indefinitely. A paged KV
+pool can also run out while an embedding batch prefills -- several inputs share the pool even when
+each fits the window -- and that is capacity too: 503 with `Retry-After`, counted in
+`orbix_requests_refused_pool_total`, naming `--blocks` and `--block-size`.
 
 ## Behind a reverse proxy
 

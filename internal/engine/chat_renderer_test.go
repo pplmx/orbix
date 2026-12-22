@@ -3,6 +3,9 @@ package engine
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
+	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -319,6 +322,35 @@ func TestSpecialPieceTextEmptyPaths(t *testing.T) {
 			t.Errorf("specialPieceText for id 0 = %q, %v, want %q and nil", got, err, "<s>")
 		}
 	})
+}
+
+// TestSpecialPieceTextRejectsOutOfRangeID covers a present special-token id outside the int32
+// range. The loader and the tokenizer both refuse such a value, but the renderer silently
+// returned "" for a negative id and for one past MaxInt32, which a template reads as "no
+// special token" rather than as a corrupt key.
+func TestSpecialPieceTextRejectsOutOfRangeID(t *testing.T) {
+	for _, key := range []string{
+		"tokenizer.ggml.bos_token_id",
+		"tokenizer.ggml.eos_token_id",
+	} {
+		for _, value := range []int64{-1, math.MaxInt32 + 1} {
+			t.Run(fmt.Sprintf("%s=%d", key, value), func(t *testing.T) {
+				f := buildFileWithMeta([]kvPair{
+					{name: "tokenizer.ggml.tokens", kind: gguf.TypeArray, strs: []string{"<s>", "</s>"}},
+				})
+				f.Metadata[key] = gguf.Value{Type: gguf.TypeInt64, Int: value}
+				_, err := specialPieceText(f, key)
+				if err == nil {
+					t.Fatalf("specialPieceText accepted %s = %d", key, value)
+				}
+				for _, want := range []string{key, strconv.FormatInt(value, 10), strconv.Itoa(math.MaxInt32)} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("error %q does not name %q", err, want)
+					}
+				}
+			})
+		}
+	}
 }
 
 // TestNewChatRendererRejectsWrongTypedMetadata covers the tokenizer keys the renderer reads.

@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -344,14 +345,20 @@ func chatTools(specs []ToolSpec) []chat.Tool {
 // in a file converted with a different tokenizer and the renderer already falls back to the
 // neutral transcript. A key that is present with the wrong type is a different thing: Get
 // would report it as absent and the renderer would silently drop the piece, so it is an error
-// naming the key, stored type/value and target type.
+// naming the key, stored type/value and target type. A present id outside the int32 range a
+// token index can occupy is refused for the same reason: the loader and the tokenizer both
+// refuse it, and treating a negative id as "no special token" would hide the corrupt key.
 func specialPieceText(f *gguf.File, key string) (string, error) {
 	id, ok, err := engineMetadataValue[int](f, key)
 	if err != nil {
 		return "", err
 	}
-	if !ok || id < 0 {
+	if !ok {
 		return "", nil
+	}
+	if id < 0 || id > math.MaxInt32 {
+		return "", fmt.Errorf("engine: %s = %d, outside the 0..%d range a token id can occupy",
+			key, id, math.MaxInt32)
 	}
 	pieces, ok, err := engineMetadataArray[string](f, "tokenizer.ggml.tokens")
 	if err != nil {

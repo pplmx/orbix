@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -665,6 +666,73 @@ func TestSettleHandlersLetsACancelledHandlerAnswer(t *testing.T) {
 	if ended.After(returned) {
 		t.Errorf("the handler finished %v after drainAndStop returned: it cannot have been "+
 			"waited for", ended.Sub(returned))
+	}
+}
+
+// TestNewServeRequestContextCarriesTheShutdownCause pins that the context cmdServe hands to
+// every request reports the shutdown cause when the drain gives up, not a bare cancellation:
+// that cause is what lets a streaming handler say "the server is shutting down" in its
+// in-band error chunk instead of a generic client-cancel message.
+func TestNewServeRequestContextCarriesTheShutdownCause(t *testing.T) {
+	ctx, cancel := newServeRequestContext()
+	if got := context.Cause(ctx); got != nil {
+		t.Fatalf("a fresh request context already has cause %v", got)
+	}
+	cancel()
+	if err := ctx.Err(); err != context.Canceled {
+		t.Fatalf("ctx.Err() = %v, want context.Canceled", err)
+	}
+	if got := context.Cause(ctx); !errors.Is(got, server.ErrShuttingDown) {
+		t.Errorf("context.Cause = %v, want server.ErrShuttingDown", got)
+	}
+}
+
+// TestDrainAndStopGivesAHandlerTheShutdownCause covers the wiring end to end: a server whose
+// request contexts come from newServeRequestContext and whose handler blocks on ctx.Done() must
+// observe server.ErrShuttingDown as the cause when drainAndStop's grace expires. Without the
+// cause the handler could only tell a shutdown from a client hangup by guessing, which is what
+// the stream's error chunk needs to name the shutdown.
+func TestDrainAndStopGivesAHandlerTheShutdownCause(t *testing.T) {
+	entered := make(chan struct{})
+	cause := make(chan error, 1)
+	base, cancelRequests := newServeRequestContext()
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-r.Context().Done()
+		cause <- context.Cause(r.Context())
+		_, _ = io.WriteString(w, "cut")
+	})
+	httpSrv := newHTTPServerWithRequests(handler, time.Minute, time.Second, base)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = httpSrv.Close() })
+	go func() { _ = httpSrv.Serve(ln) }()
+	go func() {
+		r, err := http.Get("http://" + ln.Addr().String() + "/")
+		if err == nil {
+			_, _ = io.Copy(io.Discard, r.Body)
+			_ = r.Body.Close()
+		}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request never reached the handler")
+	}
+	_ = captureStdout(t, func() {
+		if err := drainAndStop(httpSrv, cancelRequests, func() {}, 20*time.Millisecond); err != nil {
+			t.Errorf("drainAndStop: %v", err)
+		}
+	})
+	select {
+	case got := <-cause:
+		if !errors.Is(got, server.ErrShuttingDown) {
+			t.Errorf("context.Cause = %v, want server.ErrShuttingDown", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler never observed its context cancellation")
 	}
 }
 

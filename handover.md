@@ -381,7 +381,7 @@ checkpoint 路径型门禁做相对路径诊断；`ORBIX_CUDA_DEVICE`、`ORBIX_P
 12. **服务边界**：一个进程一个 checkpoint；认证只有一个全局 key 集合、无 per-tenant 配额；
     `/metrics` 只导出计划内存（weights + pool，非 RSS）且有界 endpoint 标签（路由 pattern、
     probe、`other`），实际 working set 仍看 cAdvisor；HPA 看不到 queue depth（需要 adapter）；
-    probe 流量计入 HTTP SLO；streaming 遇到 drain 可能没有 `[DONE]`（客户端应按流关闭处理）。
+    probe 流量计入 HTTP SLO；streaming 遇到 drain 以 `finish_reason: "error"` 且无 `[DONE]` 结束（客户端应按流关闭处理并重试）。
 13. **部署尚未闭环**：GPU 镜像未 push；K8s overlay 未在真实集群 apply；Podman 只读根 + GPU
     未端到端验证；DP 池故障切换只在单机验证。
 14. **性能数字是快照**：机器共享、load 会漂；GPU router 已按三轮 RSI FAIL 回退并记录在

@@ -64,8 +64,8 @@ func registerGuardFlags(fs *flag.FlagSet) serveGuardFlags {
 			"at least 1. Needs --rate-limit")
 	g.requestTimeout = fs.Duration("request-timeout", 0,
 		"deadline for one request, e.g. 30s or 500ms. Exceeding it answers 504 and cancels the "+
-			"engine work; a stream that already started ends in band without [DONE]. 0 (the "+
-			"default) disables the deadline")
+			"engine work; a stream that already started ends in band with finish_reason error and "+
+			"without [DONE]. 0 (the default) disables the deadline")
 	return g
 }
 
@@ -336,7 +336,7 @@ func serveHardeningBanner(apiKeys int, keyFile, tlsCert string, rateLimit float6
 	}
 	if timeout > 0 {
 		lines = append(lines, fmt.Sprintf(
-			"timeout:    %s per request, then 504 (a stream that started ends without [DONE])",
+			"timeout:    %s per request, then 504 (a stream that started ends with finish_reason error and no [DONE])",
 			timeout))
 	}
 	return lines

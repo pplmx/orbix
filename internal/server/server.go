@@ -1915,6 +1915,11 @@ func (c *choiceResult) score() float64 {
 // drain returns, a timed-out request has the same closed channel as a completed one. The reason
 // is what separates them -- a sequence that genuinely stopped or ran out of budget keeps "stop"
 // or "length", so a deadline that expires just after a complete generation is answered normally.
+//
+// A "cancel" reason with a non-deadline cancellation (a shutdown or a client that left) is not
+// a timeout; the caller checks for it separately and answers 503. It must not reach the 200
+// builder: the sequence was cut, and a 200 with finish_reason "length" would claim the budget
+// ended the reply.
 func timedOutBeforeAnswer(results []choiceResult, timedOut bool) bool {
 	if !timedOut {
 		return false
@@ -2012,10 +2017,14 @@ func (s *Server) blockingResponse(w http.ResponseWriter, r *http.Request, chans 
 		return
 	}
 	for i := range results {
-		if !results[i].closed {
+		if !results[i].closed || results[i].reason == "cancel" {
 			// The request was abandoned before the sequence finished, so what arrived is a
 			// prefix and there is no honest 200 to build from it. Saying so gives the client
-			// a status it can retry on; the alternative was no response at all.
+			// a status it can retry on; the alternative was no response at all. A closed
+			// channel with reason "cancel" is the other shape of the same cut: the engine
+			// stopped because the request context was cancelled (a shutdown or a deadline
+			// that did not take the timeout branch), and reporting the schema's "length"
+			// with a 200 would claim the token budget ended the reply.
 			//
 			// One abandoned choice is enough to fail the whole request. A body with n
 			// choices where some are prefixes and some are complete would be a 200 whose
@@ -2171,6 +2180,13 @@ func (s *Server) streamResponse(w http.ResponseWriter, r *http.Request, chans []
 		markFirstToken = o.observeFirstToken
 	}
 
+	// A cancelled choice's final chunk is held back until the stream's readers have all
+	// stopped: its schema reason would be "length", which claims the budget ended the reply
+	// rather than the server or the client, and the unified stream contract reports every
+	// cancellation as an error chunk instead (see streamCancelMessage). cut records which
+	// choices ended that way so each gets its own terminal error chunk in index order.
+	cut := make([]bool, len(chans))
+
 	// writeItem is the one place a streamItem becomes bytes, so the inline and the fan-in
 	// paths cannot disagree about the shape of a chunk.
 	writeItem := func(it streamItem) bool {
@@ -2202,6 +2218,16 @@ func (s *Server) streamResponse(w http.ResponseWriter, r *http.Request, chans []
 			})
 		}
 		if it.reason != "" {
+			if it.reason == "cancel" {
+				// The engine stopped this choice because the request context was cancelled
+				// (deadline, shutdown or client departure), not because of max_tokens. Do not
+				// send the schema's "length" final chunk; streamResponse sends one
+				// finish_reason "error" chunk per cut choice, with the reason in "error".
+				if it.index >= 0 && it.index < len(cut) {
+					cut[it.index] = true
+				}
+				return true
+			}
 			ok := send(finalChoice(p.chat, it.index, finishReasonFor(it.reason), it.calls))
 			// A reply made only of tool calls has no text delta at all, so its terminal chunk
 			// is where the model's first output reaches the client.
@@ -2239,20 +2265,26 @@ func (s *Server) streamResponse(w http.ResponseWriter, r *http.Request, chans []
 		// broken pipe is the case the write error already covered.
 		return
 	}
-	if cancelled && errors.Is(r.Context().Err(), context.DeadlineExceeded) {
-		// The 200 and the headers are already on the wire, so --request-timeout cannot answer
-		// 504 on this transport. It says so in band instead, in the same shape a mid-stream
-		// engine failure uses, and withholds [DONE]: a client that sees the sentinel treats a
-		// truncated reply as complete. cancelled is required because a stream that completed
-		// normally just before the deadline expired is a complete reply, not a timeout. The
-		// timeout is not counted as a pool refusal; it has its own reason, and the access log
-		// records the 200 this stream was already committed to.
-		_ = send(map[string]any{
-			"choices": []map[string]any{{
-				"index": 0, "delta": map[string]string{}, "finish_reason": "error",
-			}},
-			"error": s.requestTimeoutMessage(),
-		})
+	if cancelled {
+		// The 200 and the headers are already on the wire, so a cancelled stream cannot change
+		// its status. The unified contract is an in-band error chunk per cut choice -- the same
+		// shape a mid-stream engine failure uses -- and no [DONE]: a client that sees the
+		// sentinel treats a truncated reply as complete. cancelled is required because a stream
+		// that completed normally just before a deadline expired is a complete reply, not a
+		// timeout. The timeout is not counted as a pool refusal; it has its own reason, and the
+		// access log records the 200 this stream was already committed to.
+		message := s.streamCancelMessage(r)
+		for i, wasCut := range cut {
+			if !wasCut {
+				continue
+			}
+			_ = send(map[string]any{
+				"choices": []map[string]any{{
+					"index": i, "delta": map[string]string{}, "finish_reason": "error",
+				}},
+				"error": message,
+			})
+		}
 		ew.flusher.Flush()
 		return
 	}
@@ -2279,15 +2311,25 @@ func (s *Server) streamResponse(w http.ResponseWriter, r *http.Request, chans []
 			},
 		})
 	}
-	if cancelled {
-		// No [DONE]: the stream did not complete, and saying it did is the difference between a
-		// client that retries and one that keeps a truncated reply. Flushing what is already
-		// buffered still happens so the deltas that did arrive are delivered.
-		ew.flusher.Flush()
-		return
-	}
 	_, _ = io.WriteString(ew.w, "data: [DONE]\n\n")
 	ew.flusher.Flush()
+}
+
+// streamCancelMessage is the in-band error text for a stream cut by cancellation.
+//
+// The three causes get distinct sentences because they ask for different client behaviour:
+// a deadline names the flag that bounds it, a shutdown says retrying immediately on the same
+// pod will not help (the pod is going away), and any other cancellation reports the client's
+// or embedded caller's own cancel. The timeout wording stays the one requestTimeoutMessage
+// already uses on the blocking and embedding paths, so the three transports cannot drift.
+func (s *Server) streamCancelMessage(r *http.Request) string {
+	if errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+		return s.requestTimeoutMessage()
+	}
+	if errors.Is(context.Cause(r.Context()), ErrShuttingDown) {
+		return "the server is shutting down; the response was cut"
+	}
+	return "the request was cancelled; the response was cut"
 }
 
 // streamChoices runs every choice and reports the stream's totals.
@@ -2573,12 +2615,21 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 					// So the terminal event is read for its Generated figure. It is small and
 					// comes one round after the stop, so the wait is a round, not the rest of
 					// the budget. Nothing is written while draining.
+					//
+					// A terminal "cancel" means the request context was cancelled while this
+					// loop waited for the total: the reply is a cut, not a stop-string finish,
+					// so the cancel reason wins and the stream reports an error chunk without
+					// [DONE]. Without this, the stop gate's "stop" would hide the cut.
 					for ev2 := range ch {
 						if ev2.Done || ev2.Err != nil {
 							// `>` as `>=` assigns the same figure when they are equal, and the break below
 							// follows either way.
 							if ev2.Generated > generated {
 								generated = ev2.Generated
+							}
+							if ev2.Done && ev2.FinishReason == "cancel" {
+								cancelled = true
+								reason = "cancel"
 							}
 							break
 						}
@@ -2657,10 +2708,10 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 		if ev.Done {
 			reason = ev.FinishReason
 			// A cancel is the engine being told to stop, which on a shutdown is this server
-			// going away rather than the model finishing. The stream cannot say so with
-			// finish_reason -- the schema has no value for it -- but it can decline to send
-			// the completion sentinel, and that is the one signal a client already knows
-			// how to read: no [DONE] means the stream was cut.
+			// going away rather than the model finishing. The choice is marked cancelled so
+			// streamResponse replaces its schema "length" finish chunk with an in-band
+			// finish_reason "error" chunk naming the cause and withholds [DONE]; no [DONE]
+			// is what tells a client the reply is incomplete.
 			if ev.FinishReason == "cancel" {
 				cancelled = true
 			}
@@ -2688,11 +2739,15 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 	// cut the reply because it found a stop string.
 	if !stopMatched {
 		rest, matched := gate.flush()
-		if matched {
+		if matched && !cancelled {
 			// The match was held back because a longer stop could still have begun before it, and
 			// the stream ended without that stop arriving. The cut is the match, so the reply ends
 			// here for a stop string, as the blocking body's does. stopMatched is not set: nothing
 			// reads it after this point, and the finish reason below is what reports the cut.
+			//
+			// A cancelled sequence keeps the cancel reason: the stop string was still held in
+			// the lookahead buffer when the context was cancelled, and reporting a clean stop
+			// would turn a cut reply into one the client thinks is complete.
 			reason = "stop"
 		}
 		if rest != "" {
@@ -2735,7 +2790,10 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 				return generated, cancelled, false
 			}
 		}
-		if _, parsed := parseToolCalls(tcg.text); len(parsed) > 0 {
+		if _, parsed := parseToolCalls(tcg.text); len(parsed) > 0 && !cancelled {
+			// A cancelled reply is reported as the cut it is, not as a completed tool turn:
+			// the stream's error chunk carries the cause and deliberately omits any calls the
+			// truncated text happened to parse.
 			reason = "tool_calls"
 			calls = assignToolCallIDs(p.responseID, parsed)
 		}
@@ -3034,6 +3092,12 @@ func (s *Server) maxBodyBytes() int64 {
 	}
 	return limit
 }
+
+// ErrShuttingDown is the context cancellation cause cmd/orbix gives request contexts when
+// the drain grace expires. A stream whose request context carries it ends with an in-band
+// error chunk naming the shutdown and no [DONE], so a client can tell a server drain from a
+// token-budget stop.
+var ErrShuttingDown = errors.New("server: shutting down")
 
 // errUnsupportedEncoding marks a request whose body is compressed in a way this server does not
 // decode, so the handler can answer 415 rather than a 400 that blames the JSON.
@@ -3461,8 +3525,11 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 // It carries no claim about the token budget, and a caller must not read it as one. Two things
 // can cancel a sequence: a client that hung up, and a shutdown that gave up draining. The first
 // leaves nobody to read the answer; the second leaves a client that is still listening and would
-// reasonably conclude it got the whole reply. That is why the streaming path withholds its [DONE]
-// sentinel on a cancel -- the sentinel, not this value, is how a cut stream is recognised.
+// reasonably conclude it got the whole reply. That is why the streaming path does not use this
+// mapping for a cancel: it writes a finish_reason "error" chunk naming the cause and withholds
+// its [DONE] sentinel, so a cut stream is never shaped like a finished one. On the
+// non-streaming path a cancelled sequence is answered with 503 or 504 before a body exists;
+// this mapping remains the defined translation for any other caller.
 //
 // abandoned maps to "stop" rather than to "length". It is set when an event could not be delivered
 // because the caller stopped reading, which says nothing about whether the reply was complete on
@@ -3473,9 +3540,9 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 // error maps to "stop" because the schema has no failure value; the stream carries an error event
 // separately for the case that matters, and a non-streaming error is a 500 rather than a completion.
 //
-// One function rather than two copies, which is what the duplicated expression had become: the
-// streaming and non-streaming paths must agree, and a mapping written twice is a mapping that can
-// disagree.
+// The streaming path calls it for every terminal reason except a cancel, which gets its own
+// error chunk in streamResponse; the blocking path calls it through choiceObject. One function
+// rather than two copies, because a mapping written twice is a mapping that can disagree.
 func finishReasonFor(reason string) string {
 	switch reason {
 	case "length", "cancel":

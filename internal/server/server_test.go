@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"maps"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -6639,6 +6640,36 @@ func TestFinishReasonMapping(t *testing.T) {
 	}
 }
 
+// TestBlockingCancelSequenceAnswers503 covers the non-streaming half of the cancellation
+// contract: a sequence the engine cancelled (a shutdown, not a deadline) must not be turned into
+// a 200 whose body claims finish_reason "length". That was the shape before the stream contract
+// was unified, and it read as a token-budget stop rather than a cut.
+func TestBlockingCancelSequenceAnswers503(t *testing.T) {
+	srv, _ := newTestServer(t)
+	ch := make(chan engine.Event, 3)
+	ch <- engine.Event{Token: 5, HasToken: true}
+	ch <- engine.Event{Done: true, FinishReason: "cancel"}
+	close(ch)
+	rec := httptest.NewRecorder()
+	srv.blockingResponse(rec, httptest.NewRequest(http.MethodPost, "/v1/completions", nil),
+		[]<-chan engine.Event{ch}, "cmpl-test", 1700000000, generateParams{chat: false}, nil)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 for a cancelled non-streaming sequence; body:\n%s",
+			rec.Code, rec.Body.String())
+	}
+	var body errorBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !strings.Contains(body.Error.Message, "abandoned before it finished") {
+		t.Errorf("message = %q, want the abandoned-request sentence", body.Error.Message)
+	}
+	if got := rec.Header().Get("Retry-After"); got != "" {
+		t.Errorf("Retry-After = %q on a cancelled sequence, want none: the server is shutting "+
+			"down or the caller left, so retrying this connection cannot help", got)
+	}
+}
+
 // TestStreamReportsAMidStreamError covers what a client gets when the engine fails after the
 // response has started.
 //
@@ -8504,19 +8535,16 @@ func TestBlockingResponseReturnsWhenThePumpStops(t *testing.T) {
 	}
 }
 
-// TestACancelledStreamOmitsDone covers the one honest signal a cut stream can send.
+// TestACancelledStreamOmitsDone covers the unified signal a cut stream sends.
 //
-// A shutdown cancels the request, the engine finishes the sequence with reason "cancel", and
-// the OpenAI schema has no finish_reason for "the server went away" -- so the chunked reason is
-// whatever the schema allows, and the earlier behaviour used "length". Measured against a real
-// server at max_tokens 4000 with a 1-second grace, that produced 50 delta chunks followed by
-// finish_reason "length" and a [DONE] sentinel, which is byte-for-byte what a complete reply
-// looks like. A client had no way to tell it was truncated.
+// A shutdown, a client hangup or --request-timeout cancels the request; the engine finishes the
+// sequence with reason "cancel". The OpenAI schema has no finish_reason for a cancellation, so
+// the stream says it with two things: a final chunk whose finish_reason is "error" and whose
+// top-level error names the cause, and the absence of [DONE]. The earlier behaviour used
+// finish_reason "length" for a cancel, which read as a budget stop, and a still earlier one sent
+// [DONE] as well, which made a cut stream byte-for-byte what a complete reply looks like.
 //
-// The sentinel is what actually says "you have everything", so it is what is withheld: a stream
-// cut by a cancel ends without [DONE], which every SSE client already treats as incomplete.
-// The finish_reason stays as it is, because inventing a value the schema does not define would
-// break clients that switch on it.
+// The text that did arrive is still delivered: a cut stream is a prefix, not nothing.
 func TestACancelledStreamOmitsDone(t *testing.T) {
 	srv, _ := newTestServerModel(t, gguftest.Model{NoEOS: true, ContextLen: 512})
 
@@ -8547,6 +8575,16 @@ func TestACancelledStreamOmitsDone(t *testing.T) {
 		t.Errorf("a cancelled stream sent the [DONE] sentinel, so a client reads it as a "+
 			"complete reply:\n%s", body)
 	}
+	if !strings.Contains(body, `"finish_reason":"error"`) {
+		t.Errorf("a cancelled stream has no finish_reason error chunk:\n%s", body)
+	}
+	if !strings.Contains(body, `"error":"the request was cancelled; the response was cut"`) {
+		t.Errorf("the in-band error does not say the request was cancelled:\n%s", body)
+	}
+	if strings.Contains(body, `"finish_reason":"length"`) {
+		t.Errorf("a cancelled stream still reports finish_reason length, which reads as a "+
+			"budget stop:\n%s", body)
+	}
 	// The text that did arrive is still delivered: a cut stream is a prefix, not nothing.
 	if got := strings.Count(body, `"text":"`); got < 3 {
 		t.Errorf("got %d text chunks, want the 3 that were sent before the cancel", got)
@@ -8567,6 +8605,10 @@ func TestACancelledStreamOmitsDone(t *testing.T) {
 	if strings.Contains(recChat.Body.String(), "data: [DONE]") {
 		t.Errorf("a cancelled chat stream sent [DONE]:\n%s", recChat.Body.String())
 	}
+	if !strings.Contains(recChat.Body.String(), `"finish_reason":"error"`) {
+		t.Errorf("a cancelled chat stream has no finish_reason error chunk:\n%s",
+			recChat.Body.String())
+	}
 
 	// A stream that finishes normally is unchanged, which is the half that would break every
 	// client if the suppression were applied too broadly.
@@ -8580,6 +8622,199 @@ func TestACancelledStreamOmitsDone(t *testing.T) {
 		generateParams{chat: false}, 0)
 	if !strings.Contains(rec2.Body.String(), "data: [DONE]") {
 		t.Error("a normally finished stream lost its [DONE] sentinel")
+	}
+}
+
+// TestCancelledChoiceGetsOneErrorChunkAndNoDone covers the multi-choice shape of the contract:
+// a choice the engine cancelled gets a finish_reason "error" chunk with its own index, an
+// ordinary choice keeps its schema finish chunk, and the stream as a whole omits [DONE].
+//
+// Before this, the cancelled choice was written as finish_reason "length" -- indistinguishable
+// from a choice that spent its budget -- and only the missing sentinel said anything was cut.
+func TestCancelledChoiceGetsOneErrorChunkAndNoDone(t *testing.T) {
+	srv, _ := newTestServer(t)
+	feed := func(finish string) <-chan engine.Event {
+		ch := make(chan engine.Event, 3)
+		ch <- engine.Event{Token: 5, HasToken: true}
+		ch <- engine.Event{Token: 6, HasToken: true}
+		ch <- engine.Event{Done: true, FinishReason: finish}
+		close(ch)
+		return ch
+	}
+	rec := httptest.NewRecorder()
+	srv.streamResponse(rec, httptest.NewRequest(http.MethodPost, "/v1/completions", nil),
+		[]<-chan engine.Event{feed("cancel"), feed("length")}, "cmpl-test", 1700000000,
+		generateParams{chat: false}, 0)
+	body := rec.Body.String()
+	if strings.Contains(body, "data: [DONE]") {
+		t.Errorf("a stream with one cancelled choice sent [DONE]:\n%s", body)
+	}
+
+	type chunk struct {
+		Choices []struct {
+			Index        int    `json:"index"`
+			FinishReason string `json:"finish_reason"`
+		} `json:"choices"`
+		Error string `json:"error"`
+	}
+	var finishByIndex = map[int]string{}
+	var errorByIndex = map[int]string{}
+	for _, line := range strings.Split(body, "\n") {
+		data, ok := strings.CutPrefix(line, "data: ")
+		if !ok || data == "[DONE]" {
+			continue
+		}
+		var c chunk
+		if err := json.Unmarshal([]byte(data), &c); err != nil {
+			t.Fatalf("decode chunk %q: %v", data, err)
+		}
+		for _, ch := range c.Choices {
+			if ch.FinishReason != "" {
+				finishByIndex[ch.Index] = ch.FinishReason
+				errorByIndex[ch.Index] = c.Error
+			}
+		}
+	}
+	if finishByIndex[0] != "error" {
+		t.Errorf("choice 0 (cancelled) finish_reason = %q, want error; chunks=%v",
+			finishByIndex[0], finishByIndex)
+	}
+	if finishByIndex[1] != "length" {
+		t.Errorf("choice 1 (budget stop) finish_reason = %q, want length; chunks=%v",
+			finishByIndex[1], finishByIndex)
+	}
+	if got := errorByIndex[0]; got != "the request was cancelled; the response was cut" {
+		t.Errorf("choice 0 error text = %q, want the cancellation sentence", got)
+	}
+	if got := errorByIndex[1]; got != "" {
+		t.Errorf("choice 1 carries an error message %q on a normal finish", got)
+	}
+}
+
+// TestStreamCancelMessageDistinguishesCauses pins the three in-band sentences: a timeout names
+// the flag that bounds it, a shutdown says the server is going away, and any other cancellation
+// reports the request's own cancel. The sentences drive whether a client retries the same pod,
+// retries later, or stops, so a generic message would erase the difference.
+func TestStreamCancelMessageDistinguishesCauses(t *testing.T) {
+	srv, _ := newTestServerConfig(t, gguftest.Default(), Config{RequestTimeout: 2 * time.Second})
+
+	deadline, cancelDeadline := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelDeadline()
+	reqDeadline := httptest.NewRequest(http.MethodPost, "/v1/completions", nil).WithContext(deadline)
+
+	shutdownCtx, cancelShutdown := context.WithCancelCause(context.Background())
+	cancelShutdown(ErrShuttingDown)
+	reqShutdown := httptest.NewRequest(http.MethodPost, "/v1/completions", nil).WithContext(shutdownCtx)
+
+	clientCtx, cancelClient := context.WithCancel(context.Background())
+	cancelClient()
+	reqClient := httptest.NewRequest(http.MethodPost, "/v1/completions", nil).WithContext(clientCtx)
+
+	cases := []struct {
+		name string
+		req  *http.Request
+		want string
+	}{
+		{"deadline", reqDeadline, "--request-timeout (2s)"},
+		{"shutdown", reqShutdown, "server is shutting down"},
+		{"client cancel", reqClient, "request was cancelled"},
+	}
+	for _, c := range cases {
+		got := srv.streamCancelMessage(c.req)
+		if !strings.Contains(got, c.want) {
+			t.Errorf("%s: streamCancelMessage = %q, want it to contain %q", c.name, got, c.want)
+		}
+	}
+	if srv.streamCancelMessage(reqClient) == srv.streamCancelMessage(reqShutdown) {
+		t.Errorf("shutdown and client cancellation share one message %q; a client cannot tell "+
+			"a dying server from its own cancel", srv.streamCancelMessage(reqClient))
+	}
+}
+
+// TestShutdownCauseEndsStreamWithErrorChunk drives the cause through net/http: the server's
+// request contexts derive from a base cancelled with ErrShuttingDown, as cmd/orbix does when
+// the drain grace expires, and a live stream must end with the shutdown sentence and no [DONE].
+func TestShutdownCauseEndsStreamWithErrorChunk(t *testing.T) {
+	// A larger fixture than the default: the stream has to still be generating when the base
+	// context is cancelled, and the default two-layer fixture finishes a 200-token budget in a
+	// few milliseconds -- fast enough that the cancel would race a completed stream.
+	srv, _ := newTestServerModel(t, gguftest.Model{
+		NoEOS: true, ContextLen: 2048, Layers: 6, Hidden: 256,
+	})
+	base, cancel := context.WithCancelCause(context.Background())
+	ts := httptest.NewUnstartedServer(srv.Handler())
+	ts.Config.BaseContext = func(net.Listener) context.Context { return base }
+	ts.Start()
+	t.Cleanup(ts.Close)
+
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/v1/completions",
+		strings.NewReader(`{"prompt":"Once upon a time","max_tokens":500,"stream":true}`))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST stream: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("stream status = %d, want 200", resp.StatusCode)
+	}
+	reader := bufio.NewReader(resp.Body)
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read first event: %v", err)
+	}
+	if !strings.HasPrefix(line, "data: ") {
+		t.Fatalf("first event = %q, want a data: line", line)
+	}
+	cancel(ErrShuttingDown)
+	rest, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("read cut stream: %v", err)
+	}
+	body := line + string(rest)
+	if strings.Contains(body, "data: [DONE]") {
+		t.Errorf("a stream cut by shutdown sent [DONE]:\n%s", body)
+	}
+	if !strings.Contains(body, `"finish_reason":"error"`) {
+		t.Errorf("a stream cut by shutdown has no finish_reason error chunk:\n%s", body)
+	}
+	if !strings.Contains(body, "server is shutting down") {
+		t.Errorf("the shutdown error chunk does not name the shutdown:\n%s", body)
+	}
+}
+
+// TestCancelledStreamDoesNotReportAStopStringAsTheFinishReason covers the interaction between a
+// cancel and the stop gate. The input is the one token "a" that decodes to text matching stop
+// "a": the stop gate has already set reason "stop" and waits for the terminal event, and the
+// cancel arriving there must win so the stream ends as a cut rather than a clean stop with
+// [DONE].
+func TestCancelledStreamDoesNotReportAStopStringAsTheFinishReason(t *testing.T) {
+	srv, tok := newTestServer(t)
+	ids := tok.Encode("a", false)
+	if len(ids) != 1 {
+		t.Fatalf("the fixture encodes %q to %d tokens, want one: the test needs the stop match "+
+			"and the cancel to arrive in the same token's turn", "a", len(ids))
+	}
+	ch := make(chan engine.Event, 2)
+	ch <- engine.Event{Token: ids[0], HasToken: true}
+	ch <- engine.Event{Done: true, FinishReason: "cancel"}
+	close(ch)
+	rec := httptest.NewRecorder()
+	srv.streamResponse(rec, httptest.NewRequest(http.MethodPost, "/v1/completions", nil),
+		[]<-chan engine.Event{ch}, "cmpl-test", 1700000000,
+		generateParams{chat: false, stop: []string{"a"}}, 0)
+	body := rec.Body.String()
+	if strings.Contains(body, "data: [DONE]") {
+		t.Errorf("a cancelled stream sent [DONE]:\n%s", body)
+	}
+	if !strings.Contains(body, `"finish_reason":"error"`) {
+		t.Errorf("a cancelled stream ended without an error finish chunk:\n%s", body)
+	}
+	if strings.Contains(body, `"finish_reason":"stop"`) {
+		t.Errorf("a cancelled stream reported finish_reason stop from the stop gate:\n%s", body)
 	}
 }
 

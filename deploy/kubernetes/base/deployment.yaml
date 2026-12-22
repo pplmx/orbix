@@ -126,7 +126,7 @@ spec:
             # Must stay below terminationGracePeriodSeconds. A 128-token reply is more than 5
             # seconds on a 1B model, and a batch of eight such streams is tens of seconds; 25s
             # is a starting point for this size, not a target. The cut is what a client sees as
-            # a stream that ends without [DONE].
+            # a finish_reason error chunk naming the shutdown and a stream without [DONE].
             - --shutdown-grace
             - 25s
           ports:

@@ -330,9 +330,10 @@ showing that this is the ordering of the two numbers, not the length of the gene
 The drain grace must cover a batch, not one reply. Concurrent streams share the engine, so their
 remaining time is the batch's; eight 128-token streams on a 1B model need tens of seconds. Size
 the pair from the largest `--max-tokens` and `--max-active` you allow, or accept that the last
-batch is cut and let clients retry. A cut stream carries `finish_reason: "length"` and no
-`[DONE]`; a cut non-streaming request answers 503. Treat "no `[DONE]`" as incomplete, not as a
-finished response.
+batch is cut and let clients retry. A cut stream carries a final `finish_reason: "error"` chunk
+naming the shutdown and no `[DONE]`; a cut non-streaming request answers 503. Treat "no
+`[DONE]`" as incomplete, not as a finished response -- [Usage](usage.md#behind-a-reverse-proxy)
+is the full contract.
 
 There is no pre-stop sleep in the manifests because the CPU image is distroless and has no shell
 or `sleep` (the GPU image has one, but the manifests use the same probes for both). Endpoint
@@ -687,7 +688,7 @@ promtool check rules deploy/prometheus/orbix.rules.yml deploy/prometheus/contain
 | 503 with `Retry-After`, queue counter moving    | the backlog is full                                       | raise `--max-queued`/`--max-active`, add replicas, or shed load                                     |
 | 503 or an in-band error, pool counter moving    | a running sequence could not get a block                  | raise `--blocks`, lower `--block-size`, shorten prompts or `max_tokens`                             |
 | 400 naming "blocks"                             | the request needs more blocks than the pool can ever hold | raise `--blocks` or make the request smaller; retrying does not help                                |
-| A stream ends without `[DONE]`                  | the drain grace expired or the pod was killed             | raise `--shutdown-grace` below the pod grace; have clients retry                                    |
+| A stream ends without `[DONE]`                  | the drain grace expired or the pod was killed             | check the error chunk for the shutdown cause, raise `--shutdown-grace` below the pod grace, retry   |
 | 504 `request_timeout`                           | `--request-timeout` expired                               | raise it, lower `--max-tokens`, or shrink the batch                                                 |
 | 401 next to a new client                        | auth is on and the token is missing or stale              | fix the client; check the access log for the path and source                                        |
 | 429 with `Retry-After`                          | the rate bucket for that key or IP is empty               | raise `--rate-limit`/`--rate-burst`, or move limiting to the ingress                                |
@@ -696,9 +697,9 @@ promtool check rules deploy/prometheus/orbix.rules.yml deploy/prometheus/contain
 
 Two of these deserve a second sentence. An OOMKill after a deploy is usually a copied
 `--blocks`: the pool's size follows the block count, not the checkpoint. And a stream cut on a
-rolling update is expected to be *silent* to a client that only reads the status: the response is
-a 200 whose body stops before `[DONE]`, so clients must treat the sentinel as the completion
-signal.
+rolling update still has a 200 status: the body ends with a `finish_reason: "error"` chunk naming
+the cause and stops before `[DONE]`, so clients must treat the sentinel as the completion signal
+rather than the status code.
 
 ## SLOs without a GPU
 
@@ -939,12 +940,16 @@ seconds in:
 The four-replica baseline for the same workload was 1058-1096 tok/s at p50 345 ms; with one
 replica down the remaining three kept answering 200, and after a restart Caddy logged
 `host is up` and the resumed replica took its share again. Two limits are worth stating: the
-retry replays the request on another replica, so it is only safe while a failed attempt cannot
-have been processed (a connect failure is; a backend that dies after accepting may still
-truncate the client's stream), and the probe checks the HTTP process, not the GPU -- a hung
-engine that still answers `/healthz` is not ejected. Verify that a restarted replica owns its
-port: a duplicate start fails with `bind: address already in use` and the old process keeps
-serving.
+retry replays the request on another replica, and completions are not idempotent -- a retry after
+a backend accepted the request can produce a second generation, so the proxy's retry is only safe
+while the failed attempt cannot have been processed (a connect failure is; a backend that dies
+after accepting may still truncate the client's stream, and Caddy does not retry once the response
+has started). The client is the only layer that can decide whether re-sending a cut stream is
+acceptable, using no `[DONE]` as the incomplete signal (see
+[Usage](usage.md#behind-a-reverse-proxy)). The other limit: the probe checks the HTTP process, not
+the GPU -- a hung engine that still answers `/healthz` is not ejected. Verify that a restarted
+replica owns its port: a duplicate start fails with `bind: address already in use` and the old
+process keeps serving.
 
 The same pattern was checked with multi-GPU replicas: two TP2 processes
 (`--gpu-devices 4,5` and `6,7`) behind one Caddy instance. The two-replica baseline was
@@ -969,9 +974,11 @@ A kill during an active stream behaves differently: the process drains the reque
 still gets HTTP 200 and the final `finish_reason` chunk, but in two runs the `[DONE]` sentinel
 never arrived (an unkilled request on the same pool does send it). Treat a closed stream without
 `[DONE]` as a possible truncation and retry the request; Caddy cannot retry once the response has
-started. The omission is deliberate, not an accident: the completion handler withholds `[DONE]`
-when the stream was cancelled, so the sentinel is exactly what tells a client whether it may keep
-the reply.
+started, because the request may already have run on the backend and the 200 committed the reply.
+That measurement predates the current cut shape -- a `finish_reason: "error"` chunk naming the
+shutdown and no `[DONE]` (see [Usage](usage.md#behind-a-reverse-proxy)) -- and the omission is
+deliberate either way: the completion handler withholds `[DONE]` when the stream was cancelled, so
+the sentinel is exactly what tells a client whether it may keep the reply.
 
 In Kubernetes the same shape is
 [`overlays/gpu-dp`](../deploy/kubernetes/overlays/gpu-dp): one GPU per pod, four replicas, the

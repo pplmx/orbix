@@ -126,7 +126,7 @@ func cmdServe(args []string) error {
 	logFormat := fs.String("log-format", defaultLogFormat, "access log format: "+logFormatChoices)
 	shutdownGraceFlag := fs.Duration("shutdown-grace", shutdownGrace,
 		"how long a SIGTERM or SIGINT waits for in-flight responses before cutting them; "+
-			"a cut stream ends without [DONE]")
+			"a cut stream ends with a finish_reason error chunk and without [DONE]")
 	policy := fs.String("policy", "fifo", "admission policy when more requests are ready than --max-active: fifo, shortest, or fair")
 	guard := registerGuardFlags(fs)
 	if err := fs.Parse(args); err != nil {
@@ -313,7 +313,10 @@ func cmdServe(args []string) error {
 	// Requests get a context of their own so a drain that runs out of grace can cancel them.
 	// It is separate from the pump's context, which has to keep the engine advancing until the
 	// in-flight responses are done with it.
-	reqCtx, cancelRequests := context.WithCancel(context.Background())
+	// The cause is what a streaming handler reads to tell a shutdown cut from a client hangup
+	// or a configured deadline: both look like context.Canceled, and only the cause can name
+	// "the server is shutting down".
+	reqCtx, cancelRequests := newServeRequestContext()
 	defer cancelRequests()
 	httpSrv := newHTTPServerWithRequests(srv.Handler(), 120*time.Second, 10*time.Second, reqCtx)
 
@@ -488,6 +491,14 @@ func cmdServe(args []string) error {
 			}, grace)
 		}
 	}
+}
+
+// newServeRequestContext returns the base context every request derives from, with a cancel
+// function that carries server.ErrShuttingDown as the cause. The cause distinguishes a drain
+// cut from a client hangup or a request deadline in a streaming handler's in-band error text.
+func newServeRequestContext() (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	return ctx, func() { cancel(server.ErrShuttingDown) }
 }
 
 // shutdownGrace is the default bound on how long an in-flight response may delay a shutdown.

@@ -70,9 +70,10 @@ ss -ltnp 2>/dev/null | grep ":18310" | grep -oE 'pid=[0-9]+' | cut -d= -f2
 
 The value of getting this right is that it makes the shutdown contract checkable at all. With
 the listening pid, `--shutdown-grace 1s` and a long stream cut 125 chunks in with no `[DONE]`,
-the last chunk carrying `finish_reason: "length"`, and the server logging `a response was still
-in flight when the 1s grace expired; it was cut`; at `--shutdown-grace 60s` the same short
-request finished with all 22 chunks and its `[DONE]` intact. Both are what docs/usage.md
+the server logging `a response was still in flight when the 1s grace expired; it was cut`; at
+`--shutdown-grace 60s` the same short request finished with all 22 chunks and its `[DONE]`
+intact. That measurement predates the current error-chunk shape (`finish_reason: "error"` naming
+the shutdown, no `[DONE]`) and records the cut itself; both halves are what docs/usage.md
 describes, and neither is observable if the signal goes to the wrong process.
 
 ## Starting a server in a script

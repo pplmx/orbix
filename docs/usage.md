@@ -862,24 +862,29 @@ the pump -- so an ordinary stream completes normally, `[DONE]` included. The dra
 most `shutdownGrace`, which is five seconds. A response still running when it expires is cut,
 and what the client receives depends on the endpoint:
 
-- **A stream** ends mid-token and **without a `[DONE]` sentinel**. That is the signal: every SSE
-  client already treats a stream that stops before `[DONE]` as incomplete, and it is the one
-  honest thing this server can say, because the OpenAI schema has no `finish_reason` for "the
-  server went away". Measured on Llama 3.2 1B with `max_tokens: 4000`: the stream is cut after
-  the grace with a final chunk carrying `finish_reason: "length"` and no sentinel, while the same
-  request with no shutdown was still streaming after 120 seconds with 994 chunks -- 8.3 tok/s, in
-  the neighbourhood of the 12.3 the same checkpoint gives over 128 tokens on the same page. The
-  chunk count of the cut response is not quoted: it depends on how long the request had already
-  been streaming when the signal arrived, which is not a condition the page records.
+- **A stream** ends mid-token with a final `finish_reason: "error"` chunk whose top-level
+  `error` names the cause, and **without a `[DONE]` sentinel**. The schema has no finish value
+  for a cancellation, so the server uses the error chunk a mid-stream failure already carries
+  and withholds the sentinel: a client that sees `[DONE]` treats a truncated reply as complete.
+  The error text distinguishes the causes a client acts on differently -- `"the server is
+  shutting down; the response was cut"` for the drain grace, the `--request-timeout` sentence
+  for a deadline, and `"the request was cancelled; the response was cut"` for any other
+  cancellation. Earlier versions sent `finish_reason: "length"` with no sentinel for the same
+  cut, which read as a token-budget stop, and earlier still sent `[DONE]` as well, which made a
+  cut stream byte-for-byte identical to a complete one.
 
-  The finish chunk still carries `"length"`, and that part is not a claim about the token budget:
-  the cut comes from the server cancelling the request, the engine finishes the sequence with
-  reason `cancel`, and `cancel` is reported as `"length"` because nothing else in the schema fits.
-  Read the absence of `[DONE]`, not the finish reason. Earlier versions sent the sentinel too,
-  which made a cut stream byte-for-byte identical to a complete one.
+  Measured on Llama 3.2 1B with `max_tokens: 4000`: the stream is cut after the grace with no
+  `[DONE]`, while the same request with no shutdown was still streaming after 120 seconds with
+  994 chunks -- 8.3 tok/s, in the neighbourhood of the 12.3 the same checkpoint gives over 128
+  tokens on the same page. The chunk count of the cut response is not quoted: it depends on how
+  long the request had already been streaming when the signal arrived, which is not a condition
+  the page records. The error-chunk shape above is what the shutdown tests drive through a real
+  HTTP connection; that measurement predates it and only records the cut itself.
 
-  A client that hung up instead of being cut sees the same reason but nobody is reading, so the
-  distinction costs nothing there.
+  A client that hung up instead of being cut sees the same error shape, but nobody is reading,
+  so the distinction costs nothing there. A client must treat a stream that closes without
+  `[DONE]` as incomplete and retry the request rather than keep the prefix; a proxy cannot retry
+  once the 200 and stream have started (see [Deployment](deployment.md#replica-failure)).
 
 - **A non-streaming request** receives `503` with a body explaining that the request was
   abandoned before it finished. Earlier versions closed the connection with no response at
@@ -896,8 +901,8 @@ and what the client receives depends on the endpoint:
   the same request succeeds when the drain has time.
 
 The server logs `shutdown: a response was still in flight when the 5s grace expired; it was cut`
-to stdout either way, so the cut is visible on the server side even when the client learns
-nothing.
+to stdout either way, so the cut is visible on the server side as well as in the stream's
+error chunk.
 
 Measured two ways. On Llama 3.2 1B at `--max-tokens 500`, `SIGTERM` two seconds in waited the
 full 5606 ms, delivered 75 chunks, and closed the connection with no `[DONE]`. On stories15M with
@@ -907,8 +912,9 @@ to say the stream "finishes in about 20 ms" and "exited in 21 ms"; 125 tokens in
 6250 tok/s, against the 235 tok/s `docs/performance.md` records for decoding, so the duration is
 dropped rather than kept next to a chunk count that contradicts it.
 
-A client cannot distinguish that cut from a dropped connection, so a deployer who drains a pod
-should treat a stream that ends without `[DONE]` as incomplete rather than as finished.
+The error chunk tells graceful drain cuts apart from ordinary stream failures, but a deployer
+who drains a pod should still treat any stream that ends without `[DONE]` as incomplete rather
+than as finished.
 
 The effective value is printed at startup, so it is visible before a signal arrives:
 

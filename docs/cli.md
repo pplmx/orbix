@@ -425,10 +425,12 @@ Three exist because their failure mode is invisible in latency until it is alrea
 `orbix_requests_finished_by_reason_total`, is what catches clients leaving: a disconnect looks
 entirely healthy in every other number, and shows up here as `reason="cancel"` or
 `reason="abandoned"` growing against `reason="stop"`. The label's value comes from
-`engine.FinishReason.String`, the same method that fills the `finish_reason` field, so the two
-cannot drift: `stop`, `length`, `cancel`, `abandoned` and `error`. A `cancel` or `abandoned`
-reason is one the client never sees in its own response -- it disconnected first -- which is why
-this counter is where that shows up. The parts always sum to `orbix_requests_finished_total`, and
+`engine.FinishReason.String`, so the label vocabulary is the engine's: `stop`, `length`,
+`cancel`, `abandoned` and `error`. The response schema is a separate translation -- a cancelled
+stream ends with `finish_reason: "error"`, and a cancelled blocking request answers 503 -- so
+`cancel` need not appear in a client's own response. An `abandoned` reason is one the client never
+sees at all: it disconnected before the terminal event reached it, which is why this counter is
+where that shows up. The parts always sum to `orbix_requests_finished_total`, and
 the tests assert it: the engine increments the total and one reason's slot in the same critical
 section, and a reason it does not recognise is left out of the split rather than guessed at, so a
 part smaller than the total is the signal that something produced an unknown reason.

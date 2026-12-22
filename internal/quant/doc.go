@@ -29,7 +29,10 @@
 // One format at a time, behind a table. Each format is a decoder function in a map
 // keyed by gguf.QuantType. A decode with an unknown type reports the type rather than
 // guessing, because the alternative -- treating an unreadable block as some other format
-// -- produces weights that load, run, and generate nonsense.
+// -- produces weights that load, run, and generate nonsense. Loader.Tensor and
+// Loader.TensorInto make that refusal before sizing or reading the range, naming the tensor,
+// the type and the formats this build can decode; TensorReader and TensorRaw remain the raw
+// byte readers for types without a decoder.
 //
 // The K-quants are the hard ones, and they are hard for a specific reason. Q2_K
 // through Q6_K pack a 6-bit scale and a 6-bit minimum into 12 bytes, split across two

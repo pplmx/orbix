@@ -132,10 +132,10 @@ func (l *Loader) Tensor(name string) ([]float32, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Decodability is checked here rather than in tensorBytes, because two of that function's
-	// three callers do not decode: TensorReader hands back the raw bytes for a type this build
-	// has no decoder for, and that is a supported use -- I8 and F64 tensors are readable even
-	// though nothing here turns them into float32.
+	// Decodability is checked here rather than in tensorBytes, because not every caller decodes:
+	// TensorReader and TensorRaw hand back the raw bytes for a type this build has no decoder
+	// for, and that is a supported use -- I8 and F64 tensors are readable even though nothing
+	// here turns them into float32. TensorInto carries the same check for the same reason.
 	//
 	// It goes before the read. gguf knows the encoded length of 34 quantization formats and this
 	// package decodes 14, so without the check a tensor in one of the other 20 had its whole
@@ -186,6 +186,15 @@ func (l *Loader) TensorInto(name string, dst []float32) error {
 	nbytes, err := tensorBytes(ti)
 	if err != nil {
 		return err
+	}
+	// The same refusal as Tensor and at the same point: this entry point decodes, so a format
+	// with a known encoded length and no decoder in this build must fail before dataStart and
+	// the read, naming the tensor and the supported formats rather than leaving Decode to
+	// report only the type. TensorReader and TensorRaw stay the raw-bytes paths and do not
+	// carry this check.
+	if !Supported(ti.Type) {
+		return fmt.Errorf("quant: tensor %q has unsupported type %s: this build cannot "+
+			"decode it; it decodes %s", name, ti.Type, supportedList())
 	}
 	start, rerr := l.dataStart(ti, nbytes)
 	if rerr != nil {

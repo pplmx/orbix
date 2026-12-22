@@ -1275,6 +1275,49 @@ func TestTensorRefusesAnUndecodableTypeBeforeReading(t *testing.T) {
 	}
 }
 
+// TestTensorIntoRefusesAnUndecodableTypeBeforeReading pins the same refusal order as Tensor.
+//
+// TensorInto is documented as the allocation-free form of Tensor, but it checked the destination
+// size and sized the range before asking whether this build has a decoder. A Q8_1 tensor was read
+// into a buffer of its whole encoded length and only then refused by Decode, whose message does not
+// name the tensor. Moving the check ahead of dataStart and the read makes the refusal cost nothing
+// and names the tensor, the type and what the build can decode.
+func TestTensorIntoRefusesAnUndecodableTypeBeforeReading(t *testing.T) {
+	// Q8_1 is sized by gguf but has no decoder in this build. The data covers the whole encoded
+	// tensor, so the old code would get past dataStart and reach Decode; that is what makes the
+	// error text discriminate the order -- Decode's message does not name the tensor, and
+	// TensorInto's refusal does.
+	const n = 4096
+	path := writeModel(t, []gguf.TensorInfo{
+		{Name: "unsupported.weight", Dims: []uint64{n}, Type: gguf.Q8_1, Offset: 0},
+	}, make([]byte, n/32*40))
+
+	l, err := OpenLoader(path)
+	if err != nil {
+		t.Fatalf("OpenLoader: %v", err)
+	}
+	defer closeLoader(t, l)
+
+	dst := make([]float32, n)
+	err = l.TensorInto("unsupported.weight", dst)
+	if err == nil {
+		t.Fatal("TensorInto decoded a Q8_1 tensor")
+	}
+	for _, want := range []string{"unsupported.weight", "Q8_1", "cannot decode", "Q4_0"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %q; it has to name the tensor, the type, and what "+
+				"this build does support", err, want)
+		}
+	}
+	// The destination must be untouched by a refusal that happened before decoding, which is
+	// what makes this the same contract as Tensor rather than a silent partial write.
+	for i, v := range dst {
+		if v != 0 {
+			t.Fatalf("dst[%d] = %v after a refused read, want 0", i, v)
+		}
+	}
+}
+
 // TestPreloadStops covers what a caller can see when one tensor in a batch cannot be decoded: the
 // whole set is refused rather than a partial map returned.
 //

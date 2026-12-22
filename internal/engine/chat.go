@@ -122,15 +122,28 @@ type ChatRenderer struct {
 // NewChatRenderer reads tokenizer.chat_template from a GGUF file and compiles it.
 //
 // A model without a template, or with one using a construct outside the supported
-// subset, gets the neutral transcript and a reason. That is deliberate: a partially
+// subset, gets the neutral transcript and a reason. A tokenizer.chat_template or special-token
+// key that is present with the wrong type is refused instead: silently treating it as absent
+// would render a different prompt or drop a special token without reporting the corrupt file. That is deliberate: a partially
 // rendered template would produce a prompt that looks plausible and is wrong, while a
 // neutral transcript is merely less good than the model's own format.
 func NewChatRenderer(f *gguf.File) (*ChatRenderer, error) {
 	r := &ChatRenderer{}
-	r.bos, r.eos = specialPieceText(f, "tokenizer.ggml.bos_token_id"), specialPieceText(f, "tokenizer.ggml.eos_token_id")
+	bos, err := specialPieceText(f, "tokenizer.ggml.bos_token_id")
+	if err != nil {
+		return nil, err
+	}
+	eos, err := specialPieceText(f, "tokenizer.ggml.eos_token_id")
+	if err != nil {
+		return nil, err
+	}
+	r.bos, r.eos = bos, eos
 
-	src, ok := f.Get[string]("tokenizer.chat_template")
-	if !ok || strings.TrimSpace(src) == "" {
+	src, hasTemplate, err := engineMetadataValue[string](f, "tokenizer.chat_template")
+	if err != nil {
+		return nil, err
+	}
+	if !hasTemplate || strings.TrimSpace(src) == "" {
 		r.fallbackReason = "the model declares no tokenizer.chat_template"
 		return r, nil
 	}
@@ -327,15 +340,62 @@ func chatTools(specs []ToolSpec) []chat.Tool {
 //
 // A template interpolates bos_token as text rather than as an id, so the piece has to be
 // looked up in the vocabulary; getting it wrong prepends something the model reads as
-// content.
-func specialPieceText(f *gguf.File, key string) string {
-	id, ok := f.Get[int](key)
+// content. An absent id or an id past the vocabulary is the empty string -- that can happen
+// in a file converted with a different tokenizer and the renderer already falls back to the
+// neutral transcript. A key that is present with the wrong type is a different thing: Get
+// would report it as absent and the renderer would silently drop the piece, so it is an error
+// naming the key, stored type/value and target type.
+func specialPieceText(f *gguf.File, key string) (string, error) {
+	id, ok, err := engineMetadataValue[int](f, key)
+	if err != nil {
+		return "", err
+	}
 	if !ok || id < 0 {
-		return ""
+		return "", nil
 	}
-	pieces, ok := f.Strings("tokenizer.ggml.tokens")
+	pieces, ok, err := engineMetadataArray[string](f, "tokenizer.ggml.tokens")
+	if err != nil {
+		return "", err
+	}
 	if !ok || id >= len(pieces) {
-		return ""
+		return "", nil
 	}
-	return pieces[id]
+	return pieces[id], nil
+}
+
+// engineMetadataValue reads key as T and separates "absent" from "present but unreadable".
+//
+// File.Get collapses both into ok=false, which would make a wrong-typed key look like an absent
+// optional one. The error names the key, its stored type and value, and the type needed.
+func engineMetadataValue[T gguf.Scalar](f *gguf.File, key string) (T, bool, error) {
+	var zero T
+	v, ok := f.Lookup(key)
+	if !ok {
+		return zero, false, nil
+	}
+	out, ok := f.Get[T](key)
+	if !ok {
+		return zero, false, fmt.Errorf("engine: %s is %s (%s), which cannot be read as %T",
+			key, v.Type, v, zero)
+	}
+	return out, true, nil
+}
+
+// engineMetadataArray is engineMetadataValue for an array key.
+func engineMetadataArray[T gguf.Scalar](f *gguf.File, key string) ([]T, bool, error) {
+	var zero T
+	v, ok := f.Lookup(key)
+	if !ok {
+		return nil, false, nil
+	}
+	if v.Type != gguf.TypeArray {
+		return nil, false, fmt.Errorf("engine: %s is %s (%s), which cannot be read as []%T",
+			key, v.Type, v, zero)
+	}
+	out, ok := f.GetArray[T](key)
+	if !ok {
+		return nil, false, fmt.Errorf("engine: %s is %s (%s), which cannot be read as []%T",
+			key, v.ElemType, v, zero)
+	}
+	return out, true, nil
 }

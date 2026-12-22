@@ -286,8 +286,8 @@ func TestSpecialPieceTextEmptyPaths(t *testing.T) {
 		f := buildFileWithMeta([]kvPair{
 			{name: "tokenizer.ggml.tokens", kind: gguf.TypeArray, strs: []string{"<s>", "</s>"}},
 		})
-		if got := specialPieceText(f, "tokenizer.ggml.bos_token_id"); got != "" {
-			t.Errorf("specialPieceText without the key = %q, want empty", got)
+		if got, err := specialPieceText(f, "tokenizer.ggml.bos_token_id"); err != nil || got != "" {
+			t.Errorf("specialPieceText without the key = %q, %v, want empty and nil", got, err)
 		}
 	})
 
@@ -296,8 +296,8 @@ func TestSpecialPieceTextEmptyPaths(t *testing.T) {
 			{name: "tokenizer.ggml.tokens", kind: gguf.TypeArray, strs: []string{"<s>", "</s>"}},
 			{name: "tokenizer.ggml.bos_token_id", kind: gguf.TypeUint32, num: 99},
 		})
-		if got := specialPieceText(f, "tokenizer.ggml.bos_token_id"); got != "" {
-			t.Errorf("specialPieceText for id 99 of 2 = %q, want empty", got)
+		if got, err := specialPieceText(f, "tokenizer.ggml.bos_token_id"); err != nil || got != "" {
+			t.Errorf("specialPieceText for id 99 of 2 = %q, %v, want empty and nil", got, err)
 		}
 	})
 
@@ -305,8 +305,8 @@ func TestSpecialPieceTextEmptyPaths(t *testing.T) {
 		f := buildFileWithMeta([]kvPair{
 			{name: "tokenizer.ggml.bos_token_id", kind: gguf.TypeUint32, num: 0},
 		})
-		if got := specialPieceText(f, "tokenizer.ggml.bos_token_id"); got != "" {
-			t.Errorf("specialPieceText without a vocabulary = %q, want empty", got)
+		if got, err := specialPieceText(f, "tokenizer.ggml.bos_token_id"); err != nil || got != "" {
+			t.Errorf("specialPieceText without a vocabulary = %q, %v, want empty and nil", got, err)
 		}
 	})
 
@@ -315,10 +315,72 @@ func TestSpecialPieceTextEmptyPaths(t *testing.T) {
 			{name: "tokenizer.ggml.tokens", kind: gguf.TypeArray, strs: []string{"<s>", "</s>"}},
 			{name: "tokenizer.ggml.bos_token_id", kind: gguf.TypeUint32, num: 0},
 		})
-		if got := specialPieceText(f, "tokenizer.ggml.bos_token_id"); got != "<s>" {
-			t.Errorf("specialPieceText for id 0 = %q, want %q", got, "<s>")
+		if got, err := specialPieceText(f, "tokenizer.ggml.bos_token_id"); err != nil || got != "<s>" {
+			t.Errorf("specialPieceText for id 0 = %q, %v, want %q and nil", got, err, "<s>")
 		}
 	})
+}
+
+// TestNewChatRendererRejectsWrongTypedMetadata covers the tokenizer keys the renderer reads.
+//
+// A non-string tokenizer.chat_template used to read as "no template", and a string bos/eos id or
+// tokens array as an absent piece: the renderer quietly fell back or rendered blank special
+// tokens, hiding a corrupt file. Each bad value now names the key, its stored type and value and
+// the type the renderer needs.
+func TestNewChatRendererRejectsWrongTypedMetadata(t *testing.T) {
+	t.Run("template as an array", func(t *testing.T) {
+		_, err := NewChatRenderer(buildFileWithMeta([]kvPair{
+			{name: "tokenizer.chat_template", kind: gguf.TypeArray, strs: []string{"{{ x }}"}},
+		}))
+		if err == nil {
+			t.Fatal("NewChatRenderer accepted a non-string tokenizer.chat_template")
+		}
+		for _, want := range []string{"tokenizer.chat_template", "array", "string"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not name %q", err, want)
+			}
+		}
+	})
+
+	t.Run("bos id as a string", func(t *testing.T) {
+		_, err := NewChatRenderer(buildFileWithMeta([]kvPair{
+			{name: "tokenizer.ggml.tokens", kind: gguf.TypeArray, strs: []string{"<s>", "</s>"}},
+			{name: "tokenizer.ggml.bos_token_id", kind: gguf.TypeString, str: "zero"},
+		}))
+		if err == nil {
+			t.Fatal("NewChatRenderer accepted a string bos_token_id")
+		}
+		for _, want := range []string{"tokenizer.ggml.bos_token_id", "string", "zero", "int"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not name %q", err, want)
+			}
+		}
+	})
+
+	t.Run("tokens as a string", func(t *testing.T) {
+		_, err := NewChatRenderer(buildFileWithMeta([]kvPair{
+			{name: "tokenizer.ggml.tokens", kind: gguf.TypeString, str: "not-a-vocabulary"},
+			{name: "tokenizer.ggml.bos_token_id", kind: gguf.TypeUint32, num: 0},
+		}))
+		if err == nil {
+			t.Fatal("NewChatRenderer accepted a string tokenizer.ggml.tokens")
+		}
+		for _, want := range []string{"tokenizer.ggml.tokens", "string", "[]string"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not name %q", err, want)
+			}
+		}
+	})
+
+	// A well-formed file still loads: the refusal is about the stored types, not about reading
+	// these keys at all.
+	if _, err := NewChatRenderer(buildFileWithMeta([]kvPair{
+		{name: "tokenizer.ggml.tokens", kind: gguf.TypeArray, strs: []string{"<s>", "</s>"}},
+		{name: "tokenizer.ggml.bos_token_id", kind: gguf.TypeUint32, num: 0},
+		{name: "tokenizer.chat_template", kind: gguf.TypeString, str: "{{ messages[0].content }}"},
+	})); err != nil {
+		t.Fatalf("NewChatRenderer refused a well-formed file: %v", err)
+	}
 }
 
 // TestNilChatRendererPredicates covers the three predicates on a nil renderer.

@@ -2654,6 +2654,121 @@ func TestANegativeExpertCountNamesItself(t *testing.T) {
 	}
 }
 
+// TestRopeScalingFactorIsTheInverseFreqScale covers the newer key that names the same scaling
+// as rope.scale_linear. llama.cpp stores rope.scaling.factor and then keeps
+// rope_freq_scale_train = 1/factor, while the old key's value is both: reading the new key as
+// another multiplier would apply a context-extension scale in the wrong direction. The newer key
+// wins when both are present, and a zero means the default of one, matching llama.cpp.
+func TestRopeScalingFactorIsTheInverseFreqScale(t *testing.T) {
+	base := defaultTiny()
+	load := func(t *testing.T, kvs ...kv) (Config, error) {
+		t.Helper()
+		f, err := gguf.Read(bytes.NewReader(buildFile(append(base.kvs(), kvs...), base.tensors(), nil)))
+		if err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+		return LoadConfig(f)
+	}
+	t.Run("factor 4 halves the frequency", func(t *testing.T) {
+		cfg, err := load(t, kv{"llama.rope.scaling.factor", f32Val(4)})
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if cfg.RopeScale != 0.25 {
+			t.Errorf("RopeScale = %v, want 0.25 for factor 4", cfg.RopeScale)
+		}
+	})
+	t.Run("factor wins over the legacy key", func(t *testing.T) {
+		cfg, err := load(t,
+			kv{"llama.rope.scaling.factor", f32Val(2)},
+			kv{"llama.rope.scale_linear", f32Val(8)},
+		)
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if cfg.RopeScale != 0.5 {
+			t.Errorf("RopeScale = %v, want 0.5: the new key must win over scale_linear", cfg.RopeScale)
+		}
+	})
+	t.Run("zero factor keeps the default", func(t *testing.T) {
+		cfg, err := load(t, kv{"llama.rope.scaling.factor", f32Val(0)})
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if cfg.RopeScale != 1 {
+			t.Errorf("RopeScale = %v, want 1 for a zero factor", cfg.RopeScale)
+		}
+	})
+	t.Run("non-finite factor is refused", func(t *testing.T) {
+		for _, value := range []float32{float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1))} {
+			_, err := load(t, kv{"llama.rope.scaling.factor", f32Val(value)})
+			if err == nil {
+				t.Fatalf("LoadConfig accepted rope.scaling.factor = %v", value)
+			}
+			for _, want := range []string{"rope.scaling.factor", fmt.Sprint(value)} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not name %q", err, want)
+				}
+			}
+		}
+	})
+	t.Run("type none ignores any scale", func(t *testing.T) {
+		cfg, err := load(t,
+			kv{"llama.rope.scaling.type", strVal("none")},
+			kv{"llama.rope.scaling.factor", f32Val(4)},
+		)
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if cfg.RopeScale != 1 {
+			t.Errorf("RopeScale = %v, want 1: scaling type none means never scale", cfg.RopeScale)
+		}
+	})
+	t.Run("type none still refuses a non-finite factor", func(t *testing.T) {
+		if _, err := load(t,
+			kv{"llama.rope.scaling.type", strVal("none")},
+			kv{"llama.rope.scaling.factor", f32Val(float32(math.NaN()))},
+		); err == nil {
+			t.Fatal("LoadConfig accepted a non-finite factor under scaling type none")
+		} else if !strings.Contains(err.Error(), "rope.scaling.factor") {
+			t.Errorf("error %q does not name the factor", err)
+		}
+	})
+	t.Run("wrong type names the key", func(t *testing.T) {
+		_, err := load(t, kv{"llama.rope.scaling.factor", strVal("four")})
+		if err == nil {
+			t.Fatal("LoadConfig accepted a string rope.scaling.factor")
+		}
+		for _, want := range []string{"rope.scaling.factor", "string", "four"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not name %q", err, want)
+			}
+		}
+	})
+	t.Run("negative factor is refused", func(t *testing.T) {
+		_, err := load(t, kv{"llama.rope.scaling.factor", f32Val(-2)})
+		if err == nil {
+			t.Fatal("LoadConfig accepted a negative rope.scaling.factor")
+		}
+		for _, want := range []string{"rope.scaling.factor", "-2", "positive"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not name %q", err, want)
+			}
+		}
+	})
+	t.Run("tiny factor cannot overflow the scale", func(t *testing.T) {
+		_, err := load(t, kv{"llama.rope.scaling.factor", f32Val(1e-45)})
+		if err == nil {
+			t.Fatal("LoadConfig accepted a factor whose reciprocal overflows")
+		}
+		for _, want := range []string{"rope.scaling.factor", "overflows"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not name %q", err, want)
+			}
+		}
+	})
+}
+
 // TestRopeScalingTypeSpellings pins which values of rope.scaling.type a file may carry.
 //
 // An empty string means the key says nothing and is ignored, as "linear" and "none" are: only a

@@ -103,7 +103,9 @@ type Config struct {
 	RopeFreqs []float32
 
 	// RopeScale scales the rotation frequency. Some fine-tunes set it below 1
-	// to extend the usable context; the default is 1.
+	// to extend the usable context; the default is 1. It is the value of
+	// rope.scale_linear, or the reciprocal of rope.scaling.factor when that
+	// newer key is present.
 	RopeScale float32
 
 	// WindowLen is how many recent positions attention may read, or 0 for no limit.
@@ -549,8 +551,52 @@ func (p configParser) rotation(cfg *Config) error {
 		}
 		cfg.RopeBaseSWA = v
 	}
+	// The scaling type is read first because "none" means never scale: llama.cpp forces
+	// freq_scale back to 1 in that case, even when a factor key is present. Any scheme other
+	// than the linear one changes the rotation itself and is refused rather than ignored,
+	// since a model trained with one produces plausible but wrong text under the plain rotation.
+	scalingType := ""
+	if t, ok, err := metadataValue[string](f, arch+".rope.scaling.type"); err != nil {
+		return err
+	} else if ok {
+		scalingType = t
+	}
+	if scalingType != "" && scalingType != "linear" && scalingType != "none" {
+		return fmt.Errorf("llama: unsupported rope scaling type %q", scalingType)
+	}
+
 	cfg.RopeScale = 1
-	if v, ok, err := metadataValue[float32](f, arch+".rope.scale_linear"); err != nil {
+	// llama.cpp reads rope.scaling.factor first and falls back to the older rope.scale_linear
+	// only when the newer key is absent. The new key is the context-extension factor, while
+	// the frequency scale the rotation uses is its inverse: factor 2 puts positions half as
+	// far apart, not twice as far. Skipping the new key silently left factor-scaled models on
+	// the plain rotation.
+	factor, hasFactor, err := metadataValue[float32](f, arch+".rope.scaling.factor")
+	if err != nil {
+		return err
+	}
+	if hasFactor {
+		// llama.cpp maps an explicit zero to the default of one; keep that compatibility
+		// rather than refusing a value that means "unscaled" in existing files.
+		if math.IsNaN(float64(factor)) || math.IsInf(float64(factor), 0) {
+			return fmt.Errorf("llama: rope.scaling.factor %v is not a finite number", factor)
+		}
+		if factor != 0 {
+			if factor < 0 {
+				return fmt.Errorf("llama: rope.scaling.factor %v must be positive; a negative "+
+					"factor reverses the rotation direction", factor)
+			}
+			scale := float32(1 / factor)
+			// A tiny positive factor overflows the reciprocal to +Inf, which would make every
+			// cos and sin NaN; refusing it keeps the same contract as the non-finite check.
+			if math.IsInf(float64(scale), 0) {
+				return fmt.Errorf("llama: rope.scaling.factor %v overflows its frequency scale "+
+					"%v; a factor below %v is not representable as a float32 rotation", factor,
+					scale, float32(1/math.MaxFloat32))
+			}
+			cfg.RopeScale = scale
+		}
+	} else if v, ok, err := metadataValue[float32](f, arch+".rope.scale_linear"); err != nil {
 		return err
 	} else if ok {
 		// A zero or negative scale keeps the default, which is this key's documented
@@ -570,15 +616,11 @@ func (p configParser) rotation(cfg *Config) error {
 			cfg.RopeScale = v
 		}
 	}
-	// Any scaling scheme other than the linear one changes the rotation itself.
-	// Refusing is the honest option: applying the plain rotation to a
-	// YaRN-trained model produces plausible but wrong text instead of an error.
-	if t, ok, err := metadataValue[string](f, arch+".rope.scaling.type"); err != nil {
-		return err
-	} else if ok && t != "" && t != "linear" && t != "none" {
-		return fmt.Errorf("llama: unsupported rope scaling type %q", t)
+	// Read through the factor/scale keys first so a present-but-unreadable value is still
+	// reported, then let "none" force the unscaled rotation as llama.cpp does.
+	if scalingType == "none" {
+		cfg.RopeScale = 1
 	}
-
 	return nil
 }
 

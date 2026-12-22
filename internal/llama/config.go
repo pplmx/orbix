@@ -391,14 +391,38 @@ type configParser struct {
 	spec archSpec
 }
 
+// metadataValue reads key as T and separates "absent" from "present but unreadable".
+//
+// File.Get collapses both into ok=false. A key that is present with a string where a number is
+// expected, or with a number that int cannot hold, would then silently fall back to a derived
+// default or be ignored, and the model would load as something the file never described. The
+// error names the key, its stored type and value so the corrupt entry is findable.
+func metadataValue[T gguf.Scalar](f *gguf.File, key string) (T, bool, error) {
+	var zero T
+	v, ok := f.Lookup(key)
+	if !ok {
+		return zero, false, nil
+	}
+	out, ok := f.Get[T](key)
+	if !ok {
+		return zero, false, fmt.Errorf("llama: %s is %s (%s), which cannot be read as %T",
+			key, v.Type, v, zero)
+	}
+	return out, true, nil
+}
+
 // get reads a required positive integer, naming the key as the file spells it.
 func (p configParser) get(name string) (int, error) {
-	v, ok := p.file.Get[int](p.arch + "." + name)
+	key := p.arch + "." + name
+	v, ok, err := metadataValue[int](p.file, key)
+	if err != nil {
+		return 0, err
+	}
 	if !ok {
-		return 0, fmt.Errorf("llama: missing %s.%s", p.arch, name)
+		return 0, fmt.Errorf("llama: missing %s", key)
 	}
 	if v <= 0 {
-		return 0, fmt.Errorf("llama: %s.%s = %d, must be positive", p.arch, name, v)
+		return 0, fmt.Errorf("llama: %s = %d, must be positive", key, v)
 	}
 	return v, nil
 }
@@ -433,7 +457,9 @@ func (p configParser) headGeometry(cfg *Config) error {
 	arch, f := p.arch, p.file
 	// GQA models list fewer KV heads than query heads. When the key is absent
 	// the model is multi-head, which is the same thing with equal counts.
-	if kv, ok := f.Get[int](arch + ".attention.head_count_kv"); ok {
+	if kv, ok, err := metadataValue[int](f, arch+".attention.head_count_kv"); err != nil {
+		return err
+	} else if ok {
 		if kv <= 0 {
 			return fmt.Errorf("llama: %s.attention.head_count_kv = %d, must be positive", arch, kv)
 		}
@@ -450,7 +476,9 @@ func (p configParser) headGeometry(cfg *Config) error {
 	// that states key_length overrides the derived value, and the tensor shapes below then
 	// validate the result.
 	cfg.HeadDim = cfg.Hidden / cfg.Heads
-	if v, ok := f.Get[int](arch + ".attention.key_length"); ok {
+	if v, ok, err := metadataValue[int](f, arch+".attention.key_length"); err != nil {
+		return err
+	} else if ok {
 		if v <= 0 || v > cfg.Hidden {
 			return fmt.Errorf("llama: %s.attention.key_length = %d, outside (0, %d]",
 				arch, v, cfg.Hidden)
@@ -460,7 +488,9 @@ func (p configParser) headGeometry(cfg *Config) error {
 	// One width for q, k and v is what the rest of the package assumes, so a file that asks for
 	// different key and value widths is refused rather than half-supported: the attention
 	// output would be assembled from the wrong slice of the wrong length.
-	if v, ok := f.Get[int](arch + ".attention.value_length"); ok && v != cfg.HeadDim {
+	if v, ok, err := metadataValue[int](f, arch+".attention.value_length"); err != nil {
+		return err
+	} else if ok && v != cfg.HeadDim {
 		return fmt.Errorf("llama: %s.attention.value_length = %d, but key_length is %d; "+
 			"equal widths are the only shape this package implements", arch, v, cfg.HeadDim)
 	}
@@ -475,7 +505,9 @@ func (p configParser) headGeometry(cfg *Config) error {
 func (p configParser) rotation(cfg *Config) error {
 	arch, f := p.arch, p.file
 	cfg.RopeDim = cfg.HeadDim
-	if v, ok := f.Get[int](arch + ".rope.dimension_count"); ok {
+	if v, ok, err := metadataValue[int](f, arch+".rope.dimension_count"); err != nil {
+		return err
+	} else if ok {
 		if v <= 0 || v > cfg.HeadDim {
 			return fmt.Errorf("llama: rope.dimension_count %d outside (0, %d]", v, cfg.HeadDim)
 		}
@@ -487,7 +519,9 @@ func (p configParser) rotation(cfg *Config) error {
 	}
 
 	cfg.RopeBase = 10000
-	if v, ok := f.Get[float32](arch + ".rope.freq_base"); ok {
+	if v, ok, err := metadataValue[float32](f, arch+".rope.freq_base"); err != nil {
+		return err
+	} else if ok {
 		// "v <= 0" is false for NaN, so a NaN base passed this guard and became the
 		// exponent's base: thetaScale was NaN, so every cos and sin past position 0 was
 		// NaN. +Inf also passed, and it is the quieter of the two -- every frequency
@@ -504,7 +538,9 @@ func (p configParser) rotation(cfg *Config) error {
 	if p.spec.swaRopeBase > 0 {
 		cfg.RopeBaseSWA = p.spec.swaRopeBase
 	}
-	if v, ok := f.Get[float32](arch + ".rope.freq_base_swa"); ok {
+	if v, ok, err := metadataValue[float32](f, arch+".rope.freq_base_swa"); err != nil {
+		return err
+	} else if ok {
 		// Same guards as the global base, and for the same reasons: a NaN or +Inf base is not
 		// caught by a "<= 0" test, and either one turns every rotation past position 0 into NaN
 		// or into a constant. Named here rather than left to produce gibberish.
@@ -514,7 +550,9 @@ func (p configParser) rotation(cfg *Config) error {
 		cfg.RopeBaseSWA = v
 	}
 	cfg.RopeScale = 1
-	if v, ok := f.Get[float32](arch + ".rope.scale_linear"); ok {
+	if v, ok, err := metadataValue[float32](f, arch+".rope.scale_linear"); err != nil {
+		return err
+	} else if ok {
 		// A zero or negative scale keeps the default, which is this key's documented
 		// behaviour: scaling by zero would collapse every position onto one, and the schema
 		// has no value that means "off", so a non-positive one is read as absent.
@@ -535,7 +573,9 @@ func (p configParser) rotation(cfg *Config) error {
 	// Any scaling scheme other than the linear one changes the rotation itself.
 	// Refusing is the honest option: applying the plain rotation to a
 	// YaRN-trained model produces plausible but wrong text instead of an error.
-	if t, ok := f.Get[string](arch + ".rope.scaling.type"); ok && t != "" && t != "linear" && t != "none" {
+	if t, ok, err := metadataValue[string](f, arch+".rope.scaling.type"); err != nil {
+		return err
+	} else if ok && t != "" && t != "linear" && t != "none" {
 		return fmt.Errorf("llama: unsupported rope scaling type %q", t)
 	}
 
@@ -556,13 +596,19 @@ func (p configParser) experts(cfg *Config) error {
 	// "missing ffn_gate.weight" for a file whose real problem is one key. Measured 2026-12-10:
 	// `expert_count = -1` on an otherwise dense fixture loads, and the error that eventually
 	// arrives names a tensor nobody asked about.
-	if v, ok := f.Get[int](arch + ".expert_count"); ok && v < 0 {
-		return fmt.Errorf("llama: %s.expert_count = %d, which is not a number of experts", arch, v)
+	if v, ok, err := metadataValue[int](f, arch+".expert_count"); err != nil {
+		return err
+	} else if ok {
+		if v < 0 {
+			return fmt.Errorf("llama: %s.expert_count = %d, which is not a number of experts", arch, v)
+		}
+		if v > 0 {
+			cfg.Experts = v
+		}
 	}
-	if v, ok := f.Get[int](arch + ".expert_count"); ok && v > 0 {
-		cfg.Experts = v
-	}
-	if v, ok := f.Get[int](arch + ".expert_used_count"); ok && v > 0 {
+	if v, ok, err := metadataValue[int](f, arch+".expert_used_count"); err != nil {
+		return err
+	} else if ok && v > 0 {
 		cfg.ExpertUsed = v
 		// A file that routes to more experts than it has is corrupt, and the failure is
 		// silent without this check: selectExperts clamps k to the router's width, so a
@@ -608,7 +654,9 @@ func (p configParser) window(cfg *Config) error {
 	// spanRows call per head, which is why it is noted rather than guarded -- a file that
 	// writes the key as uint32 0xFFFFFFFF loads with WindowLen 4294967295 and attends
 	// normally.
-	if v, ok := f.Get[int](arch + ".attention.sliding_window"); ok && v > 0 {
+	if v, ok, err := metadataValue[int](f, arch+".attention.sliding_window"); err != nil {
+		return err
+	} else if ok && v > 0 {
 		cfg.WindowLen = v
 	} else if p.spec.defaultWindow > 0 {
 		// No window key: the architecture's own window, which for Gemma 2 is 4096 and is part of
@@ -627,7 +675,10 @@ func (p configParser) window(cfg *Config) error {
 		{"attn_logit_softcapping", &cfg.AttnSoftcap},
 		{"final_logit_softcapping", &cfg.FinalSoftcap},
 	} {
-		v, ok := f.Get[float32](arch + "." + capKey.name)
+		v, ok, err := metadataValue[float32](f, arch+"."+capKey.name)
+		if err != nil {
+			return err
+		}
 		if !ok {
 			continue
 		}
@@ -660,7 +711,9 @@ func (p configParser) window(cfg *Config) error {
 	}
 
 	cfg.RMSNormEps = 1e-5
-	if v, ok := f.Get[float32](arch + ".attention.layer_norm_rms_epsilon"); ok {
+	if v, ok, err := metadataValue[float32](f, arch+".attention.layer_norm_rms_epsilon"); err != nil {
+		return err
+	} else if ok {
 		// Same gap as freq_base: a NaN epsilon is not "<= 0" and reached the norm, where
 		// every output became NaN. A zero epsilon is already refused by the range check.
 		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) || v <= 0 {
@@ -760,7 +813,9 @@ func (p configParser) localLayers(cfg *Config) error {
 				"entries for %d layers", arch, len(pattern), cfg.Layers)
 		}
 		cfg.LocalLayers = pattern
-	} else if n, ok := f.Get[int](arch + ".attention.sliding_window_pattern"); ok {
+	} else if n, ok, err := metadataValue[int](f, arch+".attention.sliding_window_pattern"); err != nil {
+		return err
+	} else if ok {
 		if n < 0 {
 			return fmt.Errorf("llama: %s.attention.sliding_window_pattern = %d, must "+
 				"not be negative", arch, n)
@@ -867,10 +922,14 @@ func (p configParser) vocabulary(cfg *Config) error {
 	// one, because they belong to the vocabulary rather than to the block
 	// structure.
 	cfg.EOSID, cfg.BOSID = -1, -1
-	if v, ok := f.Get[int]("tokenizer.ggml.eos_token_id"); ok {
+	if v, ok, err := metadataValue[int](f, "tokenizer.ggml.eos_token_id"); err != nil {
+		return err
+	} else if ok {
 		cfg.EOSID = v
 	}
-	if v, ok := f.Get[int]("tokenizer.ggml.bos_token_id"); ok {
+	if v, ok, err := metadataValue[int](f, "tokenizer.ggml.bos_token_id"); err != nil {
+		return err
+	} else if ok {
 		cfg.BOSID = v
 	}
 

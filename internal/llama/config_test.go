@@ -1274,6 +1274,94 @@ func TestBlockCountIsBoundedByTensorCount(t *testing.T) {
 	}
 }
 
+// TestConfigRejectsUnreadableIntegerMetadata covers the optional and required integer keys
+// whose Get[int] lookup used to treat "present but wrong type" or "too large for int" the same
+// as "absent". A string value or a uint64 above MaxInt then silently fell back to a derived
+// default or was ignored, so a corrupt file loaded as a different model instead of failing at
+// the key that was wrong. The error names the key, the type and the value.
+func TestConfigRejectsUnreadableIntegerMetadata(t *testing.T) {
+	c := defaultTiny()
+	exists := func(key string) bool {
+		for _, e := range c.kvs() {
+			if e.key == key {
+				return true
+			}
+		}
+		return false
+	}
+	cases := []struct {
+		name  string
+		key   string
+		value gguf.Value
+	}{
+		{"required dimension as string", "llama.embedding_length", strVal("eight")},
+		{"kv heads as string", "llama.attention.head_count_kv", strVal("two")},
+		{"key length as string", "llama.attention.key_length", strVal("four")},
+		{"value length as string", "llama.attention.value_length", strVal("four")},
+		{"rope dim as string", "llama.rope.dimension_count", strVal("four")},
+		{"rope dim too large for int", "llama.rope.dimension_count",
+			gguf.Value{Type: gguf.TypeUint64, Uint: 1 << 63}},
+		{"expert count as string", "llama.expert_count", strVal("four")},
+		{"expert used count as string", "llama.expert_used_count", strVal("two")},
+		{"sliding window as string", "llama.attention.sliding_window", strVal("large")},
+		{"sliding pattern as string", "llama.attention.sliding_window_pattern", strVal("alternating")},
+		{"rope base as string", "llama.rope.freq_base", strVal("big")},
+		{"rope scale as string", "llama.rope.scale_linear", strVal("half")},
+		{"norm epsilon as string", "llama.attention.layer_norm_rms_epsilon", strVal("tiny")},
+		{"attention softcap as string", "llama.attn_logit_softcapping", strVal("cap")},
+		{"rope scaling type as integer", "llama.rope.scaling.type", u32Val(1)},
+		{"eos token id as string", "tokenizer.ggml.eos_token_id", strVal("two")},
+		{"bos token id as string", "tokenizer.ggml.bos_token_id", strVal("one")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kvs := c.kvs()
+			if exists(tc.key) {
+				kvs = replaceKey(kvs, tc.key, tc.value)
+			} else {
+				kvs = append(kvs, kv{tc.key, tc.value})
+			}
+			f, err := gguf.Read(bytes.NewReader(buildFile(kvs, c.tensors(), nil)))
+			if err != nil {
+				t.Fatalf("Read: %v", err)
+			}
+			_, err = LoadConfig(f)
+			if err == nil {
+				t.Fatalf("LoadConfig accepted %s = %s", tc.key, tc.value)
+			}
+			for _, want := range []string{tc.key, tc.value.Type.String(), tc.value.String()} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not name %q", err, want)
+				}
+			}
+		})
+	}
+
+	// The unchanged fixture still loads, so the refusals are about the bad values rather than
+	// about how the keys are read now.
+	f, err := gguf.Read(bytes.NewReader(buildFile(c.kvs(), c.tensors(), nil)))
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if _, err := LoadConfig(f); err != nil {
+		t.Fatalf("LoadConfig refused the unchanged fixture: %v", err)
+	}
+
+	// A representable value stored as another integer type is still read: Get's numeric
+	// conversion is intentional, and this rejects only values that cannot be converted at all.
+	kvs := replaceKey(c.kvs(), "llama.attention.head_count_kv",
+		gguf.Value{Type: gguf.TypeUint64, Uint: 2})
+	f, err = gguf.Read(bytes.NewReader(buildFile(kvs, c.tensors(), nil)))
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if cfg, err := LoadConfig(f); err != nil {
+		t.Fatalf("LoadConfig refused a uint64 KV-head count it can convert: %v", err)
+	} else if cfg.KVHeads != 2 {
+		t.Errorf("KVHeads = %d, want 2", cfg.KVHeads)
+	}
+}
+
 // TestConfigStringVariants covers the two flags Config.String appends.
 //
 // The summary is the first thing a user reads -- bench and serve both print it -- and it is where

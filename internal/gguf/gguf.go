@@ -555,6 +555,10 @@ func (f *File) Lookup(key string) (Value, bool) {
 // checked, so a uint64 that does not fit in a uint32 reports false instead of
 // wrapping.
 //
+// A failure reports the key as absent, whether it is missing or holds a value that cannot be
+// converted. A caller that has to tell a corrupt entry from a missing one inspects Lookup
+// first, or checks that Get fails only when the key exists.
+//
 // What "checked" means differs between the two families, and the difference is
 // deliberate. An integer destination is refused when the value does not fit, so
 // nothing is ever rounded away. A float destination is refused only when the value

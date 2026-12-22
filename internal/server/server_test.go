@@ -5704,7 +5704,8 @@ func TestChatRendersToolSignaturesIntoThePrompt(t *testing.T) {
 func TestChatParsesToolCallsOutOfTheReply(t *testing.T) {
 	// The template ends with an assistant prefix that opens the marker, so the model's
 	// completion is the object between the tags and the close marker comes after it.
-	const tmpl = `{%- for m in messages %}{{ m.content }}{% endfor %}assistant:<tool_call>{{ '' }}`
+	const tmpl = `{%- if tools %}TOOLS{% endif %}` +
+		`{%- for m in messages %}{{ m.content }}{% endfor %}assistant:<tool_call>{{ '' }}`
 	srv := newTestServerWithTemplate(t, tmpl, Config{})
 
 	// The parser is exercised directly as well, because the fixture's completion is not
@@ -10316,6 +10317,45 @@ func TestChatRenderRefusalNamesTheFieldAtFault(t *testing.T) {
 	if env.Error.Param != "tools" {
 		t.Errorf("param = %q, want tools when the model has no usable template (message %q)",
 			env.Error.Param, env.Error.Message)
+	}
+}
+
+// TestChatRefusesToolsTheTemplateNeverReads is the handler half of the tools guard.
+//
+// A template that parses but never names `tools` cannot print the signatures, so accepting the
+// list would answer a request as though the model had never been told the tools exist. The
+// refusal names the tools field (not chat_template_kwargs) through a *engine.ToolsRefusal.
+func TestChatRefusesToolsTheTemplateNeverReads(t *testing.T) {
+	const tmpl = `{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}`
+	srv := newTestServerWithTemplate(t, tmpl, Config{})
+	const tool = `{"type": "function", "function": {"name": "f"}}`
+	resp := post(t, srv.Handler(), "/v1/chat/completions",
+		`{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"tools":[`+tool+`]}`)
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", resp.StatusCode, readBody(t, resp))
+	}
+	env := decodeBody[errorBody](t, resp)
+	if env.Error.Param != "tools" {
+		t.Errorf("param = %q, want tools", env.Error.Param)
+	}
+	if env.Error.Code != "unsupported_parameter" {
+		t.Errorf("code = %q, want unsupported_parameter", env.Error.Code)
+	}
+	for _, want := range []string{"tools", "never reads", "reach no prompt"} {
+		if !strings.Contains(env.Error.Message, want) {
+			t.Errorf("message %q does not mention %q", env.Error.Message, want)
+		}
+	}
+	if strings.Contains(env.Error.Message, "engine:") {
+		t.Errorf("message %q names an internal package", env.Error.Message)
+	}
+	// The same request without tools is served, so the refusal is about the tools.
+	ok := post(t, srv.Handler(), "/v1/chat/completions",
+		`{"messages":[{"role":"user","content":"hi"}],"max_tokens":1}`)
+	_ = ok.Body.Close()
+	if ok.StatusCode != http.StatusOK {
+		t.Errorf("a request without tools was refused with status %d", ok.StatusCode)
 	}
 }
 

@@ -241,12 +241,24 @@ func (r *ChatRenderer) RenderWith(turns []Turn, vars map[string]any) (string, er
 	return r.RenderConversation(turns, nil, vars)
 }
 
+// ToolsRefusal is returned by ChatRenderer.RenderConversation when the declared tools list
+// cannot reach the prompt: the model has no usable template, or its template never reads the
+// tools list. The message is written for the API caller and carries no package prefix; server
+// code checks for this type with errors.As to attribute the refusal to the tools field rather
+// than to the template variables it also renders.
+type ToolsRefusal struct{ reason string }
+
+// Error returns the caller-facing refusal.
+func (e *ToolsRefusal) Error() string { return e.reason }
+
 // RenderConversation renders a conversation that may declare tools.
 //
 // Tools are separate from vars because they are not a template variable a caller gets to set:
 // they are the list the request declared, and internal/chat binds them as `tools` so a template's
 // tool-calling branch can print each signature. A model without a usable template has nowhere to
-// put them, and that is refused rather than dropped -- see the caller.
+// put them, and that is refused rather than dropped -- see the caller. A template that never
+// reads the tools list is refused too: accepting the list would answer a request that declared
+// tools with a model that was never told they exist.
 func (r *ChatRenderer) RenderConversation(turns []Turn, tools []ToolSpec, vars map[string]any) (string, error) {
 	if len(tools) > 0 && (r == nil || r.tmpl == nil) {
 		// No "engine:" prefix, for the reason the vars branch below spells out: the server turns
@@ -254,9 +266,20 @@ func (r *ChatRenderer) RenderConversation(turns []Turn, tools []ToolSpec, vars m
 		// response naming an internal package. Measured before this was removed, a tools refusal
 		// read "engine: cannot declare tools, ..." while every other refusal in the same envelope
 		// read as a sentence about the request.
-		return "", fmt.Errorf("cannot declare tools, because this model declares no chat " +
+		return "", &ToolsRefusal{reason: "cannot declare tools, because this model declares no chat " +
 			"template this project can evaluate; its calls would reach no prompt and the model " +
-			"would answer as though it had never been told the tools exist")
+			"would answer as though it had never been told the tools exist"}
+	}
+	if len(tools) > 0 && !r.tmpl.Reads("tools") {
+		// Same refusal as chat_template_kwargs gets for a name the template never reads, and for
+		// the same reason: a tools list that reaches no prompt is a request whose effect the
+		// caller will look for in the reply and not find. Static, so a template that reads tools
+		// only inside a branch still accepts the list. Checked before the variables so a request
+		// with both a bad tools list and a bad variable is reported as the tools refusal, which
+		// is what the renderer checks first.
+		return "", &ToolsRefusal{reason: "this model's chat template never reads \"tools\", so the " +
+			"declared tool signatures would reach no prompt and the model would answer as though " +
+			"it had never been told the tools exist"}
 	}
 	if len(vars) > 0 {
 		if r == nil || r.tmpl == nil {

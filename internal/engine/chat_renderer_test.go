@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -667,5 +668,57 @@ func TestRenderChatPromptKeepsTheTranscriptValidUTF8(t *testing.T) {
 		if strings.ContainsRune(out, 0xff) {
 			t.Errorf("role %q left a raw 0xff byte in the transcript: %q", role, out)
 		}
+	}
+}
+
+// TestRenderConversationRefusesToolsTheTemplateNeverReads covers the tools guard's polarity.
+//
+// A template that parses but never names `tools` has nowhere to print the signatures, so a
+// request declaring tools would be answered as though the model had never been told they exist --
+// the same silent ignore the chat_template_kwargs "never reads" refusal exists to prevent. The
+// check is static, like Reads itself: a template that reads tools only inside a branch the
+// conversation does not take still accepts the list.
+func TestRenderConversationRefusesToolsTheTemplateNeverReads(t *testing.T) {
+	f := buildFileWithMeta([]kvPair{
+		{name: "tokenizer.chat_template", kind: gguf.TypeString,
+			str: `{% for m in messages %}[{{ m.role }}]{% endfor %}`},
+	})
+	r, err := NewChatRenderer(f)
+	if err != nil {
+		t.Fatalf("NewChatRenderer: %v", err)
+	}
+	_, err = r.RenderConversation([]Turn{{Role: "user", Text: "hi"}},
+		[]ToolSpec{{Name: "f"}}, nil)
+	if err == nil {
+		t.Fatal("tools were accepted by a template that never reads them")
+	}
+	var refusal *ToolsRefusal
+	if !errors.As(err, &refusal) {
+		t.Fatalf("error %v is not a *ToolsRefusal", err)
+	}
+	if strings.Contains(err.Error(), "engine:") {
+		t.Errorf("the refusal names an internal package: %q", err)
+	}
+	for _, want := range []string{"tools", "never reads", "reach no prompt"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %q", err, want)
+		}
+	}
+	// Without tools the same template still renders, so the refusal is about the tools.
+	if _, err := r.RenderConversation([]Turn{{Role: "user", Text: "hi"}}, nil, nil); err != nil {
+		t.Errorf("a conversation without tools was refused: %v", err)
+	}
+	// A template that reads tools only inside a condition is still a template that reads tools.
+	f2 := buildFileWithMeta([]kvPair{
+		{name: "tokenizer.chat_template", kind: gguf.TypeString,
+			str: `{% if tools %}{{ tools | length }}{% endif %}{% for m in messages %}{{ m.content }}{% endfor %}`},
+	})
+	r2, err := NewChatRenderer(f2)
+	if err != nil {
+		t.Fatalf("NewChatRenderer: %v", err)
+	}
+	if _, err := r2.RenderConversation([]Turn{{Role: "user", Text: "hi"}},
+		[]ToolSpec{{Name: "f"}}, nil); err != nil {
+		t.Errorf("a template with a tools branch refused the list: %v", err)
 	}
 }

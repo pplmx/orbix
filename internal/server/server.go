@@ -1500,14 +1500,15 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		// highlighting e.param was sent to the wrong part of its own request.
 		//
 		// The renderer checks declared tools first, then variables, then renders; a render
-		// failure falls back internally and cannot reach this branch. So tools is the field at
-		// fault only when it cannot be declared at all -- tools sent against a model with no
-		// usable template. When the model has a template, a tools list is fine and every error
-		// that reaches here is about a variable: an unread name, a name the renderer binds, or a
-		// value that cannot be rendered. Keying only on "tools was sent" attributed both
-		// variable refusals to tools, with a message that talked about variables.
+		// failure falls back internally and cannot reach this branch. A tools refusal is a
+		// *engine.ToolsRefusal and means the model has no usable template or its template never
+		// reads the tools list; every other error that reaches here is about a variable: an
+		// unread name, a name the renderer binds, or a value that cannot be rendered. Keying
+		// only on "tools was sent" attributed variable refusals to tools, with a message that
+		// talked about variables.
 		param := "chat_template_kwargs"
-		if len(tools) > 0 && !s.cfg.ChatRenderer.HasTemplate() {
+		var toolsRefusal *engine.ToolsRefusal
+		if errors.As(err, &toolsRefusal) {
 			param = "tools"
 		}
 		writeRequestError(w, http.StatusBadRequest, &paramError{
@@ -1740,9 +1741,10 @@ func (s *Server) renderChat(msgs []chatMessage, vars map[string]any) (string, er
 // cannot drift apart: the same conversation must produce the same tokens however it was
 // asked. See that function for why the template is neutral rather than a model's own.
 //
-// A model with no usable template cannot take tools, and that comes back as a *paramError naming
-// "tools" rather than as a template-variable failure: the caller's mistake is declaring tools
-// against a model that cannot read them, not setting a variable wrong.
+// A model with no usable template, or one whose template never reads the tools list, cannot take
+// tools, and that comes back as an *engine.ToolsRefusal naming "tools" rather than as a
+// template-variable failure: the caller's mistake is declaring tools against a model that cannot
+// read them, not setting a variable wrong.
 func (s *Server) renderChatTurns(turns []engine.Turn, tools []engine.ToolSpec, vars map[string]any) (string, error) {
 	// RenderWith reports a variable the model cannot honour and falls back for a template that
 	// fails at render time. The two are different: a render failure still produces a usable

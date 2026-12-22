@@ -234,7 +234,10 @@ implemented now, and the model's own template is what renders it:
 
 - `tools` reaches the prompt through the checkpoint's own tool branch, so Qwen2.5 and Llama 3.1
   each see the signatures in the format they were trained on. A model whose template this project
-  cannot evaluate refuses tools with a 400 rather than accepting and dropping them. Each tool's
+  cannot evaluate refuses tools with a 400 rather than accepting and dropping them; so does a
+  model whose template never reads `tools` at all, because its signatures would reach no prompt
+  and the model would answer as though it had never been told the tools exist. The refusal is
+  `unsupported_parameter` on `tools`. Each tool's
   `type` must be `"function"`: a missing, empty or `null` type is `missing_required_parameter` and
   any other value is `unsupported_parameter`, both on `tools[i].type`. A tool's
   `function.parameters` is a JSON Schema object and reaches the prompt verbatim: omitted and

@@ -127,6 +127,27 @@ func TestParseToolCalls(t *testing.T) {
 			prose: `<tool_call>{"name": "f", "arguments": "just text"}</tool_call>`,
 		},
 		{
+			name:  "a string argument that starts with a brace but is not JSON is refused",
+			in:    `<tool_call>{"name": "f", "arguments": "{not json"}</tool_call>`,
+			prose: `<tool_call>{"name": "f", "arguments": "{not json"}</tool_call>`,
+		},
+		{
+			name:  "a string argument with trailing text is refused",
+			in:    `<tool_call>{"name": "f", "arguments": "{} trailing"}</tool_call>`,
+			prose: `<tool_call>{"name": "f", "arguments": "{} trailing"}</tool_call>`,
+		},
+		{
+			name:  "a string argument holding two objects is refused",
+			in:    `<tool_call>{"name": "f", "arguments": "{} {}"}</tool_call>`,
+			prose: `<tool_call>{"name": "f", "arguments": "{} {}"}</tool_call>`,
+		},
+		{
+			name:  "a string argument with whitespace around one object is accepted",
+			in:    `<tool_call>{"name": "f", "arguments": " { \"a\": 1} "}</tool_call>`,
+			prose: "",
+			calls: []toolCall{{Name: "f", Arguments: ` { "a": 1} `}},
+		},
+		{
 			// The marker is prose here. Dropping the text because it mentions the tag would
 			// silently delete what the model said.
 			name:  "a mentioned marker without a following call stays text",
@@ -739,6 +760,18 @@ func TestResolveToolCallMessages(t *testing.T) {
 		{
 			name:  "a string that is not an object is refused",
 			raw:   `[{"id": "c", "type": "function", "function": {"name": "f", "arguments": "text"}}]`,
+			param: "messages[0].tool_calls[0].function.arguments",
+			msg:   "does not contain a JSON object",
+		},
+		{
+			name:  "a string starting with a brace but not JSON is refused",
+			raw:   `[{"id": "c", "type": "function", "function": {"name": "f", "arguments": "{not json"}}]`,
+			param: "messages[0].tool_calls[0].function.arguments",
+			msg:   "does not contain a JSON object",
+		},
+		{
+			name:  "a string object with trailing text is refused",
+			raw:   `[{"id": "c", "type": "function", "function": {"name": "f", "arguments": "{} trailing"}}]`,
 			param: "messages[0].tool_calls[0].function.arguments",
 			msg:   "does not contain a JSON object",
 		},

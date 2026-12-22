@@ -515,7 +515,7 @@ func decodeToolCall(body string) (toolCall, bool) {
 		if err := json.Unmarshal(args, &s); err != nil {
 			return toolCall{}, false
 		}
-		if jsonKind(json.RawMessage(s)) != '{' {
+		if !isJSONObjectText(s) {
 			return toolCall{}, false
 		}
 		args = json.RawMessage(s)
@@ -523,6 +523,19 @@ func decodeToolCall(body string) (toolCall, bool) {
 		return toolCall{}, false
 	}
 	return toolCall{Name: name, Arguments: string(args)}, true
+}
+
+// isJSONObjectText reports whether text is exactly one JSON object: it parses as JSON and
+// its first non-space byte is '{'. A first-byte check alone accepted `{not json`,
+// `{} trailing` and `{}{}`, none of which a JSON parser in the caller's code can read as
+// one object; both the response parser and argumentsText use this same test.
+func isJSONObjectText(text string) bool {
+	trimmed := json.RawMessage(strings.TrimSpace(text))
+	if jsonKind(trimmed) != '{' {
+		return false
+	}
+	var obj map[string]json.RawMessage
+	return json.Unmarshal(trimmed, &obj) == nil
 }
 
 // jsonKind returns the first non-space byte of a raw JSON value, or 0.
@@ -772,7 +785,7 @@ func argumentsText(raw json.RawMessage) (string, error) {
 		if err := json.Unmarshal(raw, &s); err != nil {
 			return "", fmt.Errorf("is not a JSON string: %w", err)
 		}
-		if jsonKind(json.RawMessage(s)) != '{' {
+		if !isJSONObjectText(s) {
 			return "", fmt.Errorf("is a string that does not contain a JSON object: %q", s)
 		}
 		return s, nil

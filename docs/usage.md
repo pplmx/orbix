@@ -234,7 +234,11 @@ implemented now, and the model's own template is what renders it:
   and a `function` with `name` and `arguments` as a JSON **string**, which is the schema's shape
   and what every SDK unmarshals -- with `finish_reason: "tool_calls"`. Arguments that are not a
   JSON object are left in the text rather than passed on: a parser that guessed would hand a
-  client a value that fails in its own code, far from the response.
+  client a value that fails in its own code, far from the response. A string-form arguments value
+  must hold exactly one JSON object: `"{not json"`, `"{} trailing"` and `"{}{}"` are refused on
+  both the reply parser and a conversation's `tool_calls` (the latter as `invalid_value` on
+  `messages[i].tool_calls[j].function.arguments`), while whitespace around one valid object is
+  accepted verbatim.
 - A conversation's `tool_calls` on an assistant turn and its `role: "tool"` results are rendered
   back, so a multi-turn exchange works. Each call's `type` must be `"function"`: the renderer
   prints every call with that type, so a missing one is `missing_required_parameter` and any other

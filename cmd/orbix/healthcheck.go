@@ -72,6 +72,17 @@ func cmdHealthcheck(args []string) error {
 	if err := checkFlagURLPort("--addr", *addr, u); err != nil {
 		return fmt.Errorf("healthcheck: %w", err)
 	}
+	// The probe URL is built by appending "/healthz" to the base string, so a query or fragment
+	// would not survive: "http://host:8080?x=1" becomes a path "/" with query "x=1/healthz",
+	// and "http://host:8080#frag" puts "/healthz" in the fragment so the request goes to "/".
+	// A probe that silently measured a different URL than the one the operator named is worse
+	// than no probe, so the shape is refused here, the same rule serve applies to
+	// --otlp-endpoint. A bare trailing "?" is url.ForceQuery and is caught too.
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return fmt.Errorf("healthcheck: --addr %q must not carry a query or fragment: "+
+			"the probe appends /healthz to the value, so either would be sent as part of the path",
+			redactURLCredentials(*addr))
+	}
 	client := &http.Client{Timeout: *timeout}
 	// The request keeps the credentials; every message below shows the masked form.
 	shownProbe := redactURLCredentials(probeURL)

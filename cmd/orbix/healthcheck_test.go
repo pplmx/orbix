@@ -301,3 +301,43 @@ func TestHealthcheckKeepsURLPasswordOutOfItsOutput(t *testing.T) {
 		t.Errorf("failure message does not show the masked userinfo: %v", err)
 	}
 }
+
+// TestHealthcheckRefusesAQueryOrFragment covers values that are valid URLs but cannot name the
+// endpoint the probe builds. --addr is a base URL and the probe appends "/healthz" by string
+// concatenation: a query turns into "x=1/healthz" appended to the query, and a fragment swallows
+// the appended path so the request lands on "/". Before this check the probe quietly measured a
+// different URL (against a live test server: "/" with query "x=1/healthz", or "/" for a
+// fragment).
+func TestHealthcheckRefusesAQueryOrFragment(t *testing.T) {
+	for _, addr := range []string{
+		"http://127.0.0.1:1?x=1",
+		"http://127.0.0.1:1?",
+		"http://127.0.0.1:1#frag",
+		"http://127.0.0.1:1/healthz?x=1",
+	} {
+		_ = captureStdout(t, func() {
+			err := cmdHealthcheck([]string{"--addr", addr, "--timeout", "20ms"})
+			if err == nil {
+				t.Fatalf("--addr %q was accepted", addr)
+			}
+			for _, want := range []string{"--addr", "query or fragment", "/healthz", addr} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("--addr %q failed with %q, which does not mention %q", addr, err, want)
+				}
+			}
+		})
+	}
+	// The password is still masked in this new refusal, the same as the other --addr errors.
+	_ = captureStdout(t, func() {
+		err := cmdHealthcheck([]string{"--addr", "http://user:hunter2@127.0.0.1:1?x=1", "--timeout", "20ms"})
+		if err == nil {
+			t.Fatal("a --addr with userinfo and a query was accepted")
+		}
+		if strings.Contains(err.Error(), "hunter2") {
+			t.Errorf("the refusal leaks the password: %v", err)
+		}
+		if !strings.Contains(err.Error(), "user:xxxxx@") {
+			t.Errorf("the refusal does not show the masked userinfo: %v", err)
+		}
+	})
+}

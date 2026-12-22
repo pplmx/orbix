@@ -891,6 +891,17 @@ func validateServeFlags(v serveFlags) error {
 		if err := checkFlagURLPort("--otlp-endpoint", v.otlpEndpoint, u); err != nil {
 			return fmt.Errorf("serve: %w", err)
 		}
+		// The exporter posts to endpoint+"/v1/traces" by string concatenation, so a query or
+		// fragment does not survive it: "http://host:4318?x=1" becomes a path "/" with query
+		// "x=1/v1/traces", and "http://host:4318#frag" puts the appended "/v1/traces" in the
+		// fragment, so the request path is "/" and every span misses the collector's trace
+		// endpoint. Only the dropped counter would show it. Refused here rather than silently
+		// stripped, because the operator who wrote the query expected it to reach the collector.
+		if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+			return fmt.Errorf("serve: --otlp-endpoint %q must not carry a query or fragment: "+
+				"the exporter appends /v1/traces to the value, so either would be sent as part "+
+				"of the path", v.otlpEndpoint)
+		}
 	}
 	// A negative grace cannot be a bounded drain: context.WithTimeout with a negative duration
 	// is already expired, so every shutdown would cut every response while claiming to drain.

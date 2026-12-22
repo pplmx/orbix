@@ -413,6 +413,13 @@ func TestCheckToolsRefusesWhatItCannotHonour(t *testing.T) {
 			wantCode:  "unsupported_parameter",
 			wantMsg:   "cannot match a named schema",
 		},
+		{
+			name:      "parameters is a number instead of an object",
+			raw:       `[{"type": "function", "function": {"name": "f", "parameters": 5}}]`,
+			wantParam: "tools[0].function.parameters",
+			wantCode:  "invalid_value",
+			wantMsg:   "must be a JSON object, but it is number",
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -459,6 +466,33 @@ func TestCheckToolsRefusesWhatItCannotHonour(t *testing.T) {
 		}
 		if specs[0].Parameters != "{}" {
 			t.Errorf("parameters = %q, want {}", specs[0].Parameters)
+		}
+	})
+	// The JSON Schema object is printed into the prompt verbatim, so anything that is not an
+	// object would put a non-schema where the model reads the call's signature.
+	t.Run("non-object parameters are refused by JSON type", func(t *testing.T) {
+		for _, c := range []struct{ raw, want string }{
+			{`[{"type": "function", "function": {"name": "f", "parameters": 5}}]`, "number"},
+			{`[{"type": "function", "function": {"name": "f", "parameters": []}}]`, "array"},
+			{`[{"type": "function", "function": {"name": "f", "parameters": "{}"}}]`, "string"},
+			{`[{"type": "function", "function": {"name": "f", "parameters": true}}]`, "boolean"},
+		} {
+			_, _, err := checkTools(json.RawMessage(c.raw))
+			if err == nil {
+				t.Errorf("%s was accepted", c.raw)
+				continue
+			}
+			var pe *paramError
+			if !errors.As(err, &pe) {
+				t.Fatalf("error %v is not a paramError", err)
+			}
+			if pe.param != "tools[0].function.parameters" || pe.code != "invalid_value" {
+				t.Errorf("param/code = %q/%q, want tools[0].function.parameters/invalid_value",
+					pe.param, pe.code)
+			}
+			if !strings.Contains(pe.message, "must be a JSON object, but it is "+c.want) {
+				t.Errorf("message %q does not name the JSON type %s", pe.message, c.want)
+			}
 		}
 	})
 	t.Run("the empty forms declare nothing", func(t *testing.T) {
@@ -887,6 +921,12 @@ func TestToolTypeFailuresNameJSONTypes(t *testing.T) {
 			  "tool_calls": {"id": "c"}}], "max_tokens": 1}`,
 			want: `messages[0].tool_calls must be an array of {"id", "type", "function": ` +
 				`{"name", "arguments"}} objects, but it is object`,
+		},
+		{
+			name: "a tool's parameters is a number",
+			body: `{"messages": [` + userTurn + `], "max_tokens": 1,
+			  "tools": [{"type": "function", "function": {"name": "f", "parameters": 5}}]}`,
+			want: `tools[0].function.parameters must be a JSON object, but it is number`,
 		},
 	}
 	for _, c := range cases {

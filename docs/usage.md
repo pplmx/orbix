@@ -222,7 +222,11 @@ implemented now, and the model's own template is what renders it:
 
 - `tools` reaches the prompt through the checkpoint's own tool branch, so Qwen2.5 and Llama 3.1
   each see the signatures in the format they were trained on. A model whose template this project
-  cannot evaluate refuses tools with a 400 rather than accepting and dropping them.
+  cannot evaluate refuses tools with a 400 rather than accepting and dropping them. A tool's
+  `function.parameters` is a JSON Schema object and reaches the prompt verbatim: omitted and
+  `null` become `{}`, while a number, array, string or boolean is refused with `invalid_value` on
+  `tools[i].function.parameters` naming the JSON type that arrived (never a non-schema in the
+  signature).
 - A reply carrying the call marker comes back as a `tool_calls` array -- `id`, `type: "function"`,
   and a `function` with `name` and `arguments` as a JSON **string**, which is the schema's shape
   and what every SDK unmarshals -- with `finish_reason: "tool_calls"`. Arguments that are not a

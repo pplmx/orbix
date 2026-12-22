@@ -148,6 +148,16 @@ func checkTools(raw json.RawMessage) ([]toolRequest, []engine.ToolSpec, error) {
 			// A tool with no arguments is a real shape, and a template prints parameters as
 			// {} in that case rather than as nothing, which is what OpenAI's own examples show.
 			params = "{}"
+		} else if params[0] != '{' {
+			// The schema calls function.parameters a JSON Schema object, and the template
+			// prints it verbatim into the tool signature. A number, array, string or boolean
+			// is not an object and would put a non-schema into the prompt the model reads;
+			// refusing names the declaration rather than letting the template fail later.
+			return nil, nil, &paramError{
+				message: fmt.Sprintf("%s.function.parameters must be a JSON object, but it is %s",
+					field, jsonValueTypeName(t.Function.Parameters)),
+				param: field + ".function.parameters", code: "invalid_value",
+			}
 		}
 		specs[i] = engine.ToolSpec{
 			Name:        name,
@@ -501,6 +511,28 @@ func jsonKind(raw json.RawMessage) byte {
 		return b
 	}
 	return 0
+}
+
+// jsonValueTypeName says what JSON value a raw value is, in the spec's words, using the same
+// first-byte classification jsonKind applies. It is for messages that must name what arrived
+// without quoting an arbitrarily large value back.
+func jsonValueTypeName(raw json.RawMessage) string {
+	switch jsonKind(raw) {
+	case '{':
+		return "object"
+	case '[':
+		return "array"
+	case '"':
+		return "string"
+	case 't', 'f':
+		return "boolean"
+	case 'n':
+		return "null"
+	case 0:
+		return "empty"
+	default:
+		return "number"
+	}
 }
 
 // assignToolCallIDs gives each call the identifier the response reports.

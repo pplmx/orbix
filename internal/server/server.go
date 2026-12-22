@@ -3224,6 +3224,21 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any, limit int64) er
 		}
 		return fmt.Errorf("invalid JSON: %w", err)
 	}
+	// Decode stops at the end of the first JSON value, so a body carrying a second document
+	// or trailing garbage used to be served from its first value alone: `{...} {"prompt":"x"}`
+	// and `{...} garbage` both answered 200. Two readers of the same request body can then
+	// disagree about what was sent, and the malformed second half says nothing. Read once
+	// more: only whitespace (which ends in io.EOF) may follow the top-level value.
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); err == nil {
+		return fmt.Errorf("invalid JSON: unexpected data after the top-level JSON value")
+	} else if !errors.Is(err, io.EOF) {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			return fmt.Errorf("%w: body exceeds %d bytes", errBodyTooLarge, tooBig.Limit)
+		}
+		return fmt.Errorf("invalid JSON: %w", err)
+	}
 	return nil
 }
 

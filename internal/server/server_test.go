@@ -1454,6 +1454,52 @@ func TestMalformedJSONStillSaysSo(t *testing.T) {
 	}
 }
 
+// TestTrailingContentAfterBodyIsRefused covers a body with more than one JSON value or
+// trailing garbage. json.Decoder.Decode stops at the end of the first value, so these used
+// to answer 200 from the first document alone while a second reader could disagree about
+// what the body said. Only whitespace may follow the top-level value.
+func TestTrailingContentAfterBodyIsRefused(t *testing.T) {
+	srv, _ := newTestServer(t)
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"second JSON object", `{"prompt":"hi","max_tokens":1}{"prompt":"yo","max_tokens":1}`},
+		{"second object with a space", `{"prompt":"hi","max_tokens":1} {"prompt":"yo"}`},
+		{"trailing garbage", `{"prompt":"hi","max_tokens":1} garbage`},
+		{"trailing number", `{"prompt":"hi","max_tokens":1} 7`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			resp := post(t, srv.Handler(), "/v1/completions", c.body)
+			if resp.StatusCode != http.StatusBadRequest {
+				raw, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				t.Fatalf("status = %d, want 400 for %q. Body: %s", resp.StatusCode, c.body, raw)
+			}
+			env := decodeBody[errorBody](t, resp)
+			if env.Error.Code != "invalid_json" {
+				t.Errorf("code = %q, want invalid_json (message %q)", env.Error.Code, env.Error.Message)
+			}
+			if env.Error.Param != "" {
+				t.Errorf("param = %q, want empty for a body-level failure", env.Error.Param)
+			}
+			if env.Error.Message == "" {
+				t.Error("error message is empty")
+			}
+		})
+	}
+
+	// Whitespace after the object is valid JSON and stays accepted; the refusal is about
+	// content, not about the final newline a formatting client adds.
+	control := post(t, srv.Handler(), "/v1/completions",
+		`{"prompt":"hi","max_tokens":1}`+"\n\t ")
+	_ = control.Body.Close()
+	if control.StatusCode != http.StatusOK {
+		t.Errorf("status = %d for a trailing-whitespace body, want 200", control.StatusCode)
+	}
+}
+
 func TestStopFieldAcceptsBothSpellings(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
 		{`"x"`, "x"},

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -414,7 +415,16 @@ func New(path string, opts Options) (*Engine, error) {
 	if maxQueued <= 0 {
 		// Enough slack that a burst is absorbed rather than refused, small enough that
 		// the reserved memory stays proportional to what the engine can actually run.
-		maxQueued = 8 * maxActive
+		// A huge MaxActive -- reachable from the flag and from embedded callers -- would
+		// make 8*maxActive wrap negative, and Submit's `q >= e.maxQueued` would then
+		// refuse the very first request (or, if it wrapped to zero, admit unboundedly).
+		// Saturating keeps "eight times the active slots" exact everywhere it can be
+		// represented and means plainly "no practical queue bound" past that.
+		if maxActive > math.MaxInt/8 {
+			maxQueued = math.MaxInt
+		} else {
+			maxQueued = 8 * maxActive
+		}
 	}
 	e := &Engine{
 		model:     m,

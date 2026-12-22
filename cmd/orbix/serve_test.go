@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1139,6 +1140,52 @@ func TestDefaultQueued(t *testing.T) {
 			t.Errorf("defaultQueued(-1, 4) = %d, want %d", got, want)
 		}
 	})
+
+	t.Run("eight times active saturates instead of wrapping", func(t *testing.T) {
+		// --max-active accepts the whole int range. Above MaxInt/8 the multiplication wraps
+		// negative (or to zero), and the banner would then advertise a negative queue while
+		// engine.New uses the default. Both sides now saturate at MaxInt.
+		if got, want := defaultQueued(0, math.MaxInt/8), 8*(math.MaxInt/8); got != want {
+			t.Errorf("defaultQueued(0, MaxInt/8) = %d, want %d", got, want)
+		}
+		for _, active := range []int{math.MaxInt/8 + 1, math.MaxInt} {
+			if got := defaultQueued(0, active); got != math.MaxInt {
+				t.Errorf("defaultQueued(0, %d) = %d, want MaxInt %d", active, got, math.MaxInt)
+			}
+		}
+	})
+}
+
+// TestReservationArithmeticSaturates covers the contiguous reservation report under the same
+// huge --max-active cases. The old int addition maxActive+queued wrapped negative before the
+// multiply, so the startup banner printed a negative slot count and a negative reservation.
+// The report must stay positive (saturated), and the warning threshold must still fire.
+func TestReservationArithmeticSaturates(t *testing.T) {
+	cfg := llama.Config{Layers: 6, KVHeads: 6, HeadDim: 48, ContextLen: 128}
+	for _, c := range []struct{ active, queued int }{
+		{math.MaxInt, math.MaxInt},
+		{math.MaxInt / 8, math.MaxInt / 8},
+		{1 << 60, math.MaxInt},
+	} {
+		t.Run(fmt.Sprintf("active=%d queued=%d", c.active, c.queued), func(t *testing.T) {
+			if got := reservedSlots(c.active, c.queued); got <= 0 {
+				t.Errorf("reservedSlots(%d, %d) = %d, want a positive saturated value",
+					c.active, c.queued, got)
+			}
+			note := contiguousMemoryNote(cfg, c.active, c.queued)
+			if strings.Contains(note, " -") || strings.Contains(note, "(-") {
+				t.Errorf("memory note contains a negative figure: %q", note)
+			}
+			if got := reservationWarning(cfg, c.active, c.queued); got == "" {
+				t.Errorf("reservationWarning(%d, %d) is empty, want a warning for the saturated total",
+					c.active, c.queued)
+			}
+		})
+	}
+	// An explicit queue still wins and the small values are unchanged.
+	if got := reservedSlots(8, 64); got != 72 {
+		t.Errorf("reservedSlots(8, 64) = %d, want 72", got)
+	}
 }
 
 // TestPoolCapacityWarningNamesTheStatusTheServerSends closes the gap that let the warning go

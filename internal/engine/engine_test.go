@@ -7,6 +7,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"math"
 	"math/rand"
 	"path/filepath"
 	"slices"
@@ -3834,6 +3835,44 @@ func TestNegativeLimitsFallBackLikeZero(t *testing.T) {
 	if got, want := acceptedBy(t, negative), acceptedBy(t, zeroQueued); got != want {
 		t.Errorf("MaxQueued -1 accepted %d submissions and 0 accepted %d; the two have to "+
 			"agree, and before this assertion nothing compared them", got, want)
+	}
+}
+
+// TestMaxActiveDefaultQueueSaturatesInsteadOfOverflowing covers the default MaxQueued
+// arithmetic 8*maxActive. A MaxActive above MaxInt/8 used to wrap the product negative (or
+// zero at exactly one power of two), so a fresh engine refused its first request with a
+// negative "queued for active slots" count or admitted without any bound. The default has to
+// saturate at MaxInt -- still "eight times active" wherever that fits -- and a submission
+// right after construction must be accepted.
+func TestMaxActiveDefaultQueueSaturatesInsteadOfOverflowing(t *testing.T) {
+	path := gguftest.Model{NoEOS: true, ContextLen: 64}.Write(t, t.TempDir())
+	cases := []struct {
+		name     string
+		active   int
+		queued   int
+		overflow bool
+	}{
+		{"ordinary scaling is unchanged", 8, 64, false},
+		{"at the exact multiple before saturation", math.MaxInt / 8, 8 * (math.MaxInt / 8), false},
+		{"one past the multiple saturates", math.MaxInt/8 + 1, math.MaxInt, true},
+		{"the int maximum saturates", math.MaxInt, math.MaxInt, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e, err := New(path, Options{MaxActive: c.active})
+			if err != nil {
+				t.Fatalf("New(MaxActive=%d): %v", c.active, err)
+			}
+			if got := e.maxQueued; got != c.queued {
+				t.Errorf("default MaxQueued for MaxActive %d = %d, want %d (overflow=%v)",
+					c.active, got, c.queued, c.overflow)
+			}
+			// One request has to be admissible: the pre-fix negative wrap made Submit refuse
+			// immediately, and a zero wrap let the queue be unbounded.
+			if _, err := e.Submit(Request{Prompt: []int32{1}, MaxTokens: 1}); err != nil {
+				t.Fatalf("Submit with MaxActive %d failed: %v", c.active, err)
+			}
+		})
 	}
 }
 

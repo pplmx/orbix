@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -627,9 +628,38 @@ func contiguousMemoryNote(cfg llama.Config, maxActive, queued int) string {
 	// A sequence reserves its whole context the moment it is accepted, so the worst case is
 	// every slot plus every queued request holding one.
 	perRequest := kvBytesPerRequest(cfg)
-	total := perRequest * int64(maxActive+queued)
+	total := saturatingProduct(perRequest, reservedSlots(maxActive, queued))
 	return fmt.Sprintf("kv cache:   contiguous, about %s per request, %s for %d active + %d queued",
 		humanBytes(perRequest), humanBytes(total), maxActive, queued)
+}
+
+// reservedSlots is maxActive+queued as an int64, saturated at MaxInt64.
+//
+// Both operands come from flags: --max-active accepts the whole int range and the default
+// --max-queued is eight times it, so their sum can wrap negative before it is ever multiplied
+// by the per-request cost. The banner and the warning would then print a negative slot count
+// and a negative reservation while the server is configured as large as possible. Saturation
+// turns that into the largest figure the report can express, which is what "effectively
+// unlimited" means here.
+func reservedSlots(maxActive, queued int) int64 {
+	if queued > 0 && maxActive > math.MaxInt-queued {
+		return math.MaxInt64
+	}
+	return int64(maxActive) + int64(queued)
+}
+
+// saturatingProduct returns a*b, or MaxInt64 when the product would overflow int64.
+//
+// Only used for display and threshold comparisons where a saturated value is the right
+// answer. Both operands are non-negative at every call site.
+func saturatingProduct(a, b int64) int64 {
+	if a == 0 || b == 0 {
+		return 0
+	}
+	if a > math.MaxInt64/b {
+		return math.MaxInt64
+	}
+	return a * b
 }
 
 // poolReservationWarning says when a block pool reserves more than a machine should hand out
@@ -724,7 +754,7 @@ func humanBytes(n int64) string {
 func reservationWarning(cfg llama.Config, maxActive, queued int) string {
 	const warnAbove = 1 << 30
 	perRequest := kvBytesPerRequest(cfg)
-	if perRequest*int64(maxActive+queued) < warnAbove {
+	if saturatingProduct(perRequest, reservedSlots(maxActive, queued)) < warnAbove {
 		return ""
 	}
 	return fmt.Sprintf(
@@ -744,6 +774,11 @@ func reservationWarning(cfg llama.Config, maxActive, queued int) string {
 func defaultQueued(maxQueued, maxActive int) int {
 	if maxQueued > 0 {
 		return maxQueued
+	}
+	// Same overflow as engine.Options.MaxQueued: 8*maxActive wraps for a huge --max-active,
+	// and the banner and the engine have to agree on the queue the server actually uses.
+	if maxActive > math.MaxInt/8 {
+		return math.MaxInt
 	}
 	return 8 * maxActive
 }

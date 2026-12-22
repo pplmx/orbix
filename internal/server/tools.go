@@ -91,11 +91,8 @@ func checkTools(raw json.RawMessage) ([]toolRequest, []engine.ToolSpec, error) {
 	// sent.
 	var rawTools []json.RawMessage
 	if err := json.Unmarshal(raw, &rawTools); err != nil {
-		return nil, nil, &paramError{
-			message: toolDecodeFailure("tools",
-				`an array of {"type": "function", "function": {...}} objects`, err),
-			param: "tools", code: "invalid_value",
-		}
+		return nil, nil, toolDecodeError("tools",
+			`an array of {"type": "function", "function": {...}} objects`, err)
 	}
 	for i, rawTool := range rawTools {
 		if bytes.Equal(bytes.TrimSpace(rawTool), []byte("null")) {
@@ -108,11 +105,8 @@ func checkTools(raw json.RawMessage) ([]toolRequest, []engine.ToolSpec, error) {
 	}
 	var tools []toolRequest
 	if err := json.Unmarshal(raw, &tools); err != nil {
-		return nil, nil, &paramError{
-			message: toolDecodeFailure("tools",
-				`an array of {"type": "function", "function": {...}} objects`, err),
-			param: "tools", code: "invalid_value",
-		}
+		return nil, nil, toolDecodeError("tools",
+			`an array of {"type": "function", "function": {...}} objects`, err)
 	}
 	if len(tools) == 0 {
 		return nil, nil, nil
@@ -233,11 +227,8 @@ func checkToolChoice(raw json.RawMessage, tools []toolRequest) (toolChoice, erro
 		Function *toolFunction `json:"function"`
 	}
 	if err := json.Unmarshal(raw, &named); err != nil {
-		return toolChoice{}, &paramError{
-			message: toolDecodeFailure("tool_choice",
-				`"auto", "none", "required", or an object naming one function`, err),
-			param: "tool_choice", code: "invalid_value",
-		}
+		return toolChoice{}, toolDecodeError("tool_choice",
+			`"auto", "none", "required", or an object naming one function`, err)
 	}
 	if named.Type != "function" || named.Function == nil || strings.TrimSpace(named.Function.Name) == "" {
 		return toolChoice{}, &paramError{
@@ -672,11 +663,8 @@ func resolveToolCallMessages(msgs []chatMessage) error {
 			}
 		}
 		if err := json.Unmarshal(raw, &wire); err != nil {
-			return &paramError{
-				message: toolDecodeFailure(fmt.Sprintf("messages[%d].tool_calls", i),
-					`an array of {"id", "type", "function": {"name", "arguments"}} objects`, err),
-				param: fmt.Sprintf("messages[%d].tool_calls", i), code: "invalid_value",
-			}
+			return toolDecodeError(fmt.Sprintf("messages[%d].tool_calls", i),
+				`an array of {"id", "type", "function": {"name", "arguments"}} objects`, err)
 		}
 		calls := make([]engine.ToolCall, len(wire))
 		for j, c := range wire {
@@ -756,6 +744,30 @@ func toolDecodeFailure(prefix, want string, err error) string {
 	}
 	return fmt.Sprintf("%s must be %s, but it is %s",
 		toolFieldPath(prefix, te.Field), goTypeName(te.Type), jsonTypeName(te.Value))
+}
+
+// toolDecodeError turns a JSON type failure in one of the tool shapes into the same
+// invalid_type answer every other wrong-typed field gets: the param is the JSON path of the
+// member that arrived with the wrong type, and the message names that member and the type it
+// is expected to have. The failure used to be invalid_value on the container field, so a client
+// branching on invalid_type treated tools[0].function.name sent as a number as a well-typed
+// request with a bad value.
+//
+// Anything that is not an UnmarshalTypeError keeps the decoder's message and the container
+// field, with invalid_value: there is no failing member to point at.
+func toolDecodeError(prefix, want string, err error) *paramError {
+	var te *json.UnmarshalTypeError
+	if !errors.As(err, &te) {
+		return &paramError{
+			message: toolDecodeFailure(prefix, want, err),
+			param:   prefix, code: "invalid_value",
+		}
+	}
+	param := prefix
+	if te.Field != "" && te.Field != prefix {
+		param = toolFieldPath(prefix, te.Field)
+	}
+	return &paramError{message: toolDecodeFailure(prefix, want, err), param: param, code: "invalid_type"}
 }
 
 // toolFieldPath joins the decoder's dotted field path to prefix, spelling digit segments as

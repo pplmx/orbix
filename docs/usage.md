@@ -76,11 +76,11 @@ says which field and which type arrived. The expected type is always JSON's word
 struct-shaped member such as `stream_options` sent as `5` answers `must be an object, but it is
 number`, never the Go type name it is declared with, and a boolean that arrived where a string
 was expected is reported as `boolean`, not `bool`. The nested shapes `tools`, `tool_choice` and
-a message's `tool_calls` follow the same rule: a wrong member is named by its JSON path
-(`tools[0].function.name`, `tool_choice.function`, `messages[0].tool_calls[0].function`) with the
-JSON type that arrived, and the decoder's Go declaration wording (`[]server.toolRequest`, an
-anonymous struct with its tags) never reaches the client. A `tools` or `tool_calls` array element
-must be an object too: a `null` entry is refused with `invalid_type` on `tools[i]` or
+a message's `tool_calls` follow the same rule: a wrong member is refused with `invalid_type`, its
+`param` is the JSON path (`tools[0].function.name`, `tool_choice.function`,
+`messages[0].tool_calls[0].function`) and the message names the JSON type that arrived; the
+decoder's Go declaration wording (`[]server.toolRequest`, an anonymous struct with its tags) never
+reaches the client. A `null` entry is refused the same way on `tools[i]` or
 `messages[i].tool_calls[j]` rather than decoded as an empty tool or call and blamed on a member
 the caller never sent. A chat `messages` entry must be an object: a `null`
 element is refused with `invalid_type` on `messages.<i>` rather than decoded as an empty message

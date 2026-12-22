@@ -393,7 +393,7 @@ func TestCheckToolsRefusesWhatItCannotHonour(t *testing.T) {
 			name:      "not an array",
 			raw:       `{"type": "function"}`,
 			wantParam: "tools",
-			wantCode:  "invalid_value",
+			wantCode:  "invalid_type",
 			wantMsg:   "must be an array",
 		},
 		{
@@ -1013,56 +1013,74 @@ func TestToolTypeFailuresNameJSONTypes(t *testing.T) {
 	srv, _ := newTestServer(t)
 
 	cases := []struct {
-		name string
-		body string
-		want string
+		name  string
+		body  string
+		want  string
+		param string
+		code  string
 	}{
 		{
 			name: "tools is an object",
 			body: `{"messages": [` + userTurn + `], "max_tokens": 1, "tools": {}}`,
 			want: `tools must be an array of {"type": "function", "function": {...}} objects, ` +
 				`but it is object`,
+			param: "tools",
+			code:  "invalid_type",
 		},
 		{
-			name: "a tool is a number",
-			body: `{"messages": [` + userTurn + `], "max_tokens": 1, "tools": [5]}`,
-			want: `tools[0] must be an object, but it is number`,
+			name:  "a tool is a number",
+			body:  `{"messages": [` + userTurn + `], "max_tokens": 1, "tools": [5]}`,
+			want:  `tools[0] must be an object, but it is number`,
+			param: "tools[0]",
+			code:  "invalid_type",
 		},
 		{
 			name: "a function is an array",
 			body: `{"messages": [` + userTurn + `], "max_tokens": 1,
 			  "tools": [{"type": "function", "function": []}]}`,
-			want: `tools[0].function must be an object, but it is array`,
+			want:  `tools[0].function must be an object, but it is array`,
+			param: "tools[0].function",
+			code:  "invalid_type",
 		},
 		{
 			name: "a function name is a number",
 			body: `{"messages": [` + userTurn + `], "max_tokens": 1,
 			  "tools": [{"type": "function", "function": {"name": 5}}]}`,
-			want: `tools[0].function.name must be a string, but it is number`,
+			want:  `tools[0].function.name must be a string, but it is number`,
+			param: "tools[0].function.name",
+			code:  "invalid_type",
 		},
 		{
 			name: "a strict flag is a number",
 			body: `{"messages": [` + userTurn + `], "max_tokens": 1,
 			  "tools": [{"type": "function", "function": {"name": "f", "strict": 5}}]}`,
-			want: `tools[0].function.strict must be a boolean, but it is number`,
+			want:  `tools[0].function.strict must be a boolean, but it is number`,
+			param: "tools[0].function.strict",
+			code:  "invalid_type",
 		},
 		{
 			name: "tool_choice is a boolean",
 			body: `{"messages": [` + userTurn + `], "max_tokens": 1, "tool_choice": true}`,
 			want: `tool_choice must be "auto", "none", "required", or an object naming one ` +
 				`function, but it is boolean`,
+			param: "tool_choice",
+			code:  "invalid_type",
 		},
 		{
 			name: "tool_choice's function is a number",
 			body: `{"messages": [` + userTurn + `], "max_tokens": 1,
 			  "tool_choice": {"type": "function", "function": 5}}`,
-			want: `tool_choice.function must be an object, but it is number`,
+			want:  `tool_choice.function must be an object, but it is number`,
+			param: "tool_choice.function",
+			code:  "invalid_type",
 		},
 		{
 			name: "tool_choice's function name is a number",
 			body: `{"messages": [` + userTurn + `], "max_tokens": 1,
 			  "tool_choice": {"type": "function", "function": {"name": 5}}}`,
-			want: `tool_choice.function.name must be a string, but it is number`,
+			want:  `tool_choice.function.name must be a string, but it is number`,
+			param: "tool_choice.function.name",
+			code:  "invalid_type",
 		},
 		{
 			name: "tool_calls is an object",
@@ -1070,37 +1088,49 @@ func TestToolTypeFailuresNameJSONTypes(t *testing.T) {
 			  "tool_calls": {"id": "c"}}], "max_tokens": 1}`,
 			want: `messages[0].tool_calls must be an array of {"id", "type", "function": ` +
 				`{"name", "arguments"}} objects, but it is object`,
+			param: "messages[0].tool_calls",
+			code:  "invalid_type",
 		},
 		{
 			name: "a tool's parameters is a number",
 			body: `{"messages": [` + userTurn + `], "max_tokens": 1,
 			  "tools": [{"type": "function", "function": {"name": "f", "parameters": 5}}]}`,
-			want: `tools[0].function.parameters must be a JSON object, but it is number`,
+			want:  `tools[0].function.parameters must be a JSON object, but it is number`,
+			param: "tools[0].function.parameters",
+			code:  "invalid_value",
 		},
 		{
-			name: "a null tool element",
-			body: `{"messages": [` + userTurn + `], "max_tokens": 1, "tools": [null]}`,
-			want: `tools[0] must be a JSON object, but it is null`,
+			name:  "a null tool element",
+			body:  `{"messages": [` + userTurn + `], "max_tokens": 1, "tools": [null]}`,
+			want:  `tools[0] must be a JSON object, but it is null`,
+			param: "tools[0]",
+			code:  "invalid_type",
 		},
 		{
 			name: "a null tool_calls element",
 			body: `{"messages": [{"role": "assistant", "content": "",
 			  "tool_calls": [null]}], "max_tokens": 1}`,
-			want: `messages[0].tool_calls[0] must be a JSON object, but it is null`,
+			want:  `messages[0].tool_calls[0] must be a JSON object, but it is null`,
+			param: "messages[0].tool_calls[0]",
+			code:  "invalid_type",
 		},
 		{
 			name: "a tool_calls entry with an unknown type",
 			body: `{"messages": [{"role": "assistant", "content": "",
 			  "tool_calls": [{"id": "c1", "type": "retrieval",
 			    "function": {"name": "f", "arguments": "{}"}}]}], "max_tokens": 1}`,
-			want: `messages[0].tool_calls[0].type is "retrieval"; function is the only tool type`,
+			want:  `messages[0].tool_calls[0].type is "retrieval"; function is the only tool type`,
+			param: "messages[0].tool_calls[0].type",
+			code:  "unsupported_parameter",
 		},
 		{
 			name: "a tool_calls entry with no id",
 			body: `{"messages": [{"role": "assistant", "content": "",
 			  "tool_calls": [{"type": "function",
 			    "function": {"name": "f", "arguments": "{}"}}]}], "max_tokens": 1}`,
-			want: `messages[0].tool_calls[0].id is required`,
+			want:  `messages[0].tool_calls[0].id is required`,
+			param: "messages[0].tool_calls[0].id",
+			code:  "missing_required_parameter",
 		},
 	}
 	for _, c := range cases {
@@ -1113,6 +1143,12 @@ func TestToolTypeFailuresNameJSONTypes(t *testing.T) {
 			out := decodeBody[errorBody](t, resp)
 			if !strings.Contains(out.Error.Message, c.want) {
 				t.Errorf("message = %q, want it to contain %q", out.Error.Message, c.want)
+			}
+			if out.Error.Code != c.code {
+				t.Errorf("code = %q, want %q", out.Error.Code, c.code)
+			}
+			if out.Error.Param != c.param {
+				t.Errorf("param = %q, want %q", out.Error.Param, c.param)
 			}
 			for _, leak := range []string{"server.", "json:\"", "toolRequest", "toolFunction",
 				"cannot unmarshal"} {

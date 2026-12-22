@@ -88,31 +88,66 @@ func checkFlagURLPort(flagName, value string, u *url.URL) error {
 // library's spelling of the masked form. A value url.Parse refuses is masked by hand because
 // its raw text would otherwise echo the password unchanged; in the part after "://", userinfo
 // ends at the first '/', '?' or '#', and only an '@' before that delimiter can be a password.
+//
+// Two shapes bypassed the url.Redacted branch and echoed a password verbatim: a value with no
+// scheme such as "user:secret@host:8080", which url.Parse accepts as scheme "user" with an
+// opaque remainder and no User field, and a comma- or space-separated list of URLs, for which
+// url.Parse fails and only the first '@' was considered. Both are masked by scanning each
+// authority-shaped token instead.
 func redactURLCredentials(raw string) string {
 	if u, err := url.Parse(raw); err == nil {
 		if u.User != nil {
 			return u.Redacted()
 		}
-		return raw
+		if u.Opaque == "" {
+			return raw
+		}
+		return maskURLPasswords(raw)
 	}
-	head := 0
-	if i := strings.Index(raw, "://"); i >= 0 {
-		head = i + 3
+	return maskURLPasswords(raw)
+}
+
+// maskURLPasswords masks a password in each comma- or whitespace-separated URL-shaped token.
+//
+// The separators are copied through unchanged so the error still shows the value the operator
+// typed. A password is only recognised inside the authority: before the first '/', '?', '#' or
+// separator, an '@' with a ':' before it. That keeps "http://collector:4318/otlp@x" (an '@' in
+// the path) from being mistaken for userinfo.
+func maskURLPasswords(raw string) string {
+	var b strings.Builder
+	start := 0
+	for i := 0; i < len(raw); i++ {
+		switch raw[i] {
+		case ',', ' ', '\t', '\n', '\r':
+			b.WriteString(maskURLPassword(raw[start:i]))
+			b.WriteByte(raw[i])
+			start = i + 1
+		}
 	}
-	tail := raw[head:]
-	at := strings.IndexByte(tail, '@')
+	b.WriteString(maskURLPassword(raw[start:]))
+	return b.String()
+}
+
+// maskURLPassword masks one token's userinfo password, if it has one.
+func maskURLPassword(token string) string {
+	authorityStart := 0
+	if i := strings.Index(token, "://"); i >= 0 {
+		authorityStart = i + 3
+	}
+	end := len(token)
+	if i := strings.IndexAny(token[authorityStart:], "/?# \t\r\n"); i >= 0 {
+		end = authorityStart + i
+	}
+	authority := token[authorityStart:end]
+	at := strings.LastIndexByte(authority, '@')
 	if at < 0 {
-		return raw
+		return token
 	}
-	if end := strings.IndexAny(tail, "/?#"); end >= 0 && end < at {
-		return raw
+	colon := strings.LastIndexByte(authority[:at], ':')
+	if colon < 0 {
+		return token
 	}
-	userinfo := tail[:at]
-	name, _, hasPassword := strings.Cut(userinfo, ":")
-	if !hasPassword {
-		return raw
-	}
-	return raw[:head] + name + ":xxxxx@" + tail[at+1:]
+	return token[:authorityStart] + authority[:colon+1] + "xxxxx" + authority[at:] + token[end:]
 }
 
 // maxTokensFlag registers --max-tokens with the one wording every command shares.

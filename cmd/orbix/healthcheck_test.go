@@ -302,6 +302,34 @@ func TestHealthcheckKeepsURLPasswordOutOfItsOutput(t *testing.T) {
 	}
 }
 
+// TestHealthcheckMasksASchemeLessUserinfoAndAList covers two shapes redactURLCredentials used
+// to return verbatim or only partly masked.
+//
+// url.Parse accepts "user:secret@host:8080" as scheme "user" with an opaque remainder and no
+// User field, so the helper returned it unchanged and the --addr error echoed the password.
+// A comma-separated list fails url.Parse, and the hand fallback only looked at the first '@',
+// so the second entry's password survived in the message. Both refuse before any request.
+func TestHealthcheckMasksASchemeLessUserinfoAndAList(t *testing.T) {
+	for _, addr := range []string{
+		"user:hunter2@host:8080",
+		"http://u:pw1@h:1,http://u:pw2@h:2",
+	} {
+		err := cmdHealthcheck([]string{"--addr", addr, "--timeout", "20ms"})
+		if err == nil {
+			t.Fatalf("--addr %q was accepted", addr)
+		}
+		msg := err.Error()
+		for _, secret := range []string{"hunter2", "pw1", "pw2"} {
+			if strings.Contains(msg, secret) {
+				t.Errorf("--addr %q error leaks %q: %s", addr, secret, msg)
+			}
+		}
+		if !strings.Contains(msg, "xxxxx@") {
+			t.Errorf("--addr %q error does not show a masked userinfo: %s", addr, msg)
+		}
+	}
+}
+
 // TestHealthcheckRefusesAQueryOrFragment covers values that are valid URLs but cannot name the
 // endpoint the probe builds. --addr is a base URL and the probe appends "/healthz" by string
 // concatenation: a query turns into "x=1/healthz" appended to the query, and a fragment swallows

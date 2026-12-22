@@ -79,6 +79,17 @@ func TestRedactURLCredentialsMasksOnlyPasswords(t *testing.T) {
 		// An '@' after a path, query or fragment delimiter is not userinfo.
 		{"http://collector:4318/otlp@x", "http://collector:4318/otlp@x"},
 		{"not-a-url", "not-a-url"},
+		// A scheme-less user:password@host parses as an opaque URL with no User field, so it
+		// used to be returned verbatim; healthcheck --addr and serve --otlp-endpoint echo it.
+		{"user:hunter2@collector:4318", "user:xxxxx@collector:4318"},
+		// A list is not a URL at all; only its first '@' was masked before, leaving later
+		// entries' passwords in the error message.
+		{"http://u:pw1@h:1,http://u:pw2@h:2", "http://u:xxxxx@h:1,http://u:xxxxx@h:2"},
+		{"http://u:pw1@h:1 http://u:pw2@h:2", "http://u:xxxxx@h:1 http://u:xxxxx@h:2"},
+		// An '@' before a path delimiter still belongs to userinfo, and the last '@' is the
+		// authority separator.
+		{"://user:hunter2@host", "://user:xxxxx@host"},
+		{"http://user:p@ss@host:8080", "http://user:xxxxx@host:8080"},
 	}
 	for _, c := range cases {
 		if got := redactURLCredentials(c.in); got != c.want {

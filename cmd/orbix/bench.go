@@ -259,10 +259,15 @@ func cmdBench(args []string) error {
 	// `run --stats` has said this since the cut was noticed there; this is the same fact for
 	// the command whose whole purpose is measurement. Stated as a ratio of what was asked
 	// for, because the interesting number is how much of the budget the window left.
-	wanted := *maxTokens * total
-	shortfall := 0
-	if reason["length"] > 0 && generated < wanted {
-		shortfall = wanted - generated
+	//
+	// The product saturates: --max-tokens and --requests both accept the whole int range, so a
+	// large pair wrapped negative and `generated < wanted` was false -- the note disappeared
+	// exactly when the cut was largest. An int64 saturated at MaxInt64 is still a figure the
+	// reader can compare against the generated count, which is all this report needs.
+	wanted := saturatingProduct(int64(*maxTokens), int64(total))
+	shortfall := int64(0)
+	if reason["length"] > 0 && int64(generated) < wanted {
+		shortfall = wanted - int64(generated)
 	}
 	fmt.Printf("generated:   %d tokens\n", generated)
 	fmt.Printf("elapsed:     %v\n", elapsed.Round(time.Millisecond))

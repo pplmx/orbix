@@ -2209,6 +2209,31 @@ func TestBenchSaysWhenTheWindowCutTheBudget(t *testing.T) {
 	}
 }
 
+// TestBenchWindowCutNoteSurvivesAHugeRequestedProduct covers the accounting behind the
+// window-cut note when wanted = max_tokens * requests overflows int.
+//
+// Both flags accept the whole int range, so `--max-tokens 9223372036854775807 --requests 2`
+// made wanted wrap to -2: `generated < wanted` was false and the note vanished exactly when
+// the cut was largest, while finish "length=2" read as an ordinary budget. The product now
+// saturates at MaxInt64 and the note names the requested figure it can compare against.
+func TestBenchWindowCutNoteSurvivesAHugeRequestedProduct(t *testing.T) {
+	path := gguftest.Model{NoEOS: true, ContextLen: 32}.Write(t, t.TempDir())
+	const maxTok = "9223372036854775807"
+	out := captureStdout(t, func() {
+		if err := cmdBench([]string{"--model", path, "--max-tokens", maxTok,
+			"--concurrency", "2", "--requests", "2"}); err != nil {
+			t.Fatalf("cmdBench: %v", err)
+		}
+	})
+	if !strings.Contains(out, "window cut the budget") {
+		t.Errorf("a truncated run with an overflowing requested total did not say why:\n%s", out)
+	}
+	if want := "of " + maxTok + " requested tokens"; !strings.Contains(out, want) {
+		t.Errorf("the note does not carry the saturated requested total %q:\n%s", want, out)
+	}
+}
+
+// TestEveryCommandAgreesOnThePromptTokenCount checks the one number three commands each
 // TestEveryCommandAgreesOnThePromptTokenCount checks the one number three commands each
 // compute for themselves.
 //

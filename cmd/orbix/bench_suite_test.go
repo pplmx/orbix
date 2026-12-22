@@ -423,7 +423,6 @@ func TestSubmitBenchBatchDoesNotPreallocateFromTheBatchCount(t *testing.T) {
 }
 
 // TestBenchSingleMeasurement covers cmdBench's single-measurement path.
-// TestBenchSingleMeasurement covers cmdBench's single-measurement path.
 //
 // The existing bench tests drive cmdBench twice and neither reaches this path: the rejection
 // cases return on a validation error, and the accepted case passes --suite, which branches off

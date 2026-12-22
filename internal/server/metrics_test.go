@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -401,18 +402,29 @@ func metricFamily(sample string, types map[string]string) (string, bool) {
 // ascend, bucket counts never fall, +Inf is present, and the +Inf bucket equals _count. Without
 // them a cumulative-counting bug would still produce a syntactically valid body, and every test
 // that only looked at the format would stay green.
+//
+// A family may carry one label besides le (the endpoint histogram does), so the samples are
+// grouped by the text before le and each group is checked on its own. That grouping is the part
+// the unlabeled version got wrong once a label existed: every labeled bucket shared one le map,
+// so a duplicate le across endpoints looked like an unordered series and a labeled histogram
+// looked like it had no buckets at all.
 func histogramProblems(values map[string]string, name string) string {
-	prefix := name + `_bucket{le="`
-	byLE := map[float64]float64{}
-	var les []float64
+	prefix := name + "_bucket{"
+	bySeries := map[string]map[float64]float64{}
+	bounds := map[string][]float64{}
+	seen := map[string]bool{}
 	for sample, raw := range values {
 		rest, ok := strings.CutPrefix(sample, prefix)
 		if !ok {
 			continue
 		}
-		le, _, ok := strings.Cut(rest, `"}`)
+		inner, ok := strings.CutSuffix(rest, "}")
 		if !ok {
 			return fmt.Sprintf("%s has a malformed le label: %q", name, sample)
+		}
+		series, le, problem := splitBucketLabels(inner)
+		if problem != "" {
+			return fmt.Sprintf("%s bucket %q has a malformed label set: %s", name, sample, problem)
 		}
 		bound, err := strconv.ParseFloat(le, 64)
 		if err != nil {
@@ -422,42 +434,80 @@ func histogramProblems(values map[string]string, name string) string {
 		if err != nil {
 			return fmt.Sprintf("%s bucket le=%s is not a number: %v", name, le, err)
 		}
-		les = append(les, bound)
-		byLE[bound] = n
+		if bySeries[series] == nil {
+			bySeries[series] = map[float64]float64{}
+		}
+		bySeries[series][bound] = n
+		bounds[series] = append(bounds[series], bound)
+		seen[sample] = true
 	}
-	if len(les) == 0 {
+	if len(seen) == 0 {
 		return fmt.Sprintf("%s has no _bucket samples", name)
 	}
-	slices.Sort(les)
-	for i, bound := range les {
-		if i > 0 && bound <= les[i-1] {
-			return fmt.Sprintf("%s has a duplicate or unordered le=%g after %g",
-				name, bound, les[i-1])
+	for _, series := range slices.Sorted(maps.Keys(bySeries)) {
+		byLE := bySeries[series]
+		les := bounds[series]
+		slices.Sort(les)
+		suffix := ""
+		if series != "" {
+			suffix = "{" + series + "}"
 		}
-		if i > 0 && byLE[bound] < byLE[les[i-1]] {
-			return fmt.Sprintf("%s bucket le=%g counts %g, fewer than le=%g's %g; bucket counts "+
-				"must be cumulative", name, bound, byLE[bound], les[i-1], byLE[les[i-1]])
+		for i, bound := range les {
+			if i > 0 && bound <= les[i-1] {
+				return fmt.Sprintf("%s%s has a duplicate or unordered le=%g after %g",
+					name, suffix, bound, les[i-1])
+			}
+			if i > 0 && byLE[bound] < byLE[les[i-1]] {
+				return fmt.Sprintf("%s%s bucket le=%g counts %g, fewer than le=%g's %g; bucket "+
+					"counts must be cumulative", name, suffix, bound, byLE[bound], les[i-1],
+					byLE[les[i-1]])
+			}
 		}
-	}
-	last := les[len(les)-1]
-	if !math.IsInf(last, 1) {
-		return fmt.Sprintf("%s has no +Inf bucket; its last le is %g", name, last)
-	}
-	raw, ok := values[name+"_count"]
-	if !ok {
-		return fmt.Sprintf("%s has no _count sample", name)
-	}
-	count, err := strconv.ParseFloat(raw, 64)
-	if err != nil {
-		return fmt.Sprintf("%s _count %q is not a number: %v", name, raw, err)
-	}
-	if byLE[last] != count {
-		return fmt.Sprintf("%s +Inf bucket is %g but _count is %g", name, byLE[last], count)
-	}
-	if _, ok := values[name+"_sum"]; !ok {
-		return fmt.Sprintf("%s has no _sum sample", name)
+		last := les[len(les)-1]
+		if !math.IsInf(last, 1) {
+			return fmt.Sprintf("%s%s has no +Inf bucket; its last le is %g", name, suffix, last)
+		}
+		raw, ok := values[name+"_count"+suffix]
+		if !ok {
+			return fmt.Sprintf("%s%s has no _count sample", name, suffix)
+		}
+		count, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			return fmt.Sprintf("%s%s _count %q is not a number: %v", name, suffix, raw, err)
+		}
+		if byLE[last] != count {
+			return fmt.Sprintf("%s%s +Inf bucket is %g but _count is %g", name, suffix,
+				byLE[last], count)
+		}
+		if _, ok := values[name+"_sum"+suffix]; !ok {
+			return fmt.Sprintf("%s%s has no _sum sample", name, suffix)
+		}
 	}
 	return ""
+}
+
+// splitBucketLabels separates a histogram bucket's label list into the non-le labels (as raw
+// `name="value"` text, empty for an unlabeled histogram) and the le value. It accepts the two
+// shapes the encoder emits -- `le="..."` alone and `<labels>,le="..."` -- and rejects anything
+// else, so a hand-written sample cannot slip past the checks above.
+func splitBucketLabels(inner string) (series, le, problem string) {
+	if tail, ok := strings.CutPrefix(inner, `le="`); ok {
+		value, rest, ok := strings.Cut(tail, `"`)
+		if !ok || rest != "" {
+			return "", "", "le label is not followed by the closing quote"
+		}
+		return "", value, ""
+	}
+	idx := strings.LastIndex(inner, `,le="`)
+	if idx < 0 {
+		return "", "", "no le label"
+	}
+	tail := inner[idx+len(`,le="`):]
+	value, rest, ok := strings.Cut(tail, `"`)
+	if !ok || rest != "" {
+		return "", "", "le label is not the last label"
+	}
+	return inner[:idx], value, ""
 }
 
 // labelNames reduces a `{a="x",b="y"}` suffix to its sorted label names, so two samples
@@ -568,6 +618,7 @@ func TestMetricsOmitsPoolMetricsWithoutAPool(t *testing.T) {
 		"orbix_kv_pool_free",
 		"orbix_kv_pool_block_size",
 		"orbix_kv_pool_used_fraction",
+		"orbix_kv_pool_bytes",
 	} {
 		if _, ok := values[name]; ok {
 			t.Errorf("%s is exported by a contiguous engine; it should be omitted", name)
@@ -689,6 +740,9 @@ func TestMetricsExportsPoolMetrics(t *testing.T) {
 	}
 	if got := num(t, values, "orbix_kv_pool_used_fraction"); got != 0 {
 		t.Errorf("kv_pool_used_fraction = %v before any request, want 0", got)
+	}
+	if got := num(t, values, "orbix_kv_pool_bytes"); got <= 0 {
+		t.Errorf("kv_pool_bytes = %v for a 64 x 16 paged engine, want positive", got)
 	}
 
 	// After a request, its blocks must be back: a pool that leaks is the failure this
@@ -1254,6 +1308,7 @@ func TestMetricsValuesMatchStats(t *testing.T) {
 		"orbix_requests_active":               fmt.Sprint(st.Active),
 		"orbix_requests_queued":               fmt.Sprint(st.Queued),
 		"orbix_round_max_active":              fmt.Sprint(st.MaxActive),
+		"orbix_weights_resident_bytes":        fmt.Sprint(st.WeightsBytes),
 	}
 	for name, expected := range want {
 		got, ok := scraped[name]

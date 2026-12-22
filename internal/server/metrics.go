@@ -27,10 +27,12 @@ const metricsNamespace = "orbix"
 // collector would want, so a different system only needs a different encoder, not
 // different counters.
 //
-// The HTTP families (responses by status, request duration, time to first token) are exported
-// first and always, unlike the refusal, pool and tracing families below: they are transport
-// facts, so a zero is a measurement rather than "the feature is off". Their buckets and the
-// reason a /metrics scrape is excluded from them are in httpmetrics.go.
+// The HTTP families (responses by status, request duration, time to first token and the
+// per-endpoint duration breakdown) are exported first and always, unlike the refusal, pool and
+// tracing families below: they are transport facts, so a zero is a measurement rather than "the
+// feature is off". Their buckets and the reason a /metrics scrape is excluded from them are in
+// httpmetrics.go. The two memory gauges describe what the process was configured to hold, not
+// its RSS.
 func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	st := s.eng.Stats()
 
@@ -120,6 +122,21 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 				"cumulative total. Refilling the bucket admits the next request, so this is a "+
 				"rate signal rather than a sign of a broken client.",
 			"counter", s.rateLimited.Load())
+	}
+
+	// The planned memory footprint is measured from the engine, so a deployment can compare
+	// a limit or a heap reading against what it actually configured. Weights are always
+	// present; the pool only exists on a paged engine, and is omitted rather than reported
+	// as zero when the engine uses the contiguous layout (where the reservation is per
+	// request, not a pool).
+	b.gauge("weights_resident_bytes",
+		"Weight bytes the loaded engine occupies, four bytes per widened float32 and the "+
+			"encoded size for a matrix kept quantized; the planned weight figure, not RSS.",
+		"gauge", float64(st.WeightsBytes))
+	if st.PoolBlocks > 0 {
+		b.gauge("kv_pool_bytes",
+			"Key and value bytes reserved by the shared KV pool, in both layers combined.",
+			"gauge", float64(st.PoolBytes))
 	}
 
 	// The pool block counts are only meaningful for a paged engine. Exporting zeros for
@@ -271,6 +288,44 @@ func (b *metricsBuilder) histogram(name, doc string, h histogramSnapshot) {
 	fmt.Fprintf(&b.buf, "%s_%s_bucket{le=\"+Inf\"} %d\n", metricsNamespace, name, cumulative)
 	fmt.Fprintf(&b.buf, "%s_%s_sum %s\n", metricsNamespace, name, formatFloat(h.sum))
 	fmt.Fprintf(&b.buf, "%s_%s_count %d\n", metricsNamespace, name, h.count)
+}
+
+// labeledHistogram writes a fixed-bucket histogram with one label, one series per label value.
+//
+// The unlabeled histogram above is a single running total; a per-endpoint breakdown needs the
+// label to appear on every sample of every series, including _sum and _count, which is the
+// rule Prometheus states for a family. Only the bucket series also carry le, so each series'
+// buckets are written contiguously in ascending le order -- the order Prometheus requires for
+// the cumulative values to be readable as a histogram.
+//
+// Each httpHistogram stores non-cumulative bucket counts for one label value, so the same
+// running-sum conversion the unlabeled encoder does happens here, once per series. An empty
+// series list still emits HELP and TYPE; a family with no samples would be a name a scraper
+// reads as absent, so callers pass every seeded series even when all its counts are zero.
+func (b *metricsBuilder) labeledHistogram(name, doc, label string, series []labeledHistogramSnapshot) {
+	fmt.Fprintf(&b.buf, "# HELP %s_%s %s\n", metricsNamespace, name, doc)
+	fmt.Fprintf(&b.buf, "# TYPE %s_%s histogram\n", metricsNamespace, name)
+	for _, s := range series {
+		labelPair := fmt.Sprintf(`%s="%s"`, label, escapeLabelValue(s.label))
+		var cumulative uint64
+		for i, bound := range s.h.bounds {
+			cumulative += s.h.counts[i]
+			fmt.Fprintf(&b.buf, "%s_%s_bucket{%s,le=\"%s\"} %d\n", metricsNamespace, name,
+				labelPair, formatFloat(bound), cumulative)
+		}
+		cumulative += s.h.counts[len(s.h.bounds)]
+		fmt.Fprintf(&b.buf, "%s_%s_bucket{%s,le=\"+Inf\"} %d\n", metricsNamespace, name,
+			labelPair, cumulative)
+		fmt.Fprintf(&b.buf, "%s_%s_sum{%s} %s\n", metricsNamespace, name, labelPair,
+			formatFloat(s.h.sum))
+		fmt.Fprintf(&b.buf, "%s_%s_count{%s} %d\n", metricsNamespace, name, labelPair, s.h.count)
+	}
+}
+
+// labeledHistogramSnapshot is one label value's histogram in a scrape.
+type labeledHistogramSnapshot struct {
+	label string
+	h     histogramSnapshot
 }
 
 // labeledValue is one label value and its number.

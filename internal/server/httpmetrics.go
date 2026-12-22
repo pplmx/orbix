@@ -9,14 +9,19 @@ import (
 	"time"
 )
 
-// HTTP-layer SLO instrumentation: responses by status, request duration, and time to first
-// token.
+// HTTP-layer SLO instrumentation: responses by status, request duration, time to first token,
+// and the request duration split by endpoint.
 //
 // These are the only families in /metrics that describe the transport rather than the engine,
 // and they are exported always rather than only when a hardening flag is set: a server with no
 // keys, no limiter and no deadline still answers requests, and an error-rate or latency SLO has
 // to describe it. The conditional families are conditional because a zero would be ambiguous
 // (no auth configured versus no failed authentication); here the zero is a measurement.
+//
+// The endpoint histogram's labels are the bounded route patterns from v1Routes, the two probe
+// paths and `other` for everything else that matched no route. A label per raw request path
+// would let any client mint unlimited series, so an unknown path is classified to `other`
+// rather than copied into the label.
 //
 // Two decisions are recorded here because they are not visible from the numbers:
 //
@@ -131,6 +136,31 @@ var seededStatusCodes = []int{
 	http.StatusGatewayTimeout,
 }
 
+// endpointLabels returns the label values of orbix_http_endpoint_request_duration_seconds, in
+// the order the exposition writes them: every v1 route pattern from the routing table, the two
+// probes, and `other`.
+//
+// The set is derived from v1Routes rather than restated, so a route added to the router is
+// seeded in the histogram in the same change and a request to it cannot be silently dropped.
+// It is fixed at construction so every scrape carries the same series: a family whose label
+// values come and go would make an alert on an endpoint's quantile flap between no-data and
+// firing. `other` catches unmatched paths and keeps the label set bounded no matter what path
+// a client asks for.
+// routePatterns extracts the path patterns from the v1 routing table, in table order.
+func routePatterns(routes []v1Route) []string {
+	patterns := make([]string, len(routes))
+	for i, rt := range routes {
+		patterns[i] = rt.path
+	}
+	return patterns
+}
+
+func endpointLabels(routePatterns []string) []string {
+	labels := make([]string, 0, len(routePatterns)+3)
+	labels = append(labels, routePatterns...)
+	return append(labels, "/healthz", "/readyz", "other")
+}
+
 // httpMetrics is one Server's HTTP-layer series.
 type httpMetrics struct {
 	// statusMu guards statuses. One short lock per request covers the map update and the
@@ -140,31 +170,55 @@ type httpMetrics struct {
 
 	requestDuration httpHistogram
 	firstToken      httpHistogram
+
+	// endpointDuration has one histogram per routePatterns entry, and endpointIndex maps a
+	// label to its slot. The slice and map are built once in newHTTPMetrics and never written
+	// again, so concurrent observers only mutate the histograms' own mutexes.
+	endpointDuration []httpHistogram
+	endpointIndex    map[string]int
+	// routePatterns is the v1 route table's path list the label set was built from, kept as
+	// plain strings so classification and export do not rebuild the handler table per request.
+	routePatterns []string
 }
 
 // newHTTPMetrics returns an empty set of HTTP series, with every seeded status at zero.
-func newHTTPMetrics() *httpMetrics {
+func newHTTPMetrics(routes []v1Route) *httpMetrics {
+	patterns := routePatterns(routes)
+	labels := endpointLabels(patterns)
 	m := &httpMetrics{
-		statuses:        make(map[int]uint64, len(seededStatusCodes)),
-		requestDuration: newHTTPHistogram(requestDurationBuckets),
-		firstToken:      newHTTPHistogram(ttftBuckets),
+		statuses:         make(map[int]uint64, len(seededStatusCodes)),
+		requestDuration:  newHTTPHistogram(requestDurationBuckets),
+		firstToken:       newHTTPHistogram(ttftBuckets),
+		endpointDuration: make([]httpHistogram, len(labels)),
+		endpointIndex:    make(map[string]int, len(labels)),
+		routePatterns:    patterns,
 	}
 	for _, code := range seededStatusCodes {
 		m.statuses[code] = 0
 	}
+	for i, label := range labels {
+		m.endpointDuration[i] = newHTTPHistogram(requestDurationBuckets)
+		m.endpointIndex[label] = i
+	}
 	return m
 }
 
-// observeRequest records one finished request under the status code it wrote.
+// observeRequest records one finished request under the status code it wrote and the endpoint
+// label it was classified to.
 //
 // status is whatever a handler passed to WriteHeader; net/http restricts that to 100-999 and
 // this package writes a fixed set of codes, so the status label's cardinality is bounded by
-// that set rather than by anything a client sends.
-func (m *httpMetrics) observeRequest(status int, d time.Duration) {
+// that set rather than by anything a client sends. endpoint is one of endpointLabels; a label
+// outside that set is dropped rather than creating a series at request time.
+func (m *httpMetrics) observeRequest(status int, d time.Duration, endpoint string) {
 	m.statusMu.Lock()
 	m.statuses[status]++
 	m.statusMu.Unlock()
-	m.requestDuration.observe(d.Seconds())
+	seconds := d.Seconds()
+	m.requestDuration.observe(seconds)
+	if i, ok := m.endpointIndex[endpoint]; ok {
+		m.endpointDuration[i].observe(seconds)
+	}
 }
 
 // observeFirstToken records the first content chunk of a stream.
@@ -208,6 +262,42 @@ func (m *httpMetrics) export(b *metricsBuilder) {
 			"(stream=false) request, whose duration is the time to the whole answer and would "+
 			"report a first-token latency its client never waited for.",
 		m.firstToken.snapshot())
+
+	labels := endpointLabels(m.routePatterns)
+	endpoints := make([]labeledHistogramSnapshot, len(labels))
+	for i, label := range labels {
+		endpoints[i] = labeledHistogramSnapshot{
+			label: label,
+			h:     m.endpointDuration[i].snapshot(),
+		}
+	}
+	b.labeledHistogram("http_endpoint_request_duration_seconds",
+		"Seconds a request spent in the handler, split by the route pattern that matched it; "+
+			"whole-handler time, so a stream contributes its whole duration. The endpoint label "+
+			"is bounded to the v1 route patterns, /healthz, /readyz and other for unmatched "+
+			"paths. A /metrics scrape is not timed.",
+		"endpoint", endpoints)
+}
+
+// endpointLabel classifies path for orbix_http_endpoint_request_duration_seconds.
+//
+// It returns the route pattern rather than the request path, so /v1/models/foo and
+// /v1/models/bar share one series. The patterns come from v1Routes and are matched with the
+// same rule the router uses (matchRoutePath), so a dynamic segment does not become its own
+// series. Classification is by path, so a known route with the wrong method still lands under
+// that route's label even though the fallback writes the 405; a path that matches no route at
+// all becomes `other`, which bounds the series count whatever the client sends. /metrics never
+// reaches this function; withHTTPMetrics skips it.
+func (s *Server) endpointLabel(path string) string {
+	for _, pattern := range s.metrics.routePatterns {
+		if matchRoutePath(pattern, path) {
+			return pattern
+		}
+	}
+	if probeExempt(path) {
+		return path
+	}
+	return "other"
 }
 
 // withHTTPMetrics records one request in the HTTP-layer series.
@@ -245,7 +335,8 @@ func (s *Server) withHTTPMetrics(next http.Handler) http.Handler {
 		if _, ok := w.(http.Flusher); ok {
 			rec = &flushingMetricsRecorder{httpMetricsRecorder: base}
 		}
-		defer func() { s.metrics.observeRequest(base.status, time.Since(start)) }()
+		endpoint := s.endpointLabel(r.URL.Path)
+		defer func() { s.metrics.observeRequest(base.status, time.Since(start), endpoint) }()
 		next.ServeHTTP(rec, r)
 	})
 }

@@ -4131,3 +4131,33 @@ func TestGPUFullRequiresGPUFast(t *testing.T) {
 		t.Fatalf("the checkpoint was opened before the options were validated: %v", err)
 	}
 }
+
+// TestStatsPlannedMemoryBytes pins the two gauges a deployment sizes against: the resident
+// weight bytes and the KV pool bytes. The pool check is independent arithmetic from the
+// fixture geometry rather than a call back into BlockPool.Bytes, so a formula that drifts from
+// the allocation (one value per position, two tensors per layer, four bytes) fails this test.
+func TestStatsPlannedMemoryBytes(t *testing.T) {
+	t.Run("paged", func(t *testing.T) {
+		e, _, _ := loadModelPath(t, Options{MaxActive: 2, BlockSize: 16, Blocks: 64})
+		st := e.Stats()
+		cfg := e.Model().Config()
+		if want := e.Model().W.Params() * 4; st.WeightsBytes != want || want <= 0 {
+			t.Errorf("WeightsBytes = %d, want %d (the widened weight figure)", st.WeightsBytes, want)
+		}
+		wantPool := int64(cfg.Layers) * 2 * int64(64*16) * int64(cfg.KVHeads*cfg.HeadDim) * 4
+		if st.PoolBytes != wantPool || wantPool <= 0 {
+			t.Errorf("PoolBytes = %d, want %d (layers x 2 x blocks x blockSize x kvDim x 4)",
+				st.PoolBytes, wantPool)
+		}
+	})
+	t.Run("contiguous", func(t *testing.T) {
+		e, _, _ := loadModelPath(t, Options{MaxActive: 2})
+		st := e.Stats()
+		if st.WeightsBytes <= 0 {
+			t.Errorf("WeightsBytes = %d on a contiguous engine, want positive", st.WeightsBytes)
+		}
+		if st.PoolBytes != 0 {
+			t.Errorf("PoolBytes = %d without a pool, want 0", st.PoolBytes)
+		}
+	})
+}

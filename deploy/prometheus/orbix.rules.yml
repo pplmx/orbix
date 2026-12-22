@@ -4,25 +4,34 @@
 # and a live `/metrics` scrape (2026-12-12):
 #
 #   orbix_http_responses_total, orbix_http_request_duration_seconds,
-#   orbix_time_to_first_token_seconds, orbix_requests_submitted_total,
-#   orbix_requests_finished_by_reason_total, orbix_requests_active, orbix_requests_queued,
-#   orbix_round_max_active, orbix_requests_refused_queue_full_total,
-#   orbix_requests_refused_pool_total, orbix_kv_pool_free, orbix_kv_pool_blocks,
-#   orbix_trace_spans_dropped_total, orbix_auth_failures_total and orbix_rate_limited_total.
+#   orbix_time_to_first_token_seconds, orbix_http_endpoint_request_duration_seconds,
+#   orbix_requests_submitted_total, orbix_requests_finished_by_reason_total,
+#   orbix_requests_active, orbix_requests_queued, orbix_round_max_active,
+#   orbix_requests_refused_queue_full_total, orbix_requests_refused_pool_total,
+#   orbix_weights_resident_bytes, orbix_kv_pool_bytes, orbix_kv_pool_free,
+#   orbix_kv_pool_blocks, orbix_trace_spans_dropped_total, orbix_auth_failures_total
+#   and orbix_rate_limited_total.
 #
-# The three HTTP families are exported always: a server with no keys, no limiter and no deadline
+# The four HTTP families are exported always: a server with no keys, no limiter and no deadline
 # still answers requests, so a zero is a measurement rather than "the feature is off". They count
 # every request the HTTP handler finishes except `/metrics` itself -- a scrape would otherwise
 # make each sample a function of the scrape interval, and a scrape's latency is the scraper's.
 # The status counter includes the 401, 429 and 504 written by the auth, rate-limit and deadline
-# layers; the duration histogram covers the whole handler (for a stream, the whole stream); the
+# layers; the duration histograms cover the whole handler (for a stream, the whole stream); the
 # TTFT histogram only gets a sample when a stream writes its first content chunk, so a blocking
 # request and a stream that ends before its first token have no TTFT sample at all.
 #
-# The conditional families keep the rule they had: kv_pool_* exists only on a paged server
-# (`--blocks`), trace_spans_dropped_total only with `--otlp-endpoint`, auth_failures_total only
-# with `--api-key` (or ORBIX_API_KEY), and rate_limited_total only with `--rate-limit`. A rule
-# over an absent series has no data and does not fire.
+# `orbix_http_endpoint_request_duration_seconds` carries one `endpoint` label whose values are
+# bounded to the v1 route patterns, `/healthz`, `/readyz` and `other` for unmatched paths (a
+# wrong-method request is classified by its path, so a 405 on a known route lands under that
+# route). It exists so an alert can name the endpoint whose latency regressed; the unlabeled
+# duration histogram stays unchanged for existing dashboards and fleet-wide SLOs.
+#
+# The conditional families keep the rule they had: weights_resident_bytes is always exported;
+# kv_pool_bytes and the kv_pool_* block gauges exist only on a paged server (`--blocks`),
+# trace_spans_dropped_total only with `--otlp-endpoint`, auth_failures_total only with
+# `--api-key` (or ORBIX_API_KEY), and rate_limited_total only with `--rate-limit`. A rule over
+# an absent series has no data and does not fire.
 #
 # The refusal counters are cause-specific alerts: they name what to change, while the 5xx ratio
 # is the symptom an SLO is written against. Keep both -- one routes an incident, the other defines
@@ -77,12 +86,12 @@ groups:
       # are 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60,
       # 120 seconds.
       #
-      # The duration histogram has no path, method or stream label: it measures the whole handler,
-      # so a streaming request contributes its entire stream. That makes this a fleet-wide
-      # regression signal, not a per-endpoint SLO; per-endpoint latency has to come from the
-      # ingress. The 10s and 60s thresholds are starting points and both are bucket boundaries --
-      # `orbix bench` on the deployed checkpoint is the authority, and a 7B model on CPU can
-      # exceed both normally.
+      # The unlabeled duration histogram has no path, method or stream label: it measures the
+      # whole handler, so a streaming request contributes its entire stream. That makes these
+      # two rules a fleet-wide regression signal; the per-endpoint breakdown is the separate
+      # histogram below, added without changing this family's series. The 10s and 60s thresholds
+      # are starting points and both are bucket boundaries -- `orbix bench` on the deployed
+      # checkpoint is the authority, and a 7B model on CPU can exceed both normally.
       - alert: OrbixHTTPRequestDurationP95High
         expr: |
           histogram_quantile(
@@ -122,6 +131,32 @@ groups:
             the threshold is a starting point from a baseline. A p99 this high with a normal p95
             points at a tail -- a long prompt, a request waiting for the pool, or a stalled
             client -- rather than at the mean.
+
+      # Per-endpoint p95 over the inference routes, using the endpoint-labelled histogram. The
+      # endpoint label is bounded, so one series set per route pattern instead of per raw path.
+      # A stream still contributes its whole duration, and the 10s threshold is the same bucket
+      # boundary as the fleet-wide rule; this rule exists to say which endpoint regressed.
+      - alert: OrbixEndpointRequestDurationP95High
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (namespace, pod, endpoint, le) (
+              rate(orbix_http_endpoint_request_duration_seconds_bucket{
+                endpoint=~"/v1/(chat/completions|completions|embeddings)"
+              }[5m])
+            )
+          ) > 10
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Orbix's p95 request duration on {{ $labels.endpoint }} is above 10 seconds"
+          description: >-
+            Whole-handler time, including the complete duration of a stream, for one endpoint
+            route pattern. Other endpoints (/v1/models, probes) are excluded because their
+            latency is not a generation SLO. The threshold is a starting point from `orbix bench`
+            and sits on a bucket boundary; a quantile inside a wide bucket is only as precise as
+            that bucket. Compare the queue and pool gauges before changing a flag.
 
       # The TTFT histogram is fed only by a stream that writes content. A blocking completion has
       # no sample (its whole duration is not a first-token wait), and neither has a stream that

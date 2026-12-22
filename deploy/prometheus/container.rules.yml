@@ -1,22 +1,30 @@
 # Container memory alerts for an orbix pod.
 #
-# These are NOT orbix /metrics families. orbix exports engine counters, table counts and the
-# model name; it deliberately does not run a process-memory exporter. The numbers used here come
-# from the kubelet's cAdvisor endpoint and kube-state-metrics, which every standard Prometheus
-# Kubernetes setup scrapes:
+# Most of these are NOT orbix /metrics families. orbix exports the planned memory footprint
+# (`orbix_weights_resident_bytes`, plus `orbix_kv_pool_bytes` on a paged server), not the
+# process's actual working set, so the memory-pressure rule still comes from the kubelet's
+# cAdvisor endpoint and kube-state-metrics, which every standard Prometheus Kubernetes setup
+# scrapes:
 #
 #   container_memory_working_set_bytes          cAdvisor (via kubelet)
 #   kube_pod_container_resource_limits          kube-state-metrics
 #   kube_pod_container_status_last_terminated_reason  kube-state-metrics
+#   orbix_weights_resident_bytes + orbix_kv_pool_bytes  orbix /metrics (planned, config-derived)
 #
-# If your relabeling drops the namespace/pod/container labels or your scrape selects a different
-# kube-state-metrics namespace, adjust the selectors. Validate with:
+# OrbixPlannedMemoryNearLimit compares what the process was configured to hold (weights plus
+# pool) against the container limit. It cannot see the Go runtime, transient batches or a
+# too-large checkpoint's actual RSS -- OrbixContainerMemoryNearLimit is the authoritative
+# pressure signal. What it catches is a sizing that leaves no headroom before the first request.
+#
+# If your relabeling drops the namespace/pod/container labels, or your orbix scrape does not
+# carry namespace and pod labels (a static target has only instance), adjust the selectors --
+# the planned-memory rule needs the pod labels to join kube-state-metrics. Validate with:
 #
 #   promtool check rules deploy/prometheus/container.rules.yml
 #
 # The memory limit these rules compare against is the Deployment's 6Gi. If you change that limit
 # (because you changed checkpoint, pool size or concurrency -- see docs/deployment.md), the
-# percentage rule follows automatically; the OOMKilled rule does not need the limit at all.
+# percentage rules follow automatically; the OOMKilled rule does not need the limit at all.
 groups:
   - name: orbix-container-memory
     rules:
@@ -44,6 +52,39 @@ groups:
             the limit (and the request, or the pod becomes unschedulable) or lower --blocks /
             --max-active. Do not lower the limit to force the process to shrink: weights are
             four bytes per parameter and do not shrink.
+
+      - alert: OrbixPlannedMemoryNearLimit
+        expr: |
+          (
+            max by (namespace, pod) (
+              orbix_weights_resident_bytes{namespace="orbix"}
+            )
+            +
+            max by (namespace, pod) (
+              orbix_kv_pool_bytes{namespace="orbix"}
+              or
+              0 * orbix_weights_resident_bytes{namespace="orbix"}
+            )
+          )
+          /
+          max by (namespace, pod) (
+            kube_pod_container_resource_limits{
+              namespace="orbix", container="orbix", resource="memory"
+            }
+          )
+          > 0.9
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Orbix's planned memory footprint is within 10% of its limit"
+          description: >-
+            Weights (four bytes per widened parameter, or the encoded size for quantized
+            matrices) plus the KV pool already take more than 90% of the container limit. That
+            is a configuration ratio, not a live reading: the Go runtime and transient batch
+            buffers sit on top, so the first real load is likely to OOMKill. Raise the limit and
+            request (or lower --blocks / --max-active) before serving traffic. The working-set
+            rule OrbixContainerMemoryNearLimit and the OOMKilled rule remain the live signals.
 
       - alert: OrbixContainerOOMKilled
         expr: |

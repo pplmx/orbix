@@ -257,13 +257,13 @@ func New(eng *engine.Engine, tok *tokenize.Tokenizer, cfg Config) (*Server, erro
 	}
 
 	s := &Server{
-		eng:     eng,
-		tok:     tok,
-		cfg:     cfg,
-		log:     cfg.Logger,
-		stop:    make(chan struct{}),
-		metrics: newHTTPMetrics(),
+		eng:  eng,
+		tok:  tok,
+		cfg:  cfg,
+		log:  cfg.Logger,
+		stop: make(chan struct{}),
 	}
+	s.metrics = newHTTPMetrics(s.v1Routes())
 	// The key set is validated and hashed once here. SetAPIKeys is also the runtime seam for a
 	// reload; it stores a complete snapshot, so a failed replacement leaves the old one intact.
 	if err := s.SetAPIKeys(cfg.APIKeys); err != nil {
@@ -896,10 +896,23 @@ func allowHeader(method string) string {
 }
 
 func (r v1Route) allowsMethod(path string) (string, bool) {
-	pat := strings.Split(r.path, "/")
+	if !matchRoutePath(r.path, path) {
+		return "", false
+	}
+	return r.method, true
+}
+
+// matchRoutePath reports whether path names the mux pattern exactly as the mux would match it.
+//
+// A pattern segment written in braces matches exactly one non-empty path segment, which is what
+// the mux does with it. Both the fallback's "is this a route" lookup and the HTTP duration
+// histogram's endpoint label use this rule, so the label cannot classify a path differently
+// from the router that answers it.
+func matchRoutePath(pattern, path string) bool {
+	pat := strings.Split(pattern, "/")
 	got := strings.Split(path, "/")
 	if len(pat) != len(got) {
-		return "", false
+		return false
 	}
 	for i := range pat {
 		// A dynamic segment is written "{...}" and nothing else in the table is: every pattern
@@ -908,15 +921,15 @@ func (r v1Route) allowsMethod(path string) (string, bool) {
 		// with a brace would be the case that tells them apart, and none exists.
 		if strings.HasPrefix(pat[i], "{") && strings.HasSuffix(pat[i], "}") {
 			if got[i] == "" {
-				return "", false
+				return false
 			}
 			continue
 		}
 		if pat[i] != got[i] {
-			return "", false
+			return false
 		}
 	}
-	return r.method, true
+	return true
 }
 
 // handleUnimplemented answers a request under /v1 that no route above matched.

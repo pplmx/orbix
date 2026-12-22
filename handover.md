@@ -163,6 +163,18 @@ GPU 测试 helper 在没有 CUDA 时 skip，而不是失败。
   `TestGPUPreflightEstimatesMatchUploadedBytes`，以及 qmat 的
   `TestDeviceAttentionUseSplitsKVAndScratch`/`TestDeviceAttentionUseCountsOptionalBuffers`/
   `TestDeviceMemoryUseShortfall`/`TestProbeDeviceMemoryReleasesContext`。
+- 本轮 P3-1（可观测性）：`/metrics` 新增计划内存 gauge `orbix_weights_resident_bytes`（始终，
+  `Weights.ResidentBytes`）与 `orbix_kv_pool_bytes`（仅 paged，`BlockPool.Bytes`），以及
+  `orbix_http_endpoint_request_duration_seconds{endpoint}`（有界标签：5 个 `v1Routes` pattern、
+  `/healthz`、`/readyz`、`other`，按路径分类，路由匹配与 405 回退共用 `matchRoutePath`）；原 status、
+  无标签 duration 与 TTFT 三个家族的契约不变，`/metrics` 仍不计入任何 HTTP 家族；告警规则新增
+  `OrbixEndpointRequestDurationP95High`（仅三个生成路由）与 `OrbixPlannedMemoryNearLimit`
+  （计划内存/limit 的配置比，cAdvisor 规则仍是实际 working-set 压力信号）。测试：
+  `TestStatsPlannedMemoryBytes`、`TestEndpointLabelClassifiesPaths`、
+  `TestHTTPMetricsSeededEndpointSeries`、`TestLabeledHistogramExpositionArithmetic`、
+  `TestMetricsPlannedMemoryGauges`；`parseMetrics`/`histogramProblems` 支持带标签直方图。
+  文档：`docs/cli.md` 为指标族权威列表，`docs/deployment.md` 更新 SLO/告警/局限，`docs/roadmap.md`
+  标为已完成。
 
 ## 5. 实现要点（并行与设备）
 
@@ -367,8 +379,9 @@ checkpoint 路径型门禁做相对路径诊断；`ORBIX_CUDA_DEVICE`、`ORBIX_P
 11. **设备图（CUDA graph）**：旧的 97-dispatch 路径上收益只有约 0.1 ms 量级且要求稳定指针；在
     whole-layer device path 和 profile 证明 launch 开销仍是瓶颈之前不启用。
 12. **服务边界**：一个进程一个 checkpoint；认证只有一个全局 key 集合、无 per-tenant 配额；
-    `/metrics` 无内存指标、无 endpoint 标签；HPA 看不到 queue depth；probe 流量计入 HTTP SLO；
-    streaming 遇到 drain 可能没有 `[DONE]`（客户端应按流关闭处理）。
+    `/metrics` 只导出计划内存（weights + pool，非 RSS）且有界 endpoint 标签（路由 pattern、
+    probe、`other`），实际 working set 仍看 cAdvisor；HPA 看不到 queue depth（需要 adapter）；
+    probe 流量计入 HTTP SLO；streaming 遇到 drain 可能没有 `[DONE]`（客户端应按流关闭处理）。
 13. **部署尚未闭环**：GPU 镜像未 push；K8s overlay 未在真实集群 apply；Podman 只读根 + GPU
     未端到端验证；DP 池故障切换只在单机验证。
 14. **性能数字是快照**：机器共享、load 会漂；GPU router 已按三轮 RSI FAIL 回退并记录在

@@ -400,7 +400,7 @@ path, add a small `emptyDir` at that path rather than dropping `readOnlyRootFile
 **The image tag is the release, and a release is not this tree.** The repository's release
 workflow builds `ghcr.io/pplmx/orbix:<version>` and `<major>.<minor>` from a version tag, for
 linux/amd64 and linux/arm64; `0.4.0` is the latest published release. It predates `/readyz`,
-`--api-key`, the other hardening flags and the three HTTP SLO families, so a Deployment that
+`--api-key`, the other hardening flags and the HTTP SLO families, so a Deployment that
 points readiness at `/readyz` and pulls `0.4.0` stays NotReady forever, and this page's alerts
 have no HTTP series to read. Build and publish an image from the commit
 you are deploying (the Dockerfile is the build), replace the Deployment's image tag, and pin the
@@ -548,7 +548,7 @@ test it on staging; a probe speaking HTTP to a TLS port fails closed.
 
 ## Metrics and alerting
 
-`/metrics` carries the engine families and three HTTP families in Prometheus text format. The
+`/metrics` carries the engine families and the HTTP families in Prometheus text format. The
 full list is in the [CLI reference](cli.md#metrics); the HTTP families are the ones an SLO is
 written against:
 
@@ -562,18 +562,29 @@ written against:
   content chunk. A blocking (`stream=false`) request and a stream that ended before its first
   chunk record no sample at all. Bounds are 10, 25, 50, 100, 250, 500ms and 1, 2.5, 5, 10, 20,
   30, 60s.
+- `orbix_http_endpoint_request_duration_seconds{endpoint="<pattern>"}` -- the same duration
+  split by a bounded endpoint label: the five v1 route patterns, `/healthz`, `/readyz` and
+  `other` for unmatched paths. `/v1/models/{model}` is one series whatever the model id, and a
+  raw path never becomes a label. The unlabeled histogram above is unchanged.
 
-The three HTTP families are always present, so a zero is a measurement rather than "the feature
-is off"; they are exported by `internal/server/httpmetrics.go`. `/metrics` is excluded on
+The HTTP families are always present, so a zero is a measurement rather than "the feature is
+off"; they are exported by `internal/server/httpmetrics.go`. `/metrics` is excluded on
 purpose: a scrape would make every sample a function of the scrape interval, and a scrape's
 latency is the scraper's, not a client's. Health probes are *not* excluded -- `/healthz` and
 `/readyz` are ordinary counted requests -- which matters on a low-traffic deployment where the
 kubelet's 200s can dominate the denominator and the p95.
 
-The engine families are still conditional: the pool gauges without `--blocks`, the trace counter
-without `--otlp-endpoint`, and the auth and rate-limit counters without those flags. An omitted
-family is not a zero: a dashboard that treats "no data" as "zero" reports a healthy server that is
-not being measured.
+The engine families are still conditional: the pool gauges and `orbix_kv_pool_bytes` without
+`--blocks`, the trace counter without `--otlp-endpoint`, and the auth and rate-limit counters
+without those flags. An omitted family is not a zero: a dashboard that treats "no data" as
+"zero" reports a healthy server that is not being measured.
+
+Two planned-memory gauges are exported for sizing: `orbix_weights_resident_bytes` (always) and
+`orbix_kv_pool_bytes` (paged only). They are the configured footprint -- weights at four bytes
+per widened parameter (or the encoded size for a kept quantized matrix) plus the pool -- not
+the process's RSS; the Go runtime and transient batches sit on top. Alert on a config ratio with
+`OrbixPlannedMemoryNearLimit`, and on the live working set with cAdvisor's
+`OrbixContainerMemoryNearLimit` below.
 
 A minimal scrape configuration against the Service, with authentication enabled:
 
@@ -603,21 +614,22 @@ size the bucket with the scrape in mind or terminate limiting at the ingress.
 [`deploy/prometheus/orbix.rules.yml`](../deploy/prometheus/orbix.rules.yml) contains the alerts
 whose expressions use only orbix families:
 
-| Alert                             | Fires when                                                   |
-| --------------------------------- | ------------------------------------------------------------ |
-| `OrbixHTTP5xxRatioHigh`           | 5xx responses exceed 1% of all HTTP responses over 10m       |
-| `OrbixHTTPRequestDurationP95High` | whole-handler p95 above 10s over 15m                         |
-| `OrbixHTTPRequestDurationP99High` | whole-handler p99 above 60s over 15m                         |
-| `OrbixTTFTP95High`                | stream TTFT p95 above 2.5s over 10m                          |
-| `OrbixQueueFullRefusals`          | the queue-full counter is moving -- 503s with `Retry-After`  |
-| `OrbixKVPoolRefusals`             | the pool counter is moving -- 503 or an in-band stream error |
-| `OrbixServerErrorRatioHigh`       | `reason="error"` exceeds 0.2% of submitted sequences         |
-| `OrbixQueueBacklog`               | the backlog is longer than one full scheduling round         |
-| `OrbixActiveSaturated`            | every scheduling slot has been busy for fifteen minutes      |
-| `OrbixKVPoolNearlyFull`           | less than 5% of the pool is free (paged servers only)        |
-| `OrbixAuthFailures`               | the 401 counter is moving (only with `--api-key`)            |
-| `OrbixRateLimited`                | the 429 counter is moving (only with `--rate-limit`)         |
-| `OrbixTraceSpansDropped`          | traces are incomplete (only with `--otlp-endpoint`)          |
+| Alert                                 | Fires when                                                   |
+| ------------------------------------- | ------------------------------------------------------------ |
+| `OrbixHTTP5xxRatioHigh`               | 5xx responses exceed 1% of all HTTP responses over 10m       |
+| `OrbixHTTPRequestDurationP95High`     | whole-handler p95 above 10s over 15m                         |
+| `OrbixHTTPRequestDurationP99High`     | whole-handler p99 above 60s over 15m                         |
+| `OrbixEndpointRequestDurationP95High` | one inference endpoint's p95 above 10s over 15m              |
+| `OrbixTTFTP95High`                    | stream TTFT p95 above 2.5s over 10m                          |
+| `OrbixQueueFullRefusals`              | the queue-full counter is moving -- 503s with `Retry-After`  |
+| `OrbixKVPoolRefusals`                 | the pool counter is moving -- 503 or an in-band stream error |
+| `OrbixServerErrorRatioHigh`           | `reason="error"` exceeds 0.2% of submitted sequences         |
+| `OrbixQueueBacklog`                   | the backlog is longer than one full scheduling round         |
+| `OrbixActiveSaturated`                | every scheduling slot has been busy for fifteen minutes      |
+| `OrbixKVPoolNearlyFull`               | less than 5% of the pool is free (paged servers only)        |
+| `OrbixAuthFailures`                   | the 401 counter is moving (only with `--api-key`)            |
+| `OrbixRateLimited`                    | the 429 counter is moving (only with `--rate-limit`)         |
+| `OrbixTraceSpansDropped`              | traces are incomplete (only with `--otlp-endpoint`)          |
 
 `OrbixHTTP5xxRatioHigh` is the SLO symptom rule. Its denominator is every finished HTTP response
 (probes included, `/metrics` excluded), and `clamp_min(..., 1e-9)` guards the division by zero:
@@ -627,25 +639,33 @@ threshold is 1%, twice the 99.5% availability target below. The `status` label s
 at the access log. Status 401 and 429 are 4xx and deliberately outside the ratio; they have their
 own counters and their own rules.
 
-The three latency alerts use `histogram_quantile` over the two histograms above. A quantile that
-lands inside a wide bucket is only as precise as that bucket, so the shipped thresholds sit on
-bucket boundaries where possible: TTFT at 2.5s, duration at 10s and 60s. The duration histogram
-has no path, method or stream label and a stream contributes its whole duration, so the p95/p99
-rules are fleet-wide regression signals rather than per-endpoint SLOs; per-endpoint latency needs
-the ingress or the access log. The TTFT rule has samples only from streams that delivered
-content: a blocking request, or a stream that ended before its first chunk, is absent rather than
-zero, and a deployment serving only blocking requests has no TTFT data and never fires it.
+The latency alerts use `histogram_quantile` over the histograms above. A quantile that lands
+inside a wide bucket is only as precise as that bucket, so the shipped thresholds sit on bucket
+boundaries where possible: TTFT at 2.5s, duration at 10s and 60s. The unlabeled duration
+histogram has no path, method or stream label and a stream contributes its whole duration, so
+the p95/p99 rules are fleet-wide regression signals;
+`OrbixEndpointRequestDurationP95High` reads the endpoint-labelled histogram instead and names
+the generation route (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`) whose p95
+crossed 10s, while `/v1/models` and probes stay out of it because their latency is not a
+generation SLO. A per-endpoint SLO can be written against that label without the ingress. The
+TTFT rule has samples only from streams that delivered content: a blocking request, or a stream
+that ended before its first chunk, is absent rather than zero, and a deployment serving only
+blocking requests has no TTFT data and never fires it.
 
 `OrbixServerErrorRatioHigh` is the engine's view, not a second copy of the HTTP ratio. A
 non-streaming failure usually appears in both; a stream that already sent its 200 appears only
 here, and in OrbixKVPoolRefusals when the cause is capacity. The cause rules intentionally fire
 beside the 5xx ratio -- they name the flag to change while the ratio names the symptom.
 
-[`deploy/prometheus/container.rules.yml`](../deploy/prometheus/container.rules.yml) covers memory,
-which orbix does not export. It uses `container_memory_working_set_bytes` from cAdvisor and
-`kube_pod_container_resource_limits` and `kube_pod_container_status_last_terminated_reason` from
-kube-state-metrics -- adjust the label selectors to your scrape labels. Together they catch an
-OOMKill after the fact and a working set within 10% of the limit before it.
+[`deploy/prometheus/container.rules.yml`](../deploy/prometheus/container.rules.yml) covers memory.
+`OrbixPlannedMemoryNearLimit` compares orbix's planned footprint
+(`orbix_weights_resident_bytes` plus `orbix_kv_pool_bytes` when paged) against
+`kube_pod_container_resource_limits` -- a config ratio that catches a limit too small for the
+weights and pool before any traffic. The live pressure rules use `container_memory_working_set_bytes`
+from cAdvisor and `kube_pod_container_status_last_terminated_reason` from kube-state-metrics;
+together they catch an OOMKill after the fact and a working set within 10% of the limit before
+it. The orbix series need `namespace` and `pod` labels from service discovery for the ratio rule
+to fire, so adjust the selectors to your scrape labels.
 
 `just deploy-check` runs the rule check below; validate both files with the same Prometheus
 version that will load them:
@@ -697,20 +717,20 @@ different scale. The capacity plan and the SLOs should say so; [GPU parallel dep
 matrix](#gpu-parallel-deployment-matrix) is where a GPU deployment starts, and the CPU targets
 below remain the ones with a measured baseline.
 
-| SLO                 | Suggested target                      | Where the number comes from                                                                                          |
-| ------------------- | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| Availability        | 99.5% of responses answer without 5xx | `30 × 24 × 0.005 = 3.6` hours of budget a month; `orbix_http_responses_total{status=~"5.."}`; probes included        |
-| Capacity refusals   | < 0.25% of requests over 30 days      | `OrbixQueueFullRefusals`/`OrbixKVPoolRefusals` and `status="503"`; the 5xx alert fires at 1%, twice the total budget |
-| In-band errors      | < 0.1% of sequences                   | `reason="error"` counter; the alert fires at 0.2%                                                                    |
-| First-token latency | p95 from `orbix bench`                | `orbix_time_to_first_token_seconds` p95; streams only, blocking replies have no sample                               |
-| Request duration    | p95/p99 from `orbix bench`            | `orbix_http_request_duration_seconds`; whole handler, whole stream, no path label                                    |
-| Inter-token latency | client-side only                      | Not derivable from `/metrics`; use the client or the bench                                                           |
-| Throughput          | peak measured tokens/s × 0.5 headroom | `orbix bench` median                                                                                                 |
+| SLO                 | Suggested target                      | Where the number comes from                                                                                                                   |
+| ------------------- | ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| Availability        | 99.5% of responses answer without 5xx | `30 × 24 × 0.005 = 3.6` hours of budget a month; `orbix_http_responses_total{status=~"5.."}`; probes included                                 |
+| Capacity refusals   | < 0.25% of requests over 30 days      | `OrbixQueueFullRefusals`/`OrbixKVPoolRefusals` and `status="503"`; the 5xx alert fires at 1%, twice the total budget                          |
+| In-band errors      | < 0.1% of sequences                   | `reason="error"` counter; the alert fires at 0.2%                                                                                             |
+| First-token latency | p95 from `orbix bench`                | `orbix_time_to_first_token_seconds` p95; streams only, blocking replies have no sample                                                        |
+| Request duration    | p95/p99 from `orbix bench`            | `orbix_http_request_duration_seconds` (whole handler, whole stream) or per route via `orbix_http_endpoint_request_duration_seconds{endpoint}` |
+| Inter-token latency | client-side only                      | Not derivable from `/metrics`; use the client or the bench                                                                                    |
+| Throughput          | peak measured tokens/s × 0.5 headroom | `orbix bench` median                                                                                                                          |
 
 The percentages are policy choices, not measurements. The latency and throughput targets must be
 set on the host and checkpoint that will run; the histograms give you p95/p99 and TTFT once there
-is traffic, but the duration histogram mixes blocking and streaming requests and carries no path
-label, so a per-endpoint SLO still needs the ingress or the access log. TTFT is stream-only: a
+is traffic. The unlabeled duration histogram mixes blocking and streaming requests, so use the
+`endpoint`-labelled histogram for a per-route SLO. TTFT is stream-only: a
 blocking-only deployment has no samples and the TTFT alert cannot fire, so write its latency SLO
 against request duration. The shipped thresholds are starting points -- 2.5s for TTFT and 10s/60s
 for duration, all on bucket boundaries -- and should be moved to the baseline from the next
@@ -1332,13 +1352,17 @@ every PP stage is doing work rather than one rank carrying the token.
   single-stream and batch-8 shapes, at a small load-time cost; it is not a drop-in default
   because other formats and non-block-aligned expert stacks still widen, so measure the
   checkpoint first.
-- **HTTP latency has no endpoint label.** The duration histogram is whole-handler and includes
-  an entire stream; per-route SLOs need ingress or access-log data. TTFT covers streams only, and
-  a blocking-only deployment has no TTFT samples.
+- **HTTP latency endpoint labels are route patterns, not raw paths.** The labelled duration
+  histogram is still whole-handler and includes an entire stream; a wrong-method request is
+  classified by its path, so a 405 on a known route lands under that route. `/v1/models` and
+  probes have their own labels. TTFT covers streams only, and a blocking-only deployment has no
+  TTFT samples.
 - **Probe traffic is in the HTTP SLO.** `/healthz` and `/readyz` are counted in the status and
   duration families; only `/metrics` is excluded. On a low-traffic deployment the kubelet's 200s
   are a material share of the denominator.
-- **No memory metric in `/metrics`.** The container rules use cAdvisor and kube-state-metrics.
+- **`/metrics` carries planned memory, not RSS.** `orbix_weights_resident_bytes` and
+  `orbix_kv_pool_bytes` are the configured footprint; the Go runtime and transient batches are
+  invisible there, so live working-set pressure still comes from cAdvisor and kube-state-metrics.
 - **Authentication is one global key set.** Every key may call every endpoint; there is no
   per-tenant model or token quota. Keys and certificates reload through SIGHUP and the
   30-second file poll described under [Rotating keys and certificates](#rotating-keys-and-certificates).

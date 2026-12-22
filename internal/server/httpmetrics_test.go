@@ -437,3 +437,194 @@ func TestHTTPMetricsExpositionPassesPromtool(t *testing.T) {
 			err, out, body)
 	}
 }
+
+// TestEndpointLabelClassifiesPaths pins the mapping from a request path to the endpoint label.
+//
+// The label has to be a bounded set: a raw path would let a client mint a series per path, and a
+// pattern that did not match the router's own rule would label a request differently from the
+// route that answered it. The table covers the shapes that actually differ: a dynamic segment
+// must collapse to its pattern, an unknown path is other, a path outside /v1 is other except
+// the probes, and a longer path under a route is not that route. Classification is by path
+// only, so a known route with the wrong method still lands under that route's label even though
+// the fallback writes the 405 -- the path is what an SLO is written against.
+func TestEndpointLabelClassifiesPaths(t *testing.T) {
+	srv, _ := newTestServer(t)
+	h := srv.Handler()
+	s := srv
+
+	tests := []struct {
+		method, path string
+		wirePath     string
+		want         string
+	}{
+		{http.MethodPost, "/v1/chat/completions", "/v1/chat/completions", "/v1/chat/completions"},
+		{http.MethodPost, "/v1/completions", "/v1/completions", "/v1/completions"},
+		{http.MethodGet, "/v1/models", "/v1/models", "/v1/models"},
+		{http.MethodGet, "/v1/models/foo", "/v1/models/foo", "/v1/models/{model}"},
+		{http.MethodGet, "/v1/models/a/b", "/v1/models/a/b", "other"},
+		{http.MethodPost, "/v1/embeddings", "/v1/embeddings", "/v1/embeddings"},
+		{http.MethodGet, "/healthz", "/healthz", "/healthz"},
+		{http.MethodGet, "/readyz", "/readyz", "/readyz"},
+		{http.MethodGet, "/v1/no-such-route", "/v1/no-such-route", "other"},
+		{http.MethodDelete, "/v1/models", "/v1/models", "/v1/models"},
+		{http.MethodGet, "/not-an-api-path", "/not-an-api-path", "other"},
+	}
+	for _, tc := range tests {
+		if got := s.endpointLabel(tc.path); got != tc.want {
+			t.Errorf("endpointLabel(%q) = %q, want %q", tc.path, got, tc.want)
+		}
+	}
+
+	// The same table, through the real handler chain: every request must land in exactly one
+	// endpoint series, and the sum over endpoints must equal the total duration count.
+	counts := map[string]float64{}
+	total := 0
+	for _, tc := range tests {
+		req := httptest.NewRequest(tc.method, tc.wirePath, strings.NewReader(""))
+		if tc.method == http.MethodPost {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		total++
+	}
+	values := parseMetrics(t, scrape(t, h))
+	for _, label := range endpointLabels(routePatterns(srv.v1Routes())) {
+		sample := fmt.Sprintf(`orbix_http_endpoint_request_duration_seconds_count{endpoint="%s"}`, label)
+		counts[label] = num(t, values, sample)
+	}
+	var sum float64
+	for _, n := range counts {
+		sum += n
+	}
+	if int(sum) != total {
+		t.Errorf("endpoint counts sum to %v, want %d: each request must be counted once; counts=%v",
+			sum, total, counts)
+	}
+	if got := num(t, values,
+		`orbix_http_endpoint_request_duration_seconds_count{endpoint="/v1/models/{model}"}`); got != 1 {
+		t.Errorf("endpoint /v1/models/{model} count = %v, want 1", got)
+	}
+	if got := num(t, values,
+		`orbix_http_endpoint_request_duration_seconds_count{endpoint="/v1/models"}`); got != 2 {
+		t.Errorf("endpoint /v1/models count = %v, want 2 (the GET and the 405 DELETE)", got)
+	}
+	if got := num(t, values,
+		`orbix_http_endpoint_request_duration_seconds_count{endpoint="other"}`); got != 3 {
+		t.Errorf("endpoint other count = %v, want 3 (a deeper /v1 path, an unknown /v1 path "+
+			"and a path outside the API)", got)
+	}
+	if got := num(t, values, "orbix_http_request_duration_seconds_count"); int(got) != total {
+		t.Errorf("unlabeled duration count = %v, want %d: the existing family must stay in step",
+			got, total)
+	}
+
+	// A scrape is not a request and must not move any endpoint count.
+	before := map[string]float64{}
+	for _, label := range endpointLabels(routePatterns(srv.v1Routes())) {
+		before[label] = num(t, values,
+			fmt.Sprintf(`orbix_http_endpoint_request_duration_seconds_count{endpoint="%s"}`, label))
+	}
+	values = parseMetrics(t, scrape(t, h))
+	for _, label := range endpointLabels(routePatterns(srv.v1Routes())) {
+		got := num(t, values,
+			fmt.Sprintf(`orbix_http_endpoint_request_duration_seconds_count{endpoint="%s"}`, label))
+		if got != before[label] {
+			t.Errorf("endpoint %s count moved from %v to %v across two scrapes", label,
+				before[label], got)
+		}
+	}
+}
+
+// TestHTTPMetricsSeededEndpointSeries checks the endpoint histogram is fully exported on a fresh
+// server, with every seeded endpoint at zero.
+func TestHTTPMetricsSeededEndpointSeries(t *testing.T) {
+	srv, _ := newTestServer(t)
+	values := parseMetrics(t, scrape(t, srv.Handler()))
+	for _, label := range endpointLabels(routePatterns(srv.v1Routes())) {
+		sample := fmt.Sprintf(`orbix_http_endpoint_request_duration_seconds_count{endpoint="%s"}`, label)
+		if got := num(t, values, sample); got != 0 {
+			t.Errorf("%s = %v on a fresh server, want 0", sample, got)
+		}
+		if got := num(t, values, fmt.Sprintf(
+			`orbix_http_endpoint_request_duration_seconds_bucket{endpoint="%s",le="+Inf"}`, label)); got != 0 {
+			t.Errorf("endpoint %s +Inf bucket = %v on a fresh server, want 0", label, got)
+		}
+	}
+	if _, ok := values[`orbix_http_endpoint_request_duration_seconds_sum{endpoint="other"}`]; !ok {
+		t.Error("the endpoint histogram's _sum does not carry the endpoint label, so a scraper " +
+			"cannot pair it with its buckets")
+	}
+}
+
+// TestLabeledHistogramExpositionArithmetic pins the labeled encoder's format and cumulative
+// arithmetic for two series, so a label written on the bucket but not on _sum/_count -- or a
+// running total shared across series -- fails here.
+func TestLabeledHistogramExpositionArithmetic(t *testing.T) {
+	a := newHTTPHistogram([]float64{0.1, 1})
+	a.observe(0.25)
+	a.observe(0.5)
+	b := newHTTPHistogram([]float64{0.1, 1})
+	b.observe(0.5)
+	b.observe(5)
+
+	var out metricsBuilder
+	out.labeledHistogram("test_endpoint_duration", "a fixture endpoint histogram", "endpoint",
+		[]labeledHistogramSnapshot{
+			{label: "/v1/models", h: a.snapshot()},
+			{label: "other", h: b.snapshot()},
+		})
+
+	want := []string{
+		"# HELP orbix_test_endpoint_duration a fixture endpoint histogram",
+		"# TYPE orbix_test_endpoint_duration histogram",
+		`orbix_test_endpoint_duration_bucket{endpoint="/v1/models",le="0.1"} 0`,
+		`orbix_test_endpoint_duration_bucket{endpoint="/v1/models",le="1"} 2`,
+		`orbix_test_endpoint_duration_bucket{endpoint="/v1/models",le="+Inf"} 2`,
+		`orbix_test_endpoint_duration_sum{endpoint="/v1/models"} 0.75`,
+		`orbix_test_endpoint_duration_count{endpoint="/v1/models"} 2`,
+		`orbix_test_endpoint_duration_bucket{endpoint="other",le="0.1"} 0`,
+		`orbix_test_endpoint_duration_bucket{endpoint="other",le="1"} 1`,
+		`orbix_test_endpoint_duration_bucket{endpoint="other",le="+Inf"} 2`,
+		`orbix_test_endpoint_duration_sum{endpoint="other"} 5.5`,
+		`orbix_test_endpoint_duration_count{endpoint="other"} 2`,
+	}
+	got := strings.Split(strings.TrimRight(out.buf.String(), "\n"), "\n")
+	if !slices.Equal(got, want) {
+		t.Errorf("labeled histogram exposition:\n%s\nwant:\n%s",
+			strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// TestMetricsPlannedMemoryGauges checks the two planned-memory gauges against the engine: the
+// weight figure is always exported and positive, and the pool bytes appear only with a pool and
+// match its independent geometry.
+func TestMetricsPlannedMemoryGauges(t *testing.T) {
+	t.Run("contiguous", func(t *testing.T) {
+		srv, _ := newTestServer(t)
+		values := parseMetrics(t, scrape(t, srv.Handler()))
+		want := srv.eng.Model().W.ResidentBytes()
+		if got := num(t, values, "orbix_weights_resident_bytes"); int64(got) != want {
+			t.Errorf("weights_resident_bytes = %v, want %d (Weights.ResidentBytes)", got, want)
+		}
+		if _, ok := values["orbix_kv_pool_bytes"]; ok {
+			t.Error("kv_pool_bytes is exported without a pool; it should be omitted")
+		}
+	})
+	t.Run("paged", func(t *testing.T) {
+		path := gguftest.Model{NoEOS: true, ContextLen: 512}.Write(t, t.TempDir())
+		srv := serverWithPagedEngine(t, path)
+		values := parseMetrics(t, scrape(t, srv.Handler()))
+		cfg := srv.eng.Model().Config()
+		wantWeights := srv.eng.Model().W.ResidentBytes()
+		if got := num(t, values, "orbix_weights_resident_bytes"); int64(got) != wantWeights {
+			t.Errorf("weights_resident_bytes = %v, want %d", got, wantWeights)
+		}
+		// 64 blocks x 16 positions x kvDim per layer x 2 (K and V) x 4 bytes.
+		wantPool := int64(cfg.Layers) * 2 * int64(64*16) * int64(cfg.KVHeads*cfg.HeadDim) * 4
+		if got := num(t, values, "orbix_kv_pool_bytes"); int64(got) != wantPool {
+			t.Errorf("kv_pool_bytes = %v, want %d (layers x 2 x blocks x blockSize x kvDim x 4)",
+				got, wantPool)
+		}
+	})
+}

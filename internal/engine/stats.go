@@ -77,6 +77,17 @@ type Stats struct {
 	PoolFree   int
 	// PoolBlockSize is how many positions one block holds.
 	PoolBlockSize int
+
+	// WeightsBytes is the memory the loaded weights occupy, as reported by
+	// Weights.ResidentBytes: four bytes per widened float32 and the encoded size of a
+	// matrix kept in block form. It is the planned figure a deployment sizes requests
+	// and limits against, not the process's RSS.
+	WeightsBytes int64
+
+	// PoolBytes is the byte size of the shared KV pool, or zero when the engine uses
+	// the contiguous layout. Together with WeightsBytes it is the planned memory a
+	// paged server reserved at startup.
+	PoolBytes int64
 }
 
 // FinishReason identifies why a sequence ended. The values are the ones finish is called
@@ -203,6 +214,10 @@ func (e *Engine) Stats() Stats {
 		st.PoolBlocks = e.pool.Blocks()
 		st.PoolFree = e.pool.Free()
 		st.PoolBlockSize = e.pool.BlockSize()
+		st.PoolBytes = e.pool.Bytes()
+	}
+	if e.model != nil && e.model.W != nil {
+		st.WeightsBytes = e.model.W.ResidentBytes()
 	}
 	return st
 }

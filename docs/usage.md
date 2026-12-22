@@ -72,7 +72,9 @@ empty request.
 
 `invalid_type` is its own code, with the field in `param`, because the fix differs from a body
 that did not parse: `{"max_tokens": "8"}` has to be edited rather than re-sent, and the answer
-says which field and which type arrived. A chat `messages` entry must be an object: a `null`
+says which field and which type arrived. The expected type is always JSON's word for it: a
+struct-shaped member such as `stream_options` sent as `5` answers `must be an object, but it is
+number`, never the Go type name it is declared with. A chat `messages` entry must be an object: a `null`
 element is refused with `invalid_type` on `messages.<i>` rather than decoded as an empty message
 and rendered as a default user turn. A chat message's `content` accepts both spellings
 OpenAI defines -- a string, or an array of `{"type": "text", "text": ...}` parts -- and a part of

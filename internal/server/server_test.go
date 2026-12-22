@@ -1419,6 +1419,13 @@ func TestTypeMismatchIsNotMalformedJSON(t *testing.T) {
 			body: `{"messages":"hi"}`, param: "messages", want: "must be an array",
 		},
 		{
+			// The struct-shaped request field: the message must call it a JSON object,
+			// not name the Go type the request struct happens to declare (server.streamOptions).
+			name: "stream_options as a number", path: "/v1/chat/completions",
+			body:  `{"messages":[{"role":"user","content":"hi"}],"stream_options":5}`,
+			param: "stream_options", want: "must be an object, but it is number",
+		},
+		{
 			// An overflowing number is not a type mismatch even though the decoder reports it as
 			// one, and the value it reports is the type it was typing all along: the message read
 			// "temperature must be a number, but it is number", which names no problem at all.
@@ -7479,8 +7486,9 @@ func TestJSONTypeName(t *testing.T) {
 //
 // A branch here that is wrong is invisible until the field that needs it exists, and the
 // failure would be an error message naming a Go type -- the exact thing this mapping exists
-// to avoid. The default arm is checked too: it has to fall back to the Go name rather than
-// returning an empty string, which would leave a message reading "must be , but it is".
+// to avoid. A struct is a JSON object, not the Go type name a caller never wrote; the default
+// arm still falls back to the Go name rather than returning an empty string, which would
+// leave a message reading "must be , but it is".
 func TestGoTypeNameSpeaksJSON(t *testing.T) {
 	type named struct{}
 	for _, c := range []struct {
@@ -7496,20 +7504,14 @@ func TestGoTypeNameSpeaksJSON(t *testing.T) {
 		{[]int(nil), "an array"},
 		{[2]string{}, "an array of strings"},
 		{map[string]int(nil), "an object"},
-		{(*float64)(nil), "a number"}, // a pointer follows its element
-		{named{}, ""},                 // no JSON word for a struct; the fallback is Go's name
+		{(*float64)(nil), "a number"},        // a pointer follows its element
+		{(*streamOptions)(nil), "an object"}, // a struct-shaped request field is a JSON object
+		{named{}, "an object"},
+		{func() {}, "func()"}, // the default arm keeps Go's name rather than an empty string
 	} {
 		got := goTypeName(reflect.TypeOf(c.in))
-		if c.want != "" {
-			if got != c.want {
-				t.Errorf("goTypeName(%T) = %q, want %q", c.in, got, c.want)
-			}
-			continue
-		}
-		// The struct case: the answer is Go's own name rather than an empty string.
-		if got == "" || got != reflect.TypeOf(c.in).String() {
-			t.Errorf("goTypeName(%T) = %q, want the Go type name %q", c.in, got,
-				reflect.TypeOf(c.in).String())
+		if got != c.want {
+			t.Errorf("goTypeName(%T) = %q, want %q", c.in, got, c.want)
 		}
 	}
 }

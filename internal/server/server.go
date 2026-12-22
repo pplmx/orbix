@@ -3539,6 +3539,11 @@ func goTypeName(t reflect.Type) string {
 		return "an array"
 	case reflect.Map:
 		return "an object"
+	case reflect.Struct:
+		// A struct field in a request is a JSON object; naming the Go type it was declared
+		// as ("server.streamOptions") tells the caller about an internal type it never
+		// wrote, and the caller cannot act on it. See TestGoTypeNameSpeaksJSON.
+		return "an object"
 	case reflect.Pointer:
 		return goTypeName(t.Elem())
 	}

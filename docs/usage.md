@@ -797,10 +797,12 @@ chat endpoint are worth knowing before pointing a client at it:
   accepts any call. Either way the server falls back to a neutral `Role: content`
   transcript. The fallback matters: a half-rendered template would produce a prompt that
   looks plausible and is wrong, while a neutral transcript is merely less good than the
-  model's own format. The one exception is a request declaring `tools`: a neutral transcript
-  cannot carry the tool signatures, so a render failure on such a request is a 400
-  (`unsupported_parameter` on `tools`) naming the template's reason instead of a fallback
-  that would answer as though no tools had been declared.
+  model's own format. Two kinds of request are refused instead: one declaring `tools`
+  (`unsupported_parameter` on `tools`) and one declaring `chat_template_kwargs`
+  (`unsupported_parameter` on `chat_template_kwargs`). A neutral transcript carries neither
+  the tool signatures nor the template variables, so a render failure on such a request is a
+  400 naming the template's reason instead of a fallback that would answer as though the
+  caller had sent neither.
 
   Both kinds are named in the startup banner, which probes the template with one throwaway
   conversation before choosing its line: `serve` prints
@@ -830,6 +832,9 @@ chat endpoint are worth knowing before pointing a client at it:
       variable, such as a struct or a value nested past the renderer's depth bound. These two
       are checked before the template renders: left to the render, its error would be swallowed
       by the neutral-transcript fallback and the request answered 200 with the variable ignored.
+    - a render failure caused by the template's own use of the variable (a modulo by zero,
+      for instance). A neutral transcript would drop the variable, so the failure is a 400
+      carrying the template's reason; the same template still serves requests without variables.
 
   This is the opposite of how an unknown member is treated, and the distinction is the one the
   rest of this page draws: an unknown member asks for nothing the server claims to provide, while

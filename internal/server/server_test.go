@@ -10414,6 +10414,53 @@ func TestChatRefusesToolsTheTemplateNeverReads(t *testing.T) {
 	}
 }
 
+// TestChatRefusesARenderFailureWithDeclaredVariables is the handler half of the variables
+// render-failure rule.
+//
+// The template reads x, the value is renderable, and the template's own use of it fails
+// (x % 0 with x=1). That used to fall back to the neutral transcript and answer 200 with the
+// variable dropped. The refusal is 400 on param chat_template_kwargs, carries the template's
+// reason without an internal prefix, records no fallback reason, and the same template still
+// serves a request without variables.
+func TestChatRefusesARenderFailureWithDeclaredVariables(t *testing.T) {
+	const tmpl = `{% if x is defined %}{{ x % 0 }}{% endif %}OK:` +
+		`{% for m in messages %}{{ m.content }}{% endfor %}`
+	srv := newTestServerWithTemplate(t, tmpl, Config{})
+	resp := post(t, srv.Handler(), "/v1/chat/completions",
+		`{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,
+		  "chat_template_kwargs":{"x":1}}`)
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusBadRequest {
+		body := readBody(t, resp)
+		t.Fatalf("status = %d, want 400: %s", resp.StatusCode, body)
+	}
+	env := decodeBody[errorBody](t, resp)
+	if env.Error.Param != "chat_template_kwargs" || env.Error.Code != "unsupported_parameter" {
+		t.Errorf("param/code = %q/%q, want chat_template_kwargs/unsupported_parameter",
+			env.Error.Param, env.Error.Code)
+	}
+	for _, want := range []string{"failed to render", "modulo by zero", "drop the variables"} {
+		if !strings.Contains(env.Error.Message, want) {
+			t.Errorf("message %q does not mention %q", env.Error.Message, want)
+		}
+	}
+	for _, leak := range []string{"engine:", "render:", "chat:"} {
+		if strings.Contains(env.Error.Message, leak) {
+			t.Errorf("message %q leaks the internal prefix %q", env.Error.Message, leak)
+		}
+	}
+	if reason := srv.cfg.ChatRenderer.FallbackReason(); reason != "" {
+		t.Errorf("FallbackReason = %q after a refusal; no fallback happened", reason)
+	}
+	ok := post(t, srv.Handler(), "/v1/chat/completions",
+		`{"messages":[{"role":"user","content":"hi"}],"max_tokens":1}`)
+	defer func() { _ = ok.Body.Close() }()
+	if ok.StatusCode != http.StatusOK {
+		t.Errorf("a request without variables = %d, want 200", ok.StatusCode)
+	}
+}
+
+// TestChatRefusesARenderFailureWithDeclaredTools is the handler half of the tools render-failure
 // TestChatRefusesARenderFailureWithDeclaredTools is the handler half of the tools render-failure
 // rule.
 //

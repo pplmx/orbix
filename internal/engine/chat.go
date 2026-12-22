@@ -344,6 +344,20 @@ func (r *ChatRenderer) RenderConversation(turns []Turn, tools []ToolSpec, vars m
 				"back to a neutral transcript would drop the tool signatures, so the request " +
 				"is refused rather than answered without them"}
 		}
+		if len(vars) > 0 {
+			// A neutral transcript would drop the template variables the caller set -- the
+			// same silent ignore the pre-render variable checks prevent, one step later: the
+			// value was renderable in isolation and only the template's use of it failed
+			// (a modulo by zero, say). The template itself is what failed, so the request is
+			// refused with its reason rather than answered as though the variable had never
+			// been set. renderReason is deliberately not set: without variables this
+			// template may render fine, and recording a fallback would misreport
+			// UsesModelTemplate and the banner.
+			return "", fmt.Errorf("this model's chat template failed to render this "+
+				"conversation with the declared template variables: %s; falling back to a "+
+				"neutral transcript would drop the variables, so the request is refused "+
+				"rather than answered without them", renderErrorText(err))
+		}
 		// The template parsed but cannot render this conversation. Falling back keeps the
 		// session usable, but the reason has to be recorded: the alternative is a prompt in
 		// the neutral format while the caller reports the model's own template, which is

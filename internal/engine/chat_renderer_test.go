@@ -723,6 +723,55 @@ func TestRenderConversationRefusesToolsTheTemplateNeverReads(t *testing.T) {
 	}
 }
 
+// TestRenderConversationRefusesARenderFailureWithVariables covers the variables counterpart of
+// the tools render-failure rule.
+//
+// A variable that passes the static checks (the template reads it, the value is renderable) can
+// still make the render fail when the template uses it -- x % 0 with x=1 is the minimal case.
+// That fell back to the neutral transcript, dropping the variable the caller set and answering
+// 200, the exact silent ignore the pre-render variable checks exist to prevent. With vars
+// declared the error is now returned, carrying the template's reason without internal prefixes;
+// without vars the same template still falls back and records its reason.
+func TestRenderConversationRefusesARenderFailureWithVariables(t *testing.T) {
+	const src = `{% if x is defined %}{{ x % 0 }}{% endif %}OK:` +
+		`{% for m in messages %}{{ m.content }}{% endfor %}`
+	f := buildFileWithMeta([]kvPair{
+		{name: "tokenizer.chat_template", kind: gguf.TypeString, str: src},
+	})
+	r, err := NewChatRenderer(f)
+	if err != nil {
+		t.Fatalf("NewChatRenderer: %v", err)
+	}
+	_, err = r.RenderConversation([]Turn{{Role: "user", Text: "hi"}}, nil, map[string]any{"x": 1})
+	if err == nil {
+		t.Fatal("a render failure with declared variables fell back silently")
+	}
+	msg := err.Error()
+	for _, want := range []string{"failed to render", "modulo by zero", "drop the variables"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error %q does not mention %q", msg, want)
+		}
+	}
+	for _, leak := range []string{"engine:", "render:", "chat:"} {
+		if strings.Contains(msg, leak) {
+			t.Errorf("error %q leaks the internal prefix %q", msg, leak)
+		}
+	}
+	if reason := r.FallbackReason(); reason != "" {
+		t.Errorf("FallbackReason = %q after a refusal; no fallback happened", reason)
+	}
+	if !r.UsesModelTemplate() {
+		t.Error("UsesModelTemplate is false although the template renders requests without variables")
+	}
+	// Without variables the same template renders through the model's template.
+	if out, err := r.RenderConversation([]Turn{{Role: "user", Text: "hi"}}, nil, nil); err != nil {
+		t.Errorf("a conversation without variables was refused: %v", err)
+	} else if out != "OK:hi" {
+		t.Errorf("prompt = %q, want the template's own output %q", out, "OK:hi")
+	}
+}
+
+// TestRenderConversationRefusesARenderFailureWithTools covers the path where the template reads
 // TestRenderConversationRefusesARenderFailureWithTools covers the path where the template reads
 // `tools` yet fails while rendering the declaration itself.
 //

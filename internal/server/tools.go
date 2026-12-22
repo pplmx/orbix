@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"unicode"
@@ -86,8 +87,8 @@ func checkTools(raw json.RawMessage) ([]toolRequest, []engine.ToolSpec, error) {
 	var tools []toolRequest
 	if err := json.Unmarshal(raw, &tools); err != nil {
 		return nil, nil, &paramError{
-			message: "tools must be an array of {\"type\": \"function\", \"function\": {...}} " +
-				"objects: " + err.Error(),
+			message: toolDecodeFailure("tools",
+				`an array of {"type": "function", "function": {...}} objects`, err),
 			param: "tools", code: "invalid_value",
 		}
 	}
@@ -190,8 +191,8 @@ func checkToolChoice(raw json.RawMessage, tools []toolRequest) (toolChoice, erro
 	}
 	if err := json.Unmarshal(raw, &named); err != nil {
 		return toolChoice{}, &paramError{
-			message: "tool_choice must be \"auto\", \"none\", \"required\", or an object " +
-				"naming one function: " + err.Error(),
+			message: toolDecodeFailure("tool_choice",
+				`"auto", "none", "required", or an object naming one function`, err),
 			param: "tool_choice", code: "invalid_value",
 		}
 	}
@@ -573,8 +574,8 @@ func resolveToolCallMessages(msgs []chatMessage) error {
 		}
 		if err := json.Unmarshal(raw, &wire); err != nil {
 			return &paramError{
-				message: fmt.Sprintf(`messages[%d].tool_calls must be an array of {"id", `+
-					`"type", "function": {"name", "arguments"}} objects: %s`, i, err.Error()),
+				message: toolDecodeFailure(fmt.Sprintf("messages[%d].tool_calls", i),
+					`an array of {"id", "type", "function": {"name", "arguments"}} objects`, err),
 				param: fmt.Sprintf("messages[%d].tool_calls", i), code: "invalid_value",
 			}
 		}
@@ -600,6 +601,47 @@ func resolveToolCallMessages(msgs []chatMessage) error {
 		msgs[i].parsedToolCalls = calls
 	}
 	return nil
+}
+
+// toolDecodeFailure turns the decoder's Go-worded type failure into the JSON path and JSON
+// type words the caller wrote.
+//
+// The decoder's own message names the Go declarations behind these nested shapes --
+// "[]server.toolRequest", or an anonymous struct with its field tags -- which the caller
+// never wrote and cannot act on. The failing member and its JSON type say what to edit.
+// want is used when the value itself is not the expected aggregate; a deeper member names
+// its own JSON type through goTypeName.
+func toolDecodeFailure(prefix, want string, err error) string {
+	var te *json.UnmarshalTypeError
+	if !errors.As(err, &te) {
+		return fmt.Sprintf("%s must be %s: %s", prefix, want, err)
+	}
+	if te.Field == "" || te.Field == prefix {
+		return fmt.Sprintf("%s must be %s, but it is %s", prefix, want, jsonTypeName(te.Value))
+	}
+	return fmt.Sprintf("%s must be %s, but it is %s",
+		toolFieldPath(prefix, te.Field), goTypeName(te.Type), jsonTypeName(te.Value))
+}
+
+// toolFieldPath joins the decoder's dotted field path to prefix, spelling digit segments as
+// array indexes so the result is the path the caller finds in their own body.
+func toolFieldPath(prefix, field string) string {
+	var b strings.Builder
+	b.WriteString(prefix)
+	for _, seg := range strings.Split(field, ".") {
+		if seg == "" {
+			continue
+		}
+		if strings.IndexFunc(seg, func(r rune) bool { return r < '0' || r > '9' }) < 0 {
+			b.WriteByte('[')
+			b.WriteString(seg)
+			b.WriteByte(']')
+		} else {
+			b.WriteByte('.')
+			b.WriteString(seg)
+		}
+	}
+	return b.String()
 }
 
 // argumentsText normalises a call's arguments to the JSON object text a template prints.

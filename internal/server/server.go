@@ -3510,6 +3510,11 @@ func writeTypeMismatch(w http.ResponseWriter, err *typeMismatchError) {
 // is the type and anything after it is the offending value. Naming the type alone is what
 // a caller needs; quoting a long object back at them is not.
 func jsonTypeName(value string) string {
+	// encoding/json names the boolean JSON value "bool", which is Go's spelling rather
+	// than the spec's; the rest of these messages say "a boolean", and a caller wrote JSON.
+	if value == "bool" {
+		return "boolean"
+	}
 	if v, _, ok := strings.Cut(value, " "); ok {
 		return v
 	}

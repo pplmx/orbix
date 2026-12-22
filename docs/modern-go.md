@@ -210,7 +210,7 @@ $ jv2.Unmarshal([]byte(`{"N":"str"}`), &S{})
 | `true`  | `"bool"`       |
 | `null`  | 不产生错误     |
 
-注释准确，`strings.Cut(value, " ")` 取首词的实现也对。
+注释准确，`strings.Cut(value, " ")` 取首词的实现也对；`jsonTypeName` 在取词前把 Go 拼写的 `bool` 翻成 `boolean`，所以错误消息对调用方只说 JSON 的词。
 
 ### 加了守卫
 

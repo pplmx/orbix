@@ -7473,6 +7473,7 @@ func TestJSONTypeName(t *testing.T) {
 		{"number 1.5", "number"},
 		{"number -1e30", "number"},
 		{"object", "object"},
+		{"bool", "boolean"},
 		{"", ""},
 	} {
 		if got := jsonTypeName(c.in); got != c.want {

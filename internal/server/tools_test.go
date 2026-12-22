@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -796,16 +797,116 @@ func TestJSONKind(t *testing.T) {
 // TestCheckToolsRefusesMalformedConversationJSON covers the decode failure the table above does not
 // reach: tool_calls that is not an array of objects at all.
 func TestCheckToolsRefusesMalformedConversationJSON(t *testing.T) {
-	for _, raw := range []string{`{"id": "c"}`, `["not an object"]`, `[{"function": 42}]`} {
+	for _, c := range []struct{ raw, want string }{
+		{`{"id": "c"}`, `messages[0].tool_calls must be an array of {"id", "type", ` +
+			`"function": {"name", "arguments"}} objects, but it is object`},
+		{`["not an object"]`,
+			`messages[0].tool_calls[0] must be an object, but it is string`},
+		{`[{"function": 42}]`,
+			`messages[0].tool_calls[0].function must be an object, but it is number`},
+	} {
+		raw := c.raw
 		msgs := []chatMessage{{Role: "assistant", ToolCalls: json.RawMessage(raw)}}
 		err := resolveToolCallMessages(msgs)
 		if err == nil {
 			t.Errorf("tool_calls %s was accepted", raw)
 			continue
 		}
-		if !strings.Contains(err.Error(), "must be an array of") {
-			t.Errorf("error for %s does not say the shape: %v", raw, err)
+		if !strings.Contains(err.Error(), c.want) {
+			t.Errorf("error for %s = %v, want it to contain %q", raw, err, c.want)
 		}
+	}
+}
+
+// TestToolTypeFailuresNameJSONTypes pins the refusal for a tools, tool_choice or tool_calls
+// value whose JSON parsed but whose shape is wrong.
+//
+// The decoder's own error names the Go declarations behind these nested shapes -- []server.toolRequest
+// or an anonymous struct with its field tags -- which the caller never wrote and cannot act on.
+// Each message must name the member by its JSON path and the JSON type that arrived, and must
+// not mention a Go type at all.
+func TestToolTypeFailuresNameJSONTypes(t *testing.T) {
+	const userTurn = `{"role": "user", "content": "hi"}`
+	srv, _ := newTestServer(t)
+
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "tools is an object",
+			body: `{"messages": [` + userTurn + `], "max_tokens": 1, "tools": {}}`,
+			want: `tools must be an array of {"type": "function", "function": {...}} objects, ` +
+				`but it is object`,
+		},
+		{
+			name: "a tool is a number",
+			body: `{"messages": [` + userTurn + `], "max_tokens": 1, "tools": [5]}`,
+			want: `tools[0] must be an object, but it is number`,
+		},
+		{
+			name: "a function is an array",
+			body: `{"messages": [` + userTurn + `], "max_tokens": 1,
+			  "tools": [{"type": "function", "function": []}]}`,
+			want: `tools[0].function must be an object, but it is array`,
+		},
+		{
+			name: "a function name is a number",
+			body: `{"messages": [` + userTurn + `], "max_tokens": 1,
+			  "tools": [{"type": "function", "function": {"name": 5}}]}`,
+			want: `tools[0].function.name must be a string, but it is number`,
+		},
+		{
+			name: "a strict flag is a number",
+			body: `{"messages": [` + userTurn + `], "max_tokens": 1,
+			  "tools": [{"type": "function", "function": {"name": "f", "strict": 5}}]}`,
+			want: `tools[0].function.strict must be a boolean, but it is number`,
+		},
+		{
+			name: "tool_choice is a boolean",
+			body: `{"messages": [` + userTurn + `], "max_tokens": 1, "tool_choice": true}`,
+			want: `tool_choice must be "auto", "none", "required", or an object naming one ` +
+				`function, but it is boolean`,
+		},
+		{
+			name: "tool_choice's function is a number",
+			body: `{"messages": [` + userTurn + `], "max_tokens": 1,
+			  "tool_choice": {"type": "function", "function": 5}}`,
+			want: `tool_choice.function must be an object, but it is number`,
+		},
+		{
+			name: "tool_choice's function name is a number",
+			body: `{"messages": [` + userTurn + `], "max_tokens": 1,
+			  "tool_choice": {"type": "function", "function": {"name": 5}}}`,
+			want: `tool_choice.function.name must be a string, but it is number`,
+		},
+		{
+			name: "tool_calls is an object",
+			body: `{"messages": [{"role": "assistant", "content": "",
+			  "tool_calls": {"id": "c"}}], "max_tokens": 1}`,
+			want: `messages[0].tool_calls must be an array of {"id", "type", "function": ` +
+				`{"name", "arguments"}} objects, but it is object`,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			resp := post(t, srv.Handler(), "/v1/chat/completions", c.body)
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", resp.StatusCode)
+			}
+			out := decodeBody[errorBody](t, resp)
+			if !strings.Contains(out.Error.Message, c.want) {
+				t.Errorf("message = %q, want it to contain %q", out.Error.Message, c.want)
+			}
+			for _, leak := range []string{"server.", "json:\"", "toolRequest", "toolFunction",
+				"cannot unmarshal"} {
+				if strings.Contains(out.Error.Message, leak) {
+					t.Errorf("message %q leaks the decoder's Go wording %q", out.Error.Message, leak)
+				}
+			}
+		})
 	}
 }
 

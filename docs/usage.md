@@ -74,7 +74,12 @@ empty request.
 that did not parse: `{"max_tokens": "8"}` has to be edited rather than re-sent, and the answer
 says which field and which type arrived. The expected type is always JSON's word for it: a
 struct-shaped member such as `stream_options` sent as `5` answers `must be an object, but it is
-number`, never the Go type name it is declared with. A chat `messages` entry must be an object: a `null`
+number`, never the Go type name it is declared with, and a boolean that arrived where a string
+was expected is reported as `boolean`, not `bool`. The nested shapes `tools`, `tool_choice` and
+a message's `tool_calls` follow the same rule: a wrong member is named by its JSON path
+(`tools[0].function.name`, `tool_choice.function`, `messages[0].tool_calls[0].function`) with the
+JSON type that arrived, and the decoder's Go declaration wording (`[]server.toolRequest`, an
+anonymous struct with its tags) never reaches the client. A chat `messages` entry must be an object: a `null`
 element is refused with `invalid_type` on `messages.<i>` rather than decoded as an empty message
 and rendered as a default user turn. A chat message's `content` accepts both spellings
 OpenAI defines -- a string, or an array of `{"type": "text", "text": ...}` parts -- and a part of

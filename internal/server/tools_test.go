@@ -766,6 +766,25 @@ func TestResolveToolCallMessages(t *testing.T) {
 			param: "messages[0].tool_calls[0].type",
 			msg:   "type is required",
 		},
+		{
+			name:  "a call with no id is refused",
+			raw:   `[{"type": "function", "function": {"name": "f"}}]`,
+			param: "messages[0].tool_calls[0].id",
+			msg:   "id is required",
+		},
+		{
+			name:  "a call with a blank id is refused",
+			raw:   `[{"id": "  ", "type": "function", "function": {"name": "f"}}]`,
+			param: "messages[0].tool_calls[0].id",
+			msg:   "id is required",
+		},
+		{
+			name: "a duplicate id in one turn is refused",
+			raw: `[{"id": "dup", "type": "function", "function": {"name": "f"}},` +
+				`{"id": "dup", "type": "function", "function": {"name": "g"}}]`,
+			param: "messages[0].tool_calls[1].id",
+			msg:   `"dup" is declared more than once`,
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -806,6 +825,28 @@ func TestResolveToolCallMessages(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "only an assistant turn makes calls") {
 			t.Errorf("error %q does not say which role may carry calls", err)
+		}
+	})
+
+	// A duplicate id across two assistant turns is the same ambiguity as within one.
+	t.Run("a duplicate id across turns is refused", func(t *testing.T) {
+		msgs := []chatMessage{
+			{Role: "assistant", ToolCalls: json.RawMessage(
+				`[{"id": "dup", "type": "function", "function": {"name": "f"}}]`)},
+			{Role: "assistant", ToolCalls: json.RawMessage(
+				`[{"id": "dup", "type": "function", "function": {"name": "g"}}]`)},
+		}
+		err := resolveToolCallMessages(msgs)
+		if err == nil {
+			t.Fatal("a duplicate id across turns was accepted")
+		}
+		var pe *paramError
+		if !errors.As(err, &pe) {
+			t.Fatalf("error %v is not a paramError", err)
+		}
+		if pe.param != "messages[1].tool_calls[0].id" || pe.code != "invalid_value" {
+			t.Errorf("param/code = %q/%q, want messages[1].tool_calls[0].id/invalid_value",
+				pe.param, pe.code)
 		}
 	})
 }
@@ -992,6 +1033,13 @@ func TestToolTypeFailuresNameJSONTypes(t *testing.T) {
 			  "tool_calls": [{"id": "c1", "type": "retrieval",
 			    "function": {"name": "f", "arguments": "{}"}}]}], "max_tokens": 1}`,
 			want: `messages[0].tool_calls[0].type is "retrieval"; function is the only tool type`,
+		},
+		{
+			name: "a tool_calls entry with no id",
+			body: `{"messages": [{"role": "assistant", "content": "",
+			  "tool_calls": [{"type": "function",
+			    "function": {"name": "f", "arguments": "{}"}}]}], "max_tokens": 1}`,
+			want: `messages[0].tool_calls[0].id is required`,
 		},
 	}
 	for _, c := range cases {

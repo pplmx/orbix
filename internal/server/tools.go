@@ -605,6 +605,10 @@ func toolCallsJSON(calls []toolCall) []map[string]any {
 // Anything else is refused here rather than passed to a template that would print it as text the
 // model cannot use.
 func resolveToolCallMessages(msgs []chatMessage) error {
+	// A call id names one call for the whole conversation: a tool result refers to its
+	// call by id alone, so an id that is missing or shared by two calls leaves the answer
+	// ambiguous. Checked across every assistant turn.
+	seenIDs := make(map[string]bool)
 	for i := range msgs {
 		raw := msgs[i].ToolCalls
 		if !jsonAsks(raw) {
@@ -653,6 +657,21 @@ func resolveToolCallMessages(msgs []chatMessage) error {
 		calls := make([]engine.ToolCall, len(wire))
 		for j, c := range wire {
 			field := fmt.Sprintf("messages[%d].tool_calls[%d]", i, j)
+			if strings.TrimSpace(c.ID) == "" {
+				return &paramError{
+					message: fmt.Sprintf("%s.id is required: a tool result names the call it "+
+						"answers by id, so a call with no id could not be answered", field),
+					param: field + ".id", code: "missing_required_parameter",
+				}
+			}
+			if seenIDs[c.ID] {
+				return &paramError{
+					message: fmt.Sprintf("%s.id %q is declared more than once; a tool result "+
+						"names one call by id, so the answer would be ambiguous", field, c.ID),
+					param: field + ".id", code: "invalid_value",
+				}
+			}
+			seenIDs[c.ID] = true
 			// The decoded type was never checked, and the renderer prints every call as
 			// type "function": an unknown or missing type would be silently rewritten in
 			// the prompt the model reads. Refuse it as the tools[].type check does, naming

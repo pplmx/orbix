@@ -239,7 +239,10 @@ implemented now, and the model's own template is what renders it:
   back, so a multi-turn exchange works. Each call's `type` must be `"function"`: the renderer
   prints every call with that type, so a missing one is `missing_required_parameter` and any other
   value is `unsupported_parameter`, both on `messages[i].tool_calls[j].type` rather than silently
-  rewritten in the prompt. `tool_call_id` is checked against the ids declared on an
+  rewritten in the prompt. Each call must also carry a non-empty `id` that is unique across the
+  conversation: a missing or blank id is `missing_required_parameter` and a repeated one is
+  `invalid_value`, both on `messages[i].tool_calls[j].id`, because a tool result names its call by
+  id alone. `tool_call_id` is checked against the ids declared on an
   **earlier** assistant turn: a result placed before the call it answers is refused with
   `invalid_value` on `messages[i].tool_call_id`, because the model would read an answer to a call
   it has not seen yet.

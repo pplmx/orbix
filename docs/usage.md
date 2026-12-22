@@ -87,7 +87,9 @@ element is refused with `invalid_type` on `messages.<i>` rather than decoded as 
 and rendered as a default user turn. A chat message's `content` accepts both spellings
 OpenAI defines -- a string, or an array of `{"type": "text", "text": ...}` parts -- and a part of
 any other type, an image for instance, is refused with `unsupported_parameter` on
-`messages.content` rather than silently dropped. A `type: "text"` part must carry `text`: an
+`messages.content` rather than silently dropped. A `null` array element is not a part at all and
+is refused with `invalid_type` naming `messages.content` and the part index rather than decoded as
+a zero part with a missing `type`. A `type: "text"` part must carry `text`: an
 absent member is `missing_required_parameter` and `"text": null` is `invalid_type`, both naming
 `messages.content` and the part index; an explicit `"text": ""` remains a valid empty part.
 An integer field that receives a JSON number separates three cases that the decoder reports

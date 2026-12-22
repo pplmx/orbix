@@ -1353,6 +1353,17 @@ func TestChatAcceptsContentParts(t *testing.T) {
 				{"type":"text","text":"ok"},{"type":"text"}]}]}`,
 			code: "missing_required_parameter",
 		},
+		{
+			name: "null part",
+			body: `{"messages":[{"role":"user","content":[null]}]}`,
+			code: "invalid_type",
+		},
+		{
+			name: "null second part",
+			body: `{"messages":[{"role":"user","content":[
+				{"type":"text","text":"ok"},null]}]}`,
+			code: "invalid_type",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := post(t, srv.Handler(), "/v1/chat/completions", tc.body)
@@ -1366,6 +1377,28 @@ func TestChatAcceptsContentParts(t *testing.T) {
 			}
 			if env.Error.Param != "messages.content" {
 				t.Errorf("param = %q, want messages.content", env.Error.Param)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"null part names the element", `{"messages":[{"role":"user","content":[null]}]}`,
+			"content part 0 of messages.content must be a JSON object, but it is null"},
+		{"null second part names its index",
+			`{"messages":[{"role":"user","content":[{"type":"text","text":"ok"},null]}]}`,
+			"content part 1 of messages.content must be a JSON object, but it is null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := post(t, srv.Handler(), "/v1/chat/completions", tc.body)
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", resp.StatusCode)
+			}
+			env := decodeBody[errorBody](t, resp)
+			if !strings.Contains(env.Error.Message, tc.want) {
+				t.Errorf("message %q, want it to contain %q", env.Error.Message, tc.want)
 			}
 		})
 	}

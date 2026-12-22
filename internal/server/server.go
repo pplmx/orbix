@@ -758,6 +758,14 @@ func (c *chatContent) UnmarshalJSON(b []byte) error {
 	}
 	var text strings.Builder
 	for i, rawPart := range rawParts {
+		// encoding/json decodes a JSON null element into the zero chatContentPart, so
+		// `[null]` used to be refused as a part with no "type" -- a member the caller never
+		// sent. A null is not an object at all; name the element and its index with
+		// invalid_type, as other arrays in this server do.
+		if bytes.Equal(bytes.TrimSpace(rawPart), []byte("null")) {
+			return newParamError(chatContentParam, "invalid_type",
+				"content part %d of %s must be a JSON object, but it is null", i, chatContentParam)
+		}
 		var p chatContentPart
 		if err := json.Unmarshal(rawPart, &p); err != nil {
 			// The entries are typed, so the decoder knows which member went wrong but not how

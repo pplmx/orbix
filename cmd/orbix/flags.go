@@ -52,9 +52,46 @@ func checkFlagURLPort(flagName, value string, u *url.URL) error {
 	}
 	n, err := strconv.Atoi(port)
 	if err != nil || n < 1 || n > 65535 {
-		return fmt.Errorf("%s %q has port %q, which is not between 1 and 65535", flagName, value, port)
+		return fmt.Errorf("%s %q has port %q, which is not between 1 and 65535", flagName,
+			redactURLCredentials(value), port)
 	}
 	return nil
+}
+
+// redactURLCredentials hides the password in a URL-shaped flag value before any error, banner
+// or success line echoes it.
+//
+// --otlp-endpoint and healthcheck --addr accept userinfo, and net/http sends it as Basic
+// authorization; the password is needed for the request and must not appear in logs that are
+// often collected and read by more people than the operator. url.Redacted is the standard
+// library's spelling of the masked form. A value url.Parse refuses is masked by hand because
+// its raw text would otherwise echo the password unchanged; in the part after "://", userinfo
+// ends at the first '/', '?' or '#', and only an '@' before that delimiter can be a password.
+func redactURLCredentials(raw string) string {
+	if u, err := url.Parse(raw); err == nil {
+		if u.User != nil {
+			return u.Redacted()
+		}
+		return raw
+	}
+	head := 0
+	if i := strings.Index(raw, "://"); i >= 0 {
+		head = i + 3
+	}
+	tail := raw[head:]
+	at := strings.IndexByte(tail, '@')
+	if at < 0 {
+		return raw
+	}
+	if end := strings.IndexAny(tail, "/?#"); end >= 0 && end < at {
+		return raw
+	}
+	userinfo := tail[:at]
+	name, _, hasPassword := strings.Cut(userinfo, ":")
+	if !hasPassword {
+		return raw
+	}
+	return raw[:head] + name + ":xxxxx@" + tail[at+1:]
 }
 
 // maxTokensFlag registers --max-tokens with the one wording every command shares.

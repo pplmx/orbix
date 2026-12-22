@@ -398,7 +398,7 @@ func cmdServe(args []string) error {
 	// still answers -- but an operator who sees oddly shaped replies should be able to
 	// tell whether the model's own format was applied.
 	if traceExporter != nil {
-		fmt.Printf("traces:     %s (OTLP/HTTP)\n", *otlpEndpoint)
+		fmt.Printf("traces:     %s (OTLP/HTTP)\n", redactURLCredentials(*otlpEndpoint))
 	}
 	if accessLog != nil {
 		// stderr is named because it is not where this banner goes. A deployment that captures
@@ -880,10 +880,10 @@ func validateServeFlags(v serveFlags) error {
 	// the tracing the operator just asked for. Checked here with the other flags, before the
 	// model is opened, so a bad value is reported without loading 8 GB first.
 	if v.otlpEndpoint != "" {
+		shown := redactURLCredentials(v.otlpEndpoint)
 		u, uerr := url.Parse(v.otlpEndpoint)
 		if uerr != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-			return fmt.Errorf("serve: --otlp-endpoint %q is not an http(s) URL with a host",
-				v.otlpEndpoint)
+			return fmt.Errorf("serve: --otlp-endpoint %q is not an http(s) URL with a host", shown)
 		}
 		// A port outside 1..65535 would pass url.Parse and then fail at every send as "invalid
 		// port", dropping every span into the counter while the operator believes tracing is on.
@@ -900,7 +900,7 @@ func validateServeFlags(v serveFlags) error {
 		if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 			return fmt.Errorf("serve: --otlp-endpoint %q must not carry a query or fragment: "+
 				"the exporter appends /v1/traces to the value, so either would be sent as part "+
-				"of the path", v.otlpEndpoint)
+				"of the path", shown)
 		}
 	}
 	// A negative grace cannot be a bounded drain: context.WithTimeout with a negative duration

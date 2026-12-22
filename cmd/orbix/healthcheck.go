@@ -54,7 +54,7 @@ func cmdHealthcheck(args []string) error {
 	// says what the parser saw and not what to type. The check below turns it into the fix.
 	if !strings.Contains(*addr, "://") {
 		return fmt.Errorf("healthcheck: --addr is a base URL such as http://127.0.0.1:8080, got %q; "+
-			"the bare host:port that serve accepts is not a URL", *addr)
+			"the bare host:port that serve accepts is not a URL", redactURLCredentials(*addr))
 	}
 	// The scheme has to be http(s) and there has to be a host, the same rule serve applies to
 	// --otlp-endpoint: with only the "://" check above, http:// reaches the client as "http:/healthz"
@@ -64,7 +64,7 @@ func cmdHealthcheck(args []string) error {
 	u, uerr := url.Parse(base)
 	if uerr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("healthcheck: --addr is a base URL such as http://127.0.0.1:8080, got %q: "+
-			"it must be an http(s) URL with a host", *addr)
+			"it must be an http(s) URL with a host", redactURLCredentials(*addr))
 	}
 	// The port range is the same rule serve applies to --otlp-endpoint, kept in one helper:
 	// url.Parse accepts any digits in the port position and the transport only rejects them at
@@ -73,15 +73,17 @@ func cmdHealthcheck(args []string) error {
 		return fmt.Errorf("healthcheck: %w", err)
 	}
 	client := &http.Client{Timeout: *timeout}
+	// The request keeps the credentials; every message below shows the masked form.
+	shownProbe := redactURLCredentials(probeURL)
 
 	resp, err := client.Get(probeURL)
 	if err != nil {
-		return fmt.Errorf("healthcheck: %s: %w", probeURL, err)
+		return fmt.Errorf("healthcheck: %s: %w", shownProbe, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("healthcheck: %s answered %d, want 200", probeURL, resp.StatusCode)
+		return fmt.Errorf("healthcheck: %s answered %d, want 200", shownProbe, resp.StatusCode)
 	}
 	// The body names the model. Decoding it is what separates "something is listening on this
 	// port" from "this server is serving a model" -- a proxy or a stale process on the same
@@ -91,13 +93,13 @@ func cmdHealthcheck(args []string) error {
 		Model  string `json:"model"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		return fmt.Errorf("healthcheck: %s: decode body: %w", probeURL, err)
+		return fmt.Errorf("healthcheck: %s: decode body: %w", shownProbe, err)
 	}
 	if body.Status != "ok" {
-		return fmt.Errorf("healthcheck: %s reported status %q, want \"ok\"", probeURL, body.Status)
+		return fmt.Errorf("healthcheck: %s reported status %q, want \"ok\"", shownProbe, body.Status)
 	}
 	if !*quiet {
-		fmt.Printf("ok: %s serving %s\n", probeURL, body.Model)
+		fmt.Printf("ok: %s serving %s\n", shownProbe, body.Model)
 	}
 	return nil
 }

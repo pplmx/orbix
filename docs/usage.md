@@ -1281,7 +1281,8 @@ accepted because it is the URL a reader copies out of `curl`, and appending the 
 produced a request to `/healthz/healthz`. The URL must be `http` or `https` with a host and an
 optional port between 1 and 65535; anything else (a bare host:port, `http://`, `ftp://...`, a
 port past 65535) is refused before any request, naming `--addr` rather than failing in the
-transport.
+transport. A URL password is sent as Basic authorization and printed masked (`user:xxxxx@`) in
+the success line and in error messages, so the probe's output can be logged safely.
 
 The port is the one the `HEALTHCHECK` line uses, and it is not read from the server's own
 `--addr`: the two are separate commands. Changing the server's port therefore means changing

@@ -1829,3 +1829,88 @@ func TestServeLogFormatTextWritesRecords(t *testing.T) {
 		t.Errorf("the text format produced a JSON record: %q", record)
 	}
 }
+
+// TestServeMasksOTLPCredentialsInErrorsAndBanner covers the userinfo a collector URL may carry.
+//
+// net/http sends URL userinfo as Basic authorization, so the password is real configuration and
+// must still reach the collector. It must not reach the operator's logs unmasked: the flag
+// errors and the startup banner are collected and read more widely than the shell that typed the
+// flag. healthcheck's --addr has the same treatment and the redaction helper is shared.
+func TestServeMasksOTLPCredentialsInErrorsAndBanner(t *testing.T) {
+	const password = "hunter2-secret"
+	base := func() serveFlags {
+		blocks, blockSize, workers := 0, 0, 0
+		return serveFlags{
+			addr:      "127.0.0.1:8080",
+			maxTokens: 256,
+			maxActive: 8,
+			logFormat: defaultLogFormat,
+			cache:     cacheFlags{blocks: &blocks, blockSize: &blockSize, workers: &workers},
+		}
+	}
+	for _, ep := range []string{
+		"http://user:" + password + "@collector:99999",
+		"http://user:" + password + "@collector:4318?x=1",
+		"ftp://user:" + password + "@collector:4318",
+	} {
+		f := base()
+		f.otlpEndpoint = ep
+		err := validateServeFlags(f)
+		if err == nil {
+			t.Fatalf("validateServeFlags accepted %q", ep)
+		}
+		if strings.Contains(err.Error(), password) {
+			t.Errorf("the refusal for %q contains the password: %v", ep, err)
+		}
+		if !strings.Contains(err.Error(), "user:xxxxx@") {
+			t.Errorf("the refusal for %q does not show the masked userinfo: %v", ep, err)
+		}
+	}
+	f := base()
+	f.otlpEndpoint = "http://user:" + password + "@collector:4318"
+	if err := validateServeFlags(f); err != nil {
+		t.Errorf("a valid collector URL with userinfo was refused: %v", err)
+	}
+
+	// The banner prints the endpoint once the exporter exists, which needs a real load. Same
+	// signal-driven pattern as the other banner test.
+	path := gguftest.Model{NoEOS: true, ContextLen: 128}.Write(t, t.TempDir())
+	guard := make(chan os.Signal, 1)
+	signal.Notify(guard, syscall.SIGTERM)
+	defer signal.Stop(guard)
+
+	done := make(chan error, 1)
+	banner := make(chan string, 1)
+	go func() {
+		out := captureStdout(t, func() {
+			if err := cmdServe([]string{"--model", path, "--addr", "127.0.0.1:0",
+				"--otlp-endpoint", "http://user:" + password + "@127.0.0.1:1",
+				"--shutdown-grace", "1s"}); err != nil {
+				done <- err
+				return
+			}
+			done <- nil
+		})
+		banner <- out
+	}()
+
+	time.Sleep(2 * time.Second)
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatalf("sending SIGTERM: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("cmdServe: %v", err)
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("cmdServe did not return within a minute")
+	}
+	out := <-banner
+	if strings.Contains(out, password) {
+		t.Errorf("the banner contains the OTLP password:\n%s", out)
+	}
+	if !strings.Contains(out, "user:xxxxx@127.0.0.1:1") {
+		t.Errorf("the banner does not show the masked endpoint:\n%s", out)
+	}
+}

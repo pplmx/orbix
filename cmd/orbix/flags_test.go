@@ -63,3 +63,26 @@ func TestSamplingFlagsAreSharedByRunAndChat(t *testing.T) {
 		}
 	}
 }
+
+// TestRedactURLCredentialsMasksOnlyPasswords covers the value every URL-shaped flag error and
+// banner prints. The request itself still receives the full userinfo (see the healthcheck and
+// exporter tests); only the displayed form is masked, because the same logs are often collected
+// and read more widely than the operator who typed the password.
+func TestRedactURLCredentialsMasksOnlyPasswords(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"http://collector:4318", "http://collector:4318"},
+		{"http://user@collector:4318", "http://user@collector:4318"},
+		{"http://user:hunter2@collector:4318", "http://user:xxxxx@collector:4318"},
+		{"https://user:p%40ss@collector:4318/otlp", "https://user:xxxxx@collector:4318/otlp"},
+		// A value url.Parse refuses still must not echo its password.
+		{"http://user:hunter2@bad host:4318", "http://user:xxxxx@bad host:4318"},
+		// An '@' after a path, query or fragment delimiter is not userinfo.
+		{"http://collector:4318/otlp@x", "http://collector:4318/otlp@x"},
+		{"not-a-url", "not-a-url"},
+	}
+	for _, c := range cases {
+		if got := redactURLCredentials(c.in); got != c.want {
+			t.Errorf("redactURLCredentials(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}

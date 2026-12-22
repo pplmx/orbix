@@ -249,3 +249,55 @@ func TestHealthcheckRefusesAnUnusableBaseURL(t *testing.T) {
 		})
 	}
 }
+
+// TestHealthcheckKeepsURLPasswordOutOfItsOutput covers a credential in --addr.
+//
+// The password is still sent (net/http turns URL userinfo into Basic authorization), but every
+// line the probe prints or returns must show it masked: these lines end up in container logs and
+// CI output read well beyond the operator who typed the password. A non-200 response exercises
+// the message path that otherwise has no reason to mention the URL's userinfo at all.
+func TestHealthcheckKeepsURLPasswordOutOfItsOutput(t *testing.T) {
+	const password = "hunter2-secret"
+	var gotUser, gotPass string
+	ok := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUser, gotPass, _ = r.BasicAuth()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok","model":"tiny"}`))
+	}))
+	defer ok.Close()
+	base, host, _ := strings.Cut(ok.URL, "://")
+	addr := base + "://user:" + password + "@" + host
+
+	var err error
+	out := captureStdout(t, func() { err = cmdHealthcheck([]string{"--addr", addr}) })
+	if err != nil {
+		t.Fatalf("healthcheck with userinfo: %v", err)
+	}
+	if gotUser != "user" || gotPass != password {
+		t.Errorf("the probe sent basic auth %q/%q, want user/%q", gotUser, gotPass, password)
+	}
+	if strings.Contains(out, password) {
+		t.Errorf("success output contains the password: %q", out)
+	}
+	if !strings.Contains(out, "user:xxxxx@") {
+		t.Errorf("success output does not show the masked userinfo: %q", out)
+	}
+
+	// A wrong status is the failure path whose message names the probed URL.
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer bad.Close()
+	base, host, _ = strings.Cut(bad.URL, "://")
+	badAddr := base + "://user:" + password + "@" + host
+	_ = captureStdout(t, func() { err = cmdHealthcheck([]string{"--addr", badAddr}) })
+	if err == nil {
+		t.Fatal("healthcheck accepted a 503")
+	}
+	if strings.Contains(err.Error(), password) {
+		t.Errorf("failure message contains the password: %v", err)
+	}
+	if !strings.Contains(err.Error(), "user:xxxxx@") {
+		t.Errorf("failure message does not show the masked userinfo: %v", err)
+	}
+}

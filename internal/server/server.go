@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"net/http"
 	"reflect"
@@ -3979,7 +3980,11 @@ func logitBias(raw map[string]*float64, vocab int) ([]engine.TokenBias, error) {
 		return nil, nil
 	}
 	out := make([]engine.TokenBias, 0, len(raw))
-	for key, bias := range raw {
+	// Iterated in sorted key order so a request with two invalid entries always reports the
+	// same one: a map's range order is randomised, and an error that changes between identical
+	// requests is one a client cannot reproduce or retry against.
+	for _, key := range slices.Sorted(maps.Keys(raw)) {
+		bias := raw[key]
 		id, err := strconv.ParseInt(key, 10, 32)
 		if err != nil || id < 0 {
 			return nil, newParamError("logit_bias", "invalid_value",

@@ -12292,6 +12292,38 @@ func TestLogitBiasRefusesNullAndNonCanonicalKeys(t *testing.T) {
 	}
 }
 
+// TestLogitBiasReportsTheSameInvalidEntryEveryTime covers the error a request with two bad
+// bias entries reports.
+//
+// logitBias ranges a map, whose order is randomised: a request carrying `{"1": null, "2": null}`
+// reported logit_bias.1 on one call and logit_bias.2 on another (measured 200 calls, both seen).
+// An error that changes between identical requests is one a client cannot reproduce, so the
+// iteration is sorted by key and the first key's refusal is always the one named.
+func TestLogitBiasReportsTheSameInvalidEntryEveryTime(t *testing.T) {
+	raw := map[string]*float64{"1": nil, "2": nil}
+	first := ""
+	for i := range 200 {
+		_, err := logitBias(raw, 100)
+		if err == nil {
+			t.Fatal("two null biases were accepted")
+		}
+		var pe *paramError
+		if !errors.As(err, &pe) {
+			t.Fatalf("error %v is not a paramError", err)
+		}
+		if first == "" {
+			first = pe.param
+		}
+		if pe.param != first {
+			t.Fatalf("call %d reported %q, want the same %q as call 0; a map's range order is "+
+				"randomised, so the iteration must be sorted", i, pe.param, first)
+		}
+	}
+	if first != "logit_bias.1" {
+		t.Errorf("reported %q, want logit_bias.1, the first key in sorted order", first)
+	}
+}
+
 // TestStreamChoicesReportsAnyCancelledChoice covers the aggregation of the per-choice verdict.
 //
 // `cancelled` decides whether the stream ends with [DONE]. It is the one signal a client reads as

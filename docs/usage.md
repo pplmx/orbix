@@ -161,7 +161,8 @@ is asking for different text, not expressing a tolerance, and all three measured
 output with and without them. `logit_bias` keys must be canonical non-negative integers in decimal
 (no `"01"`, `"+1"` or `"-0"`), and a `null` value is refused with `invalid_type` rather than read as
 a zero bias -- otherwise two keys could name one token and apply the bias twice, or a ban could
-quietly become no bias at all. Fields describing the *response* are refused with a 400 naming every
+quietly become no bias at all. When a request carries more than one invalid entry, the refusal
+names the first one in sorted key order, so repeating the same request reports the same field. Fields describing the *response* are refused with a 400 naming every
 one, since a client that sent `n: 3` indexes `choices[2]`.
 
 The two penalties count occurrences differently, which is the distinction the fields themselves

@@ -1375,8 +1375,8 @@ func TestChatAcceptsContentParts(t *testing.T) {
 				t.Errorf("code = %q, want %q (message %q)", env.Error.Code, tc.code,
 					env.Error.Message)
 			}
-			if env.Error.Param != "messages.content" {
-				t.Errorf("param = %q, want messages.content", env.Error.Param)
+			if env.Error.Param != "messages[0].content" {
+				t.Errorf("param = %q, want messages[0].content", env.Error.Param)
 			}
 		})
 	}
@@ -1386,22 +1386,25 @@ func TestChatAcceptsContentParts(t *testing.T) {
 		want string
 	}{
 		{"null part names the element", `{"messages":[{"role":"user","content":[null]}]}`,
-			"content part 0 of messages.content must be a JSON object, but it is null"},
+			"content part 0 of messages[0].content must be a JSON object, but it is null"},
 		{"null second part names its index",
 			`{"messages":[{"role":"user","content":[{"type":"text","text":"ok"},null]}]}`,
-			"content part 1 of messages.content must be a JSON object, but it is null"},
+			"content part 1 of messages[0].content must be a JSON object, but it is null"},
 		{"non-object part names the element",
 			`{"messages":[{"role":"user","content":[{"type":"text","text":"ok"},5]}]}`,
-			"content part 1 of messages.content must be a JSON object, but it is number"},
+			"content part 1 of messages[0].content must be a JSON object, but it is number"},
 		{"part type names index and member",
 			`{"messages":[{"role":"user","content":[{"type":"text","text":"ok"},{"type":5,"text":"x"}]}]}`,
-			"content part 1 of messages.content: type must be a string, but it is number"},
+			"content part 1 of messages[0].content: type must be a string, but it is number"},
 		{"part text names index and member",
 			`{"messages":[{"role":"user","content":[{"type":"text","text":"ok"},{"type":"text","text":5}]}]}`,
-			"content part 1 of messages.content: text must be a string, but it is number"},
+			"content part 1 of messages[0].content: text must be a string, but it is number"},
 		{"second part's null text names index and member",
 			`{"messages":[{"role":"user","content":[{"type":"text","text":"ok"},{"type":"text","text":null}]}]}`,
-			"content part 1 of messages.content: text must be a string, but it is null"},
+			"content part 1 of messages[0].content: text must be a string, but it is null"},
+		{"a bad part in the second message names that message",
+			`{"messages":[{"role":"user","content":"ok"},{"role":"user","content":[{"type":"text","text":"ok"},5]}]}`,
+			"content part 1 of messages[1].content must be a JSON object, but it is number"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := post(t, srv.Handler(), "/v1/chat/completions", tc.body)
@@ -1524,7 +1527,7 @@ func TestTypeMismatchIsNotMalformedJSON(t *testing.T) {
 			// The content field is a union, so its own decoder writes the message; what
 			// this case pins is that the refusal still names the field and the code.
 			name: "content as a number", path: "/v1/chat/completions",
-			body: `{"messages":[{"role":"user","content":42}]}`, param: "messages.content",
+			body: `{"messages":[{"role":"user","content":42}]}`, param: "messages[0].content",
 			want: "must be a string or an array of text parts, but it is number",
 		},
 		{

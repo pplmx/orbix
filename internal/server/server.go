@@ -675,7 +675,14 @@ func (ms *chatMessages) UnmarshalJSON(data []byte) error {
 		if err := json.Unmarshal(trimmed, &m); err != nil {
 			var pe *paramError
 			if errors.As(err, &pe) {
+				if pe.param == chatContentParam {
+					return messageContentError(i, pe)
+				}
 				return pe
+			}
+			var mismatch *typeMismatchError
+			if errors.As(err, &mismatch) {
+				return messageContentError(i, mismatch)
 			}
 			// A nested field with the wrong type would otherwise lose its messages[i]
 			// prefix when this custom decoder hands the error back from a nested element.
@@ -708,9 +715,9 @@ func (ms *chatMessages) UnmarshalJSON(data []byte) error {
 // type rather than the field the caller sent.
 type chatContent string
 
-// chatContentParam is the JSON path every refusal about this field names. The message index
-// is deliberately not part of it: the type is decoded without knowing which message it
-// belongs to, and a path with a made-up index is worse than one the whole field shares.
+// chatContentParam is the path chatContent's own decoder uses, before chatMessages restores
+// the message index. The content type is decoded without knowing which message it belongs to,
+// so the shared path is corrected to messages[i].content by messageContentError.
 const chatContentParam = "messages.content"
 
 // chatContentPart is one entry of the array form. Both members are strings, so a part that
@@ -816,6 +823,30 @@ func (c *chatContent) UnmarshalJSON(b []byte) error {
 	}
 	*c = chatContent(text.String())
 	return nil
+}
+
+// messageContentError restates a content refusal against the message it came from.
+//
+// chatContent decodes without knowing its message index, so a batch of several messages used
+// to share one messages.content path: a caller with the bad content in the second turn could
+// not tell which message the part index referred to. Both forms of the failure are rewritten --
+// a paramError's message and param, and a typeMismatchError's field, whose message is built
+// from that field later.
+func messageContentError(index int, err error) error {
+	path := fmt.Sprintf("messages[%d].content", index)
+	var pe *paramError
+	if errors.As(err, &pe) {
+		return &paramError{
+			message: strings.ReplaceAll(pe.message, chatContentParam, path),
+			param:   path, code: pe.code,
+		}
+	}
+	var mismatch *typeMismatchError
+	if errors.As(err, &mismatch) && mismatch.field == chatContentParam {
+		mismatch.field = path
+		return mismatch
+	}
+	return err
 }
 
 // contentPartTypeFailure builds the refusal for a content part whose JSON did not fit the

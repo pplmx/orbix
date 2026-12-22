@@ -87,14 +87,14 @@ element is refused with `invalid_type` on `messages[i]` rather than decoded as a
 and rendered as a default user turn. A chat message's `content` accepts both spellings
 OpenAI defines -- a string, or an array of `{"type": "text", "text": ...}` parts -- and a part of
 any other type, an image for instance, is refused with `unsupported_parameter` on
-`messages.content` rather than silently dropped. A `null` or non-object array element is not a
-part at all and is refused with `invalid_type` naming `messages.content` and the part index rather
+`messages[i].content` rather than silently dropped. A `null` or non-object array element is not a
+part at all and is refused with `invalid_type` naming `messages[i].content` and the part index rather
 than decoded as a zero part with a missing `type` or reported with only the array's shape. A part
 member sent with the wrong JSON type (`type` or `text` as a number, `"text": null`) is
-`invalid_type` too, naming `messages.content`, the part index and the member with the type that
-arrived (`content part 1 of messages.content: text must be a string, but it is number`). A
+`invalid_type` too, naming `messages[i].content`, the part index and the member with the type that
+arrived (`content part 1 of messages[1].content: text must be a string, but it is number`). A
 `type: "text"` part must carry `text`: an absent member is `missing_required_parameter` naming
-`messages.content` and the part index; an explicit `"text": ""` remains a valid empty part.
+`messages[i].content` and the part index; an explicit `"text": ""` remains a valid empty part.
 An integer field that receives a JSON number separates three cases that the decoder reports
 the same way: `2.5` is fractional (`must be an integer, got 2.5; a fractional value has no
 integer reading`), `5.0` and `1e3` are integers in value but use a fraction or exponent spelling

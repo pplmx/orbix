@@ -183,7 +183,7 @@ func checkTools(raw json.RawMessage) ([]toolRequest, []engine.ToolSpec, error) {
 			return nil, nil, &paramError{
 				message: fmt.Sprintf("%s.function.parameters must be a JSON object, but it is %s",
 					field, jsonValueTypeName(t.Function.Parameters)),
-				param: field + ".function.parameters", code: "invalid_value",
+				param: field + ".function.parameters", code: "invalid_type",
 			}
 		}
 		specs[i] = engine.ToolSpec{

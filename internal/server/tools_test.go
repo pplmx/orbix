@@ -452,7 +452,7 @@ func TestCheckToolsRefusesWhatItCannotHonour(t *testing.T) {
 			name:      "parameters is a number instead of an object",
 			raw:       `[{"type": "function", "function": {"name": "f", "parameters": 5}}]`,
 			wantParam: "tools[0].function.parameters",
-			wantCode:  "invalid_value",
+			wantCode:  "invalid_type",
 			wantMsg:   "must be a JSON object, but it is number",
 		},
 		{
@@ -528,8 +528,8 @@ func TestCheckToolsRefusesWhatItCannotHonour(t *testing.T) {
 			if !errors.As(err, &pe) {
 				t.Fatalf("error %v is not a paramError", err)
 			}
-			if pe.param != "tools[0].function.parameters" || pe.code != "invalid_value" {
-				t.Errorf("param/code = %q/%q, want tools[0].function.parameters/invalid_value",
+			if pe.param != "tools[0].function.parameters" || pe.code != "invalid_type" {
+				t.Errorf("param/code = %q/%q, want tools[0].function.parameters/invalid_type",
 					pe.param, pe.code)
 			}
 			if !strings.Contains(pe.message, "must be a JSON object, but it is "+c.want) {
@@ -1109,7 +1109,7 @@ func TestToolTypeFailuresNameJSONTypes(t *testing.T) {
 			  "tools": [{"type": "function", "function": {"name": "f", "parameters": 5}}]}`,
 			want:  `tools[0].function.parameters must be a JSON object, but it is number`,
 			param: "tools[0].function.parameters",
-			code:  "invalid_value",
+			code:  "invalid_type",
 		},
 		{
 			name:  "a null tool element",

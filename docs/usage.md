@@ -237,7 +237,7 @@ implemented now, and the model's own template is what renders it:
   `type` must be `"function"`: a missing, empty or `null` type is `missing_required_parameter` and
   any other value is `unsupported_parameter`, both on `tools[i].type`. A tool's
   `function.parameters` is a JSON Schema object and reaches the prompt verbatim: omitted and
-  `null` become `{}`, while a number, array, string or boolean is refused with `invalid_value` on
+  `null` become `{}`, while a number, array, string or boolean is refused with `invalid_type` on
   `tools[i].function.parameters` naming the JSON type that arrived (never a non-schema in the
   signature).
 - A reply carrying the call marker comes back as a `tool_calls` array -- `id`, `type: "function"`,

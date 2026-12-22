@@ -818,6 +818,60 @@ func TestNewRopeTrustsTheConfigForDimensionBounds(t *testing.T) {
 	// this test adds is the other half of the division.
 }
 
+// TestNewRopeRejectsAnOverflowingTable covers the allocation that used to panic with
+// "runtime: out of memory" when context_length came from a corrupt header. context_length=2^40
+// was accepted by LoadConfig, and newRopeAt allocated the position slices before checking
+// anything, which killed the process instead of returning a load error. The checks now reject
+// an overflowing position count and a table larger than the available memory, naming nCtx and
+// RopeDim.
+func TestNewRopeRejectsAnOverflowingTable(t *testing.T) {
+	cfg := Config{RopeDim: 8, RopeBase: 10000, RopeScale: 1, HeadDim: 8}
+
+	t.Run("unaddressable element count", func(t *testing.T) {
+		_, err := newRope(cfg, math.MaxInt)
+		if err == nil {
+			t.Fatal("newRope accepted MaxInt positions")
+		}
+		for _, want := range []string{"too large to address", strconv.Itoa(math.MaxInt)} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not name %q", err, want)
+			}
+		}
+	})
+
+	t.Run("larger than available memory", func(t *testing.T) {
+		old := availableMemoryHook
+		t.Cleanup(func() { availableMemoryHook = old })
+		// RopeDim 8 means 4 pairs, so one position costs 4*4*2 = 32 bytes.
+		const budget = 64
+		availableMemoryHook = func() int64 { return budget }
+
+		// 2 positions are exactly 64 bytes: accepted.
+		if _, err := newRope(cfg, 2); err != nil {
+			t.Fatalf("a rope table under the budget was refused: %v", err)
+		}
+		// 3 positions are 96 bytes, over the budget.
+		_, err := newRope(cfg, 3)
+		if err == nil {
+			t.Fatal("a rope table over the budget was accepted")
+		}
+		for _, want := range []string{"3 positions", "8 dims", "GiB is available"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not name %q", err, want)
+			}
+		}
+	})
+
+	t.Run("unknown budget disables the check", func(t *testing.T) {
+		old := availableMemoryHook
+		t.Cleanup(func() { availableMemoryHook = old })
+		availableMemoryHook = func() int64 { return 0 }
+		if _, err := newRope(cfg, 64); err != nil {
+			t.Fatalf("newRope refused a small table with an unknown budget: %v", err)
+		}
+	})
+}
+
 // TestKVCacheSpansAddressEveryLayerAndHead covers the read path the existing offsets test
 // does not touch.
 //

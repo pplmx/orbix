@@ -60,6 +60,25 @@ func newRopeAt(cfg Config, nCtx int, base float32) (*rope, error) {
 	}
 
 	nPairs := cfg.RopeDim / 2
+	// Every position owns two nPairs-wide float32 rows. The header comes from the file, so a
+	// corrupt context_length would make the allocation wrap or ask the runtime for terabytes
+	// -- measured with context_length=2^40, which killed the process with a runtime
+	// out-of-memory error instead of returning a load error. Check the byte arithmetic in
+	// int64 before make() and compare with the machine's available memory when that is known.
+	if nPairs <= 0 {
+		return nil, fmt.Errorf("llama: rope dim %d gives no dimension pairs", cfg.RopeDim)
+	}
+	const valueSize = 4 // bytes per float32
+	if int64(nCtx) > math.MaxInt64/int64(nPairs)/valueSize/2 {
+		return nil, fmt.Errorf("llama: rope table for %d positions is too large to address",
+			nCtx)
+	}
+	need := int64(nCtx) * int64(nPairs) * valueSize * 2
+	if budget := availableMemoryHook(); budget > 0 && need > budget {
+		return nil, fmt.Errorf("llama: a rope table for %d positions of %d dims needs %.1f GiB"+
+			" but only %.1f GiB is available; the context length in the file is larger than"+
+			" this machine can hold", nCtx, cfg.RopeDim, bytesToGiB(need), bytesToGiB(budget))
+	}
 	// theta_scale is freq_base^(-2/n_dims): each successive dimension pair
 	// rotates at a geometrically lower frequency. This is the single constant
 	// that defines the whole embedding.

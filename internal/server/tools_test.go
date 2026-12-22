@@ -963,6 +963,17 @@ func TestToolTypeFailuresNameJSONTypes(t *testing.T) {
 			  "tools": [{"type": "function", "function": {"name": "f", "parameters": 5}}]}`,
 			want: `tools[0].function.parameters must be a JSON object, but it is number`,
 		},
+		{
+			name: "a null tool element",
+			body: `{"messages": [` + userTurn + `], "max_tokens": 1, "tools": [null]}`,
+			want: `tools[0] must be a JSON object, but it is null`,
+		},
+		{
+			name: "a null tool_calls element",
+			body: `{"messages": [{"role": "assistant", "content": "",
+			  "tool_calls": [null]}], "max_tokens": 1}`,
+			want: `messages[0].tool_calls[0] must be a JSON object, but it is null`,
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

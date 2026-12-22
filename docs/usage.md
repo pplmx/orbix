@@ -1139,7 +1139,10 @@ exist is a `404` -- that three-way split is what the CORS note above rests on, s
 `method_not_allowed`, while `/healthz` and `/metrics` are not behind that router and answer with
 Go's plain-text `Method Not Allowed` and an `Allow` header. And a `POST {}` to
 `/v1/completions` answers `400 prompt is required` naming the parameter, rather than a body
-error, which is the same "say which field" rule the rest of this section follows.
+error, which is the same "say which field" rule the rest of this section follows. A prompt that
+encodes to zero tokens (a chat template that renders nothing for the conversation, or a model
+with no BOS and empty text) is `invalid_value` naming the endpoint's input field -- `prompt` or
+`messages` -- and not a bare 400 message without a code.
 
 Request bodies are bounded to `ContextLen` x 48 bytes with a 1 MiB floor -- 6 MiB at 128k
 context. That is not a tuning knob so much as the context constraint seen from the request side:

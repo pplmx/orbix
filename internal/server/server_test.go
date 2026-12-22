@@ -7280,6 +7280,73 @@ func TestStreamReportsAMidStreamError(t *testing.T) {
 	}
 }
 
+// TestEmptyEncodedPromptCarriesItsCode pins the refusal the encoding check writes: a prompt that
+// encodes to zero tokens is a value the caller has to correct, and the answer names the input
+// field (prompt or messages) and the invalid_value code rather than a bare message no client can
+// branch on. The completions path cannot reach it over HTTP -- a whitespace prompt is refused
+// earlier as required -- so the shared resolvePrompt is called directly for both endpoints; the
+// chat path is also driven through the endpoint, with a model that declares no BOS and a
+// template that renders to nothing.
+func TestEmptyEncodedPromptCarriesItsCode(t *testing.T) {
+	model := gguftest.Model{NoEOS: true, ContextLen: 256, BOSID: -1}
+	srv, _ := newTestServerModel(t, model)
+	for _, c := range []struct {
+		name, param string
+		chat        bool
+	}{
+		{"completions", "prompt", false},
+		{"chat", "messages", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			_, _, _, ok := srv.resolvePrompt(w, &generateParams{prompt: "", chat: c.chat})
+			if ok {
+				t.Fatal("an empty encoded prompt was accepted")
+			}
+			body := decodeBody[errorBody](t, w.Result())
+			if body.Error.Code != "invalid_value" {
+				t.Errorf("code = %q, want invalid_value (message %q)", body.Error.Code,
+					body.Error.Message)
+			}
+			if body.Error.Param != c.param {
+				t.Errorf("param = %q, want %q", body.Error.Param, c.param)
+			}
+			if !strings.Contains(body.Error.Message, "encoded to no tokens") {
+				t.Errorf("message %q does not say the prompt encoded to nothing", body.Error.Message)
+			}
+		})
+	}
+
+	t.Run("chat endpoint with an empty-rendering template", func(t *testing.T) {
+		emptyTmpl := gguftest.Model{NoEOS: true, ContextLen: 256, BOSID: -1,
+			ChatTemplate: `{% for m in messages %}{% endfor %}`}
+		path := emptyTmpl.Write(t, t.TempDir())
+		gf, err := gguf.Open(path)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		renderer, err := engine.NewChatRenderer(gf)
+		if err != nil {
+			t.Fatalf("NewChatRenderer: %v", err)
+		}
+		if !renderer.HasTemplate() {
+			t.Fatal("the template did not compile, so this test would exercise the fallback")
+		}
+		hsrv, _ := newTestServerConfig(t, emptyTmpl, Config{ChatRenderer: renderer})
+		resp := post(t, hsrv.Handler(), "/v1/chat/completions",
+			`{"messages":[{"role":"user","content":"hi"}],"max_tokens":1}`)
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", resp.StatusCode)
+		}
+		body := decodeBody[errorBody](t, resp)
+		if body.Error.Code != "invalid_value" || body.Error.Param != "messages" {
+			t.Errorf("param/code = %q/%q, want messages/invalid_value", body.Error.Param,
+				body.Error.Code)
+		}
+	})
+}
+
 // TestEmptyPromptIsRefusedAfterEncoding covers the check that the encoded prompt is not empty, and
 // the earlier one that an empty message list trips.
 //

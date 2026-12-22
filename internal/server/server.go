@@ -4136,7 +4136,13 @@ func (s *Server) resolvePrompt(w http.ResponseWriter, p *generateParams) (
 		promptTokens = s.tok.Encode(p.prompt, cfg.BOSID >= 0)
 	}
 	if len(promptTokens) == 0 {
-		writeError(w, http.StatusBadRequest, "prompt encoded to no tokens")
+		// A coded refusal naming the input field, like every other validation failure: a
+		// prompt that encodes to zero ids is a value the caller has to change, and the model
+		// it was sent to turned the text into nothing (a template that renders empty, or a
+		// vocabulary with no pieces for it). The engine refuses an empty prompt too, so
+		// leaving this message uncoded hid which field to edit.
+		writeRequestError(w, http.StatusBadRequest, newParamError(
+			promptParam(p.chat), "invalid_value", "prompt encoded to no tokens"))
 		return nil, 0, nil, false
 	}
 	if len(promptTokens) >= s.cfg.ContextLen {

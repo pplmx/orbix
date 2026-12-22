@@ -53,16 +53,19 @@ func writeHuman(w io.Writer, f *gguf.File, path string, modes []llama.GPUMode, s
 	ew := &errWriter{w: w}
 	tw := tabwriter.NewWriter(ew, 0, 0, 2, ' ', 0)
 
-	name, _ := f.String("general.name")
-	if name == "" {
-		name = gguf.BaseName(path)
-	}
+	name, nameErr := inspectName(f, path)
 	arch, archErr := f.Arch()
 
 	fmt.Fprintf(tw, "File\t%s\n", sanitizeCell(path))
-	fmt.Fprintf(tw, "Name\t%s\n", sanitizeCell(name))
+	if nameErr != nil {
+		fmt.Fprintf(tw, "Name\t(unreadable: %s)\n", sanitizeCell(nameErr.Error()))
+	} else {
+		fmt.Fprintf(tw, "Name\t%s\n", sanitizeCell(name))
+	}
 	if archErr == nil {
 		fmt.Fprintf(tw, "Architecture\t%s\n", sanitizeCell(arch))
+	} else if _, present := f.Lookup("general.architecture"); present {
+		fmt.Fprintf(tw, "Architecture\t(unreadable: %s)\n", sanitizeCell(archErr.Error()))
 	} else {
 		fmt.Fprintf(tw, "Architecture\t(unknown)\n")
 	}
@@ -91,6 +94,25 @@ func writeHuman(w io.Writer, f *gguf.File, path string, modes []llama.GPUMode, s
 		printGPUModes(tw, ew, modes)
 	}
 	return ew.err
+}
+
+// inspectName resolves the name row from general.name, falling back to the file's base
+// name when the key is absent or empty. A key present with a non-string value is returned
+// as an error rather than silently reported as absent: File.String collapses the two, and
+// the fallback would otherwise present the filename as if the file had named itself.
+func inspectName(f *gguf.File, path string) (string, error) {
+	v, ok := f.Lookup("general.name")
+	if !ok {
+		return gguf.BaseName(path), nil
+	}
+	name, ok := f.Get[string]("general.name")
+	if !ok {
+		return "", fmt.Errorf("general.name is %s (%s), which cannot be read as string", v.Type, v)
+	}
+	if name == "" {
+		return gguf.BaseName(path), nil
+	}
+	return name, nil
 }
 
 // printHyperparams prints the architecture-specific keys a reader needs to

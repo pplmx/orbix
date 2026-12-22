@@ -1303,3 +1303,58 @@ func TestInspectGPUReportsUnsupportedArchitecture(t *testing.T) {
 		t.Errorf("inspect without --gpu did not print the architecture:\n%s", out)
 	}
 }
+
+// TestInspectReportsUnreadableNameAndArchitecture covers the two header rows that used
+// to pretend a corrupt value was absent. general.name was read with f.String, whose
+// ok=false covers both "key missing" and "wrong type", so a uint32 name silently
+// displayed the file's base name as if the file had named itself. general.architecture
+// went through f.Arch, whose error was reduced to "(unknown)", the same output an
+// absent key produces; the reader could see nothing was read but not that the file
+// declared something unreadable.
+func TestInspectReportsUnreadableNameAndArchitecture(t *testing.T) {
+	f := &gguf.File{Metadata: map[string]gguf.Value{
+		"general.name":         {Type: gguf.TypeUint32, Uint: 7},
+		"general.architecture": {Type: gguf.TypeUint32, Uint: 5},
+	}}
+	var buf bytes.Buffer
+	if err := writeHuman(&buf, f, "/x.gguf", nil, false); err != nil {
+		t.Fatalf("writeHuman: %v", err)
+	}
+	out := buf.String()
+
+	for _, want := range []string{
+		"Name\t(unreadable: general.name is uint32 (7), which cannot be read as string)",
+		"Architecture\t(unreadable: gguf: general.architecture is uint32 (5), which cannot be read as string)",
+	} {
+		// tabwriter collapses tabs to aligned spaces; match the label and the
+		// unreadable marker without depending on the exact gap width.
+		if !strings.Contains(out, want) && !strings.Contains(collapseSpaces(out), collapseSpaces(want)) {
+			t.Errorf("output does not contain %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "\tx.gguf") || strings.Contains(collapseSpaces(out), "Name x.gguf") {
+		t.Errorf("a wrong-typed general.name fell back to the file's base name:\n%s", out)
+	}
+
+	// An absent general.architecture keeps the old "(unknown)" fallback; only a key
+	// that is present but unreadable reports "(unreadable: ...)".
+	absent := &gguf.File{Metadata: map[string]gguf.Value{
+		"general.name": {Type: gguf.TypeString, Str: "ok"},
+	}}
+	buf.Reset()
+	if err := writeHuman(&buf, absent, "/x.gguf", nil, false); err != nil {
+		t.Fatalf("writeHuman: %v", err)
+	}
+	if !strings.Contains(buf.String(), "Architecture") || !strings.Contains(buf.String(), "(unknown)") {
+		t.Errorf("absent architecture did not print (unknown):\n%s", buf.String())
+	}
+	if strings.Contains(buf.String(), "(unreadable:") {
+		t.Errorf("absent architecture was reported as unreadable:\n%s", buf.String())
+	}
+}
+
+// collapseSpaces folds tabwriter's aligned runs of spaces into single spaces so the
+// expected string constructed with tabs can be compared against the rendered output.
+func collapseSpaces(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}

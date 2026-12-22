@@ -239,7 +239,9 @@ off screen; `--json` carries the whole name. `--json` also keeps each value the 
 declares, with two exceptions: a NaN or infinite float becomes the string `"NaN"`, `"+Inf"` or
 `"-Inf"` because JSON has no token for either and one such key would otherwise fail the whole
 document, and an array becomes a summary string like `"[151936 string]"` rather than a JSON array
--- see the note above on what that costs a script.
+-- see the note above on what that costs a script. A `general.name` or `general.architecture` that
+is present but not a string prints `(unreadable: ...)` with the stored type and value instead of
+falling back to the file's base name or `(unknown)`, which is reserved for a missing key.
 
 `orbix bench --suite` prints every scenario as one table, pairing each mechanism with a control
 row -- paged against contiguous, prefix reuse against none, shortest against FIFO -- so a

@@ -761,9 +761,10 @@ func TestNewRejectsParallelArraysOfTheWrongLength(t *testing.T) {
 }
 
 // TestNewRejectsNonFiniteScores covers the corrupted vocabulary case: tokenizer.ggml.scores is a
-// parallel float array, and a NaN or infinity there makes the merge heap's comparator neither
-// strict nor total. The encoder used to accept the file and silently reorder corrupt scores
-// instead of naming the bad entry, so the loader refuses it and names the index.
+// parallel float array, and a NaN there makes the merge heap's comparator neither strict nor
+// total; an infinity is not a log-probability either. The encoder used to accept both and
+// tokenize in a deterministic but corrupt order instead of naming the bad entry, so the loader
+// refuses it and names the index.
 func TestNewRejectsNonFiniteScores(t *testing.T) {
 	tokens := func() []gguf.Value {
 		return []gguf.Value{

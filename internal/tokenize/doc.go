@@ -50,10 +50,10 @@
 // comparison, and a number nobody can reproduce still says more than "we preferred this".
 //
 // A corrupted vocabulary is refused rather than approximated. The score array is checked for
-// NaN and infinities while it is loaded -- a non-finite score makes the merge heap's ordering
-// non-strict-weak -- and a wrong length for the scores or token types is an error naming both
-// counts. A file whose scores are absent keeps the default of equal scores, which is what the
-// unigram fallback uses.
+// NaN and infinities while it is loaded -- a NaN would make the merge heap's ordering
+// non-strict-weak, and an infinity is not a log-probability -- and a wrong length for the
+// scores or token types is an error naming both counts. A file whose scores are absent keeps
+// the default of equal scores, which is what the unigram fallback uses.
 //
 // Pre-tokenization is a separate question from the merge algorithm. A byte-level BPE model
 // was trained on chunks, not on raw text: the trainer cut the corpus first and a merge never

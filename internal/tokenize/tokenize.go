@@ -432,9 +432,10 @@ func loadTokenMetadata(f *gguf.File, t *Tokenizer) error {
 		if len(scores) != len(t.tokens) {
 			return fmt.Errorf("tokenize: %d scores for %d tokens", len(scores), len(t.tokens))
 		}
-		// A NaN or an infinity in the score array makes the merge heap's comparator
-		// non-strict-weak: a NaN entry can pop in a deterministic order that is not a property
-		// of the vocabulary. Refuse the file and name the entry so the corruption is visible.
+		// A NaN in the score array makes the merge heap's comparator non-strict-weak: the
+		// entry can pop in a deterministic order that is not a property of the vocabulary.
+		// An infinity is not a log-probability either. Refuse any non-finite entry and name
+		// it so the corruption is visible.
 		for i, score := range scores {
 			if math.IsNaN(float64(score)) || math.IsInf(float64(score), 0) {
 				return fmt.Errorf("tokenize: tokenizer.ggml.scores[%d] is %v, not a finite number;"+
@@ -870,10 +871,10 @@ func (q *bigramQueue) pop() (bigram, bool) {
 // makes the result deterministic rather than heap-order dependent.
 //
 // Scores loaded from the file are finite -- New refuses a NaN or infinity in
-// tokenizer.ggml.scores, naming the index -- so the score comparison cannot see the
-// non-strict-weak ordering a NaN produces. A NaN would also pop last in every arrangement
-// through the leftmost tie-break, turning the merge order into a record of corrupt data rather
-// than of the vocabulary's scores.
+// tokenizer.ggml.scores, naming the index -- so this comparison cannot see a NaN, which would
+// make less(a,b) and less(b,a) both false and pop last in every arrangement through the
+// leftmost tie-break, turning the merge order into a record of corrupt data rather than of the
+// vocabulary's scores.
 //
 // The two `<` comparisons survive a mutation sweep as `<=`: a queued pair's left index is
 // unique (a bigram is (i, i+1)), and equal ranks mean two occurrences of the same rule, whose

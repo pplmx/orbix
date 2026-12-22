@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -103,15 +104,19 @@ func TestChatContentRoundTripsItsAcceptedForms(t *testing.T) {
 	if string(c) != "xy" {
 		t.Errorf("through the decoder = %q, want %q", c, "xy")
 	}
-	// The refusal the table above left out: an array of bare strings. Its error is the type
-	// mismatch, because each element is decoded into an object.
+	// The refusal the table above left out: an array of bare strings. Its error is an
+	// invalid_type naming the part that is not an object.
 	var bad chatContent
 	err := json.Unmarshal([]byte(`["x","y"]`), &bad)
 	if err == nil {
 		t.Fatal("an array of bare strings was accepted")
 	}
-	if _, ok := err.(*typeMismatchError); !ok {
-		t.Errorf("the refusal is %T, want *typeMismatchError", err)
+	var pe *paramError
+	if !errors.As(err, &pe) || pe.code != "invalid_type" {
+		t.Errorf("the refusal is %T (%v), want an invalid_type paramError", err, err)
+	}
+	if !strings.Contains(err.Error(), "content part 0") {
+		t.Errorf("the refusal %q does not name the part index", err)
 	}
 }
 

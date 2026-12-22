@@ -772,8 +772,7 @@ func (c *chatContent) UnmarshalJSON(b []byte) error {
 			// to say it without naming a Go struct. want is the shape the caller has to write.
 			var te *json.UnmarshalTypeError
 			if errors.As(err, &te) {
-				return unmarshalTypeFailure(chatContentParam,
-					"an array of objects with a string \"type\" and a string \"text\"", te)
+				return contentPartTypeFailure(i, te)
 			}
 			return newParamError(chatContentParam, "invalid_value",
 				"%s must be a string or an array of text parts: %s", chatContentParam, err)
@@ -795,9 +794,7 @@ func (c *chatContent) UnmarshalJSON(b []byte) error {
 						"content part %d of %s has no \"text\"; a text part is "+
 							"{\"type\": \"text\", \"text\": ...}", i, chatContentParam)
 				}
-				return unmarshalTypeFailure(chatContentParam,
-					"an array of objects with a string \"type\" and a string \"text\"",
-					&json.UnmarshalTypeError{Value: "null"})
+				return contentPartMemberFailure(i, "text", "a string", "null")
 			}
 			text.WriteString(*p.Text)
 		case "":
@@ -815,6 +812,30 @@ func (c *chatContent) UnmarshalJSON(b []byte) error {
 	}
 	*c = chatContent(text.String())
 	return nil
+}
+
+// contentPartTypeFailure builds the refusal for a content part whose JSON did not fit the
+// part shape. The decoder's field is the member that arrived with the wrong type ("type" or
+// "text"), but its message names the Go struct and carries no part index, so both are
+// restored here: the part index names which entry of messages.content to edit, and the
+// member and JSON type say what is wrong with it.
+func contentPartTypeFailure(index int, te *json.UnmarshalTypeError) error {
+	if te.Field == "" {
+		// The element itself is not an object: a number, array, string or boolean.
+		return newParamError(chatContentParam, "invalid_type",
+			"content part %d of %s must be a JSON object, but it is %s",
+			index, chatContentParam, jsonTypeName(te.Value))
+	}
+	return contentPartMemberFailure(index, te.Field, goTypeName(te.Type), jsonTypeName(te.Value))
+}
+
+// contentPartMemberFailure names one member of a content part, which part it belongs to,
+// and the type that arrived. A text part's members are the only two this server reads, and
+// a value that failed the part's own decoder is one of them with the wrong JSON type.
+func contentPartMemberFailure(index int, member, want, got string) error {
+	return newParamError(chatContentParam, "invalid_type",
+		"content part %d of %s: %s must be %s, but it is %s",
+		index, chatContentParam, member, want, got)
 }
 
 // hasMember reports whether a JSON object names a member, matching keys the way

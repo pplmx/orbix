@@ -1390,6 +1390,18 @@ func TestChatAcceptsContentParts(t *testing.T) {
 		{"null second part names its index",
 			`{"messages":[{"role":"user","content":[{"type":"text","text":"ok"},null]}]}`,
 			"content part 1 of messages.content must be a JSON object, but it is null"},
+		{"non-object part names the element",
+			`{"messages":[{"role":"user","content":[{"type":"text","text":"ok"},5]}]}`,
+			"content part 1 of messages.content must be a JSON object, but it is number"},
+		{"part type names index and member",
+			`{"messages":[{"role":"user","content":[{"type":"text","text":"ok"},{"type":5,"text":"x"}]}]}`,
+			"content part 1 of messages.content: type must be a string, but it is number"},
+		{"part text names index and member",
+			`{"messages":[{"role":"user","content":[{"type":"text","text":"ok"},{"type":"text","text":5}]}]}`,
+			"content part 1 of messages.content: text must be a string, but it is number"},
+		{"second part's null text names index and member",
+			`{"messages":[{"role":"user","content":[{"type":"text","text":"ok"},{"type":"text","text":null}]}]}`,
+			"content part 1 of messages.content: text must be a string, but it is null"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := post(t, srv.Handler(), "/v1/chat/completions", tc.body)

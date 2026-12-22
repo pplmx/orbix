@@ -650,10 +650,18 @@ var ErrNoTensor = errors.New("gguf: tensor not found")
 
 // Arch returns general.architecture, which names the model family and is the
 // prefix for every architecture-specific metadata key.
+//
+// A key present with a non-string value is an error naming its stored type and value, not
+// "missing": String reports both as absent, and the two need different fixes in the file.
 func (f *File) Arch() (string, error) {
-	arch, ok := f.String("general.architecture")
+	v, ok := f.Lookup("general.architecture")
 	if !ok {
 		return "", fmt.Errorf("gguf: missing general.architecture")
+	}
+	arch, ok := f.Get[string]("general.architecture")
+	if !ok {
+		return "", fmt.Errorf("gguf: general.architecture is %s (%s), which cannot be read as string",
+			v.Type, v)
 	}
 	return arch, nil
 }

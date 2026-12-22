@@ -1996,6 +1996,58 @@ func TestTensorDataStreamsRatherThanReading(t *testing.T) {
 
 // TestKeysAndAllAgreeAcrossScripts covers three properties the sortedness check cannot.
 //
+// TestArchRejectsAWrongTypedKey covers general.architecture present with a non-string value.
+//
+// Arch used String, which reports a type mismatch as ok=false, so a file declaring the key as an
+// integer or an array was told the key was missing. The missing-key error is right only when the
+// key is absent; a present but unreadable one must name the stored type, value and the string
+// the package wants.
+func TestArchRejectsAWrongTypedKey(t *testing.T) {
+	cases := []struct {
+		name  string
+		value Value
+	}{
+		{"integer", u32Val(7)},
+		{"array", Value{Type: TypeArray, ElemType: TypeString, Array: []Value{strVal("llama")}}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f, err := Read(bytes.NewReader(buildFile([]kv{{"general.architecture", c.value}}, nil, 32, nil)))
+			if err != nil {
+				t.Fatalf("Read: %v", err)
+			}
+			arch, err := f.Arch()
+			if err == nil {
+				t.Fatalf("Arch returned %q for %s general.architecture", arch, c.name)
+			}
+			for _, want := range []string{"general.architecture", c.value.Type.String(), c.value.String(), "string"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not name %q", err, want)
+				}
+			}
+			if strings.Contains(err.Error(), "missing") {
+				t.Errorf("error %q reports a present key as missing", err)
+			}
+		})
+	}
+
+	// A missing key keeps its old error, and a string still parses.
+	f, err := Read(bytes.NewReader(buildFile(nil, nil, 32, nil)))
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if _, err := f.Arch(); err == nil || !strings.Contains(err.Error(), "missing general.architecture") {
+		t.Errorf("missing key error = %v, want it to say missing general.architecture", err)
+	}
+	f, err = Read(bytes.NewReader(buildFile([]kv{{"general.architecture", strVal("llama")}}, nil, 32, nil)))
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if arch, err := f.Arch(); err != nil || arch != "llama" {
+		t.Errorf("Arch = %q, %v, want llama", arch, err)
+	}
+}
+
 // TestKeysSorted walks the fixture's keys and asserts each is not less than the one before,
 // which proves ordering but nothing else: a Keys() that returned only the ASCII keys would
 // pass, and it says nothing about All(), the streaming form the dump uses.

@@ -278,7 +278,14 @@ field that forces a call, so the constraint would reach no prompt), `function.st
 the arguments match that function's schema exactly; the JSON constraint can make the arguments
 parse, and matching a named schema is the same work `json_schema` needs), and the deprecated
 `functions`/`function_call` pair (a different schema; translating it would drop fields while
-looking like it worked). Empty forms are served, because they ask for what the server would do
+looking like it worked). A named `tool_choice` that is incompletely written is refused on the
+member at fault, the way a call's own members are: a missing or empty `type` and a missing
+`function` are `missing_required_parameter` naming `tool_choice.type` and `tool_choice.function`,
+another `type` value is `unsupported_parameter` on `tool_choice.type`, a blank function name is
+`missing_required_parameter` on `tool_choice.function.name`, and a name the request did not
+declare is `invalid_value` there. A complete named choice the template cannot force is still
+refused with `unsupported_parameter` on `tool_choice`.
+Empty forms are served, because they ask for what the server would do
 anyway -- `tools: []`, `functions: []`, `tool_calls: []` and `tool_choice: "none"` answer normally.
 The string `"none"` is a value only for `tool_choice` and the deprecated `function_call`;
 `tools: "none"` and `tool_calls: "none"` are not arrays and are refused with "must be an array".

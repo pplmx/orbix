@@ -588,24 +588,34 @@ func TestCheckToolChoice(t *testing.T) {
 
 	t.Run("the refusals", func(t *testing.T) {
 		cases := []struct {
-			name, raw, wantParam, wantMsg string
+			name, raw, wantParam, wantCode, wantMsg string
 		}{
-			{"an unknown string", `"sometimes"`, "tool_choice", "not one of auto, none, required"},
+			{"an unknown string", `"sometimes"`, "tool_choice", "invalid_value",
+				"not one of auto, none, required"},
 			// A name that is not in this request's list cannot be forced, so it is refused with
 			// the reason rather than silently treated as auto.
 			{"a name the request did not declare",
 				`{"type": "function", "function": {"name": "nope"}}`,
-				"tool_choice.function.name", "not one of the tools this request declares"},
-			{"an object with no function", `{"type": "function"}`,
-				"tool_choice", "must be"},
+				"tool_choice.function.name", "invalid_value",
+				"not one of the tools this request declares"},
+			// A named choice is a struct like a tool or a call, so each incomplete way of
+			// writing it names the member at fault with the code that failure carries on those
+			// shapes, rather than one sentence on tool_choice for all four.
+			{"an object with no type", `{"function": {"name": "f"}}`,
+				"tool_choice.type", "missing_required_parameter", "type is required"},
 			{"a non-function object", `{"type": "retrieval", "function": {"name": "f"}}`,
-				"tool_choice", "must be"},
+				"tool_choice.type", "unsupported_parameter", `"retrieval"`},
+			{"an object with no function", `{"type": "function"}`,
+				"tool_choice.function", "missing_required_parameter", "function is required"},
+			{"an object with a blank function name",
+				`{"type": "function", "function": {"name": ""}}`,
+				"tool_choice.function.name", "missing_required_parameter", "name is required"},
 			{"a name that is only whitespace",
 				`{"type": "function", "function": {"name": "  "}}`,
-				"tool_choice", "must be"},
+				"tool_choice.function.name", "missing_required_parameter", "name is required"},
 			// tool_choice is a string or an object, so the empty array is the wrong
 			// type, not "no choice": tools and function_call are the array fields.
-			{"an empty array", `[]`, "tool_choice", "but it is array"},
+			{"an empty array", `[]`, "tool_choice", "invalid_type", "but it is array"},
 		}
 		for _, c := range cases {
 			t.Run(c.name, func(t *testing.T) {
@@ -619,6 +629,9 @@ func TestCheckToolChoice(t *testing.T) {
 				}
 				if pe.param != c.wantParam {
 					t.Errorf("param = %q, want %q", pe.param, c.wantParam)
+				}
+				if pe.code != c.wantCode {
+					t.Errorf("code = %q, want %q", pe.code, c.wantCode)
 				}
 				if !strings.Contains(pe.message, c.wantMsg) {
 					t.Errorf("message %q does not contain %q", pe.message, c.wantMsg)

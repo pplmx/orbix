@@ -230,11 +230,37 @@ func checkToolChoice(raw json.RawMessage, tools []toolRequest) (toolChoice, erro
 		return toolChoice{}, toolDecodeError("tool_choice",
 			`"auto", "none", "required", or an object naming one function`, err)
 	}
-	if named.Type != "function" || named.Function == nil || strings.TrimSpace(named.Function.Name) == "" {
+	// Each way a named choice can be incomplete is reported against the member that is wrong,
+	// with the code the same failure gets on a call inside messages[i].tool_calls: a missing
+	// type or function is missing_required_parameter, a wrong type is unsupported_parameter,
+	// and a blank name names the inner member. The old single sentence on tool_choice told a
+	// client nothing about which of the three to edit, and nothing could branch on it.
+	if named.Type == "" {
 		return toolChoice{}, &paramError{
-			message: "a named tool_choice must be {\"type\": \"function\", \"function\": " +
-				"{\"name\": ...}}, naming one of the tools in this request",
-			param: "tool_choice", code: "invalid_value",
+			message: "tool_choice.type is required: function is the only tool type the chat " +
+				"schema defines, and a choice with no type cannot name a tool",
+			param: "tool_choice.type", code: "missing_required_parameter",
+		}
+	}
+	if named.Type != "function" {
+		return toolChoice{}, &paramError{
+			message: fmt.Sprintf("tool_choice.type is %q; function is the only tool type the "+
+				"chat schema defines", named.Type),
+			param: "tool_choice.type", code: "unsupported_parameter",
+		}
+	}
+	if named.Function == nil {
+		return toolChoice{}, &paramError{
+			message: "tool_choice.function is required: a named choice names the function to " +
+				"force, so a choice with no function object cannot be honoured",
+			param: "tool_choice.function", code: "missing_required_parameter",
+		}
+	}
+	if strings.TrimSpace(named.Function.Name) == "" {
+		return toolChoice{}, &paramError{
+			message: "tool_choice.function.name is required: a named choice names one tool of " +
+				"this request, and an unnamed one names nothing",
+			param: "tool_choice.function.name", code: "missing_required_parameter",
 		}
 	}
 	name := named.Function.Name

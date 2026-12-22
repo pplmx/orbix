@@ -782,7 +782,10 @@ chat endpoint are worth knowing before pointing a client at it:
   whose only match was in the fifth slot stopped at it. A client that enforces four is not
   wrong, it is just stricter than it needs to be, and nothing here rejects a longer list.
   Matching costs nothing measurable: 1000 stop strings measured the same 0.26 s as none, because
-  the cut runs on the decoded text after generation rather than per token.
+  the cut runs on the decoded text after generation rather than per token. The list's elements
+  must be strings (JSON `null` included, which would otherwise decode to an empty stop string
+  and be silently skipped); `stop: null` still means no stop list, and an empty string entry is
+  accepted and ignored.
 
 ```bash
 curl http://localhost:8080/v1/chat/completions \

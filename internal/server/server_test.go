@@ -1571,6 +1571,60 @@ func TestStopFieldAcceptsBothSpellings(t *testing.T) {
 	}
 }
 
+// TestStopArrayRefusesNullElements pins the null case for stop.
+//
+// encoding/json decodes a JSON null into "" for a string destination, so `"stop":[null]`
+// became an empty stop string that every consumer skips -- the caller's entry vanished with
+// a 200. A null element is refused as invalid_type on stop, while `stop: null` (no stop
+// list), an empty string element and a valid list stay accepted.
+func TestStopArrayRefusesNullElements(t *testing.T) {
+	srv, _ := newTestServer(t)
+	for _, c := range []struct {
+		name string
+		path string
+		body string
+		msg  string
+	}{
+		{"null only", "/v1/completions",
+			`{"prompt":"x","max_tokens":1,"stop":[null]}`,
+			"stop must be a string or an array of strings, but element 0 is null"},
+		{"null after a string", "/v1/completions",
+			`{"prompt":"x","max_tokens":1,"stop":["a",null]}`,
+			"element 1 is null"},
+		{"null on chat", "/v1/chat/completions",
+			`{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"stop":[null]}`,
+			"element 0 is null"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			resp := post(t, srv.Handler(), c.path, c.body)
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", resp.StatusCode)
+			}
+			env := decodeBody[errorBody](t, resp)
+			if env.Error.Code != "invalid_type" {
+				t.Errorf("code = %q, want invalid_type", env.Error.Code)
+			}
+			if env.Error.Param != "stop" {
+				t.Errorf("param = %q, want stop", env.Error.Param)
+			}
+			if !strings.Contains(env.Error.Message, c.msg) {
+				t.Errorf("message %q does not contain %q", env.Error.Message, c.msg)
+			}
+		})
+	}
+
+	for _, body := range []string{
+		`{"prompt":"x","max_tokens":1,"stop":null}`,
+		`{"prompt":"x","max_tokens":1,"stop":["a",""]}`,
+	} {
+		resp := post(t, srv.Handler(), "/v1/completions", body)
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("%s answered %d, want 200", body, resp.StatusCode)
+		}
+		_ = resp.Body.Close()
+	}
+}
+
 // TestPolicyAffectsShortRequestLatency checks that an admission policy reaches the HTTP
 // layer, by measuring whether a short request queued behind a long one gets served before
 // the long one finishes.

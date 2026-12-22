@@ -828,7 +828,10 @@ type stopField []string
 // with that sentence instead of naming stop.
 //
 // As in chatContent's decoder, the bytes here are already valid JSON, so the type error is
-// the only failure these arms can see and the bare `return err` arms are a fallback.
+// the only failure these arms can see and the bare `return err` arms are a fallback. An
+// array element is checked one at a time because encoding/json decodes a JSON null into ""
+// for a string destination: `"stop":[null]` used to become a silently skipped empty stop
+// string, and the caller's null list entry disappeared without an error.
 func (f *stopField) UnmarshalJSON(b []byte) error {
 	// `||` as `&&` is the same function: the decoder never calls an unmarshaller with no value,
 	// so the empty-bytes half cannot arrive, and null decoded into the string arm below leaves
@@ -839,13 +842,30 @@ func (f *stopField) UnmarshalJSON(b []byte) error {
 		return nil
 	}
 	if b[0] == '[' {
-		var list []string
-		if err := json.Unmarshal(b, &list); err != nil {
+		var raw []json.RawMessage
+		if err := json.Unmarshal(b, &raw); err != nil {
 			var te *json.UnmarshalTypeError
 			if errors.As(err, &te) {
 				return unmarshalTypeFailure("stop", "a string or an array of strings", te)
 			}
 			return err
+		}
+		list := make([]string, 0, len(raw))
+		for i, entry := range raw {
+			trimmed := bytes.TrimSpace(entry)
+			if len(trimmed) == 0 || string(trimmed) == "null" {
+				return newParamError("stop", "invalid_type",
+					"stop must be a string or an array of strings, but element %d is null", i)
+			}
+			var one string
+			if err := json.Unmarshal(trimmed, &one); err != nil {
+				var te *json.UnmarshalTypeError
+				if errors.As(err, &te) {
+					return unmarshalTypeFailure("stop", "a string or an array of strings", te)
+				}
+				return err
+			}
+			list = append(list, one)
 		}
 		*f = list
 		return nil

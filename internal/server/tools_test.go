@@ -754,6 +754,18 @@ func TestResolveToolCallMessages(t *testing.T) {
 			param: "messages[0].tool_calls[0]",
 			msg:   "must be a JSON object, but it is null",
 		},
+		{
+			name:  "a call with an unknown type is refused",
+			raw:   `[{"id": "c", "type": "retrieval", "function": {"name": "f"}}]`,
+			param: "messages[0].tool_calls[0].type",
+			msg:   `"retrieval"`,
+		},
+		{
+			name:  "a call with no type is refused",
+			raw:   `[{"id": "c", "function": {"name": "f"}}]`,
+			param: "messages[0].tool_calls[0].type",
+			msg:   "type is required",
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -973,6 +985,13 @@ func TestToolTypeFailuresNameJSONTypes(t *testing.T) {
 			body: `{"messages": [{"role": "assistant", "content": "",
 			  "tool_calls": [null]}], "max_tokens": 1}`,
 			want: `messages[0].tool_calls[0] must be a JSON object, but it is null`,
+		},
+		{
+			name: "a tool_calls entry with an unknown type",
+			body: `{"messages": [{"role": "assistant", "content": "",
+			  "tool_calls": [{"id": "c1", "type": "retrieval",
+			    "function": {"name": "f", "arguments": "{}"}}]}], "max_tokens": 1}`,
+			want: `messages[0].tool_calls[0].type is "retrieval"; function is the only tool type`,
 		},
 	}
 	for _, c := range cases {

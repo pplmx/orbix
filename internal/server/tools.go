@@ -653,6 +653,27 @@ func resolveToolCallMessages(msgs []chatMessage) error {
 		calls := make([]engine.ToolCall, len(wire))
 		for j, c := range wire {
 			field := fmt.Sprintf("messages[%d].tool_calls[%d]", i, j)
+			// The decoded type was never checked, and the renderer prints every call as
+			// type "function": an unknown or missing type would be silently rewritten in
+			// the prompt the model reads. Refuse it as the tools[].type check does, naming
+			// this call's own field.
+			if c.Type == "" {
+				return &paramError{
+					message: fmt.Sprintf("%s.type is required: function is the only tool type "+
+						"the chat schema defines, and a call with no type cannot be rendered "+
+						"as a function call", field),
+					param: field + ".type", code: "missing_required_parameter",
+				}
+			}
+			if c.Type != "function" {
+				return &paramError{
+					message: fmt.Sprintf("%s.type is %q; function is the only tool type the "+
+						"chat schema defines, and the renderer prints every call as type "+
+						"\"function\", so accepting this one would rewrite what the caller sent",
+						field, c.Type),
+					param: field + ".type", code: "unsupported_parameter",
+				}
+			}
 			if strings.TrimSpace(c.Function.Name) == "" {
 				return &paramError{
 					message: fmt.Sprintf("%s.function.name is required: a call with no name "+

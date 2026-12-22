@@ -236,7 +236,10 @@ implemented now, and the model's own template is what renders it:
   JSON object are left in the text rather than passed on: a parser that guessed would hand a
   client a value that fails in its own code, far from the response.
 - A conversation's `tool_calls` on an assistant turn and its `role: "tool"` results are rendered
-  back, so a multi-turn exchange works. `tool_call_id` is checked against the ids declared on an
+  back, so a multi-turn exchange works. Each call's `type` must be `"function"`: the renderer
+  prints every call with that type, so a missing one is `missing_required_parameter` and any other
+  value is `unsupported_parameter`, both on `messages[i].tool_calls[j].type` rather than silently
+  rewritten in the prompt. `tool_call_id` is checked against the ids declared on an
   **earlier** assistant turn: a result placed before the call it answers is refused with
   `invalid_value` on `messages[i].tool_call_id`, because the model would read an answer to a call
   it has not seen yet.

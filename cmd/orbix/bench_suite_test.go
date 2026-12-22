@@ -1601,6 +1601,34 @@ func TestRepeatScenarioTakesTheUpperMiddleForEvenCounts(t *testing.T) {
 	}
 }
 
+// TestRepeatScenarioToleratesAHugeRepeatCountWhenALaterRunFails pins the aggregation's
+// allocation against the --repeat flag's whole int range.
+//
+// --repeat is a count with no documented upper bound, so validateBenchFlags accepts
+// math.MaxInt. repeatScenario preallocated its elapsed slice with capacity n, and with
+// --suite --repeat 9223372036854775807 make panicked with "makeslice: cap out of range" before
+// the second sample could run. A later scenario failure is already reported by returning the
+// first result; that path must be reachable rather than panic.
+func TestRepeatScenarioToleratesAHugeRepeatCountWhenALaterRunFails(t *testing.T) {
+	first := result{elapsed: 5 * time.Second}
+	var calls int
+	sc := scenario{
+		name: "synthetic",
+		run: func(suiteOptions) (result, error) {
+			calls++
+			return result{}, fmt.Errorf("sample %d failed", calls)
+		},
+	}
+	got := repeatScenario(sc, suiteOptions{}, math.MaxInt, first)
+	if got != first {
+		t.Errorf("result = %+v, want the first sample unchanged after the later failure", got)
+	}
+	if calls != 1 {
+		t.Errorf("scenario ran %d times after the first sample, want 1 (the second run fails)", calls)
+	}
+}
+
+// TestSuiteRowsReportTheirRealBudget covers the two notes that describe how a row was run.
 // TestSuiteRowsReportTheirRealBudget covers the two notes that describe how a row was run.
 //
 // The policy rows raise the long request's budget to a floor so there is a queue to order, and

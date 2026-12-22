@@ -237,8 +237,11 @@ type suiteRow struct {
 // prefixReused describe what the scenario did, not how fast, so only elapsed (and the TOK/S derived
 // from it) is the measurement to aggregate.
 func repeatScenario(sc scenario, o suiteOptions, n int, first result) result {
-	elapsed := make([]time.Duration, 0, n)
-	elapsed = append(elapsed, first.elapsed)
+	// The capacity is not taken from n: n is the --repeat flag, which accepts the whole int
+	// range, and make with a capacity near MaxInt panics with "cap out of range" before a
+	// single sample is collected. The slice grows as samples are appended; a normal repeat of
+	// two to ten samples costs nothing extra.
+	elapsed := []time.Duration{first.elapsed}
 	for range n - 1 {
 		res, err := sc.run(o)
 		if err != nil {

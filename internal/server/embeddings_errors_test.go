@@ -10,6 +10,9 @@ import (
 	"testing"
 
 	"github.com/pplmx/orbix/internal/engine"
+	"github.com/pplmx/orbix/internal/gguf"
+	"github.com/pplmx/orbix/internal/gguftest"
+	"github.com/pplmx/orbix/internal/tokenize"
 )
 
 // TestEmbeddingsContextOverflowIsA400 pins the status a caller who sent too much input gets.
@@ -114,6 +117,61 @@ func TestWriteEmbedErrorMapsTheQueueFullArm(t *testing.T) {
 	if !strings.Contains(body.Error.Message, "--max-active") {
 		t.Errorf("the refusal does not name --max-active, so it does not say what to change: %q",
 			body.Error.Message)
+	}
+}
+
+// TestEmbeddingsPoolExhaustionIsA503 drives the whole path -- handler, engine translation and
+// error mapping -- because the defect was a broken handoff between them: prefill failed inside
+// llama, runEmbeds returned that error untranslated, and writeEmbedError had no case for it, so
+// it fell through to 500.
+//
+// A pool of one 8-position block and a 9-token input is a well-formed request the per-input
+// window check accepts (9 <= 64) but the pool cannot serve. That is capacity, not a fault, so the
+// answer must be 503 with Retry-After, counted as a pool refusal.
+func TestEmbeddingsPoolExhaustionIsA503(t *testing.T) {
+	path := gguftest.Model{NoEOS: true, ContextLen: 64}.Write(t, t.TempDir())
+	gf, err := gguf.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	tok, err := tokenize.New(gf)
+	if err != nil {
+		t.Fatalf("tokenize.New: %v", err)
+	}
+	eng, err := engine.New(path, engine.Options{
+		MaxActive: 1, MaxQueued: 4, Blocks: 1, BlockSize: 8,
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	cfg := eng.Model().Config()
+	srv, err := New(eng, tok, Config{ModelName: cfg.Name, ContextLen: cfg.ContextLen})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	srv.StartPump(ctx)
+
+	before := srv.refusedPool.Load()
+	w := embedRequest(t, srv, `{"input": [[`+idsExceeding(9)+`]]}`)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d for an exhausted pool, want 503; body: %s", w.Code, w.Body.String())
+	}
+	if got := w.Header().Get("Retry-After"); got != "1" {
+		t.Errorf("Retry-After = %q, want \"1\"", got)
+	}
+	if got := srv.refusedPool.Load(); got != before+1 {
+		t.Errorf("refusedPool = %d, want %d", got, before+1)
+	}
+	body := decodeBody[errorBody](t, w.Result())
+	if !strings.Contains(body.Error.Message, "block pool exhausted") {
+		t.Errorf("message %q does not keep the pool's geometry", body.Error.Message)
+	}
+	for _, want := range []string{"--blocks", "--block-size"} {
+		if !strings.Contains(body.Error.Message, want) {
+			t.Errorf("message %q does not name %s", body.Error.Message, want)
+		}
 	}
 }
 

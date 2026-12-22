@@ -134,6 +134,12 @@ func (e *Engine) runEmbeds() {
 	for _, r := range pending {
 		vectors, err := e.model.Embed(r.caches, r.sequences)
 		releaseAll(r.caches)
+		// The pool can run out for an embedding batch exactly as it can for a generated
+		// sequence: a cache takes blocks lazily as prefill writes positions. Translating the
+		// storage layer's sentinel here is what lets callers answer "is this transient?"
+		// without importing internal/llama, the same contract prefill and decode keep; before
+		// this, an exhausted pool reached the server as an opaque 500.
+		err = poolAwareErr(err)
 		// The channel holds one value, so this send cannot block even when the caller has gone.
 		r.result <- embedResult{vectors: vectors, err: err}
 	}

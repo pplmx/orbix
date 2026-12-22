@@ -387,11 +387,11 @@ func (s *Server) hiddenSize() int {
 
 // writeEmbedError maps an engine failure onto the API's error envelope.
 //
-// The three cases are the ones a caller acts on differently: a full queue is 503 with Retry-After
-// because the request was fine and will succeed later, a caller that hung up is not answered at
-// all, and everything else is this server's failure and says so with a 500. The wording follows
-// the generation path's: the engine's sentence carries the counts, and the appended half names the
-// flags that change them.
+// The cases are the ones a caller acts on differently: a full queue or an exhausted KV pool is
+// 503 with Retry-After because the request was fine and will succeed once capacity frees up, a
+// caller that hung up is not answered at all, and everything else is this server's failure and
+// says so with a 500. The wording follows the generation path's: the engine's sentence carries
+// the counts, and the appended half names the flags that change them.
 func (s *Server) writeEmbedError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(r.Context().Err(), context.DeadlineExceeded):
@@ -408,6 +408,18 @@ func (s *Server) writeEmbedError(w http.ResponseWriter, r *http.Request, err err
 		writeError(w, http.StatusServiceUnavailable, err.Error()+
 			"; retrying after the Retry-After delay succeeds once the queue drains, but a "+
 			"backlog that fills repeatedly needs a higher --max-active")
+	case errors.Is(err, engine.ErrPoolExhausted):
+		// Pool exhaustion is capacity rather than a fault in the embedding pass, so it gets
+		// the same 503 and counter as the generation path. The per-input window check cannot
+		// catch this: one input may fit the context while several inputs of a batch, or one
+		// input in a pool shared with other traffic, need more blocks than the pool holds.
+		s.refusedPool.Add(1)
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusServiceUnavailable, err.Error()+
+			"; retrying after the Retry-After delay succeeds once another sequence releases "+
+			"its blocks, but a pool that is too small for the traffic it is given needs a "+
+			"larger --blocks, a smaller --block-size, fewer inputs per request, or fewer "+
+			"concurrent requests")
 	default:
 		writeError(w, http.StatusInternalServerError,
 			fmt.Sprintf("the embedding pass failed: %v", err))

@@ -841,7 +841,10 @@ phase, but every prompt position still runs through every layer. Inputs are embe
 time on the engine's single pump goroutine -- the model has one set of scratch buffers -- so a
 caller sending many inputs should expect them to queue rather than to run in parallel. The queue
 is bounded by `--max-active`, and a full queue answers 503 with `Retry-After` rather than making
-the caller wait indefinitely.
+the caller wait indefinitely. A paged KV pool can also run out while an embedding batch prefills
+-- several inputs share the pool even when each fits the window -- and that is capacity too: 503
+with `Retry-After`, counted in `orbix_requests_refused_pool_total`, naming `--blocks` and
+`--block-size`.
 
 ## Behind a reverse proxy
 

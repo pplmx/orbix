@@ -251,6 +251,39 @@ func TestEmbedAcceptsASequenceThatFillsTheContext(t *testing.T) {
 	}
 }
 
+// TestEmbedPoolExhaustionMatchesTheSentinel pins the translation runEmbeds performs.
+//
+// A paged cache takes blocks lazily as prefill writes positions, so an embedding batch can run
+// out of pool exactly as a generated sequence can. Before runEmbeds applied poolAwareErr, the
+// storage layer's error reached the server untranslated and was answered as a 500 -- telling a
+// client the server had broken when the fix was capacity. The contract is the same one prefill
+// and decode keep: a caller can recognise a transient failure with errors.Is(err, ErrPoolExhausted)
+// without importing internal/llama.
+func TestEmbedPoolExhaustionMatchesTheSentinel(t *testing.T) {
+	path := gguftest.Model{NoEOS: true, ContextLen: 64}.Write(t, t.TempDir())
+	e, _ := loadModelAt(t, path, Options{MaxActive: 2, Blocks: 1, BlockSize: 8})
+	seq := []int32{1, 2, 3, 4, 5, 6, 7, 8, 9}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.Embed(context.Background(), [][]int32{seq})
+		done <- err
+	}()
+	waitFor(t, func() bool { return e.queuedEmbeds() == 1 })
+	e.Pump()
+	err := <-done
+	if err == nil {
+		t.Fatal("Embed succeeded although one block of 8 positions cannot hold 9 tokens")
+	}
+	if !errors.Is(err, ErrPoolExhausted) {
+		t.Errorf("errors.Is(err, ErrPoolExhausted) = false for %v; an exhausted pool must "+
+			"match the scheduler's sentinel so callers can tell capacity from a fault", err)
+	}
+	if !strings.Contains(err.Error(), "block pool exhausted") {
+		t.Errorf("error %q does not keep the pool's own sentence with its geometry", err)
+	}
+}
+
 // TestReleaseAllToleratesANilCache covers the nil guard in the shared cleanup helper.
 //
 // The engine fills a caches slice as it builds it, and a failure part way through leaves the

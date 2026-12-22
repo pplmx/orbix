@@ -69,6 +69,13 @@ func cmdBench(args []string) error {
 	}); err != nil {
 		return err
 	}
+	// Parsed before the model is opened, as serve does: a mistyped policy used to cost a
+	// full checkpoint load before engine.New rejected it. ParsePriority needs nothing from
+	// the model, so there is no reason to wait for it.
+	schedPolicy, err := engine.ParsePriority(*policy)
+	if err != nil {
+		return err
+	}
 	total := *requests
 	if total <= 0 {
 		total = *concurrency
@@ -108,10 +115,6 @@ func cmdBench(args []string) error {
 		return err
 	}
 	tok := m.tok
-	schedPolicy, err := engine.ParsePriority(*policy)
-	if err != nil {
-		return err
-	}
 	eng, err := engine.New(*model, engine.Options{
 		MaxActive:        *concurrency,
 		Policy:           schedPolicy,

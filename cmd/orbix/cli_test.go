@@ -2518,6 +2518,27 @@ func TestBenchRejectsBadCountsBeforeOpeningTheModel(t *testing.T) {
 	})
 }
 
+// TestBenchRejectsUnknownPolicyBeforeOpeningTheModel covers the policy name, which used to
+// be parsed only after the checkpoint was opened, so a typo cost a full model load first.
+// serve already validates it before its own load; bench has the same reason.
+func TestBenchRejectsUnknownPolicyBeforeOpeningTheModel(t *testing.T) {
+	t.Setenv("ORBIX_MODEL", filepath.Join(t.TempDir(), "missing.gguf"))
+
+	err := cmdBench([]string{"--policy", "bogus"})
+	if err == nil {
+		t.Fatal("cmdBench accepted an unknown scheduling policy")
+	}
+	for _, want := range []string{"bogus", "fifo", "shortest", "fair"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "no such file") {
+		t.Errorf("error %q mentions the model file, so the policy was rejected by the load "+
+			"failing rather than by the flag check", err)
+	}
+}
+
 // TestBenchPrefixCacheNeedsAPagedPool is the bench counterpart to the serve check of the same
 // name, and it covers a flag whose absence is invisible rather than noisy.
 //

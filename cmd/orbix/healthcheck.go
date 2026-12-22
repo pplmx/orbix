@@ -5,7 +5,9 @@ import (
 	"flag"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -43,9 +45,9 @@ func cmdHealthcheck(args []string) error {
 	// http://host:8080/healthz -- the URL they would type into curl -- used to produce
 	// /healthz/healthz and a 404 that names the concatenation rather than the mistake.
 	base := trimTrailingSlash(*addr)
-	url := base
+	probeURL := base
 	if !strings.HasSuffix(base, "/healthz") {
-		url = base + "/healthz"
+		probeURL = base + "/healthz"
 	}
 	// A base URL needs a scheme, and the flag is named --addr like serve's, whose value is a bare
 	// host:port. Passing that form here reaches client.Get as "127.0.0.1:8080/healthz" and fails
@@ -55,16 +57,37 @@ func cmdHealthcheck(args []string) error {
 		return fmt.Errorf("healthcheck: --addr is a base URL such as http://127.0.0.1:8080, got %q; "+
 			"the bare host:port that serve accepts is not a URL", *addr)
 	}
+	// The scheme has to be http(s) and there has to be a host, the same rule serve applies to
+	// --otlp-endpoint: with only the "://" check above, http:// reaches the client as "http:/healthz"
+	// and fails with "no Host in request URL", ftp:// answers "unsupported protocol scheme",
+	// and ftp://host or http://host:99999 fail deep in the transport rather than naming the
+	// flag. Checked before any request, so a typo costs no timeout.
+	u, uerr := url.Parse(base)
+	if uerr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("healthcheck: --addr is a base URL such as http://127.0.0.1:8080, got %q: "+
+			"it must be an http(s) URL with a host", *addr)
+	}
+	// url.Parse accepts any digits in the port position, including 99999, which the transport
+	// only rejects at dial time as "invalid port"; check the numeric range here so the refusal
+	// names the flag and the allowed range instead. An empty port is fine -- http and https
+	// supply their own default.
+	if port := u.Port(); port != "" {
+		n, perr := strconv.Atoi(port)
+		if perr != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("healthcheck: --addr %q has port %q, which is not between 1 and 65535",
+				*addr, port)
+		}
+	}
 	client := &http.Client{Timeout: *timeout}
 
-	resp, err := client.Get(url)
+	resp, err := client.Get(probeURL)
 	if err != nil {
-		return fmt.Errorf("healthcheck: %s: %w", url, err)
+		return fmt.Errorf("healthcheck: %s: %w", probeURL, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("healthcheck: %s answered %d, want 200", url, resp.StatusCode)
+		return fmt.Errorf("healthcheck: %s answered %d, want 200", probeURL, resp.StatusCode)
 	}
 	// The body names the model. Decoding it is what separates "something is listening on this
 	// port" from "this server is serving a model" -- a proxy or a stale process on the same
@@ -74,13 +97,13 @@ func cmdHealthcheck(args []string) error {
 		Model  string `json:"model"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		return fmt.Errorf("healthcheck: %s: decode body: %w", url, err)
+		return fmt.Errorf("healthcheck: %s: decode body: %w", probeURL, err)
 	}
 	if body.Status != "ok" {
-		return fmt.Errorf("healthcheck: %s reported status %q, want \"ok\"", url, body.Status)
+		return fmt.Errorf("healthcheck: %s reported status %q, want \"ok\"", probeURL, body.Status)
 	}
 	if !*quiet {
-		fmt.Printf("ok: %s serving %s\n", url, body.Model)
+		fmt.Printf("ok: %s serving %s\n", probeURL, body.Model)
 	}
 	return nil
 }

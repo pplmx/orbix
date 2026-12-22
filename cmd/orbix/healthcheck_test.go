@@ -215,3 +215,37 @@ func TestHealthcheckRefusesBadArguments(t *testing.T) {
 		}
 	})
 }
+
+// TestHealthcheckRefusesAnUnusableBaseURL covers values that contain "://" but are not an
+// address the probe can use: the scheme has to be http(s), a host has to be present, and a port
+// has to be in range. Before this check http:// reached the client as "http:/healthz" ("no Host
+// in request URL"), ftp:// answered "unsupported protocol scheme", and http://host:99999 dialled
+// only to fail as "invalid port" -- transport errors that never name the flag the operator typed.
+func TestHealthcheckRefusesAnUnusableBaseURL(t *testing.T) {
+	for _, addr := range []string{"http://", "://bad", "ftp://127.0.0.1:8080"} {
+		_ = captureStdout(t, func() {
+			err := cmdHealthcheck([]string{"--addr", addr, "--timeout", "20ms"})
+			if err == nil {
+				t.Fatalf("--addr %q was accepted", addr)
+			}
+			for _, want := range []string{"--addr", "http(s) URL", addr} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("--addr %q failed with %q, which does not mention %q", addr, err, want)
+				}
+			}
+		})
+	}
+	for _, addr := range []string{"http://127.0.0.1:99999", "http://127.0.0.1:0"} {
+		_ = captureStdout(t, func() {
+			err := cmdHealthcheck([]string{"--addr", addr, "--timeout", "20ms"})
+			if err == nil {
+				t.Fatalf("--addr %q was accepted", addr)
+			}
+			for _, want := range []string{"--addr", "65535", addr} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("--addr %q failed with %q, which does not mention %q", addr, err, want)
+				}
+			}
+		})
+	}
+}

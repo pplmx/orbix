@@ -421,8 +421,15 @@ func New(f *gguf.File) (*Tokenizer, error) {
 		byteID:    fillNeg1(),
 	}
 
+	// The first occurrence of a piece owns its id. A damaged vocabulary can list the same
+	// piece twice, and the encoder, byte fallback, special-token list and FIM detection all
+	// have to resolve it the same way. Overwriting the map made the encoder pick the last id
+	// while FIMTokens picked the first, so the same marker text produced different ids in
+	// different code paths.
 	for i, tok := range tokens {
-		t.index[tok] = int32(i)
+		if _, seen := t.index[tok]; !seen {
+			t.index[tok] = int32(i)
+		}
 	}
 	if err := loadTokenMetadata(f, t); err != nil {
 		return nil, err
@@ -532,18 +539,29 @@ func loadTokenMetadata(f *gguf.File, t *Tokenizer) error {
 		}
 	}
 
-	// Index the byte t.tokens so encoding can fall back to them.
+	// Index the byte t.tokens so encoding can fall back to them. The first occurrence wins
+	// for the same reason as t.index: a duplicate byte piece must not change which id the
+	// fallback emits depending on which path asks.
 	for i, tok := range t.tokens {
 		if b, ok := parseByteToken(tok); ok {
-			t.byteID[b] = int32(i)
+			if t.byteID[b] < 0 {
+				t.byteID[b] = int32(i)
+			}
 		}
 	}
 
 	// Index the control and user-defined pieces so encoding can match them whole.
 	// User-defined is included because that is what a chat template's markers are in
 	// most checkpoints; control covers the ones a model marks as its own.
+	// A duplicate control piece keeps its first occurrence, matching t.index and
+	// FIMTokens.
+	seenSpecial := make(map[string]bool)
 	for i, tok := range t.tokens {
 		if t.types[i] == Control || t.types[i] == UserDefined {
+			if seenSpecial[tok] {
+				continue
+			}
+			seenSpecial[tok] = true
 			t.specials = append(t.specials, specialToken{text: tok, id: int32(i)})
 		}
 	}

@@ -1595,3 +1595,84 @@ func TestSpecialIDsMustFitAnInt32(t *testing.T) {
 		})
 	}
 }
+
+// TestDuplicatePiecesResolveToTheFirstID covers a vocabulary that lists the same piece
+// twice. The index map used to be overwritten as it was built, so Encode returned the last
+// id while FIMTokens, special pieces and (for the byte fallback) the first-occurrence
+// choice all disagreed with it. Every consumer now uses the first occurrence: the encoder,
+// the byte fallback, EncodeWithSpecials' special-token list and FIM detection all report
+// the same id for the same text.
+func TestDuplicatePiecesResolveToTheFirstID(t *testing.T) {
+	t.Run("normal piece", func(t *testing.T) {
+		tokens := []string{"<unk>", "<s>", "</s>", "b", "a", "c", "d", "a"}
+		tok, err := New(buildTokenizerGGUF(t, "llama", tokens, normalTypes(len(tokens))))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if got, want := tok.index["a"], int32(4); got != want {
+			t.Errorf("index[\"a\"] = %d, want the first occurrence %d", got, want)
+		}
+		if got := tok.Encode("a", false); len(got) != 1 || got[0] != 4 {
+			t.Errorf("Encode(\"a\") = %v, want [4] (the first occurrence)", got)
+		}
+	})
+
+	t.Run("FIM marker", func(t *testing.T) {
+		tokens := []string{"<unk>", "<s>", "</s>", "<PRE>", "a", "<PRE>", "<SUF>", "<MID>"}
+		tok, err := New(buildTokenizerGGUF(t, "llama", tokens, normalTypes(len(tokens))))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		fim, ok := tok.FIMTokens()
+		if !ok {
+			t.Fatal("FIMTokens found no set")
+		}
+		if got, want := fim.Prefix, int32(3); got != want {
+			t.Errorf("FIM Prefix = %d, want %d", got, want)
+		}
+		if got, want := tok.index["<PRE>"], int32(3); got != want {
+			t.Errorf("index[\"<PRE>\"] = %d, want %d: FIM and the encoder must agree", got, want)
+		}
+	})
+
+	t.Run("special piece", func(t *testing.T) {
+		tokens := []string{"<unk>", "<|x|>", "a", "<|x|>"}
+		types := normalTypes(len(tokens))
+		types[1], types[3] = int32(Control), int32(Control)
+		tok, err := New(buildTokenizerGGUF(t, "gpt2", tokens, types))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if got, want := tok.index["<|x|>"], int32(1); got != want {
+			t.Errorf("index[\"<|x|>\"] = %d, want %d", got, want)
+		}
+		got := tok.EncodeWithSpecials("<|x|>", false)
+		if len(got) != 1 || got[0] != 1 {
+			t.Errorf("EncodeWithSpecials(\"<|x|>\") = %v, want [1]", got)
+		}
+		if len(tok.specials) != 2 {
+			t.Errorf("specials = %+v, want one entry per distinct control piece", tok.specials)
+		}
+	})
+
+	t.Run("byte piece", func(t *testing.T) {
+		tokens := []string{"<unk>", "<s>", "</s>", byteTokenName(0xC3), "x", byteTokenName(0xC3), byteTokenName(0xA9)}
+		types := normalTypes(len(tokens))
+		for i, tok := range tokens {
+			if _, ok := parseByteToken(tok); ok {
+				types[i] = int32(Byte)
+			}
+		}
+		tok, err := New(buildTokenizerGGUF(t, "llama", tokens, types))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if got, want := tok.byteID[0xC3], int32(3); got != want {
+			t.Errorf("byteID[0xC3] = %d, want the first occurrence %d", got, want)
+		}
+		ids := tok.Encode("é", false)
+		if len(ids) != 2 || ids[0] != 3 || ids[1] != 6 {
+			t.Errorf("Encode(\"é\") = %v, want [3 6] (the first C3 piece then A9)", ids)
+		}
+	})
+}

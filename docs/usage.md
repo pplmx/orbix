@@ -797,7 +797,10 @@ chat endpoint are worth knowing before pointing a client at it:
   accepts any call. Either way the server falls back to a neutral `Role: content`
   transcript. The fallback matters: a half-rendered template would produce a prompt that
   looks plausible and is wrong, while a neutral transcript is merely less good than the
-  model's own format.
+  model's own format. The one exception is a request declaring `tools`: a neutral transcript
+  cannot carry the tool signatures, so a render failure on such a request is a 400
+  (`unsupported_parameter` on `tools`) naming the template's reason instead of a fallback
+  that would answer as though no tools had been declared.
 
   Both kinds are named in the startup banner, which probes the template with one throwaway
   conversation before choosing its line: `serve` prints

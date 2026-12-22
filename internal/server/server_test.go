@@ -5572,9 +5572,12 @@ func TestChatServesFunctionCalling(t *testing.T) {
 	// A template whose tool branch prints the signatures and whose assistant branch prints a
 	// call back, so the rendered prompt can be inspected. The fixture's own template is the
 	// neutral transcript, which cannot take tools.
+	// The tool_calls loop is guarded by `is defined` or the user turn, which has no such field,
+	// fails to render -- and this test then only proved the fallback answered 200 rather than
+	// that the template rendered the signatures it claims to.
 	const tmpl = `{%- if tools %}TOOLS:{% for t in tools %}{{ t | tojson }};{% endfor %}{% endif %}` +
-		`{%- for m in messages %}[{{ m.role }}:{{ m.content }}{% for tc in m.tool_calls %}` +
-		`{{ tc.function.name }}{% endfor %}]{% endfor %}`
+		`{%- for m in messages %}[{{ m.role }}:{{ m.content }}{% if m.tool_calls is defined %}` +
+		`{% for tc in m.tool_calls %}{{ tc.function.name }}{% endfor %}{% endif %}]{% endfor %}`
 	srv := newTestServerWithTemplate(t, tmpl, Config{})
 
 	const tool = `{"type": "function", "function": {"name": "get_weather",
@@ -10356,6 +10359,53 @@ func TestChatRefusesToolsTheTemplateNeverReads(t *testing.T) {
 	_ = ok.Body.Close()
 	if ok.StatusCode != http.StatusOK {
 		t.Errorf("a request without tools was refused with status %d", ok.StatusCode)
+	}
+}
+
+// TestChatRefusesARenderFailureWithDeclaredTools is the handler half of the tools render-failure
+// rule.
+//
+// The template reads tools, so the never-reads guard passes, and then fails rendering the tool
+// declaration itself (tools[99].name on a list of one). The fallback used to answer 200 from the
+// neutral transcript with no signatures in the prompt. The refusal is param tools through
+// *engine.ToolsRefusal, with the template's reason in the message and no internal prefix, and
+// the same template still renders a request without tools.
+func TestChatRefusesARenderFailureWithDeclaredTools(t *testing.T) {
+	const tmpl = `{% if tools %}{{ tools[99].name }}{% endif %}` +
+		`{% for m in messages %}{{ m.content }}{% endfor %}`
+	srv := newTestServerWithTemplate(t, tmpl, Config{})
+	resp := post(t, srv.Handler(), "/v1/chat/completions",
+		`{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,
+		  "tools":[{"type":"function","function":{"name":"get_weather"}}]}`)
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusBadRequest {
+		body := readBody(t, resp)
+		t.Fatalf("status = %d, want 400: %s", resp.StatusCode, body)
+	}
+	env := decodeBody[errorBody](t, resp)
+	if env.Error.Param != "tools" || env.Error.Code != "unsupported_parameter" {
+		t.Errorf("param/code = %q/%q, want tools/unsupported_parameter",
+			env.Error.Param, env.Error.Code)
+	}
+	for _, want := range []string{"failed to render", "index 99 outside a sequence",
+		"drop the tool signatures"} {
+		if !strings.Contains(env.Error.Message, want) {
+			t.Errorf("message %q does not mention %q", env.Error.Message, want)
+		}
+	}
+	for _, leak := range []string{"engine:", "render:", "chat:"} {
+		if strings.Contains(env.Error.Message, leak) {
+			t.Errorf("message %q leaks the internal prefix %q", env.Error.Message, leak)
+		}
+	}
+	if reason := srv.cfg.ChatRenderer.FallbackReason(); reason != "" {
+		t.Errorf("FallbackReason = %q after a refusal; no fallback happened", reason)
+	}
+	ok := post(t, srv.Handler(), "/v1/chat/completions",
+		`{"messages":[{"role":"user","content":"hi"}],"max_tokens":1}`)
+	defer func() { _ = ok.Body.Close() }()
+	if ok.StatusCode != http.StatusOK {
+		t.Errorf("a request without tools = %d, want 200", ok.StatusCode)
 	}
 }
 

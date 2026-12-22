@@ -331,6 +331,19 @@ func (r *ChatRenderer) RenderConversation(turns []Turn, tools []ToolSpec, vars m
 		Variables:           vars,
 	})
 	if err != nil {
+		if len(tools) > 0 {
+			// A fallback to the neutral transcript would drop the declared tool signatures and
+			// answer as though the model had never been told the tools exist -- the same silent
+			// ignore the tools guards above prevent. The template itself is what failed to
+			// render with the tools, so the request is refused with the template's reason.
+			// renderReason is deliberately not set: without tools this template may render
+			// fine, and recording a fallback here would make UsesModelTemplate and the
+			// startup banner describe a fallback that refused instead of answering.
+			return "", &ToolsRefusal{reason: "this model's chat template failed to render this " +
+				"conversation with the declared tools: " + renderErrorText(err) + "; falling " +
+				"back to a neutral transcript would drop the tool signatures, so the request " +
+				"is refused rather than answered without them"}
+		}
 		// The template parsed but cannot render this conversation. Falling back keeps the
 		// session usable, but the reason has to be recorded: the alternative is a prompt in
 		// the neutral format while the caller reports the model's own template, which is
@@ -342,6 +355,17 @@ func (r *ChatRenderer) RenderConversation(turns []Turn, tools []ToolSpec, vars m
 		return RenderChatPrompt(turns), nil
 	}
 	return out, nil
+}
+
+// renderErrorText strips the template package's wrappers from a render error so the reason can
+// be placed in a caller-facing refusal. Render wraps its errors as "render: chat: ...", and a
+// 400 naming an internal package is what the surrounding messages deliberately avoid; the
+// sentence between the wrappers is the useful part.
+func renderErrorText(err error) string {
+	msg := err.Error()
+	msg = strings.TrimPrefix(msg, "render: ")
+	msg = strings.TrimPrefix(msg, "chat: ")
+	return msg
 }
 
 // ToolSpec is one function a request declares, in the shape a chat template prints.

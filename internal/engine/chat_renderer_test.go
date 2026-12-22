@@ -722,3 +722,57 @@ func TestRenderConversationRefusesToolsTheTemplateNeverReads(t *testing.T) {
 		t.Errorf("a template with a tools branch refused the list: %v", err)
 	}
 }
+
+// TestRenderConversationRefusesARenderFailureWithTools covers the path where the template reads
+// `tools` yet fails while rendering the declaration itself.
+//
+// The render error used to be recorded and answered from the neutral transcript. That prompt
+// carries neither the tool signatures nor a conversation's tool_calls, so the model would be
+// asked as though no tools existed -- the same silent drop the never-reads guard prevents, one
+// step later. With tools declared the error is a *ToolsRefusal naming the template's own reason;
+// the fallback is kept for the same failure without tools, where no signatures are lost.
+func TestRenderConversationRefusesARenderFailureWithTools(t *testing.T) {
+	f := buildFileWithMeta([]kvPair{
+		{name: "tokenizer.chat_template", kind: gguf.TypeString,
+			str: `{% if tools %}{{ tools[99].name }}{% endif %}{% for m in messages %}{{ m.content }}{% endfor %}`},
+	})
+	r, err := NewChatRenderer(f)
+	if err != nil {
+		t.Fatalf("NewChatRenderer: %v", err)
+	}
+	_, err = r.RenderConversation([]Turn{{Role: "user", Text: "hi"}},
+		[]ToolSpec{{Name: "get_weather"}}, nil)
+	if err == nil {
+		t.Fatal("a render failure with declared tools fell back silently")
+	}
+	var refusal *ToolsRefusal
+	if !errors.As(err, &refusal) {
+		t.Fatalf("error %v is not a *ToolsRefusal", err)
+	}
+	msg := err.Error()
+	for _, want := range []string{"failed to render", "index 99 outside a sequence", "drop the tool signatures"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error %q does not mention %q", msg, want)
+		}
+	}
+	for _, leak := range []string{"engine:", "render:", "chat:"} {
+		if strings.Contains(msg, leak) {
+			t.Errorf("error %q leaks the internal prefix %q", msg, leak)
+		}
+	}
+	// No fallback was used, so the renderer must not claim one: UsesModelTemplate and the
+	// startup banner describe what a template can render, and this template renders the
+	// conversation fine without tools.
+	if reason := r.FallbackReason(); reason != "" {
+		t.Errorf("FallbackReason = %q after a refusal; no fallback happened", reason)
+	}
+	if !r.UsesModelTemplate() {
+		t.Error("UsesModelTemplate is false although the template renders requests without tools")
+	}
+	// The same conversation without tools still renders through the model's template.
+	if out, err := r.RenderConversation([]Turn{{Role: "user", Text: "hi"}}, nil, nil); err != nil {
+		t.Errorf("a conversation without tools was refused: %v", err)
+	} else if out != "hi" {
+		t.Errorf("prompt = %q, want the template's own output %q", out, "hi")
+	}
+}

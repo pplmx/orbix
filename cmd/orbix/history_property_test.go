@@ -370,7 +370,7 @@ func TestHistoryLegalFlagBoundariesAccepted(t *testing.T) {
 		cases := []runFlags{
 			{},
 			{sampling: samplingFlags{temp: math.SmallestNonzeroFloat64}},
-			{sampling: samplingFlags{temp: 1e300}},
+			{sampling: samplingFlags{temp: float64(math.MaxFloat32)}},
 			{sampling: samplingFlags{topK: 1, topP: 1}},
 			{sampling: samplingFlags{topK: 1_000_000}},
 			{sampling: samplingFlags{topK: 0, topP: 0}},

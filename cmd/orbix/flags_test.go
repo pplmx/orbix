@@ -26,6 +26,8 @@ func TestSamplingFlagsAreSharedByRunAndChat(t *testing.T) {
 			"--temp must be a finite, non-negative number (0 means greedy)"},
 		{"infinite temp", func(s *samplingFlags) { s.temp = math.Inf(1) },
 			"--temp must be a finite, non-negative number (0 means greedy)"},
+		{"temp too large for float32", func(s *samplingFlags) { s.temp = 1e39 },
+			"--temp must fit in float32 (at most 3.4028235e+38), got 1e+39 (0 means greedy)"},
 		{"negative top-k", func(s *samplingFlags) { s.topK = -1 },
 			"--top-k must not be negative (0 disables it)"},
 		{"top-p above one", func(s *samplingFlags) { s.topP = 2 },

@@ -603,6 +603,13 @@ func TestGuardConfigIsValidated(t *testing.T) {
 		{"burst without rate", Config{RateBurst: 4}, "RateBurst"},
 		{"negative timeout", Config{RequestTimeout: -time.Second}, "RequestTimeout"},
 		{"empty key", Config{APIKeys: []string{"ok", ""}}, "APIKeys"},
+		{"negative temperature", Config{Temperature: -0.5}, "Temperature"},
+		{"NaN temperature", Config{Temperature: math.NaN()}, "Temperature"},
+		{"infinite temperature", Config{Temperature: math.Inf(1)}, "Temperature"},
+		{"temperature beyond float32", Config{Temperature: 1e39}, "Temperature"},
+		{"negative top-k", Config{TopK: -1}, "TopK"},
+		{"top-p above one", Config{TopP: 1.5}, "TopP"},
+		{"NaN top-p", Config{TopP: math.NaN()}, "TopP"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -614,5 +621,17 @@ func TestGuardConfigIsValidated(t *testing.T) {
 				t.Errorf("error %q does not name %s", err, c.want)
 			}
 		})
+	}
+}
+
+// TestConfigTemperatureAtFloat32MaximumIsAccepted pins the inclusive end of the temperature
+// bound, so the check is not accidentally written as ">" over a narrower type or as ">=".
+// A caller can only configure a default that the sampler can actually use; the largest
+// float32 is representable and still finite.
+func TestConfigTemperatureAtFloat32MaximumIsAccepted(t *testing.T) {
+	srv, tok := newTestServer(t)
+	cfg := Config{Temperature: float64(math.MaxFloat32)}
+	if _, err := New(srv.eng, tok, cfg); err != nil {
+		t.Fatalf("New refused Temperature = MaxFloat32: %v", err)
 	}
 }

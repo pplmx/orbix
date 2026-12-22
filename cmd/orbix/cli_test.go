@@ -2325,6 +2325,11 @@ func TestNonFiniteSamplingFlagsAreRefused(t *testing.T) {
 		{"run top-p NaN", "--top-p", []string{"run", "--model", path, "--top-p", "NaN", "--temp", "1", "hi"}},
 		{"chat temp NaN", "--temp", []string{"chat", "--model", path, "--temp", "NaN"}},
 		{"chat top-p NaN", "--top-p", []string{"chat", "--model", path, "--top-p", "NaN", "--temp", "1"}},
+		// A finite float64 above MaxFloat32 passes the finite check but narrows to +Inf,
+		// which the sampler treats as unusable and decodes greedily. Refused like NaN, and
+		// before the model is opened.
+		{"run temp above float32", "--temp", []string{"run", "--model", path, "--temp", "1e39", "hi"}},
+		{"chat temp above float32", "--temp", []string{"chat", "--model", path, "--temp", "1e39"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			err := run(c.args)

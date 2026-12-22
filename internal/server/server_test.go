@@ -2906,11 +2906,12 @@ func TestSamplerErrorsNameTheField(t *testing.T) {
 		{"top_p below zero", `{"prompt": "Once upon a time", "max_tokens": 1, "top_p": -0.5}`,
 			"top_p"},
 		// The refusal list above is all floor: temperature, top_p and top_k each have a lower
-		// bound and each is tested there. Only top_p has a ceiling, and it is enforced. So the
-		// asymmetry documented in docs/usage.md -- temperature "has a floor but no ceiling",
-		// with 2.5, 3, 5 and 100 all accepted while OpenAI would refuse anything above 2 -- is
-		// not visible in this table at all, and adding a ceiling here would keep it green.
-		// TestTemperatureHasNoCeiling covers the other half.
+		// bound and each is tested there. Only top_p has a small ceiling, and it is enforced.
+		// So the absence of an OpenAI-style temperature ceiling -- with 2.5, 3, 5 and 100 all
+		// accepted while OpenAI would refuse anything above 2 -- is not visible in this table
+		// at all, and adding a ceiling here would keep it green. TestTemperatureHasNoCeiling
+		// covers the other half; the hard float32-representability bound is covered by
+		// TestTemperatureBeyondFloat32IsRefused.
 		// top_k was the one sampling knob that took a negative value silently: the "<= 0"
 		// arm meant "unset", so top_k: -5 ran with the server default and nothing said so.
 		// The CLI's --top-k refuses it, and so do max_tokens and top_p above, which made
@@ -3076,11 +3077,11 @@ func TestChoicesDifferOnlyWhenSamplingIsOn(t *testing.T) {
 
 // TestTemperatureHasNoCeiling covers the half of the temperature rule the refusal table cannot.
 //
-// docs/usage.md states the asymmetry explicitly: temperature "has a floor but no ceiling", a
+// docs/usage.md states the asymmetry explicitly: temperature has no OpenAI-style ceiling, a
 // negative value is refused with invalid_value, and 2.5, 3, 5 and 100 are all accepted even
 // though OpenAI documents 0-2. The reason given there is that the CLI's --temp has the same
-// floor and the same absence of a ceiling, and refusing 2.5 would make the two disagree about
-// a request the sampler handles fine.
+// floor and the same treatment, and refusing 2.5 would make the two disagree about a request
+// the sampler handles fine.
 //
 // Nothing asserted that before. Every case in the refusal table above is a lower bound, so a
 // ceiling added to sampler() -- the obvious "OpenAI says 0-2, let us match it" change -- would
@@ -3112,12 +3113,67 @@ func TestTemperatureHasNoCeiling(t *testing.T) {
 				defer func() { _ = resp.Body.Close() }()
 				if resp.StatusCode != http.StatusOK {
 					raw, _ := io.ReadAll(resp.Body)
-					t.Errorf("temperature %s answered %d, want 200: docs/usage.md promises there "+
-						"is no ceiling and that this value is accepted. Body: %s",
+					t.Errorf("temperature %s answered %d, want 200: docs/usage.md promises "+
+						"no OpenAI-style ceiling and that this value is accepted. Body: %s",
 						temp, resp.StatusCode, raw)
 				}
 			})
 		}
+	}
+}
+
+// TestTemperatureBeyondFloat32IsRefused covers the finite temperature that narrows to +Inf.
+//
+// The sampler holds a float32; a request's throughput is a float64. 1e39 is a legal JSON
+// number and passes every finite and range check, but float32(1e39) is +Inf, which
+// llama.Temperature treats as "no usable temperature" and samples greedily. Before the
+// check, the endpoint answered 200 with argmax tokens while the caller asked for maximally
+// flat sampling.
+func TestTemperatureBeyondFloat32IsRefused(t *testing.T) {
+	srv, _ := newTestServerModel(t, gguftest.Model{NoEOS: true, ContextLen: 512})
+	// The decimal spelling of the largest float32, and one step past the point where the
+	// conversion rounds to +Inf.
+	const maxFinite = "3.4028235e38"
+	const overflow = "3.4028236e38"
+	endpoints := []struct{ name, path, body string }{
+		{"completions", "/v1/completions",
+			`{"prompt": "hi", "max_tokens": 1, "temperature": %s}`},
+		{"chat", "/v1/chat/completions",
+			`{"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1, "temperature": %s}`},
+	}
+	for _, ep := range endpoints {
+		t.Run(ep.name+"/max finite float32 is accepted", func(t *testing.T) {
+			body := fmt.Sprintf(ep.body, maxFinite)
+			resp := post(t, srv.Handler(), ep.path, body)
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusOK {
+				raw, _ := io.ReadAll(resp.Body)
+				t.Errorf("temperature %s answered %d, want 200: it converts to a finite float32. Body: %s",
+					maxFinite, resp.StatusCode, raw)
+			}
+		})
+		t.Run(ep.name+"/larger than float32 is refused", func(t *testing.T) {
+			body := fmt.Sprintf(ep.body, overflow)
+			resp := post(t, srv.Handler(), ep.path, body)
+			if resp.StatusCode != http.StatusBadRequest {
+				raw, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				t.Fatalf("temperature %s answered %d, want 400: float32(%s) is +Inf and would "+
+					"silently sample greedily. Body: %s", overflow, resp.StatusCode, overflow, raw)
+			}
+			bodyErr := decodeBody[errorBody](t, resp)
+			if bodyErr.Error.Param != "temperature" {
+				t.Errorf("param = %q, want temperature", bodyErr.Error.Param)
+			}
+			if bodyErr.Error.Code != "invalid_value" {
+				t.Errorf("code = %q, want invalid_value", bodyErr.Error.Code)
+			}
+			for _, want := range []string{"3.4028235e+38", "3.4028236e+38"} {
+				if !strings.Contains(bodyErr.Error.Message, want) {
+					t.Errorf("error %q does not name %q", bodyErr.Error.Message, want)
+				}
+			}
+		})
 	}
 }
 

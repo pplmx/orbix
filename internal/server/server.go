@@ -256,6 +256,23 @@ func New(eng *engine.Engine, tok *tokenize.Tokenizer, cfg Config) (*Server, erro
 	if cfg.RequestTimeout < 0 {
 		return nil, fmt.Errorf("server: RequestTimeout must not be negative (0 disables it)")
 	}
+	// Sampling defaults are narrowed to float32 by the sampler. A finite Temperature above
+	// MaxFloat32 narrows to +Inf, which llama.Temperature treats as "no usable temperature" and
+	// samples greedily; a NaN TopP passes both order comparisons and silently disables the
+	// nucleus. Check the defaults here so an embedded caller cannot configure a value that
+	// silently changes meaning.
+	if math.IsNaN(cfg.Temperature) || cfg.Temperature < 0 ||
+		math.IsInf(float64(float32(cfg.Temperature)), 0) {
+		return nil, fmt.Errorf("server: Temperature = %v must be a finite, non-negative number "+
+			"that fits in float32 (at most %v; 0 means greedy)",
+			cfg.Temperature, float32(math.MaxFloat32))
+	}
+	if cfg.TopK < 0 {
+		return nil, fmt.Errorf("server: TopK must not be negative (0 disables it)")
+	}
+	if math.IsNaN(cfg.TopP) || cfg.TopP < 0 || cfg.TopP > 1 {
+		return nil, fmt.Errorf("server: TopP must be between 0 and 1 (0 disables it)")
+	}
 
 	s := &Server{
 		eng:  eng,
@@ -2923,6 +2940,15 @@ func (s *Server) sampler(temp *float64, topK int, topP *float64, seed int64, see
 	if t < 0 {
 		return nil, 0, newParamError("temperature", "invalid_value",
 			"temperature must not be negative, got %v", t)
+	}
+	// The sampler stores a float32. A finite float64 too large for that type narrows to
+	// +Inf, and llama.Temperature treats +Inf as "no usable temperature" and samples
+	// greedily -- the caller asked for flat sampling and received the argmax with a 200
+	// response. Refuse the narrowing instead of silently changing what the request meant.
+	if math.IsNaN(t) || math.IsInf(float64(float32(t)), 0) {
+		return nil, 0, newParamError("temperature", "invalid_value",
+			"temperature must fit in float32 (at most %v), got %v",
+			float32(math.MaxFloat32), t)
 	}
 	// A negative top_k is refused rather than treated as "unset". The field is a plain int,
 	// so zero is the only distinguishable "not sent", and the code below reaches it with

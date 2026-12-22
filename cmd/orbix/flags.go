@@ -226,6 +226,14 @@ func (s samplingFlags) validate(cmd string) error {
 	if math.IsNaN(s.temp) || math.IsInf(s.temp, 0) || s.temp < 0 {
 		return fmt.Errorf("%s: --temp must be a finite, non-negative number (0 means greedy)", cmd)
 	}
+	// The sampler holds a float32, and a finite value above that type's range narrows to
+	// +Inf, which the sampler treats as "no usable temperature" and decodes greedily. The
+	// request path refuses the same value; a flag that reads as accepted-but-sampled would be
+	// the silent replacement this validation exists to prevent.
+	if math.IsInf(float64(float32(s.temp)), 0) {
+		return fmt.Errorf("%s: --temp must fit in float32 (at most %v), got %v (0 means greedy)",
+			cmd, float32(math.MaxFloat32), s.temp)
+	}
 	if s.topK < 0 {
 		return fmt.Errorf("%s: --top-k must not be negative (0 disables it)", cmd)
 	}

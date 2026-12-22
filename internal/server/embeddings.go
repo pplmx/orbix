@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -168,15 +169,14 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 // embeddingInputs reads the input member into the texts to embed.
 //
 // OpenAI's input is four shapes: a string, a list of strings, a list of token arrays, or a single
-// token array. All four are accepted, and the two token forms are re-encoded through the
-// tokenizer so that a decode-encode round trip is what the model sees. That round trip is not
-// free and it is not lossless for every vocabulary, which is why the second return value carries
-// the ids the caller actually sent rather than the re-encoded ones: a caller who sent tokens
-// meant those tokens.
+// token array. All four are accepted, and the two token forms are used as sent rather than
+// round-tripped through the tokenizer: a caller who sent tokens meant those tokens, and the
+// per-entry checks below are what report an id outside the vocabulary.
 func (s *Server) embeddingInputs(raw json.RawMessage) (texts []string, tokens [][]int32, err error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil, nil, newParamError("input", "missing_required_parameter",
-			"input is required: a string, a list of strings, or a list of token arrays")
+			"input is required: a string, a list of strings, a token-id array, or a list of "+
+				"token-id arrays")
 	}
 
 	var str string
@@ -191,11 +191,34 @@ func (s *Server) embeddingInputs(raw json.RawMessage) (texts []string, tokens []
 	var list []json.RawMessage
 	if err := json.Unmarshal(raw, &list); err != nil {
 		return nil, nil, newParamError("input", "invalid_type",
-			"input must be a string, a list of strings, or a list of token arrays")
+			"input must be a string, a list of strings, a token-id array, or a list of "+
+				"token-id arrays")
 	}
 	if len(list) == 0 {
 		return nil, nil, newParamError("input", "invalid_value",
 			"input is an empty list; at least one entry is required")
+	}
+
+	// A single token array is a flat list of JSON numbers, while the other list forms hold
+	// strings or arrays. The first entry's shape distinguishes it before the per-entry loop
+	// below, which would otherwise read every number as a malformed string/token-array entry
+	// and refuse a documented shape. Every entry must then be an integer: JSON null decodes
+	// into int32 as a silent zero, so the literal check in decodeEmbeddingTokenID keeps a
+	// null from becoming token id 0.
+	if isJSONNumber(list[0]) {
+		seq := make([]int32, 0, len(list))
+		for i, entry := range list {
+			id, ok := decodeEmbeddingTokenID(entry)
+			if !ok {
+				return nil, nil, newParamError("input", "invalid_type",
+					"input entry %d is not an integer token id", i)
+			}
+			seq = append(seq, id)
+		}
+		if err := s.validateEmbeddingTokens("input", seq); err != nil {
+			return nil, nil, err
+		}
+		return nil, [][]int32{seq}, nil
 	}
 
 	texts = make([]string, 0, len(list))
@@ -232,12 +255,8 @@ func (s *Server) embeddingInputs(raw json.RawMessage) (texts []string, tokens []
 			return nil, nil, newParamError("input", "invalid_value",
 				"input entry %d is an empty token array; it has no vector", i)
 		}
-		v := s.eng.Model().Config().VocabSize
-		for _, id := range seq {
-			if id < 0 || int(id) >= v {
-				return nil, nil, newParamError("input", "invalid_value",
-					"input entry %d holds token id %d, outside the vocabulary (%d)", i, id, v)
-			}
+		if err := s.validateEmbeddingTokens(fmt.Sprintf("input entry %d", i), seq); err != nil {
+			return nil, nil, err
 		}
 		ids = append(ids, seq)
 	}
@@ -245,6 +264,45 @@ func (s *Server) embeddingInputs(raw json.RawMessage) (texts []string, tokens []
 		return nil, ids, nil
 	}
 	return texts, nil, nil
+}
+
+// isJSONNumber reports whether raw starts with a JSON number rather than null, a string,
+// an array, an object or a boolean. Entries here came from a valid JSON array, so the first
+// byte is enough to tell the shapes apart before the stricter integer decode.
+func isJSONNumber(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false
+	}
+	return trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9')
+}
+
+// decodeEmbeddingTokenID decodes one flat-array entry as an integer token id. The literal has
+// to be a number: json.Unmarshal turns null into 0 for an integer destination, which would
+// silently turn a missing entry into token id 0.
+func decodeEmbeddingTokenID(raw json.RawMessage) (int32, bool) {
+	if !isJSONNumber(raw) {
+		return 0, false
+	}
+	var id int32
+	if err := json.Unmarshal(bytes.TrimSpace(raw), &id); err != nil {
+		return 0, false
+	}
+	return id, true
+}
+
+// validateEmbeddingTokens reports the first id that cannot index the model's vocabulary.
+// label names the input or entry the ids came from so a caller with several inputs knows
+// which one to shorten or fix.
+func (s *Server) validateEmbeddingTokens(label string, seq []int32) error {
+	v := s.eng.Model().Config().VocabSize
+	for _, id := range seq {
+		if id < 0 || int(id) >= v {
+			return newParamError("input", "invalid_value",
+				"%s holds token id %d, outside the vocabulary (%d)", label, id, v)
+		}
+	}
+	return nil
 }
 
 // checkEmbeddingWindow refuses an input longer than the context window, and reports whether the

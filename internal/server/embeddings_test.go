@@ -268,6 +268,94 @@ func TestEmbeddingsAcceptsTokenIDs(t *testing.T) {
 	}
 }
 
+// TestEmbeddingsAcceptsSingleTokenArray covers the flat token-array spelling that usage.md
+// promises alongside the nested one. It used to be refused as invalid_type: embeddingInputs
+// read the list per entry and had no branch for numbers, so `{"input":[1,2,3]}` was answered
+// with "input entry 0 is neither a string nor an array of token ids".
+//
+// The same ids are sent in both spellings; the vectors must match and usage must count the
+// ids the caller sent, not a re-encoding.
+func TestEmbeddingsAcceptsSingleTokenArray(t *testing.T) {
+	srv, tok := newTestServer(t)
+	ids := tok.Encode("hello world", true)
+
+	flat := decodeEmbeddings(t, embedRequest(t, srv,
+		`{"input": [`+joinInts(ids)+`]}`))
+	nested := decodeEmbeddings(t, embedRequest(t, srv,
+		`{"input": [[`+joinInts(ids)+`]]}`))
+
+	if len(flat.Data) != len(nested.Data) || len(flat.Data) != 1 {
+		t.Fatalf("flat data has %d entries, nested has %d, want 1 each",
+			len(flat.Data), len(nested.Data))
+	}
+	if flat.Usage.PromptTokens != len(ids) {
+		t.Errorf("flat usage.prompt_tokens = %d, want %d (the ids the caller sent)",
+			flat.Usage.PromptTokens, len(ids))
+	}
+	var got, want []float64
+	if err := json.Unmarshal(flat.Data[0].Embedding, &got); err != nil {
+		t.Fatalf("flat embedding: %v", err)
+	}
+	if err := json.Unmarshal(nested.Data[0].Embedding, &want); err != nil {
+		t.Fatalf("nested embedding: %v", err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("flat embedding has %d components, nested has %d", len(got), len(want))
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			t.Fatalf("component %d differs between the flat and nested spellings: %.9g vs %.9g",
+				i, got[i], want[i])
+		}
+	}
+}
+
+// TestEmbeddingsSingleTokenArrayRefusals covers the checks the flat spelling must keep: a null
+// entry cannot silently become token 0, non-integer entries are invalid_type, and an
+// out-of-range or negative id names both the id and the vocabulary.
+func TestEmbeddingsSingleTokenArrayRefusals(t *testing.T) {
+	srv, _ := newTestServer(t)
+	v := srv.eng.Model().Config().VocabSize
+	cases := []struct {
+		name  string
+		body  string
+		code  string
+		wants []string
+	}{
+		{"null after a number", `{"input": [1, null]}`, "invalid_type",
+			[]string{"entry 1", "integer token id"}},
+		{"fractional number", `{"input": [1.5]}`, "invalid_type",
+			[]string{"entry 0", "integer token id"}},
+		{"string among numbers", `{"input": [1, "two"]}`, "invalid_type",
+			[]string{"entry 1", "integer token id"}},
+		{"vocabulary size", `{"input": [` + strconv.Itoa(v) + `]}`, "invalid_value",
+			[]string{"outside the vocabulary", fmt.Sprintf("(%d)", v)}},
+		{"negative id", `{"input": [-1]}`, "invalid_value",
+			[]string{"outside the vocabulary", "token id -1"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			w := embedRequest(t, srv, c.body)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body: %s", w.Code, w.Body.String())
+			}
+			body := decodeBody[errorBody](t, w.Result())
+			if body.Error.Code != c.code {
+				t.Errorf("code = %q, want %q (message %q)", body.Error.Code, c.code,
+					body.Error.Message)
+			}
+			if body.Error.Param != "input" {
+				t.Errorf("param = %q, want input", body.Error.Param)
+			}
+			for _, want := range c.wants {
+				if !strings.Contains(body.Error.Message, want) {
+					t.Errorf("message %q does not contain %q", body.Error.Message, want)
+				}
+			}
+		})
+	}
+}
+
 // TestEmbeddingsRefusals walks the request errors.
 //
 // Every case names the member at fault, because a client that has to guess which of several inputs

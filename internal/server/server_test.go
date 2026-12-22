@@ -5757,8 +5757,13 @@ func TestChatServesTheEmptyFormsOfTheToolFields(t *testing.T) {
 	cases := []struct{ name, body string }{
 		{"empty tools", `{"messages": ` + userTurn + `, "max_tokens": 1, "tools": []}`},
 		{"null tools", `{"messages": ` + userTurn + `, "max_tokens": 1, "tools": null}`},
+		{"empty functions", `{"messages": ` + userTurn + `, "max_tokens": 1, "functions": []}`},
+		{"empty tool_calls", `{"messages": [{"role": "assistant", "content": "",
+			"tool_calls": []}], "max_tokens": 1}`},
 		{"tool_choice none", `{"messages": ` + userTurn + `, "max_tokens": 1, "tool_choice": "none"}`},
 		{"function_call none", `{"messages": ` + userTurn + `, "max_tokens": 1, "function_call": "none"}`},
+		{"null tool_choice", `{"messages": ` + userTurn + `, "max_tokens": 1, "tool_choice": null}`},
+		{"null function_call", `{"messages": ` + userTurn + `, "max_tokens": 1, "function_call": null}`},
 		{"no tool fields at all", `{"messages": ` + userTurn + `, "max_tokens": 1}`},
 	}
 	for _, c := range cases {
@@ -5768,6 +5773,35 @@ func TestChatServesTheEmptyFormsOfTheToolFields(t *testing.T) {
 			if resp.StatusCode != 200 {
 				out := decodeBody[errorBody](t, resp)
 				t.Fatalf("status = %d, want 200: %s", resp.StatusCode, out.Error.Message)
+			}
+		})
+	}
+}
+
+// TestToolChoiceAndFunctionCallRefuseAnEmptyArray pins that "no choice" is not spelled [] in
+// the two fields whose schema is a string or an object. tools, functions and tool_calls are
+// arrays, so [] there still declares nothing and is served.
+func TestToolChoiceAndFunctionCallRefuseAnEmptyArray(t *testing.T) {
+	srv, _ := newTestServer(t)
+	const userTurn = `{"role": "user", "content": "hi"}`
+	for _, c := range []struct{ name, body, param, want string }{
+		{"tool_choice", `{"messages": [` + userTurn + `], "max_tokens": 1, "tool_choice": []}`,
+			"tool_choice", "must be"},
+		{"function_call", `{"messages": [` + userTurn + `], "max_tokens": 1, "function_call": []}`,
+			"function_call", "deprecated spelling"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			resp := post(t, srv.Handler(), "/v1/chat/completions", c.body)
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", resp.StatusCode)
+			}
+			out := decodeBody[errorBody](t, resp)
+			if out.Error.Param != c.param {
+				t.Errorf("param = %q, want %q", out.Error.Param, c.param)
+			}
+			if !strings.Contains(out.Error.Message, c.want) {
+				t.Errorf("message %q does not contain %q", out.Error.Message, c.want)
 			}
 		})
 	}

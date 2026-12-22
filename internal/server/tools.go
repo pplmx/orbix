@@ -635,7 +635,7 @@ func resolveToolCallMessages(msgs []chatMessage) error {
 	seenIDs := make(map[string]bool)
 	for i := range msgs {
 		raw := msgs[i].ToolCalls
-		if !jsonAsks(raw) {
+		if !jsonAsks(raw) || isEmptyJSONArray(raw) {
 			continue
 		}
 		if msgs[i].Role != "assistant" {

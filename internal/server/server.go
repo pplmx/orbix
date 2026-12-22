@@ -1488,19 +1488,25 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// jsonAsks reports whether a raw JSON value asks for something, given that "no" is spelled three
-// ways for these fields: an absent field, an explicit null, and an empty array. The string
-// "none" is not handled here: only tool_choice and function_call accept that spelling, so each
-// of those checks it explicitly while tools/functions/tool_calls refuse it as the wrong type.
+// jsonAsks reports whether a raw JSON value asks for something, given that "no" is spelled two
+// ways for every one of these fields: an absent field and an explicit null. The string "none"
+// and the empty array are field-shaped answers, not universal ones: tool_choice and
+// function_call accept "none", tools/functions/tool_calls accept [], and each caller checks its
+// own spelling explicitly instead of this helper reading another field's value as empty.
 //
 // It is a string test rather than a decode because the fields carry structures this server does
 // not model, and the only question here is whether the caller asked for them.
 func jsonAsks(raw json.RawMessage) bool {
 	switch strings.TrimSpace(string(raw)) {
-	case "", "null", "[]":
+	case "", "null":
 		return false
 	}
 	return true
+}
+
+// isEmptyJSONArray reports whether a raw value is the empty array literal `[]`.
+func isEmptyJSONArray(raw json.RawMessage) bool {
+	return strings.TrimSpace(string(raw)) == "[]"
 }
 
 // legacyToolFields refuses the deprecated functions/function_call pair.
@@ -1521,9 +1527,11 @@ func (s *Server) legacyToolFields(w http.ResponseWriter, req *chatRequest) bool 
 		if !jsonAsks(f.raw) {
 			continue
 		}
-		// function_call is the one legacy field that accepts the string "none" as a real,
-		// inert value; functions is an array, so the same string there is the wrong type and
-		// falls through to the deprecated-spelling refusal.
+		// functions is an array, so its empty array declares nothing and stays served;
+		// function_call is not an array and its "none" is the one inert string value.
+		if f.name == "functions" && isEmptyJSONArray(f.raw) {
+			continue
+		}
 		if f.name == "function_call" && strings.TrimSpace(string(f.raw)) == `"none"` {
 			continue
 		}

@@ -603,6 +603,9 @@ func TestCheckToolChoice(t *testing.T) {
 			{"a name that is only whitespace",
 				`{"type": "function", "function": {"name": "  "}}`,
 				"tool_choice", "must be"},
+			// tool_choice is a string or an object, so the empty array is the wrong
+			// type, not "no choice": tools and function_call are the array fields.
+			{"an empty array", `[]`, "tool_choice", "but it is array"},
 		}
 		for _, c := range cases {
 			t.Run(c.name, func(t *testing.T) {
@@ -872,6 +875,17 @@ func TestResolveToolCallMessages(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "only an assistant turn makes calls") {
 			t.Errorf("error %q does not say which role may carry calls", err)
+		}
+	})
+
+	// An empty array declares nothing, so it is accepted on any role -- unlike the fields
+	// that carry calls, where a non-empty array on a non-assistant turn is refused.
+	t.Run("an empty tool_calls array is accepted on any role", func(t *testing.T) {
+		for _, role := range []string{"user", "assistant"} {
+			msgs := []chatMessage{{Role: role, ToolCalls: json.RawMessage(`[]`)}}
+			if err := resolveToolCallMessages(msgs); err != nil {
+				t.Errorf("empty tool_calls on a %s turn was refused: %v", role, err)
+			}
 		}
 	})
 

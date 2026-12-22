@@ -2933,3 +2933,32 @@ func TestRunStatsNotesAWindowCutOnlyWhenItCutSomething(t *testing.T) {
 		t.Errorf("the note does not name the %s:\n%q", want, over)
 	}
 }
+
+// TestBenchRefusesAPromptThatEncodesToNothing covers the zero-token prompt on a model without
+// a BOS id. The earlier length guards only caught a prompt past the window, so this case loaded
+// the model, printed the banner, and then failed inside the engine as "engine: empty prompt" on
+// the single path and as "8 scenario(s) failed" on --suite -- neither naming --prompt. run, chat
+// and serve all refuse after encoding, and bench now does too, in both its paths.
+func TestBenchRefusesAPromptThatEncodesToNothing(t *testing.T) {
+	path := gguftest.Model{NoEOS: true, ContextLen: 128, BOSID: -1}.Write(t, t.TempDir())
+	for _, c := range []struct {
+		name string
+		args []string
+	}{
+		{"single", []string{"bench", "--model", path, "--prompt", "", "--max-tokens", "2", "--requests", "1"}},
+		{"suite", []string{"bench", "--model", path, "--suite", "--prompt", "", "--repeat", "1"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var err error
+			_ = captureStdout(t, func() { err = run(c.args) })
+			if err == nil {
+				t.Fatal("bench accepted a prompt that encodes to no tokens")
+			}
+			for _, want := range []string{"--prompt", "no tokens", "non-empty prompt"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not mention %q", err, want)
+				}
+			}
+		})
+	}
+}

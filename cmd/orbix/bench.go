@@ -89,6 +89,14 @@ func cmdBench(args []string) error {
 			return err
 		}
 		promptIDs := tok.Encode(*prompt, cfg.BOSID >= 0)
+		if len(promptIDs) == 0 {
+			// A model with no BOS (or a prompt the tokenizer drops entirely) encodes "" to
+			// nothing. Every scenario would fail inside the engine, and the suite reports that
+			// as all scenarios failed instead of naming the flag the operator set. Refused here,
+			// as run, chat and serve already do after encoding.
+			return fmt.Errorf("bench: --prompt encoded to no tokens, so there is nothing to " +
+				"measure; send a non-empty prompt")
+		}
 		if len(promptIDs) >= cfg.ContextLen {
 			return fmt.Errorf("bench: prompt is %d tokens, context is %d", len(promptIDs), cfg.ContextLen)
 		}
@@ -139,6 +147,10 @@ func cmdBench(args []string) error {
 	// BOS comes from the model's own ids: a model that defines none must be
 	// encoded without one, which is why this happens after loading the config.
 	promptTokens := tok.Encode(*prompt, cfg.BOSID >= 0)
+	if len(promptTokens) == 0 {
+		return fmt.Errorf("bench: --prompt encoded to no tokens, so there is nothing to " +
+			"measure; send a non-empty prompt")
+	}
 	if len(promptTokens) >= cfg.ContextLen {
 		return fmt.Errorf("bench: prompt is %d tokens, context is %d", len(promptTokens), cfg.ContextLen)
 	}

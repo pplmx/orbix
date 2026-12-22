@@ -126,13 +126,13 @@ parsed pair replaces the certificate for new connections, and a bad pair keeps t
 
 `bench` workload:
 
-| Flag                       | What it controls                                                    |
-| -------------------------- | ------------------------------------------------------------------- |
-| `--concurrency`            | Requests in flight at once                                          |
-| `--requests`               | Requests per measurement                                            |
-| `--prompt`                 | Prompt text for the measurement                                     |
-| `--suite`                  | Run every scenario as one table; fixes the flags it would ignore    |
-| `--repeat`                 | With `--suite`, samples per row: median plus the spread it saw      |
+| Flag            | What it controls                                                                                                                                                                                                |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--concurrency` | Requests in flight at once                                                                                                                                                                                      |
+| `--requests`    | Requests per measurement                                                                                                                                                                                        |
+| `--prompt`      | Prompt text for the measurement. It must encode to at least one token: on a model with no BOS id an empty prompt is refused before loading the model, naming `--prompt`, on both the single and `--suite` paths |
+| `--suite`       | Run every scenario as one table; fixes the flags it would ignore                                                                                                                                                |
+| `--repeat`      | With `--suite`, samples per row: median plus the spread it saw                                                                                                                                                  |
 
 Every one of these is registered once in `cmd/orbix/flags.go` when several commands share it, so
 the wording is the same wherever it appears. `orbix <command> -h` prints the same list with the

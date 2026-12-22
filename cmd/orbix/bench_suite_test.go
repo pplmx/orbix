@@ -1258,6 +1258,33 @@ func TestRunWarnsBeforeCuttingABudgetToTheWindow(t *testing.T) {
 	}
 }
 
+// TestRunAcceptsABudgetFarPastTheWindow covers the crash the budget reaches through Generate.
+//
+// `run --max-tokens 9223372036854775807` passed the raw budget to llama.Generate, which sized its
+// output slice len(prompt)+MaxTokens: that overflows to a negative length and makeslice panics
+// with "cap out of range" before the first token is decoded. A budget past the window is a
+// documented, normal request -- the preflight note already says how many tokens will actually be
+// generated -- so it must be cut by the window rather than crash. The budget here is the largest
+// int, and the note names both it and the room the 32-position window leaves.
+func TestRunAcceptsABudgetFarPastTheWindow(t *testing.T) {
+	path := gguftest.Model{NoEOS: true, ContextLen: 32}.Write(t, t.TempDir())
+	var runErr error
+	errOut := captureStderr(t, func() {
+		_ = captureStdout(t, func() {
+			runErr = runTo(io.Discard, []string{"--model", path,
+				"--max-tokens", "9223372036854775807", "Once"})
+		})
+	})
+	if runErr != nil {
+		t.Fatalf("run with the largest budget failed: %v", runErr)
+	}
+	for _, want := range []string{"9223372036854775807", "at most"} {
+		if !strings.Contains(errOut, want) {
+			t.Errorf("the preflight note does not mention %q:\n%s", want, errOut)
+		}
+	}
+}
+
 // TestRunSeedSelectsTheStream adds the half TestRunSeedZeroIsNotSeedZero cannot check.
 //
 // That test compares two runs at the same seed, which stays green if the seed is ignored

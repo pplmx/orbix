@@ -1210,6 +1210,38 @@ func TestGenerateRejectsEmptyPrompt(t *testing.T) {
 	}
 }
 
+// TestGenerateWithAHugeBudgetIsBoundedByTheCache covers the preallocation in Generate.
+//
+// out was sized len(prompt)+MaxTokens before the loop, and the loop stops at cache.Cap(); so a
+// budget the cache cannot hold still asked make for it. `orbix run --max-tokens <large>` passes
+// the flag straight through, and with the fixture's 64-position cache a budget near MaxInt made
+// makeslice panic with "cap out of range" before a single token was decoded. The reservation is
+// now clamped to the room the cache has, and the result is the same as any budget past the
+// window: it stops at the cache limit.
+func TestGenerateWithAHugeBudgetIsBoundedByTheCache(t *testing.T) {
+	c := defaultTiny()
+	path := buildTinyWeights(t, c)
+	m, err := New(path)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	cfg := m.Config()
+	cache, err := NewKVCache(cfg, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The budget is the largest int, so len(prompt)+MaxTokens would overflow too if it were
+	// still computed; both the overflow and the impossible allocation are what this pins.
+	out, err := m.Generate(cache, []int32{0}, Greedy{}, GenerateOptions{MaxTokens: math.MaxInt})
+	if err != nil {
+		t.Fatalf("Generate with a MaxInt budget: %v", err)
+	}
+	if len(out) != cache.Cap() {
+		t.Errorf("Generate produced %d tokens with a %d-position cache, want %d",
+			len(out), cache.Cap(), cache.Cap())
+	}
+}
+
 func TestGenerateStopsAtContextLimit(t *testing.T) {
 	c := defaultTiny()
 	path := buildTinyWeights(t, c)

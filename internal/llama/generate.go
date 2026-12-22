@@ -274,7 +274,13 @@ func (m *Model) Generate(cache Cache, prompt []int32, sampler Sampler, opts Gene
 		stop[int32(eos)] = true
 	}
 
-	out := make([]int32, 0, len(prompt)+opts.MaxTokens)
+	// The loop below stops at cache.Cap(), so that is the most this call can ever append.
+	// Reserving for opts.MaxTokens itself asks make for a length proportional to the flag:
+	// `orbix run --max-tokens <large>` passed the raw budget through and panicked in makeslice
+	// with "cap out of range" before a single token was decoded. The room shrinks the cap to
+	// what the cache can hold and cannot overflow for an absurd budget.
+	room := max(0, cache.Cap()-len(prompt))
+	out := make([]int32, 0, len(prompt)+min(opts.MaxTokens, room))
 	out = append(out, prompt...)
 
 	// The prompt is prefilled in one batched pass. Nothing consumes the

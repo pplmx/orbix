@@ -102,6 +102,16 @@ func TestRedactURLCredentialsMasksOnlyPasswords(t *testing.T) {
 		{"user:pass word@host:8080 http://u:p2@h:2", "user:xxxxx@host:8080 http://u:xxxxx@h:2"},
 		// A colon inside a password belongs to the password, not to the userinfo separator.
 		{"http://user:pa:ss@host:8080", "http://user:xxxxx@host:8080"},
+		// A password carrying a URL delimiter makes url.Parse refuse the value, so the '@'
+		// lands after the first '/', '?' or '#'. The hand mask now lines the '@' up with the
+		// userinfo colon instead of giving up at the delimiter; a numeric colon before the
+		// delimiter is a host:port whose '@' belongs to the path, so it stays untouched.
+		{"http://user:p#ss@host:8080", "http://user:xxxxx@host:8080"},
+		{"http://user:p/ss@host:8080", "http://user:xxxxx@host:8080"},
+		{"http://user:p?ss@host:8080", "http://user:xxxxx@host:8080"},
+		{"http://user:p#ss@host:8080?q=1", "http://user:xxxxx@host:8080?q=1"},
+		{"http://collector:4318/otlp@x", "http://collector:4318/otlp@x"},
+		{"http://host/path?x=a@b", "http://host/path?x=a@b"},
 	}
 	for _, c := range cases {
 		if got := redactURLCredentials(c.in); got != c.want {

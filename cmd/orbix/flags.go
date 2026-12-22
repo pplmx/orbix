@@ -173,15 +173,38 @@ func maskURLPassword(token string) string {
 		end = authorityStart + i
 	}
 	authority := token[authorityStart:end]
-	at := strings.LastIndexByte(authority, '@')
+	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+		colon := strings.IndexByte(authority[:at], ':')
+		if colon < 0 {
+			return token
+		}
+		return token[:authorityStart] + authority[:colon+1] + "xxxxx" + authority[at:] + token[end:]
+	}
+	// No '@' before the first authority delimiter. A password containing '/', '?' or '#'
+	// makes url.Parse refuse the whole value, so the '@' lands after the delimiter and the
+	// branch above never sees it. The text before that delimiter then holds a colon: a
+	// non-numeric one is a password ("user:p#ss@host"), while a numeric one is a host:port
+	// ("collector:4318/path@x") whose '@' belongs to the path or query.
+	if end == len(token) {
+		return token
+	}
+	rest := token[authorityStart:]
+	at := strings.LastIndexByte(rest, '@')
 	if at < 0 {
 		return token
 	}
-	colon := strings.IndexByte(authority[:at], ':')
-	if colon < 0 {
+	colon := strings.IndexByte(rest[:at], ':')
+	if colon < 0 || colon >= end-authorityStart {
 		return token
 	}
-	return token[:authorityStart] + authority[:colon+1] + "xxxxx" + authority[at:] + token[end:]
+	portPart := rest[colon+1:]
+	if i := strings.IndexAny(portPart, "/?#@"); i >= 0 {
+		portPart = portPart[:i]
+	}
+	if portPart != "" && strings.Trim(portPart, "0123456789") == "" {
+		return token
+	}
+	return token[:authorityStart] + rest[:colon+1] + "xxxxx" + rest[at:]
 }
 
 // maxTokensFlag registers --max-tokens with the one wording every command shares.

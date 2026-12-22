@@ -313,6 +313,7 @@ func TestHealthcheckMasksASchemeLessUserinfoAndAList(t *testing.T) {
 	for _, addr := range []string{
 		"user:hunter2@host:8080",
 		"http://u:pw1@h:1,http://u:pw2@h:2",
+		"http://user:hunter2#mid@host:8080",
 	} {
 		err := cmdHealthcheck([]string{"--addr", addr, "--timeout", "20ms"})
 		if err == nil {

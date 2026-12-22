@@ -46,7 +46,8 @@
 // Alignment is read from the file. general.alignment defaults to 32, and the tensor
 // data section starts at the next multiple after the directory. Treating it as a constant
 // would misread any file that chose a different value, and the failure would look like
-// corrupt weights rather than a header mistake.
+// corrupt weights rather than a header mistake. A present key must be numeric: a string, bool
+// or array under it is refused by name rather than silently replaced by the default.
 //
 // # How the parse was checked
 //

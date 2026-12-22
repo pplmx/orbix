@@ -2416,6 +2416,47 @@ func TestAlignmentMustBeAWholeNumberInRange(t *testing.T) {
 	}
 }
 
+// TestAlignmentMustBeNumericWhenPresent covers a general.alignment key that is present with a
+// value Get[float64] cannot read. The alignment lookup went through floatOr, which treated
+// "unreadable" as "absent" and silently used the default of 32, so a file that wrote the key as
+// a string, bool or array loaded with an alignment nobody declared. The error names the key,
+// the stored type and value, and the float64 the loader needs.
+func TestAlignmentMustBeNumericWhenPresent(t *testing.T) {
+	base := []kv{{"general.architecture", strVal("llama")}}
+	cases := []struct {
+		name  string
+		value Value
+	}{
+		{"string", strVal("thirty-two")},
+		{"bool", boolVal(true)},
+		{"array", Value{Type: TypeArray, ElemType: TypeUint8}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			kvs := append(append([]kv{}, base...), kv{"general.alignment", c.value})
+			_, err := Read(bytes.NewReader(buildFile(kvs, nil, 32, nil)))
+			if err == nil {
+				t.Fatalf("Read accepted general.alignment = %v", c.value)
+			}
+			for _, want := range []string{"general.alignment", c.value.Type.String(), c.value.String()} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not name %q", err, want)
+				}
+			}
+		})
+	}
+
+	// Absence still means the specification's default of 32, so the refusal cannot be satisfied
+	// by requiring the key.
+	f, err := Read(bytes.NewReader(buildFile(base, nil, 32, nil)))
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if f.Alignment != 32 {
+		t.Errorf("Alignment = %d, want the default 32 when the key is absent", f.Alignment)
+	}
+}
+
 // TestReadAcceptsVersionTwo checks the claim that makes version 2 support safe rather than a guess:
 // for a little-endian file the two revisions lay out identically, so the same bytes with only the
 // version field changed must parse to the same directory.

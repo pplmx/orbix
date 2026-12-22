@@ -252,7 +252,14 @@ func Read(r io.Reader) (*File, error) {
 	// NaN and infinity were already refused, but by accident: converting either to int64
 	// yields MinInt64, which the "<= 0" test then rejected. That is now stated rather than
 	// inherited, since the conversion result is undefined by the language.
-	raw := file.floatOr("general.alignment", 32)
+	raw := 32.0
+	if v, ok := file.Lookup("general.alignment"); ok {
+		raw, ok = file.Get[float64]("general.alignment")
+		if !ok {
+			return nil, fmt.Errorf("gguf: general.alignment is %s (%s), which cannot be read as float64",
+				v.Type, v)
+		}
+	}
 	if raw != math.Trunc(raw) || raw <= 0 || raw > maxAlignment {
 		return nil, fmt.Errorf("gguf: invalid general.alignment %v;"+
 			" it must be a whole number in (0, %d]", raw, maxAlignment)
@@ -613,18 +620,6 @@ func (f *File) GetArray[T Scalar](key string) ([]T, bool) {
 		out = []T{}
 	}
 	return out, true
-}
-
-// floatOr returns the floating-point metadata value for key, or def when the
-// key is missing or not numeric.
-//
-// It exists for the alignment lookup, which happens before the accessors above
-// are usable because it needs a value from the file being parsed.
-func (f *File) floatOr(key string, def float64) float64 {
-	if v, ok := f.Get[float64](key); ok {
-		return v
-	}
-	return def
 }
 
 // Uint32 returns the unsigned integer metadata value for key.

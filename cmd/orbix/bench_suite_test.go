@@ -383,6 +383,46 @@ func TestPrefixPairActuallyReuses(t *testing.T) {
 	}
 }
 
+// TestSubmitBenchBatchDoesNotPreallocateFromTheBatchCount covers the allocation the bench
+// loop used to make with the batch size as its capacity.
+//
+// --concurrency and --requests accept the whole int range, so `bench --concurrency
+// 9223372036854775807` (total defaults to the concurrency) reached make([]<-chan
+// engine.Event, batch) and panicked with "makeslice: len out of range" before the first
+// request. submitBenchBatch caps its reservation and appends; the second return here proves
+// the submission callback runs at all with a batch far past MaxInt's usable range.
+func TestSubmitBenchBatchDoesNotPreallocateFromTheBatchCount(t *testing.T) {
+	var calls int
+	chans, err := submitBenchBatch(math.MaxInt, func() (<-chan engine.Event, error) {
+		calls++
+		return nil, fmt.Errorf("stub submit %d", calls)
+	})
+	if err == nil {
+		t.Fatal("submitBenchBatch returned nil error after a failing submit")
+	}
+	if chans != nil {
+		t.Errorf("chans = %v after a failed submit, want nil", chans)
+	}
+	if calls != 1 {
+		t.Errorf("submit ran %d times, want 1: the first failure ends the round", calls)
+	}
+	// And a normal batch keeps every channel in submission order.
+	seq := []<-chan engine.Event{make(chan engine.Event), make(chan engine.Event)}
+	i := 0
+	got, err := submitBenchBatch(2, func() (<-chan engine.Event, error) {
+		ch := seq[i]
+		i++
+		return ch, nil
+	})
+	if err != nil {
+		t.Fatalf("submitBenchBatch(2): %v", err)
+	}
+	if len(got) != 2 || got[0] != seq[0] || got[1] != seq[1] {
+		t.Errorf("channels = %v, want the two submitted in order", got)
+	}
+}
+
+// TestBenchSingleMeasurement covers cmdBench's single-measurement path.
 // TestBenchSingleMeasurement covers cmdBench's single-measurement path.
 //
 // The existing bench tests drive cmdBench twice and neither reaches this path: the rejection

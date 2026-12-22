@@ -184,17 +184,15 @@ func cmdBench(args []string) error {
 	for done := 0; done < total; {
 		// Submit up to the concurrency bound, then pump until something finishes.
 		batch := min(*concurrency, total-done)
-		chans := make([]<-chan engine.Event, batch)
-		for i := range batch {
-			ch, err := eng.Submit(engine.Request{
+		chans, err := submitBenchBatch(batch, func() (<-chan engine.Event, error) {
+			return eng.Submit(engine.Request{
 				Prompt:    promptTokens,
 				MaxTokens: *maxTokens,
 				Sampler:   llama.Greedy{},
 			})
-			if err != nil {
-				return fmt.Errorf("bench: submit: %w", err)
-			}
-			chans[i] = ch
+		})
+		if err != nil {
+			return fmt.Errorf("bench: submit: %w", err)
 		}
 		// Drain concurrently with pumping. The per-sequence buffer holds 64 events, and a
 		// budget larger than that fills it while Pump is still running: the engine then waits
@@ -328,6 +326,34 @@ func cmdBench(args []string) error {
 			st.Calls, st.Launches, st.Rows, time.Duration(st.DeviceNanos).Round(time.Millisecond))
 	}
 	return nil
+}
+
+// benchBatchPrealloc bounds how many in-flight request channels one bench round reserves
+// before any request is submitted.
+//
+// --concurrency accepts the whole int range and --requests defaults to it, so a batch near
+// MaxInt made make([]<-chan engine.Event, batch) panic with "makeslice: len out of range"
+// before the first request. The slice grows by append as requests are submitted; a normal
+// batch still reserves exactly its own size, and a huge one no longer fails on its own
+// bookkeeping before the machine's real limit (memory, the queue) is reached.
+const benchBatchPrealloc = 4096
+
+// submitBenchBatch submits one round's requests and returns the channels to drain.
+//
+// The batch size comes from --concurrency and --requests, both whole-int flags, so the
+// preallocation is capped rather than taking the batch as its capacity. A submission error
+// is returned after the requests already accepted in this round stay unread, which is the
+// same state the old loop left them in when it returned early.
+func submitBenchBatch(batch int, submit func() (<-chan engine.Event, error)) ([]<-chan engine.Event, error) {
+	chans := make([]<-chan engine.Event, 0, min(batch, benchBatchPrealloc))
+	for range batch {
+		ch, err := submit()
+		if err != nil {
+			return nil, err
+		}
+		chans = append(chans, ch)
+	}
+	return chans, nil
 }
 
 // benchFlags is what cmdBench read from its flags, before validation.

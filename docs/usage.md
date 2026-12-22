@@ -157,7 +157,9 @@ constraining the reply rather than by hoping: every sampling step is restricted 
 keep the output a prefix of a valid JSON document, and the sequence stops when that document
 closes. A caller can `json.loads` the message without a fence-stripping step. Measured on Gemma 3
 270M without the constraint, a reply asked for as JSON came back as a markdown fence, which is
-what a client then fails on far from the request that caused it.
+what a client then fails on far from the request that caused it. `response_format: null` is the
+absent field (no constraint), matching every other optional member; `{}` and `{"type": null}` are
+still `invalid_value` because they omit the required type.
 
 Three things about it are worth knowing before relying on it:
 

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 
 	"github.com/pplmx/orbix/internal/jsongrammar"
@@ -115,7 +116,11 @@ func checkEchoWithJSON(req completionRequest) error {
 // ignored, because a caller relying on a schema would get arguments that parse and do not
 // validate, and would find out in their own code.
 func checkJSONObjectResponse(raw json.RawMessage) error {
-	if len(raw) == 0 {
+	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		// An explicit null is the absent field, as it is for every other optional member
+		// (temperature, top_p, suffix, echo, max_tokens). Left to the unmarshal below it
+		// would decode to an empty type and be refused as an unknown response_format, which
+		// is an answer about a value the caller never sent.
 		return nil
 	}
 	var f struct {

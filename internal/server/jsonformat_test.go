@@ -361,6 +361,57 @@ func TestJSONObjectRefusesEcho(t *testing.T) {
 	_ = jsonOnly.Body.Close()
 }
 
+// TestNullResponseFormatIsAbsent pins response_format: null against the optional-field rule.
+//
+// Every other optional member treats JSON null as absent -- temperature, top_p, suffix, echo,
+// max_tokens and stream all do. response_format is a RawMessage, so null reached the unmarshal
+// with len(raw)==4 and was refused as "response_format type \"\" is not one this server knows":
+// an invalid_value about the empty string rather than about the null the caller sent.
+// It must be accepted as no constraint on both endpoints, while {} and {"type":null} (which
+// really are missing the required type) keep the invalid_value answer.
+func TestNullResponseFormatIsAbsent(t *testing.T) {
+	srv, _ := newTestServer(t)
+	accepted := []struct{ name, path, body string }{
+		{"completions", "/v1/completions",
+			`{"prompt": "hi", "max_tokens": 1, "response_format": null}`},
+		{"chat", "/v1/chat/completions",
+			`{"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1,
+			  "response_format": null}`},
+		{"completions with echo", "/v1/completions",
+			`{"prompt": "hi", "max_tokens": 1, "echo": true, "response_format": null}`},
+	}
+	for _, c := range accepted {
+		t.Run(c.name, func(t *testing.T) {
+			resp := post(t, srv.Handler(), c.path, c.body)
+			if resp.StatusCode != http.StatusOK {
+				e := decodeBody[errorBody](t, resp)
+				t.Fatalf("status = %d, want 200: %s", resp.StatusCode, e.Error.Message)
+			}
+			_ = resp.Body.Close()
+		})
+	}
+
+	refused := []struct{ name, body string }{
+		{"empty object", `{"prompt": "hi", "max_tokens": 1, "response_format": {}}`},
+		{"null type", `{"prompt": "hi", "max_tokens": 1, "response_format": {"type": null}}`},
+		{"wrong type", `{"prompt": "hi", "max_tokens": 1, "response_format": 5}`},
+	}
+	for _, c := range refused {
+		t.Run(c.name+" still refused", func(t *testing.T) {
+			resp := post(t, srv.Handler(), "/v1/completions", c.body)
+			if resp.StatusCode != http.StatusBadRequest {
+				_ = resp.Body.Close()
+				t.Fatalf("status = %d, want 400", resp.StatusCode)
+			}
+			e := decodeBody[errorBody](t, resp)
+			if e.Error.Param != "response_format" || e.Error.Code != "invalid_value" {
+				t.Errorf("param/code = %q/%q, want response_format/invalid_value",
+					e.Error.Param, e.Error.Code)
+			}
+		})
+	}
+}
+
 // TestJSONObjectWithTopLogprobsAnswers pins that the two features compose.
 //
 // A constrained request that also asks for alternatives describes a row where nearly every logit

@@ -107,25 +107,59 @@ func redactURLCredentials(raw string) string {
 	return maskURLPasswords(raw)
 }
 
-// maskURLPasswords masks a password in each comma- or whitespace-separated URL-shaped token.
+// maskURLPasswords masks a password in each URL-shaped token, including a list of URLs.
 //
-// The separators are copied through unchanged so the error still shows the value the operator
-// typed. A password is only recognised inside the authority: before the first '/', '?', '#' or
-// separator, an '@' with a ':' before it. That keeps "http://collector:4318/otlp@x" (an '@' in
-// the path) from being mistaken for userinfo.
+// A comma or whitespace splits two entries only when what follows looks like another entry: a
+// scheme or a userinfo colon before an '@'. A separator inside a password ("user:pass word@host"
+// or "user:pa,ss@host") is therefore kept in the same token and masked with it. Separators that
+// do split are copied through unchanged so the error still shows the value the operator typed.
 func maskURLPasswords(raw string) string {
 	var b strings.Builder
 	start := 0
 	for i := 0; i < len(raw); i++ {
-		switch raw[i] {
-		case ',', ' ', '\t', '\n', '\r':
-			b.WriteString(maskURLPassword(raw[start:i]))
-			b.WriteByte(raw[i])
-			start = i + 1
+		if !isURLListSeparator(raw[i]) {
+			continue
 		}
+		j := i
+		for j < len(raw) && isURLListSeparator(raw[j]) {
+			j++
+		}
+		if !startsURLToken(raw, j) {
+			i = j - 1
+			continue
+		}
+		b.WriteString(maskURLPassword(raw[start:i]))
+		b.WriteString(raw[i:j])
+		start = j
+		i = j - 1
 	}
 	b.WriteString(maskURLPassword(raw[start:]))
 	return b.String()
+}
+
+func isURLListSeparator(c byte) bool {
+	return c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+// startsURLToken reports whether the token at start looks like a new list entry rather than a
+// continuation of a password that contains a separator.
+func startsURLToken(raw string, start int) bool {
+	if start >= len(raw) {
+		return false
+	}
+	end := len(raw)
+	if i := strings.IndexAny(raw[start:], ", \t\n\r "); i >= 0 {
+		end = start + i
+	}
+	token := raw[start:end]
+	if strings.Contains(token, "://") {
+		return true
+	}
+	at := strings.IndexByte(token, '@')
+	if at < 0 {
+		return false
+	}
+	return strings.IndexByte(token[:at], ':') >= 0
 }
 
 // maskURLPassword masks one token's userinfo password, if it has one.
@@ -135,7 +169,7 @@ func maskURLPassword(token string) string {
 		authorityStart = i + 3
 	}
 	end := len(token)
-	if i := strings.IndexAny(token[authorityStart:], "/?# \t\r\n"); i >= 0 {
+	if i := strings.IndexAny(token[authorityStart:], "/?#"); i >= 0 {
 		end = authorityStart + i
 	}
 	authority := token[authorityStart:end]
@@ -143,7 +177,7 @@ func maskURLPassword(token string) string {
 	if at < 0 {
 		return token
 	}
-	colon := strings.LastIndexByte(authority[:at], ':')
+	colon := strings.IndexByte(authority[:at], ':')
 	if colon < 0 {
 		return token
 	}

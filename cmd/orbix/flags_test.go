@@ -90,6 +90,18 @@ func TestRedactURLCredentialsMasksOnlyPasswords(t *testing.T) {
 		// authority separator.
 		{"://user:hunter2@host", "://user:xxxxx@host"},
 		{"http://user:p@ss@host:8080", "http://user:xxxxx@host:8080"},
+		// A separator inside the password is not a list boundary: it splits only when the next
+		// token looks like another entry. These were masked before the list handling and were
+		// briefly echoed verbatim after it.
+		{"http://user:pass word@host:8080", "http://user:xxxxx@host:8080"},
+		{"user:pass word@host:8080", "user:xxxxx@host:8080"},
+		{"http://user:pa,ss@host:8080", "http://user:xxxxx@host:8080"},
+		{"http://u:p@h:1,other", "http://u:xxxxx@h:1,other"},
+		// A space inside one password followed by a second real entry: both passwords masked.
+		{"http://user:pass word@host:8080 http://u:p2@h:2", "http://user:xxxxx@host:8080 http://u:xxxxx@h:2"},
+		{"user:pass word@host:8080 http://u:p2@h:2", "user:xxxxx@host:8080 http://u:xxxxx@h:2"},
+		// A colon inside a password belongs to the password, not to the userinfo separator.
+		{"http://user:pa:ss@host:8080", "http://user:xxxxx@host:8080"},
 	}
 	for _, c := range cases {
 		if got := redactURLCredentials(c.in); got != c.want {

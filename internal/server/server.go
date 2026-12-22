@@ -949,7 +949,9 @@ func (f *stopField) UnmarshalJSON(b []byte) error {
 			if err := json.Unmarshal(trimmed, &one); err != nil {
 				var te *json.UnmarshalTypeError
 				if errors.As(err, &te) {
-					return unmarshalTypeFailure("stop", "a string or an array of strings", te)
+					return newParamError("stop", "invalid_type",
+						"stop element %d must be a string, but it is %s",
+						i, jsonTypeName(te.Value))
 				}
 				return err
 			}

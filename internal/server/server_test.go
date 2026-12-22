@@ -1538,7 +1538,7 @@ func TestTypeMismatchIsNotMalformedJSON(t *testing.T) {
 		{
 			name: "array element of stop as a number", path: "/v1/completions",
 			body: `{"prompt":"hi","stop":["ok",5]}`, param: "stop",
-			want: "must be a string or an array of strings, but it is number",
+			want: "stop element 1 must be a string, but it is number",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1724,6 +1724,15 @@ func TestStopArrayRefusesNullElements(t *testing.T) {
 		{"null on chat", "/v1/chat/completions",
 			`{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"stop":[null]}`,
 			"element 0 is null"},
+		{"number after a string", "/v1/completions",
+			`{"prompt":"x","max_tokens":1,"stop":["a",5]}`,
+			"stop element 1 must be a string, but it is number"},
+		{"array element", "/v1/completions",
+			`{"prompt":"x","max_tokens":1,"stop":[["a"]]}`,
+			"stop element 0 must be a string, but it is array"},
+		{"boolean element on chat", "/v1/chat/completions",
+			`{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"stop":[true]}`,
+			"stop element 0 must be a string, but it is boolean"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			resp := post(t, srv.Handler(), c.path, c.body)

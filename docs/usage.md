@@ -836,9 +836,10 @@ chat endpoint are worth knowing before pointing a client at it:
   wrong, it is just stricter than it needs to be, and nothing here rejects a longer list.
   Matching costs nothing measurable: 1000 stop strings measured the same 0.26 s as none, because
   the cut runs on the decoded text after generation rather than per token. The list's elements
-  must be strings (JSON `null` included, which would otherwise decode to an empty stop string
-  and be silently skipped); `stop: null` still means no stop list, and an empty string entry is
-  accepted and ignored.
+  must be strings: a non-string element (JSON `null` included, which would otherwise decode to an
+  empty stop string and be silently skipped) is `invalid_type` naming `stop` and the element
+  index (`stop element 1 must be a string, but it is number`). `stop: null` still means no stop
+  list, and an empty string entry is accepted and ignored.
 
 ```bash
 curl http://localhost:8080/v1/chat/completions \

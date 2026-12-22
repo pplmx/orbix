@@ -914,6 +914,14 @@ func validateServeFlags(v serveFlags) error {
 	// resolves to port 80 and passes, then fails at net.Listen after the load. A port this
 	// server binds is a number, and requiring one is what makes the check cover the whole
 	// flag rather than the part Go's parser happens to reject.
+	// An empty value is not caught by ResolveTCPAddr: it resolves "" to ":0", and net.Listen
+	// then binds every interface on a kernel-chosen port. The server starts, prints that port,
+	// and is reachable where the operator did not ask -- a typo in a shell wrapper that expanded
+	// an unset variable. A missing port is a different failure; this one has no address at all.
+	if v.addr == "" {
+		return fmt.Errorf("serve: --addr must not be empty; give a listen address such as " +
+			"127.0.0.1:8080, or :8080 for every interface (the default)")
+	}
 	if _, err := net.ResolveTCPAddr("tcp", v.addr); err != nil {
 		return fmt.Errorf("serve: --addr %q is not a host:port to listen on: %w", v.addr, err)
 	}

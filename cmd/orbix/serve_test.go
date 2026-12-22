@@ -408,6 +408,12 @@ func TestServeRejectsFlagCombinationsThatCannotWork(t *testing.T) {
 			why:  "net.Listen runs after engine.New, so the typo cost a full model load first",
 		},
 		{
+			name: "empty listen address",
+			args: []string{"--addr", ""},
+			want: "must not be empty",
+			why:  "ResolveTCPAddr accepts the empty string as :0, so an unset variable bound every interface",
+		},
+		{
 			// A negative duration is already expired, so every shutdown would cut every
 			// response while claiming to drain.
 			name: "negative shutdown grace",
@@ -1405,6 +1411,10 @@ func TestValidateServeFlagsRefusesEachBadValue(t *testing.T) {
 			edit: func(f *serveFlags) { f.addr = "not-an-addr" },
 			want: []string{"--addr", "not-an-addr"},
 			why:  "net.Listen would fail only after a full model load"},
+		{name: "--addr empty",
+			edit: func(f *serveFlags) { f.addr = "" },
+			want: []string{"--addr", "must not be empty", "127.0.0.1:8080", ":8080"},
+			why:  "ResolveTCPAddr resolves \"\" to :0 and net.Listen binds every interface on a random port"},
 		{name: "--addr with a service name as its port",
 			edit: func(f *serveFlags) { f.addr = "127.0.0.1:http" },
 			want: []string{"--addr", "127.0.0.1:http", `not a number`, `"http"`},

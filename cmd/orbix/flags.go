@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -35,6 +36,25 @@ func resolveModel(fs *flag.FlagSet, model *string) error {
 		return nil
 	}
 	return fmt.Errorf("%s: --model is required (or set ORBIX_MODEL)", fs.Name())
+}
+
+// checkFlagURLPort rejects an explicit port outside 1..65535 on a URL-shaped flag.
+//
+// url.Parse accepts any digits in the port position, including 0 and 99999, and the transport
+// only rejects them at dial time as "invalid port" -- a failure that does not name the flag the
+// operator typed and, for a server, happens after the model is loaded. An absent port is fine:
+// http and https supply their own default. Shared by healthcheck's --addr and serve's
+// --otlp-endpoint so the two cannot disagree about which endpoints are usable.
+func checkFlagURLPort(flagName, value string, u *url.URL) error {
+	port := u.Port()
+	if port == "" {
+		return nil
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return fmt.Errorf("%s %q has port %q, which is not between 1 and 65535", flagName, value, port)
+	}
+	return nil
 }
 
 // maxTokensFlag registers --max-tokens with the one wording every command shares.

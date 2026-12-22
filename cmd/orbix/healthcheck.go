@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -67,16 +66,11 @@ func cmdHealthcheck(args []string) error {
 		return fmt.Errorf("healthcheck: --addr is a base URL such as http://127.0.0.1:8080, got %q: "+
 			"it must be an http(s) URL with a host", *addr)
 	}
-	// url.Parse accepts any digits in the port position, including 99999, which the transport
-	// only rejects at dial time as "invalid port"; check the numeric range here so the refusal
-	// names the flag and the allowed range instead. An empty port is fine -- http and https
-	// supply their own default.
-	if port := u.Port(); port != "" {
-		n, perr := strconv.Atoi(port)
-		if perr != nil || n < 1 || n > 65535 {
-			return fmt.Errorf("healthcheck: --addr %q has port %q, which is not between 1 and 65535",
-				*addr, port)
-		}
+	// The port range is the same rule serve applies to --otlp-endpoint, kept in one helper:
+	// url.Parse accepts any digits in the port position and the transport only rejects them at
+	// dial time as "invalid port", so the refusal must name --addr and the allowed range here.
+	if err := checkFlagURLPort("--addr", *addr, u); err != nil {
+		return fmt.Errorf("healthcheck: %w", err)
 	}
 	client := &http.Client{Timeout: *timeout}
 

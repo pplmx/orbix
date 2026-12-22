@@ -880,10 +880,16 @@ func validateServeFlags(v serveFlags) error {
 	// the tracing the operator just asked for. Checked here with the other flags, before the
 	// model is opened, so a bad value is reported without loading 8 GB first.
 	if v.otlpEndpoint != "" {
-		if u, uerr := url.Parse(v.otlpEndpoint); uerr != nil || u.Host == "" ||
-			(u.Scheme != "http" && u.Scheme != "https") {
+		u, uerr := url.Parse(v.otlpEndpoint)
+		if uerr != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 			return fmt.Errorf("serve: --otlp-endpoint %q is not an http(s) URL with a host",
 				v.otlpEndpoint)
+		}
+		// A port outside 1..65535 would pass url.Parse and then fail at every send as "invalid
+		// port", dropping every span into the counter while the operator believes tracing is on.
+		// Same rule healthcheck --addr applies, from the same helper.
+		if err := checkFlagURLPort("--otlp-endpoint", v.otlpEndpoint, u); err != nil {
+			return fmt.Errorf("serve: %w", err)
 		}
 	}
 	// A negative grace cannot be a bounded drain: context.WithTimeout with a negative duration

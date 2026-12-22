@@ -1386,6 +1386,11 @@ func TestTypeMismatchIsNotMalformedJSON(t *testing.T) {
 			want: "must be a string, but it is number",
 		},
 		{
+			name: "message element as a string", path: "/v1/chat/completions",
+			body: `{"messages":["x"]}`, param: "messages.0",
+			want: "must be a JSON object, but it is string",
+		},
+		{
 			// The content field is a union, so its own decoder writes the message; what
 			// this case pins is that the refusal still names the field and the code.
 			name: "content as a number", path: "/v1/chat/completions",
@@ -1430,6 +1435,56 @@ func TestTypeMismatchIsNotMalformedJSON(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestChatMessagesRefusesNullElements pins the null case for chat messages.
+//
+// encoding/json decodes a JSON null into the zero value of a struct, so `messages:[null]`
+// was accepted as an empty chatMessage and rendered as a default user turn the caller never
+// wrote. It must be refused as invalid_type naming the element, and a later element's index
+// must be the one reported.
+func TestChatMessagesRefusesNullElements(t *testing.T) {
+	srv, _ := newTestServer(t)
+	cases := []struct {
+		name  string
+		body  string
+		param string
+		want  string
+	}{
+		{"null only", `{"messages":[null],"max_tokens":1}`, "messages.0",
+			"must be a JSON object, but it is null"},
+		{"null after a valid message",
+			`{"messages":[{"role":"user","content":"hi"},null],"max_tokens":1}`,
+			"messages.1", "must be a JSON object, but it is null"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			resp := post(t, srv.Handler(), "/v1/chat/completions", c.body)
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", resp.StatusCode)
+			}
+			env := decodeBody[errorBody](t, resp)
+			if env.Error.Code != "invalid_type" {
+				t.Errorf("code = %q, want invalid_type", env.Error.Code)
+			}
+			if env.Error.Param != c.param {
+				t.Errorf("param = %q, want %q", env.Error.Param, c.param)
+			}
+			if !strings.Contains(env.Error.Message, c.want) {
+				t.Errorf("message %q does not contain %q", env.Error.Message, c.want)
+			}
+		})
+	}
+
+	// A null content inside a real message object is still an empty body, not a null
+	// message: the distinction this check must not blur.
+	resp := post(t, srv.Handler(), "/v1/chat/completions",
+		`{"messages":[{"role":"assistant","content":null}],"max_tokens":1}`)
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		t.Errorf("content:null answered %d, want 200", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
 }
 
 // TestMalformedJSONStillSaysSo pins the other side of the split above: a body the decoder

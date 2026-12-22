@@ -21,6 +21,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -493,9 +494,9 @@ func (s *Server) Shutdown() {
 // So the second kind is refused with a 400 naming the field, which is a failure the caller
 // can see and act on at the call site, and the first kind stays ignored.
 type chatRequest struct {
-	Model     string        `json:"model"`
-	Messages  []chatMessage `json:"messages"`
-	MaxTokens *int          `json:"max_tokens"`
+	Model     string       `json:"model"`
+	Messages  chatMessages `json:"messages"`
+	MaxTokens *int         `json:"max_tokens"`
 	// LogitBias shifts named tokens' logits before sampling, which is a ban or an exclusive
 	// choice at the extremes OpenAI documents (-100 and 100). It is honoured rather than
 	// ignored for that reason: a client that bans a token is relying on it not appearing, and
@@ -626,6 +627,62 @@ type chatMessage struct {
 	// is kept because the error messages name it and because re-marshalling would be a second
 	// spelling of the same data.
 	parsedToolCalls []engine.ToolCall
+}
+
+// chatMessages decodes the chat messages array with a null element refused by name.
+//
+// encoding/json decodes a JSON null into the zero value of a struct, so `"messages":[null]`
+// was accepted as an empty chatMessage and rendered as a default user turn -- a conversation
+// with a turn the caller never wrote. A non-object string element was already refused with a
+// type mismatch; this gives null the same answer, naming messages.<i>.
+type chatMessages []chatMessage
+
+func (ms *chatMessages) UnmarshalJSON(data []byte) error {
+	var list []json.RawMessage
+	if err := json.Unmarshal(data, &list); err != nil {
+		// A non-array messages loses the decoder's field path when it is returned from a
+		// custom unmarshaller, so restore the one field this decoder handles.
+		var te *json.UnmarshalTypeError
+		if errors.As(err, &te) {
+			return &typeMismatchError{typeErr: te, field: "messages"}
+		}
+		return err
+	}
+	out := make(chatMessages, 0, len(list))
+	for i, raw := range list {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || string(trimmed) == "null" {
+			return newParamError(fmt.Sprintf("messages.%d", i), "invalid_type",
+				"messages.%d must be a JSON object, but it is null", i)
+		}
+		var m chatMessage
+		if err := json.Unmarshal(trimmed, &m); err != nil {
+			var pe *paramError
+			if errors.As(err, &pe) {
+				return pe
+			}
+			// A nested field with the wrong type would otherwise lose its messages.<i>
+			// prefix when this custom decoder hands the error back from a nested element.
+			// Rebuild the path here so messages.<i>.<field> stays the param a client finds.
+			var te *json.UnmarshalTypeError
+			if errors.As(err, &te) {
+				field := fmt.Sprintf("messages.%d", i)
+				want := ""
+				if te.Field != "" {
+					field += "." + te.Field
+				} else {
+					// The element itself is not an object: say so in JSON's words rather
+					// than naming the Go struct type a chatMessage is declared as.
+					want = "a JSON object"
+				}
+				return &typeMismatchError{typeErr: te, field: field, want: want}
+			}
+			return err
+		}
+		out = append(out, m)
+	}
+	*ms = out
+	return nil
 }
 
 // chatContent is a message body: a JSON string, or an array of {"type","text"} parts.

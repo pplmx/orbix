@@ -79,7 +79,10 @@ was expected is reported as `boolean`, not `bool`. The nested shapes `tools`, `t
 a message's `tool_calls` follow the same rule: a wrong member is named by its JSON path
 (`tools[0].function.name`, `tool_choice.function`, `messages[0].tool_calls[0].function`) with the
 JSON type that arrived, and the decoder's Go declaration wording (`[]server.toolRequest`, an
-anonymous struct with its tags) never reaches the client. A chat `messages` entry must be an object: a `null`
+anonymous struct with its tags) never reaches the client. A `tools` or `tool_calls` array element
+must be an object too: a `null` entry is refused with `invalid_type` on `tools[i]` or
+`messages[i].tool_calls[j]` rather than decoded as an empty tool or call and blamed on a member
+the caller never sent. A chat `messages` entry must be an object: a `null`
 element is refused with `invalid_type` on `messages.<i>` rather than decoded as an empty message
 and rendered as a default user turn. A chat message's `content` accepts both spellings
 OpenAI defines -- a string, or an array of `{"type": "text", "text": ...}` parts -- and a part of

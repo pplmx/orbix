@@ -420,6 +420,13 @@ func TestCheckToolsRefusesWhatItCannotHonour(t *testing.T) {
 			wantCode:  "invalid_value",
 			wantMsg:   "must be a JSON object, but it is number",
 		},
+		{
+			name:      "a null tool",
+			raw:       `[null]`,
+			wantParam: "tools[0]",
+			wantCode:  "invalid_type",
+			wantMsg:   "must be a JSON object, but it is null",
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -740,6 +747,12 @@ func TestResolveToolCallMessages(t *testing.T) {
 			raw:   `[{"id": "c", "type": "function", "function": {"arguments": {}}}]`,
 			param: "messages[0].tool_calls[0].function.name",
 			msg:   "names no tool",
+		},
+		{
+			name:  "a null call is refused",
+			raw:   `[null]`,
+			param: "messages[0].tool_calls[0]",
+			msg:   "must be a JSON object, but it is null",
 		},
 	}
 	for _, c := range cases {

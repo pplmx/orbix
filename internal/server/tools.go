@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -83,6 +84,27 @@ const (
 func checkTools(raw json.RawMessage) ([]toolRequest, []engine.ToolSpec, error) {
 	if !jsonAsks(raw) {
 		return nil, nil, nil
+	}
+	// encoding/json decodes a JSON null array element into the zero value of toolRequest, so
+	// `tools:[null]` reached the type check below as a tool with type "" and was refused for
+	// the wrong reason. Name the null element itself instead of a member the caller never
+	// sent.
+	var rawTools []json.RawMessage
+	if err := json.Unmarshal(raw, &rawTools); err != nil {
+		return nil, nil, &paramError{
+			message: toolDecodeFailure("tools",
+				`an array of {"type": "function", "function": {...}} objects`, err),
+			param: "tools", code: "invalid_value",
+		}
+	}
+	for i, rawTool := range rawTools {
+		if bytes.Equal(bytes.TrimSpace(rawTool), []byte("null")) {
+			field := fmt.Sprintf("tools[%d]", i)
+			return nil, nil, &paramError{
+				message: fmt.Sprintf("%s must be a JSON object, but it is null", field),
+				param:   field, code: "invalid_type",
+			}
+		}
 	}
 	var tools []toolRequest
 	if err := json.Unmarshal(raw, &tools); err != nil {
@@ -605,6 +627,21 @@ func resolveToolCallMessages(msgs []chatMessage) error {
 				// argumentsText.
 				Arguments json.RawMessage `json:"arguments"`
 			} `json:"function"`
+		}
+		// A null element decodes into the zero value of the anonymous struct, which used to
+		// be reported as a call whose function.name was missing. The caller sent an element
+		// that is not an object at all, so name it as invalid_type instead.
+		var rawCalls []json.RawMessage
+		if err := json.Unmarshal(raw, &rawCalls); err == nil {
+			for j, rawCall := range rawCalls {
+				if bytes.Equal(bytes.TrimSpace(rawCall), []byte("null")) {
+					field := fmt.Sprintf("messages[%d].tool_calls[%d]", i, j)
+					return &paramError{
+						message: fmt.Sprintf("%s must be a JSON object, but it is null", field),
+						param:   field, code: "invalid_type",
+					}
+				}
+			}
 		}
 		if err := json.Unmarshal(raw, &wire); err != nil {
 			return &paramError{

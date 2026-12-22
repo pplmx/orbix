@@ -1293,9 +1293,10 @@ func TestChatRefusesAForcingToolChoice(t *testing.T) {
 	srv := newTestServerWithTemplate(t, tmpl, Config{})
 	const tool = `{"type": "function", "function": {"name": "get_weather"}}`
 
-	cases := []struct{ name, choice string }{
-		{"required", `"required"`},
-		{"a named function", `{"type": "function", "function": {"name": "get_weather"}}`},
+	cases := []struct{ name, choice, shown string }{
+		{"required", `"required"`, `"required"`},
+		{"a named function", `{"type": "function", "function": {"name": "get_weather"}}`,
+			`"get_weather"`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1315,11 +1316,17 @@ func TestChatRefusesAForcingToolChoice(t *testing.T) {
 				t.Errorf("code = %q, want unsupported_parameter", out.Error.Code)
 			}
 			// The message has to name the reason and the alternative, or a caller cannot tell
-			// whether to drop the field or change servers.
-			for _, want := range []string{"forces a call", "auto", "none"} {
+			// whether to drop the field or change servers. It also has to quote what the caller
+			// wrote: a named choice used to be reported as the internal mode "named", a word
+			// absent from the request.
+			for _, want := range []string{"forces a call", "auto", "none", c.shown} {
 				if !strings.Contains(out.Error.Message, want) {
 					t.Errorf("message %q does not mention %q", out.Error.Message, want)
 				}
+			}
+			if strings.Contains(out.Error.Message, `"named"`) {
+				t.Errorf("message %q names the internal mode instead of the function",
+					out.Error.Message)
 			}
 		})
 	}

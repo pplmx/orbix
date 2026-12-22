@@ -1461,12 +1461,19 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	// because it asks for what the server does anyway; "none" is served by rendering the
 	// conversation with no tools, which is the one direction that needs no prompt rewrite.
 	if choice.Mode == modeRequired || choice.Mode == modeNamed {
+		// Name what the caller wrote, not the internal mode: choice.Mode is "named" for a
+		// function choice, a word that appears nowhere in the request, so the old message read
+		// tool_choice "named" cannot be honoured and told the client nothing it could match.
+		shown := choice.Mode
+		if choice.Mode == modeNamed {
+			shown = choice.Name
+		}
 		writeRequestError(w, http.StatusBadRequest, newParamError(
 			"tool_choice", "unsupported_parameter",
 			"tool_choice %q cannot be honoured: no chat template in this project's subset has a "+
 				"field that forces a call, so the constraint would reach no prompt and the reply "+
 				"would be whatever the model chose; send \"auto\" (the default), or \"none\" to "+
-				"withhold the tools", choice.Mode))
+				"withhold the tools", shown))
 		return
 	}
 	if choice.Mode == modeNone {

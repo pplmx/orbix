@@ -284,7 +284,8 @@ member at fault, the way a call's own members are: a missing or empty `type` and
 another `type` value is `unsupported_parameter` on `tool_choice.type`, a blank function name is
 `missing_required_parameter` on `tool_choice.function.name`, and a name the request did not
 declare is `invalid_value` there. A complete named choice the template cannot force is still
-refused with `unsupported_parameter` on `tool_choice`.
+refused with `unsupported_parameter` on `tool_choice`, and its message quotes the function name or
+`"required"` the caller wrote rather than an internal mode word.
 Empty forms are served, because they ask for what the server would do
 anyway -- `tools: []`, `functions: []`, `tool_calls: []` and `tool_choice: "none"` answer normally.
 The string `"none"` is a value only for `tool_choice` and the deprecated `function_call`;

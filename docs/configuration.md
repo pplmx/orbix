@@ -240,8 +240,11 @@ can carry: `serve --max-tokens` sets the budget for requests that *omit* `max_to
 window). Accepting 0 there would therefore configure a 256-token default while the operator
 wrote 0 -- the silent substitution the check exists to prevent. Negative values are refused
 everywhere, including `server.Config`'s `MaxTokens` and `ContextLen`: `server.New` rejects them
-by field name and value rather than folding them into the defaults. A REPL turn generating
-nothing answers with an empty line, and a benchmark of zero tokens is not a measurement.
+by field name and value rather than folding them into the defaults. A `ContextLen` above the
+model's own window is rejected too, naming both lengths: the engine caches and rope tables are
+sized from the model, so a longer server window only deferred the refusal to request time. A REPL
+turn generating nothing answers with an empty line, and a benchmark of zero tokens is not a
+measurement.
 
 A request's own `max_tokens: 0` is a different thing and is served: the field is a pointer on the
 wire, so an explicit zero is distinguishable from an absent one, and the reply comes back empty

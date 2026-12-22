@@ -66,7 +66,9 @@ type Config struct {
 
 	// ContextLen caps prompt+output tokens for one request. It comes from the
 	// model, and exists here so the server can reject an oversized request with a
-	// clear message instead of letting the engine fail per token.
+	// clear message instead of letting the engine fail per token. Zero uses the
+	// model's window; a value above the model's window cannot be served and New
+	// refuses it.
 	ContextLen int
 
 	// Temperature is the default sampling temperature. Zero means greedy, which is
@@ -251,6 +253,16 @@ func New(eng *engine.Engine, tok *tokenize.Tokenizer, cfg Config) (*Server, erro
 	}
 	if cfg.ContextLen == 0 {
 		cfg.ContextLen = eng.Model().Config().ContextLen
+	}
+	// The server's window cannot exceed the model's: the engine's caches and rope tables are
+	// sized from Model().Config().ContextLen, so a larger value only defers the refusal to
+	// request time -- a generation prompt above the model's window answers an uncoded 400
+	// from the engine, and an embedding is answered 500 "the embedding pass failed" as if the
+	// server had broken. Refusing here keeps every request within a window the engine can
+	// actually serve and names both numbers a caller can compare.
+	if modelCtx := eng.Model().Config().ContextLen; cfg.ContextLen > modelCtx {
+		return nil, fmt.Errorf("server: ContextLen = %d exceeds the model's %d-token window; "+
+			"a server cannot serve more positions than its caches hold", cfg.ContextLen, modelCtx)
 	}
 	// The guard settings are validated here rather than trusted from the caller: a negative
 	// rate would make the bucket's refill arithmetic mean "always refuse", and a negative

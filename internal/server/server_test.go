@@ -6582,6 +6582,44 @@ func TestNewRejectsNegativeMaxTokensAndContextLen(t *testing.T) {
 	}
 }
 
+// TestNewRejectsAContextLongerThanTheModel pins the window bound at construction.
+//
+// The engine caches and rope tables are sized from the model's ContextLen, so a server
+// configured with a longer window only deferred the refusal to request time: a generation
+// prompt above the model's window answered an uncoded 400 from the engine, and an embedding
+// answered 500 "the embedding pass failed". Refusing in New names both numbers and keeps the
+// server inside the window the engine can serve.
+func TestNewRejectsAContextLongerThanTheModel(t *testing.T) {
+	path := gguftest.Model{NoEOS: true, ContextLen: 64}.Write(t, t.TempDir())
+	gf, err := gguf.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	tok, err := tokenize.New(gf)
+	if err != nil {
+		t.Fatalf("tokenize.New: %v", err)
+	}
+	eng, err := engine.New(path, engine.Options{MaxActive: 1})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+
+	_, err = New(eng, tok, Config{ModelName: "tiny", ContextLen: 128})
+	if err == nil {
+		t.Fatal("New accepted a ContextLen longer than the model's window")
+	}
+	for _, want := range []string{"ContextLen", "128", "64", "window"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %q", err, want)
+		}
+	}
+
+	// The boundary is legal: a server at exactly the model's window still builds.
+	if _, err := New(eng, tok, Config{ModelName: "tiny", ContextLen: 64}); err != nil {
+		t.Errorf("New rejected ContextLen equal to the model's 64-token window: %v", err)
+	}
+}
+
 // TestPromptExactlyFillingTheContextIsRefused pins the eq part of the context bound.
 //
 // generate refuses `len(promptTokens) >= s.cfg.ContextLen`, and the asymmetry with the clamp

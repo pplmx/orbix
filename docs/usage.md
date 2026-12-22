@@ -233,8 +233,10 @@ implemented now, and the model's own template is what renders it:
   JSON object are left in the text rather than passed on: a parser that guessed would hand a
   client a value that fails in its own code, far from the response.
 - A conversation's `tool_calls` on an assistant turn and its `role: "tool"` results are rendered
-  back, so a multi-turn exchange works. `tool_call_id` is checked against the ids the conversation
-  actually declared.
+  back, so a multi-turn exchange works. `tool_call_id` is checked against the ids declared on an
+  **earlier** assistant turn: a result placed before the call it answers is refused with
+  `invalid_value` on `messages[i].tool_call_id`, because the model would read an answer to a call
+  it has not seen yet.
 - Streaming holds back exactly the bytes that could still become a call, so a streamed reply never
   shows the marker or the JSON as content; the parsed call arrives on the terminal chunk. The ends
   of the prose are the one place the two transports do not agree: the non-streaming body trims the

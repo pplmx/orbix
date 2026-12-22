@@ -674,6 +674,28 @@ func TestCheckToolMessages(t *testing.T) {
 			t.Errorf("a result without a call id was refused: %v", err)
 		}
 	})
+
+	// The check is order-sensitive: "earlier" in the message means earlier in the
+	// conversation. A result before the assistant turn that declared its call is refused,
+	// because the model would read an answer to a call it has not seen yet.
+	t.Run("a result before the call is refused", func(t *testing.T) {
+		msgs := append(withCall()[:1:1], chatMessage{Role: "tool", Content: "x", ToolCallID: "call_1"})
+		msgs = append(msgs, withCall()[1])
+		_, err := checkToolMessages(msgs)
+		if err == nil {
+			t.Fatal("a tool result placed before its call was accepted")
+		}
+		var pe *paramError
+		if !errors.As(err, &pe) {
+			t.Fatalf("error %v is not a paramError", err)
+		}
+		if pe.param != "messages[1].tool_call_id" {
+			t.Errorf("param = %q, want messages[1].tool_call_id", pe.param)
+		}
+		if !strings.Contains(pe.message, "no earlier assistant turn declared") {
+			t.Errorf("message %q does not say the call was not declared earlier", pe.message)
+		}
+	})
 }
 
 // TestResolveToolCallMessages pins the decoding of a message's tool_calls and the argument shapes.

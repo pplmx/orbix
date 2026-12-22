@@ -239,14 +239,16 @@ func checkToolChoice(raw json.RawMessage, tools []toolRequest) (toolChoice, erro
 // content, or a tool_call_id naming a call the conversation never made -- the model would read a
 // result for a call it cannot see.
 func checkToolMessages(msgs []chatMessage) ([]engine.Turn, error) {
+	// Calls are added as the conversation is walked, so a result can only name a call
+	// declared on an earlier assistant turn -- what the refusal message promises. Pre-
+	// collecting every id let a result placed before its call pass, and the model would
+	// then read an answer to a question that had not been asked yet.
 	calls := make(map[string]bool)
-	for _, m := range msgs {
+	turns := make([]engine.Turn, len(msgs))
+	for i, m := range msgs {
 		for _, c := range m.parsedToolCalls {
 			calls[c.ID] = true
 		}
-	}
-	turns := make([]engine.Turn, len(msgs))
-	for i, m := range msgs {
 		turn := engine.Turn{Role: m.Role, Text: string(m.Content)}
 		for _, c := range m.parsedToolCalls {
 			turn.ToolCalls = append(turn.ToolCalls, engine.ToolCall{

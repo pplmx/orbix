@@ -233,10 +233,22 @@ func New(eng *engine.Engine, tok *tokenize.Tokenizer, cfg Config) (*Server, erro
 	if cfg.ModelName == "" {
 		cfg.ModelName = "orbix"
 	}
-	if cfg.MaxTokens <= 0 {
+	// Zero means "use the default" for both fields, but a negative value is a caller
+	// mistake rather than a request for the default: the same substitution this package
+	// refuses for the sampling knobs and for command-line flags. Left as <= 0, a negative
+	// MaxTokens became 256 and a negative ContextLen became the model's window, so the
+	// builder silently served a different configuration than the one passed in.
+	if cfg.MaxTokens < 0 {
+		return nil, fmt.Errorf("server: MaxTokens = %d must not be negative (0 means 256)", cfg.MaxTokens)
+	}
+	if cfg.ContextLen < 0 {
+		return nil, fmt.Errorf("server: ContextLen = %d must not be negative (0 means the "+
+			"model's window)", cfg.ContextLen)
+	}
+	if cfg.MaxTokens == 0 {
 		cfg.MaxTokens = 256
 	}
-	if cfg.ContextLen <= 0 {
+	if cfg.ContextLen == 0 {
 		cfg.ContextLen = eng.Model().Config().ContextLen
 	}
 	// The guard settings are validated here rather than trusted from the caller: a negative

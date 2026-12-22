@@ -603,6 +603,8 @@ func TestGuardConfigIsValidated(t *testing.T) {
 		{"burst without rate", Config{RateBurst: 4}, "RateBurst"},
 		{"negative timeout", Config{RequestTimeout: -time.Second}, "RequestTimeout"},
 		{"empty key", Config{APIKeys: []string{"ok", ""}}, "APIKeys"},
+		{"negative max tokens", Config{MaxTokens: -5}, "MaxTokens"},
+		{"negative context length", Config{ContextLen: -5}, "ContextLen"},
 		{"negative temperature", Config{Temperature: -0.5}, "Temperature"},
 		{"NaN temperature", Config{Temperature: math.NaN()}, "Temperature"},
 		{"infinite temperature", Config{Temperature: math.Inf(1)}, "Temperature"},

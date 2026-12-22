@@ -6394,6 +6394,39 @@ func TestNewDefaultsAnEmptyConfig(t *testing.T) {
 	}
 }
 
+// TestNewRejectsNegativeMaxTokensAndContextLen pins the refusal and the values it names.
+//
+// New used to read both fields with `<= 0`, so a negative MaxTokens silently became the
+// 256-token default and a negative ContextLen silently became the model's window. The same
+// mistake is refused for the command-line flags, and an embedded caller got no such refusal:
+// the builder had to say which field it could not accept and what was wrong with it.
+func TestNewRejectsNegativeMaxTokensAndContextLen(t *testing.T) {
+	srv, tok := newTestServer(t)
+	cases := []struct {
+		name string
+		cfg  Config
+		want []string
+	}{
+		{"negative MaxTokens", Config{MaxTokens: -5},
+			[]string{"MaxTokens", "-5", "256"}},
+		{"negative ContextLen", Config{ContextLen: -5},
+			[]string{"ContextLen", "-5", "window"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := New(srv.eng, tok, c.cfg)
+			if err == nil {
+				t.Fatalf("New accepted %+v", c.cfg)
+			}
+			for _, want := range c.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not name %q", err, want)
+				}
+			}
+		})
+	}
+}
+
 // TestPromptExactlyFillingTheContextIsRefused pins the eq part of the context bound.
 //
 // generate refuses `len(promptTokens) >= s.cfg.ContextLen`, and the asymmetry with the clamp

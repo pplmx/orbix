@@ -356,6 +356,59 @@ func TestEmbeddingsSingleTokenArrayRefusals(t *testing.T) {
 	}
 }
 
+// TestEmbeddingsNestedTokenArrayRefusesNull pins the same literal check for the nested form.
+//
+// encoding/json decodes JSON null into 0 for an int32 destination, so a nested array like
+// `[[null]]` used to be accepted and embedded with token id 0 -- a vector from an id the caller
+// never sent. Non-integer entries must be invalid_type and name the entry and element, and the
+// nested form must still reject the vocabulary boundary.
+func TestEmbeddingsNestedTokenArrayRefusesNull(t *testing.T) {
+	srv, _ := newTestServer(t)
+	v := srv.eng.Model().Config().VocabSize
+	cases := []struct {
+		name  string
+		body  string
+		code  string
+		wants []string
+	}{
+		{"null only", `{"input": [[null]]}`, "invalid_type",
+			[]string{"entry 0", "token 0", "integer token id"}},
+		{"null after ids", `{"input": [[1, null]]}`, "invalid_type",
+			[]string{"entry 0", "token 1", "integer token id"}},
+		{"null in second entry", `{"input": [[1], [2, null]]}`, "invalid_type",
+			[]string{"entry 1", "token 1", "integer token id"}},
+		{"fractional", `{"input": [[1.5]]}`, "invalid_type",
+			[]string{"entry 0", "token 0", "integer token id"}},
+		{"string", `{"input": [[1, "two"]]}`, "invalid_type",
+			[]string{"entry 0", "token 1", "integer token id"}},
+		{"vocabulary size", fmt.Sprintf(`{"input": [[0, %d]]}`, v), "invalid_value",
+			[]string{"outside the vocabulary", fmt.Sprintf("(%d)", v)}},
+		{"negative id", `{"input": [[-1]]}`, "invalid_value",
+			[]string{"outside the vocabulary", "token id -1"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			w := embedRequest(t, srv, c.body)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body: %s", w.Code, w.Body.String())
+			}
+			body := decodeBody[errorBody](t, w.Result())
+			if body.Error.Code != c.code {
+				t.Errorf("code = %q, want %q (message %q)", body.Error.Code, c.code,
+					body.Error.Message)
+			}
+			if body.Error.Param != "input" {
+				t.Errorf("param = %q, want input", body.Error.Param)
+			}
+			for _, want := range c.wants {
+				if !strings.Contains(body.Error.Message, want) {
+					t.Errorf("message %q does not contain %q", body.Error.Message, want)
+				}
+			}
+		})
+	}
+}
+
 // TestEmbeddingsRefusals walks the request errors.
 //
 // Every case names the member at fault, because a client that has to guess which of several inputs

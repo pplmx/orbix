@@ -242,8 +242,13 @@ func (s *Server) embeddingInputs(raw json.RawMessage) (texts []string, tokens []
 			texts = append(texts, one)
 			continue
 		}
-		var seq []int32
-		if err := json.Unmarshal(entry, &seq); err != nil {
+		// Decode the inner array element by element instead of straight into []int32:
+		// encoding/json maps JSON null to the zero value for an integer destination, so a
+		// null inside a token array used to become token 0 and produce a vector from ids the
+		// caller never sent. Every entry must be an integer literal, the same rule the flat
+		// form applies.
+		var rawIDs []json.RawMessage
+		if err := json.Unmarshal(entry, &rawIDs); err != nil {
 			return nil, nil, newParamError("input", "invalid_type",
 				"input entry %d is neither a string nor an array of token ids", i)
 		}
@@ -251,9 +256,18 @@ func (s *Server) embeddingInputs(raw json.RawMessage) (texts []string, tokens []
 			return nil, nil, newParamError("input", "invalid_type",
 				"input mixes strings and token arrays (entry %d is a token array)", i)
 		}
-		if len(seq) == 0 {
+		if len(rawIDs) == 0 {
 			return nil, nil, newParamError("input", "invalid_value",
 				"input entry %d is an empty token array; it has no vector", i)
+		}
+		seq := make([]int32, 0, len(rawIDs))
+		for j, rawID := range rawIDs {
+			id, ok := decodeEmbeddingTokenID(rawID)
+			if !ok {
+				return nil, nil, newParamError("input", "invalid_type",
+					"input entry %d token %d is not an integer token id", i, j)
+			}
+			seq = append(seq, id)
 		}
 		if err := s.validateEmbeddingTokens(fmt.Sprintf("input entry %d", i), seq); err != nil {
 			return nil, nil, err

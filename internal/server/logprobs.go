@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/pplmx/orbix/internal/engine"
 )
@@ -428,10 +429,62 @@ func shownLogprobTokens(described []logprobText, text string, calls []toolCall, 
 	// `<= len(described)` is the same function: when keep equals the length, `described[:keep]`
 	// is the whole slice, which is what the return below hands back. The comparison is `<`
 	// because "the budget cut something" is the question being asked.
-	if keep, _ := keptTokens(described, renderedCovering(described, len(text))); keep < len(described) {
+	if keep, _ := keptTokens(described, renderedCovering(described, renderedPrefixRawBytes(described, text))); keep < len(described) {
 		return described[:keep]
 	}
 	return described
+}
+
+// renderedPrefixRawBytes returns how many raw bytes of the described entries produce the first
+// len(text) bytes of the rendered reply.
+//
+// text is a prefix of the reply DecodeCompletion renders, but len(text) counts rendered bytes:
+// an invalid byte renders as the three bytes of U+FFFD. Passing that length as a raw-byte budget
+// walked past the cut and kept entries describing text the response cut away -- measured on
+// " a\xef b" with stop " ", whose blocking body listed the cut " " and "b" entries beside the
+// text "a\uFFFD". Walking the raw bytes with the tokenizer's rendering rules (an invalid run
+// collapses to one replacement character, as strings.ToValidUTF8 does) maps the cut back to the
+// raw boundary the described entries are measured in.
+func renderedPrefixRawBytes(described []logprobText, text string) int {
+	if text == "" {
+		return 0
+	}
+	var raw []byte
+	for _, d := range described {
+		raw = append(raw, d.raw...)
+	}
+	want := len(text)
+	rendered, at := 0, 0
+	for at < len(raw) && rendered < want {
+		if raw[at] < utf8.RuneSelf {
+			rendered++
+			at++
+			continue
+		}
+		r, size := utf8.DecodeRune(raw[at:])
+		if r == utf8.RuneError && size == 1 {
+			start := at
+			for at < len(raw) {
+				r2, s2 := utf8.DecodeRune(raw[at:])
+				if r2 != utf8.RuneError || s2 != 1 {
+					break
+				}
+				at++
+			}
+			if rendered+len("\uFFFD") > want {
+				at = start
+				break
+			}
+			rendered += len("\uFFFD")
+			continue
+		}
+		if rendered+size > want {
+			break
+		}
+		rendered += size
+		at += size
+	}
+	return at
 }
 
 // heldToken is one described token waiting for the streaming tool gate to decide whether its bytes

@@ -345,6 +345,15 @@ straddling entry's full rendered length, so the blocking body kept it while the 
 Measured with `stop: "e"` over a spaced reply cut to `"S'XirlEdi tim"`, the blocking body still
 listed the trailing `" time"` entry; both transports now report the same list without it.
 
+The budget passed to that conversion counts rendered bytes, and a stop cut on a reply containing
+an invalid byte has to map back to raw bytes before it measures the entries. Reply `" a\xef b"`
+decodes to `"a\uFFFD b"` (six rendered bytes from five raw: the `\xef` token is one byte rendering
+as three); with stop `" "` the text cuts to `"a\uFFFD"` (four rendered bytes), but using four as a
+raw-byte budget covered the cut `" "` token and reached `"b"` as well, so the blocking body kept
+entries for text the response no longer showed. `renderedPrefixRawBytes` walks the raw bytes with
+the tokenizer's rendering rules (an invalid run collapses to one U+FFFD) to find the raw boundary,
+and both the blocking filter and `best_of`'s `shownTokens` use it.
+
 The closing bytes of `response_format: {"type": "json_object"}` are synthesized rather than
 generated and have no logprob entry. They are also not part of the text the list is filtered
 against: with `stop: "u"` the generated `"true"` is cut to `"tr"` and closes back to `"true"`, and

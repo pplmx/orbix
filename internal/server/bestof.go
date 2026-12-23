@@ -104,7 +104,7 @@ func (s *Server) shownTokens(c *choiceResult, p generateParams) int {
 	// So the budget is converted: walk the entries until their raw bytes reach the retained length,
 	// and hand keptTokens how many rendered bytes those entries cover. A reply that was not cut
 	// converts to the whole sum, and one that was converts to the entries that survived the cut.
-	keep, _ := keptTokens(described, renderedCovering(described, len(text)))
+	keep, _ := keptTokens(described, renderedCovering(described, renderedPrefixRawBytes(described, text)))
 	return keep
 }
 

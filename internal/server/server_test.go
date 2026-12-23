@@ -11859,6 +11859,118 @@ func TestLogprobsDropTheTokenStraddlingAStopCutOnBothTransports(t *testing.T) {
 	}
 }
 
+// TestStopCutBudgetCountsRenderedBytesNotRawBytes covers the unit of the stop-cut budget when
+// the reply contains an invalid byte.
+//
+// Reply " a\xef b" decodes to "a\uFFFD b" (4 + 2 = 6 bytes of rendered text for 5 raw bytes: the
+// \xef token is one byte rendering as the three-byte U+FFFD). With stop " " the text is cut to
+// "a\uFFFD" (4 rendered bytes), but passing len(text)=4 as a raw-byte budget covered entries
+// through the " " token and stopped before "b" -- five raw bytes were needed for four rendered
+// bytes -- so the blocking body kept the cut " " and "b" entries beside text that no longer
+// contained them. The budget is now mapped from rendered bytes back to raw bytes.
+func TestStopCutBudgetCountsRenderedBytesNotRawBytes(t *testing.T) {
+	srv, tok := newTestServerModel(t, gguftest.Model{NoEOS: true, ContextLen: 256, NoBytes: false})
+	ids := tok.Encode(" a\xef b", false)
+	samples := make([]sampledToken, len(ids))
+	for i, id := range ids {
+		samples[i] = sampledToken{id: id, logprob: -1}
+	}
+	for _, chat := range []bool{false, true} {
+		p := generateParams{chat: chat, responseID: "x", logprobs: true, stop: []string{" "}}
+		obj := srv.choiceObject(&choiceResult{out: ids, samples: samples, reason: "length"}, 0, p)
+		raw, _ := json.Marshal(obj)
+		var blockText string
+		var blockTokens []string
+		if chat {
+			var blk struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+				Logprobs *struct {
+					Content []struct {
+						Token string `json:"token"`
+					} `json:"content"`
+				} `json:"logprobs"`
+			}
+			if err := json.Unmarshal(raw, &blk); err != nil {
+				t.Fatalf("decode blocking chat: %v", err)
+			}
+			blockText = blk.Message.Content
+			if blk.Logprobs != nil {
+				for _, e := range blk.Logprobs.Content {
+					blockTokens = append(blockTokens, e.Token)
+				}
+			}
+		} else {
+			var blk struct {
+				Text     string `json:"text"`
+				Logprobs *struct {
+					Tokens []string `json:"tokens"`
+				} `json:"logprobs"`
+			}
+			if err := json.Unmarshal(raw, &blk); err != nil {
+				t.Fatalf("decode blocking completion: %v", err)
+			}
+			blockText = blk.Text
+			if blk.Logprobs != nil {
+				blockTokens = blk.Logprobs.Tokens
+			}
+		}
+		if blockText != "a\uFFFD" {
+			t.Fatalf("chat=%v: blocking text = %q, the fixture no longer produces the cut "+
+				"this test needs", chat, blockText)
+		}
+		wantTokens := []string{"", "a", "\uFFFD"}
+		if !slices.Equal(blockTokens, wantTokens) {
+			t.Errorf("chat=%v: blocking tokens %q, want %q: the budget must stop where the "+
+				"rendered text stops, not where its byte count lands among raw bytes",
+				chat, blockTokens, wantTokens)
+		}
+		ch := make(chan engine.Event, len(ids)+1)
+		for i, id := range ids {
+			ch <- engine.Event{Token: id, HasToken: true, HasLogprob: true,
+				Logprob: samples[i].logprob}
+		}
+		ch <- engine.Event{Done: true, FinishReason: "length"}
+		close(ch)
+		var text strings.Builder
+		var streamed []string
+		if _, _, ok := srv.streamOneChoice(ch, 0, p, func(it streamItem) bool {
+			text.WriteString(it.delta)
+			if it.logprobs != nil {
+				r, _ := json.Marshal(it.logprobs)
+				if chat {
+					var lp struct {
+						Content []struct {
+							Token string `json:"token"`
+						} `json:"content"`
+					}
+					_ = json.Unmarshal(r, &lp)
+					for _, e := range lp.Content {
+						streamed = append(streamed, e.Token)
+					}
+				} else {
+					var lp struct {
+						Tokens []string `json:"tokens"`
+					}
+					_ = json.Unmarshal(r, &lp)
+					streamed = append(streamed, lp.Tokens...)
+				}
+			}
+			return true
+		}); !ok {
+			t.Fatal("streamOneChoice reported a failed write")
+		}
+		if text.String() != blockText {
+			t.Errorf("chat=%v: streamed text %q, blocking %q", chat, text.String(), blockText)
+		}
+		if fmt.Sprint(streamed) != fmt.Sprint(blockTokens) {
+			t.Errorf("chat=%v: streamed tokens %q, blocking %q", chat, streamed, blockTokens)
+		}
+	}
+}
+
+// TestModelObjectFields covers the three fields of a model entry that no test read.
 // TestModelObjectFields covers the three fields of a model entry that no test read.
 //
 // TestModelsAndHealth decodes only object and data[].id, so created, owned_by and the entry's own

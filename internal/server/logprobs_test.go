@@ -284,6 +284,41 @@ func TestRenderedCoveringConvertsUnitsAtAnEntryBoundary(t *testing.T) {
 	}
 }
 
+// TestRenderedPrefixRawBytesMapsARenderedCutToARawBoundary covers the inverse conversion the
+// stop-cut budget needs when the reply contains invalid bytes.
+//
+// strings.ToValidUTF8 collapses a run of invalid bytes into one U+FFFD (three bytes), so the
+// rendered length and the raw length disagree by an amount the walk has to recover from the
+// bytes themselves rather than from arithmetic. A cut ending in the middle of a rendered rune
+// cannot come from a stop string (those match whole strings), but the walk still has to stop
+// before the run it cannot finish.
+func TestRenderedPrefixRawBytesMapsARenderedCutToARawBoundary(t *testing.T) {
+	described := []logprobText{
+		{text: "\uFFFD", raw: []byte{0xef}},
+		{text: "ab", raw: []byte("ab")},
+		{text: "\uFFFD", raw: []byte{0xe4, 0xb8}},
+	}
+	// Rendered: U+FFFD (3) + "ab" (2) + U+FFFD (3) = 8 bytes from 5 raw bytes.
+	cases := []struct {
+		text string
+		want int
+	}{
+		{"", 0},
+		{"\uFFFD", 1},
+		{"\uFFFDab", 3},
+		{"\uFFFDab\uFFFD", 5},
+		// Two bytes short of the last replacement character: the run renders as one U+FFFD
+		// only when its last byte arrives, so a cut inside it covers none of its raw bytes.
+		{"\uFFFDab\uFFFD"[:7], 3},
+	}
+	for _, c := range cases {
+		if got := renderedPrefixRawBytes(described, c.text); got != c.want {
+			t.Errorf("renderedPrefixRawBytes(%q) = %d raw bytes, want %d", c.text, got, c.want)
+		}
+	}
+}
+
+// TestDescribeStreamedTokenHandlesATokenWithNoBytes covers the empty-piece shape.
 // TestDescribeStreamedTokenHandlesATokenWithNoBytes covers the empty-piece shape.
 //
 // describeStreamedToken's first-token rule reads raw[0] after checking the length, and the length

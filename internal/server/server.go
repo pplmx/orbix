@@ -3086,7 +3086,14 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 				reason = "stop"
 			}
 		} else if release != "" {
-			if !write(release, nil, 0) {
+			// The decoder's flushed tail can be the first text after tokens the stop gate was
+			// still holding: a stop list whose strings only begin with the held text ("a中"
+			// against the reply " a\xef") releases them here rather than in the loop. Their
+			// descriptions go out with the released text, or the entry for the held "a" is
+			// dropped while the blocking body reports it.
+			run, offset := heldUpTo(stopHeld, len(release))
+			stopHeld = nil
+			if !write(release, run, offset) {
 				return generated, cancelled, false
 			}
 		}

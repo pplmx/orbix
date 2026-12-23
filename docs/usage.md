@@ -371,6 +371,12 @@ offsets, so the streamed list keeps the blocking order: with reply `"a\xefb"` an
 the streamed entries used to be `["\uFFFD", "a", "b"]` (offsets `[1, 0, 1]`) while the blocking
 body reported `["a", "\uFFFD", "b"]` at `[0, 1, 4]`; both now match.
 
+A token whose text waits in the stop gate until the decoder's flushed tail also keeps its entry.
+With reply `" a\xef"` and stop `["a中"]`, the `" a"` entry is held while the stop could still
+begin with it; the tail `"a\uFFFD"` matches nothing and is released, and the held entries wholly
+inside that released text go out with it. The streamed list used to skip the `"a"` entry
+(`["", "\uFFFD"]` against the blocking body's `["", "a", "\uFFFD"]`).
+
 The number of leading spaces `describeTokens` removes is counted from the leading spaces
 themselves, not from `len(pieces) - len(content)`. The latter broke whenever a piece was not valid
 UTF-8 on its own: an invalid byte renders as a three-byte `U+FFFD`, so the content can be longer

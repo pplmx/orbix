@@ -4921,6 +4921,72 @@ func TestStopMatchDropsDeferredEmptyLogprobEntries(t *testing.T) {
 	}
 }
 
+// TestFlushedTailReleasesStopHeldLogprobs covers a stop list that holds a token until the
+// decoder's Flush tail arrives without completing a match.
+//
+// Reply " a\xef" encodes as [space, " a", 0xef]; the 0xef token renders only when Flush runs, so
+// the " a" token's logprob entry waits in stopHeld while stop ["a中"] could still begin with it.
+// When Flush returns "a\uFFFD" the gate finds no match and releases that text (the no-match
+// branch), but the held entry was dropped: the blocking body reported ["", "a", "\uFFFD"] and the
+// stream reported ["", "\uFFFD"]. The no-match branch now releases the entries wholly inside the
+// flushed text with it.
+func TestFlushedTailReleasesStopHeldLogprobs(t *testing.T) {
+	srv, tok := newTestServerModel(t, gguftest.Model{NoEOS: true, ContextLen: 256, NoBytes: false})
+	ids := tok.Encode(" a\xef", false)
+	samples := make([]sampledToken, len(ids))
+	for i, id := range ids {
+		samples[i] = sampledToken{id: id, logprob: -1}
+	}
+	p := generateParams{chat: false, responseID: "cmpl-flush-held", logprobs: true,
+		stop: []string{"a中"}}
+	obj := srv.choiceObject(&choiceResult{out: ids, samples: samples, reason: "length"}, 0, p)
+	raw, _ := json.Marshal(obj)
+	var block struct {
+		Text     string `json:"text"`
+		Logprobs *struct {
+			Tokens []string `json:"tokens"`
+		} `json:"logprobs"`
+	}
+	if err := json.Unmarshal(raw, &block); err != nil {
+		t.Fatalf("decode blocking: %v", err)
+	}
+	if block.Text != "a\uFFFD" {
+		t.Fatalf("blocking text = %q, the fixture no longer produces the flushed tail this "+
+			"test needs", block.Text)
+	}
+	ch := make(chan engine.Event, len(ids)+1)
+	for i, id := range ids {
+		ch <- engine.Event{Token: id, HasToken: true, HasLogprob: true,
+			Logprob: samples[i].logprob}
+	}
+	ch <- engine.Event{Done: true, FinishReason: "length"}
+	close(ch)
+	var text strings.Builder
+	var streamed []string
+	if _, _, ok := srv.streamOneChoice(ch, 0, p, func(it streamItem) bool {
+		text.WriteString(it.delta)
+		if it.logprobs != nil {
+			r, _ := json.Marshal(it.logprobs)
+			var lp struct {
+				Tokens []string `json:"tokens"`
+			}
+			if err := json.Unmarshal(r, &lp); err == nil {
+				streamed = append(streamed, lp.Tokens...)
+			}
+		}
+		return true
+	}); !ok {
+		t.Fatal("streamOneChoice reported a failed write")
+	}
+	if text.String() != block.Text {
+		t.Errorf("streamed text %q, blocking %q", text.String(), block.Text)
+	}
+	if fmt.Sprint(streamed) != fmt.Sprint(block.Logprobs.Tokens) {
+		t.Errorf("streamed tokens %q, blocking %q: the flushed tail must release the entries "+
+			"held for the text it contains", streamed, block.Logprobs.Tokens)
+	}
+}
+
 // TestStreamedEntriesKeepTheirTokenOrderAroundAnEmptyEntry covers the order of logprob entries
 // when a token renders no text and the stop gate releases the visible text around it.
 //

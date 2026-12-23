@@ -540,29 +540,40 @@ func mergeEmptyEntries(held []heldToken, described []logprobText, offset int) ([
 		at += len(d.text)
 	}
 	out := make([]logprobText, 0, len(described)+len(held))
-	first := offset
-	hi := 0
-	for i, d := range described {
-		for hi < len(held) && held[hi].offset <= starts[i] {
-			for _, hd := range held[hi].described {
-				if len(out) == 0 {
-					first = min(first, held[hi].offset)
-				}
-				out = append(out, hd)
-			}
-			hi++
-		}
-		out = append(out, d)
-	}
-	for ; hi < len(held); hi++ {
-		for _, hd := range held[hi].described {
-			if len(out) == 0 {
-				first = min(first, held[hi].offset)
+	// start is where the chunk's first entry sits. A chunk carrying only deferred entries has
+	// no described run to take an offset from -- the Flush tail calls write with offset 0 --
+	// so the first held entry's own offset is the start. Measuring from the caller's 0 instead
+	// put the replacement character of "a\xef" at offset 0 where the blocking body reports 1.
+	start := offset
+	haveStart := false
+	appendHeld := func(h heldToken) {
+		for _, hd := range h.described {
+			if !haveStart {
+				start = h.offset
+				haveStart = true
 			}
 			out = append(out, hd)
 		}
 	}
-	return out, min(offset, first)
+	hi := 0
+	for i, d := range described {
+		for hi < len(held) && held[hi].offset <= starts[i] {
+			appendHeld(held[hi])
+			hi++
+		}
+		if !haveStart {
+			start = starts[i]
+			haveStart = true
+		}
+		out = append(out, d)
+	}
+	for ; hi < len(held); hi++ {
+		appendHeld(held[hi])
+	}
+	if !haveStart {
+		start = offset
+	}
+	return out, start
 }
 
 // appendHeld prepends the token descriptions the gate was holding to the one it just released.

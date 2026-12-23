@@ -4987,6 +4987,84 @@ func TestFlushedTailReleasesStopHeldLogprobs(t *testing.T) {
 	}
 }
 
+// TestDeferredEntriesStartTheChunkAtTheirOwnOffset covers the text_offset of a chunk that
+// carries only deferred empty-text entries.
+//
+// The Flush tail path writes with offset 0 because a tail chunk normally starts the reply's
+// next run; when deferred entries ride with it, the first entry's own token offset is where
+// the chunk starts. Reply "a\xef" with no stop reports the \xef entry at offset 1 in the
+// blocking body, while mergeEmptyEntries returned the caller's 0 as the chunk start and the
+// streamed offset came back 0. Reply " a\xef" with an unmatched stop showed the same.
+func TestDeferredEntriesStartTheChunkAtTheirOwnOffset(t *testing.T) {
+	srv, tok := newTestServerModel(t, gguftest.Model{NoEOS: true, ContextLen: 256, NoBytes: false})
+	for _, sc := range []struct {
+		reply string
+		stop  []string
+	}{
+		{"a\xef", nil},
+		{" a\xef", []string{"zzz"}},
+	} {
+		ids := tok.Encode(sc.reply, false)
+		samples := make([]sampledToken, len(ids))
+		for i, id := range ids {
+			samples[i] = sampledToken{id: id, logprob: -1}
+		}
+		p := generateParams{chat: false, responseID: "x", logprobs: true, stop: sc.stop}
+		obj := srv.choiceObject(&choiceResult{out: ids, samples: samples, reason: "length"}, 0, p)
+		raw, _ := json.Marshal(obj)
+		var block struct {
+			Text     string `json:"text"`
+			Logprobs *struct {
+				Tokens  []string `json:"tokens"`
+				Offsets []int    `json:"text_offset"`
+			} `json:"logprobs"`
+		}
+		if err := json.Unmarshal(raw, &block); err != nil {
+			t.Fatalf("decode blocking: %v", err)
+		}
+		ch := make(chan engine.Event, len(ids)+1)
+		for i, id := range ids {
+			ch <- engine.Event{Token: id, HasToken: true, HasLogprob: true,
+				Logprob: samples[i].logprob}
+		}
+		ch <- engine.Event{Done: true, FinishReason: "length"}
+		close(ch)
+		var text strings.Builder
+		var tokens []string
+		var offsets []int
+		if _, _, ok := srv.streamOneChoice(ch, 0, p, func(it streamItem) bool {
+			text.WriteString(it.delta)
+			if it.logprobs != nil {
+				r, _ := json.Marshal(it.logprobs)
+				var lp struct {
+					Tokens  []string `json:"tokens"`
+					Offsets []int    `json:"text_offset"`
+				}
+				if err := json.Unmarshal(r, &lp); err == nil {
+					tokens = append(tokens, lp.Tokens...)
+					offsets = append(offsets, lp.Offsets...)
+				}
+			}
+			return true
+		}); !ok {
+			t.Fatal("streamOneChoice reported a failed write")
+		}
+		if text.String() != block.Text {
+			t.Errorf("reply %q stop %v: streamed text %q, blocking %q",
+				sc.reply, sc.stop, text.String(), block.Text)
+		}
+		if fmt.Sprint(tokens) != fmt.Sprint(block.Logprobs.Tokens) {
+			t.Errorf("reply %q stop %v: streamed tokens %q, blocking %q",
+				sc.reply, sc.stop, tokens, block.Logprobs.Tokens)
+		}
+		if fmt.Sprint(offsets) != fmt.Sprint(block.Logprobs.Offsets) {
+			t.Errorf("reply %q stop %v: streamed offsets %v, blocking %v",
+				sc.reply, sc.stop, offsets, block.Logprobs.Offsets)
+		}
+	}
+}
+
+// TestStreamedEntriesKeepTheirTokenOrderAroundAnEmptyEntry covers the order of logprob entries
 // TestStreamedEntriesKeepTheirTokenOrderAroundAnEmptyEntry covers the order of logprob entries
 // when a token renders no text and the stop gate releases the visible text around it.
 //

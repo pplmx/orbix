@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/pplmx/orbix/internal/engine"
+	"github.com/pplmx/orbix/internal/gguftest"
 )
 
 // TestParseToolCalls is the unit behind the response half: what counts as a call, and what does
@@ -1827,6 +1828,61 @@ func TestLogprobsDescribeTheTextTheResponseShows(t *testing.T) {
 	}
 }
 
+// TestLogprobsInSpansCountRawBytesNotRenderedBytes covers a parsed tool call beside a character
+// that spans several tokens of a byte-level vocabulary.
+//
+// Reply "中<tool_call>{\"name\": \"f\"}</tool_call>" renders "中" from three byte tokens. The
+// parser reports prose spans in rendered byte offsets ([0,3)), while each entry is measured by its
+// own raw bytes (one byte each, rendering as a 3-byte U+FFFD on its own). Counting len(d.text)
+// against the span dropped the second and third tokens of "中", so the blocking body reported
+// ["", "\uFFFD"] joining to "\uFFFD" against a content of "中" while the streamed body reported
+// all four entries. The same shape used to make the blocking list shorter than the text it
+// describes; the span boundaries are now mapped to raw bytes first.
+func TestLogprobsInSpansCountRawBytesNotRenderedBytes(t *testing.T) {
+	srv, tok := newTestServerModel(t, gguftest.Model{NoEOS: true, ContextLen: 256, NoBytes: false})
+	reply := "中<tool_call>{\"name\": \"f\"}</tool_call>"
+	ids := tok.Encode(reply, false)
+	samples := make([]sampledToken, len(ids))
+	for i, id := range ids {
+		samples[i] = sampledToken{id: id, logprob: -1}
+	}
+	p := generateParams{chat: true, responseID: "chatcmpl-spans", logprobs: true,
+		tools: []engine.ToolSpec{{Name: "f"}}}
+	obj := srv.choiceObject(&choiceResult{out: ids, samples: samples, reason: "stop"}, 0, p)
+	msg, ok := obj["message"].(map[string]any)
+	if !ok {
+		t.Fatalf("no message object: %v", obj["message"])
+	}
+	content, _ := msg["content"].(string)
+	if content != "中" {
+		t.Fatalf("message.content = %q, want the prose %q", content, "中")
+	}
+	entries := decodedLogprobEntries(t, obj["logprobs"])
+	// The three tokens of "中" and the leading empty entry must all be present: an entry that
+	// renders on its own as U+FFFD is still one byte of the character. The old span walk compared
+	// rendered lengths to the rendered span and kept only ["", "\uFFFD"].
+	if len(entries) != 4 {
+		t.Errorf("blocking entries %q: want the four entries of the single prose character", entries)
+	}
+
+	ch := make(chan engine.Event, len(ids)+1)
+	for i, id := range ids {
+		ch <- engine.Event{Token: id, HasToken: true, HasLogprob: true, Logprob: samples[i].logprob}
+	}
+	ch <- engine.Event{Done: true, FinishReason: "stop"}
+	close(ch)
+	var streamed []string
+	srv.streamOneChoice(ch, 0, p, func(it streamItem) bool {
+		streamed = append(streamed, decodedLogprobEntries(t, it.logprobs)...)
+		return true
+	})
+	if strings.Join(streamed, "|") != strings.Join(entries, "|") {
+		t.Errorf("streamed entries %q, blocking %q; both transports report the same list",
+			streamed, entries)
+	}
+}
+
+// decodedLogprobEntries renders a chat logprobs object's per-token texts, in order.
 // decodedLogprobEntries renders a chat logprobs object's per-token texts, in order.
 func decodedLogprobEntries(t *testing.T, lp any) []string {
 	t.Helper()

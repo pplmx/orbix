@@ -199,7 +199,7 @@ func keptTokens(described []logprobText, retained int) (keep, used int) {
 	return keep, used
 }
 
-// keptTokensInSpans keeps the described entries whose text falls inside one of the given byte
+// keptTokensInSpans keeps the described entries whose bytes fall inside one of the given byte
 // ranges of the reply.
 //
 // This is what a parsed tool call needs and what keptTokens cannot express: removing a call cuts
@@ -210,6 +210,14 @@ func keptTokens(described []logprobText, retained int) (keep, used int) {
 //
 // An entry that straddles a boundary is dropped for the reason keptTokens gives: half its text
 // survived, and neither including it nor including half describes the token the caller can see.
+//
+// The spans are byte offsets into the reply's rendered text, while the entries are measured by
+// their raw bytes. On a vocabulary that splits a character across tokens the two scales differ:
+// three byte tokens each render as a three-byte U+FFFD on their own while the reply shows the one
+// character. Counting len(d.text) against the span dropped two of the three tokens of a character
+// inside the prose (reply "中<tool_call>...</tool_call>" against the streaming list). Mapping each
+// span boundary back to raw bytes first keeps every token of a retained character, the same
+// conversion shownLogprobTokens' budget uses.
 func keptTokensInSpans(described []logprobText, spans []proseSpan) []logprobText {
 	var out []logprobText
 	if len(spans) == 0 {
@@ -217,21 +225,32 @@ func keptTokensInSpans(described []logprobText, spans []proseSpan) []logprobText
 		// the caller sees.
 		return nil
 	}
+	rawSpans := make([]proseSpan, 0, len(spans))
+	for _, sp := range spans {
+		start := renderedBytesRaw(described, sp.start)
+		end := renderedBytesRaw(described, sp.end)
+		if end > start {
+			rawSpans = append(rawSpans, proseSpan{start, end})
+		}
+	}
+	if len(rawSpans) == 0 {
+		return nil
+	}
 	at := 0
 	next := 0
 	for _, d := range described {
 		start := at
-		at += len(d.text)
+		at += len(d.raw)
 		// Skip spans that end before this token starts; they cannot hold any of it.
-		for next < len(spans) && spans[next].end <= start {
+		for next < len(rawSpans) && rawSpans[next].end <= start {
 			next++
 		}
-		if next == len(spans) {
+		if next == len(rawSpans) {
 			break
 		}
 		// The token has to sit wholly inside one span: a token that only partly overlaps was
 		// partly removed by the parse.
-		if start >= spans[next].start && at <= spans[next].end {
+		if start >= rawSpans[next].start && at <= rawSpans[next].end {
 			out = append(out, d)
 		}
 	}
@@ -446,14 +465,20 @@ func shownLogprobTokens(described []logprobText, text string, calls []toolCall, 
 // collapses to one replacement character, as strings.ToValidUTF8 does) maps the cut back to the
 // raw boundary the described entries are measured in.
 func renderedPrefixRawBytes(described []logprobText, text string) int {
-	if text == "" {
+	return renderedBytesRaw(described, len(text))
+}
+
+// renderedBytesRaw returns how many raw bytes of the described entries produce the first want
+// bytes of the rendered reply. A boundary inside a multi-byte rendering stops before that rune, so
+// the result is always a raw offset whose rendering fits within want.
+func renderedBytesRaw(described []logprobText, want int) int {
+	if want <= 0 {
 		return 0
 	}
 	var raw []byte
 	for _, d := range described {
 		raw = append(raw, d.raw...)
 	}
-	want := len(text)
 	rendered, at := 0, 0
 	for at < len(raw) && rendered < want {
 		if raw[at] < utf8.RuneSelf {

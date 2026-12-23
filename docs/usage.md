@@ -345,6 +345,14 @@ straddling entry's full rendered length, so the blocking body kept it while the 
 Measured with `stop: "e"` over a spaced reply cut to `"S'XirlEdi tim"`, the blocking body still
 listed the trailing `" time"` entry; both transports now report the same list without it.
 
+The prose spans that a parsed tool call leaves behind are byte offsets into the reply's rendered
+text, while each logprob entry is measured by its own raw bytes. On a vocabulary that splits a
+character across tokens the two scales differ, so `keptTokensInSpans` now maps each span boundary
+back to raw bytes (`renderedBytesRaw`, the same walk as `renderedPrefixRawBytes`) before selecting
+entries. Reply `"中<tool_call>{\"name\": \"f\"}</tool_call>"` used to report `["", "\uFFFD"]`
+(two of the three byte tokens of `"中"`) on the blocking body against the streamed body's
+`["", "\uFFFD", "\uFFFD", "\uFFFD"]`; both now report all four entries.
+
 The budget passed to that conversion counts rendered bytes, and a stop cut on a reply containing
 an invalid byte has to map back to raw bytes before it measures the entries. Reply `" a\xef b"`
 decodes to `"a\uFFFD b"` (six rendered bytes from five raw: the `\xef` token is one byte rendering

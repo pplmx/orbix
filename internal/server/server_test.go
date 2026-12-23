@@ -4740,6 +4740,83 @@ func TestStreamingLogprobsMatchBlocking(t *testing.T) {
 	}
 }
 
+// TestStreamingEchoLogprobsOffsetsStartAfterThePrompt pins where the streamed text_offset
+// begins when the reply carries the echoed prompt.
+//
+// The blocking body leaves the echoed prompt out of the logprob list and starts its first
+// text_offset at the prompt's length, because the offsets index the text the caller receives.
+// The streaming path started tokenOffset at 0 unconditionally, so echo + logprobs streamed
+// offsets beginning at 0 while the blocking body reported len(prompt). Both now start after the
+// echoed prompt; the generated entries' offsets and the text they describe are compared here
+// for both transports.
+func TestStreamingEchoLogprobsOffsetsStartAfterThePrompt(t *testing.T) {
+	srv, _ := newTestServerModel(t, gguftest.Model{NoEOS: true, ContextLen: 256, NoBytes: true})
+	const prompt = "Once upon a time"
+	const body = `{"prompt": "Once upon a time", "max_tokens": 6, "echo": true,
+		"logprobs": 2, "temperature": 0.7, "seed": 21}`
+	resp := post(t, srv.Handler(), "/v1/completions", body)
+	var block struct {
+		Choices []struct {
+			Text     string `json:"text"`
+			Logprobs *struct {
+				Tokens     []string `json:"tokens"`
+				TextOffset []int    `json:"text_offset"`
+			} `json:"logprobs"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal([]byte(readBody(t, resp)), &block); err != nil {
+		t.Fatalf("decode blocking: %v", err)
+	}
+	choice := block.Choices[0]
+	if choice.Logprobs == nil || len(choice.Logprobs.TextOffset) == 0 {
+		t.Fatal("blocking response has no logprob offsets to compare")
+	}
+	if want := len(prompt); choice.Logprobs.TextOffset[0] != want {
+		t.Fatalf("blocking first text_offset = %d, want %d; the fixture no longer makes the "+
+			"echoed prompt this test needs", choice.Logprobs.TextOffset[0], want)
+	}
+
+	streamed := post(t, srv.Handler(), "/v1/completions",
+		strings.TrimSuffix(body, "}")+`,"stream":true}`)
+	var text strings.Builder
+	var tokens []string
+	var offsets []int
+	if err := eachSSEChunk(streamed.Body, func(chunk []byte) {
+		var c struct {
+			Choices []struct {
+				Text     string `json:"text"`
+				Logprobs *struct {
+					Tokens     []string `json:"tokens"`
+					TextOffset []int    `json:"text_offset"`
+				} `json:"logprobs"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal(chunk, &c); err != nil {
+			t.Fatalf("chunk %s: %v", chunk, err)
+		}
+		for _, ch := range c.Choices {
+			text.WriteString(ch.Text)
+			if ch.Logprobs != nil {
+				tokens = append(tokens, ch.Logprobs.Tokens...)
+				offsets = append(offsets, ch.Logprobs.TextOffset...)
+			}
+		}
+	}); err != nil {
+		t.Fatalf("reading the stream: %v", err)
+	}
+	if text.String() != choice.Text {
+		t.Errorf("streamed text %q, blocking %q", text.String(), choice.Text)
+	}
+	if fmt.Sprint(tokens) != fmt.Sprint(choice.Logprobs.Tokens) {
+		t.Errorf("streamed tokens %v, blocking %v", tokens, choice.Logprobs.Tokens)
+	}
+	if fmt.Sprint(offsets) != fmt.Sprint(choice.Logprobs.TextOffset) {
+		t.Errorf("streamed offsets %v, blocking %v; the echoed prompt takes the first %d bytes",
+			offsets, choice.Logprobs.TextOffset, len(prompt))
+	}
+}
+
+// TestLogprobsCountIsValidated covers the caps, which differ per endpoint because OpenAI's
 // TestLogprobsCountIsValidated covers the caps, which differ per endpoint because OpenAI's
 // schema documents different maxima.
 //

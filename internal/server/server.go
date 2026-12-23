@@ -2737,8 +2737,17 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 	}
 	// tokenOffset is how many bytes of this choice's text the tokens so far have accounted
 	// for. It is the offset a logprob entry reports, and it is tracked separately from sent
-	// because held-back text has an offset before it has been written.
+	// because held-back text has an offset before it has been written. With echo the reply
+	// starts with the prompt, which has no logprob entries of its own, so the first generated
+	// entry's offset is the prompt's length -- the blocking path starts its offsets there too.
 	tokenOffset := 0
+	if p.echo && !p.chat {
+		tokenOffset = len(p.prompt)
+	}
+	// The offset the first generated entry starts at. The leading-space rule applies to the
+	// first generated token that has text, which is the token whose offset still equals this
+	// start (empty-text entries before it leave the offset unchanged).
+	firstOffset := tokenOffset
 	// held collects the described tokens whose text the tool gate is still withholding. It is
 	// empty whenever the gate is not in use, and emptied as soon as the gate releases anything.
 	var held []heldToken
@@ -2879,7 +2888,8 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 			// keep it), so HasLogprob here already implies p.logprobs.
 			if p.logprobs && ev.HasLogprob {
 				// first says whether this is the token the leading-space rule applies to.
-				described := s.describeStreamedToken(ev.Token, text, ev.Logprob, ev.Top, tokenOffset == 0)
+				described := s.describeStreamedToken(ev.Token, text, ev.Logprob, ev.Top,
+					tokenOffset == firstOffset)
 				advance = len(described[0].text)
 				describedToken = described
 			}

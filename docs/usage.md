@@ -351,6 +351,11 @@ against: with `stop: "u"` the generated `"true"` is cut to `"tr"` and closes bac
 the blocking body used to report the stop-cut `"u"` and `"e"` entries beside a reply whose visible
 `"ue"` was closure bytes. Both transports now report the entries of `"tr"` only.
 
+With `echo: true` the echoed prompt is not part of the logprob list, and the offsets of the
+generated entries start at the prompt's byte length on both transports. The streamed path used to
+start them at 0, so the same request reported `[0, 1, 2, ...]` on the stream and
+`[16, 17, 18, ...]` in the blocking body for a 16-byte prompt.
+
 A reply whose text is empty reports no entries on either transport: tokens that render no text
 (a leading space the decoder trims, or a byte fragment of a character) wait in the streamed path
 for the first visible chunk, and are dropped when the reply stays empty. A reply of two space

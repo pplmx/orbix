@@ -469,6 +469,49 @@ func heldUpTo(held []heldToken, n int) ([]logprobText, int) {
 	return out, offset
 }
 
+// mergeEmptyEntries inserts deferred empty-text descriptions into a released run at their
+// token offsets, so an entry for a token that rendered no text keeps the position it has in the
+// reply. Without this the deferred entries were emitted in their own chunks before the run that
+// carried the text around them: stop ["abc"] over "a\xefb" streamed entries ["\uFFFD", "a", "b"]
+// while the blocking body reported ["a", "\uFFFD", "b"].
+func mergeEmptyEntries(held []heldToken, described []logprobText, offset int) ([]logprobText, int) {
+	if len(held) == 0 {
+		return described, offset
+	}
+	// Start offset of each entry in described, computed the way completionLogprobs computes
+	// text_offset: each entry advances by its rendered length.
+	starts := make([]int, len(described))
+	at := offset
+	for i, d := range described {
+		starts[i] = at
+		at += len(d.text)
+	}
+	out := make([]logprobText, 0, len(described)+len(held))
+	first := offset
+	hi := 0
+	for i, d := range described {
+		for hi < len(held) && held[hi].offset <= starts[i] {
+			for _, hd := range held[hi].described {
+				if len(out) == 0 {
+					first = min(first, held[hi].offset)
+				}
+				out = append(out, hd)
+			}
+			hi++
+		}
+		out = append(out, d)
+	}
+	for ; hi < len(held); hi++ {
+		for _, hd := range held[hi].described {
+			if len(out) == 0 {
+				first = min(first, held[hi].offset)
+			}
+			out = append(out, hd)
+		}
+	}
+	return out, min(offset, first)
+}
+
 // appendHeld prepends the token descriptions the gate was holding to the one it just released.
 //
 // The runs are contiguous in the reply, so the first held description's offset is where the

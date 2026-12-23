@@ -366,6 +366,11 @@ When a stop string matches a character split across tokens, the deferred empty e
 bytes are dropped with it: with reply `" a中"` and stop `"中"`, both transports report `["", "a"]`
 (the streamed path used to flush `"�"` entries for the cut character after the reply ended).
 
+Deferred empty entries ride in the chunk that carries the surrounding text, merged at their token
+offsets, so the streamed list keeps the blocking order: with reply `"a\xefb"` and stop `"abc"`,
+the streamed entries used to be `["\uFFFD", "a", "b"]` (offsets `[1, 0, 1]`) while the blocking
+body reported `["a", "\uFFFD", "b"]` at `[0, 1, 4]`; both now match.
+
 The number of leading spaces `describeTokens` removes is counted from the leading spaces
 themselves, not from `len(pieces) - len(content)`. The latter broke whenever a piece was not valid
 UTF-8 on its own: an invalid byte renders as a three-byte `U+FFFD`, so the content can be longer

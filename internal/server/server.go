@@ -2787,29 +2787,18 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 		}
 		return completionLogprobs(described, offset)
 	}
-	// flushEmptyHeld emits the deferred entries, one chunk each, in order. They keep their
-	// own chunks rather than being combined into the chunk that follows so a caller reading
-	// one position per chunk on completions keeps seeing that shape.
-	flushEmptyHeld := func() bool {
-		for _, h := range emptyHeld {
-			if !emit(streamItem{index: index, logprobs: chunkFor(h.described, h.offset)}) {
-				return false
-			}
-		}
-		emptyHeld = nil
-		return true
-	}
 	// shown accumulates the text the client's copy covers, so that a constrained reply can be
 	// closed at the end from the same view the caller has. Only built when the request asked for
 	// JSON: it is one string per choice, and no other request needs it.
 	var shown strings.Builder
 	write := func(part string, described []logprobText, offset int) bool {
+		if part != "" && len(emptyHeld) > 0 {
+			described, offset = mergeEmptyEntries(emptyHeld, described, offset)
+			emptyHeld = nil
+		}
 		if tcg == nil {
 			if part == "" && described == nil {
 				return true
-			}
-			if !flushEmptyHeld() {
-				return false
 			}
 			if part != "" {
 				visible = true
@@ -2846,9 +2835,6 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 		// Whatever was held comes out with the first piece the gate releases, which is the same
 		// chunk the text itself arrives in. The entries are contiguous in the reply, so the
 		// first one's offset is where the run starts.
-		if !flushEmptyHeld() {
-			return false
-		}
 		if len(held) > 0 {
 			described, offset = appendHeld(held, described, offset)
 			held = nil
@@ -3155,12 +3141,6 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 		// decided now: flush releases it when no complete call was in the reply, so the text is
 		// prose and its log probabilities belong to the chunk that carries it.
 		rest := tcg.flush()
-		// The deferred entries belong with the first visible text; when the gate releases
-		// prose at the end, that text is this. A reply that ends as a call shows nothing and
-		// keeps none of them.
-		if rest != "" && !flushEmptyHeld() {
-			return generated, cancelled, false
-		}
 		// flush releases the held region only when the whole reply held no complete call, and
 		// in that case the region is prose: its log probabilities belong to the chunk carrying
 		// it. When it stays empty the region was a call, and held == nil has just said so.
@@ -3188,12 +3168,13 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 	// the way the blocking path keeps an empty entry while the budget allows; a reply that
 	// showed nothing reports none of them.
 	if visible {
-		if !flushEmptyHeld() {
-			return generated, cancelled, false
+		for _, h := range emptyHeld {
+			if !emit(streamItem{index: index, logprobs: chunkFor(h.described, h.offset)}) {
+				return generated, cancelled, false
+			}
 		}
-	} else {
-		emptyHeld = nil
 	}
+	emptyHeld = nil
 	// The closing bytes go last, after every held byte has been released and before the terminal
 	// chunk, so the document a streaming client accumulates is the one the blocking path returns.
 	if p.jsonMode {

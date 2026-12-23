@@ -4921,6 +4921,80 @@ func TestStopMatchDropsDeferredEmptyLogprobEntries(t *testing.T) {
 	}
 }
 
+// TestStreamedEntriesKeepTheirTokenOrderAroundAnEmptyEntry covers the order of logprob entries
+// when a token renders no text and the stop gate releases the visible text around it.
+//
+// The fixture's "\xef" is one token whose text waits for the next token, so its entry was
+// deferred; the chunk that released the surrounding text ("a" then "\uFFFD"+"b") was built
+// without it and flushed it first, giving streamed entries ["\uFFFD","a","b"] and offsets
+// [1,0,1] against the blocking list ["a","\uFFFD","b"] at [0,1,4]. The deferred entries now
+// merge into the released chunk at their token offsets, so the order matches the reply.
+func TestStreamedEntriesKeepTheirTokenOrderAroundAnEmptyEntry(t *testing.T) {
+	srv, tok := newTestServerModel(t, gguftest.Model{NoEOS: true, ContextLen: 256, NoBytes: false})
+	ids := tok.Encode("a\xefb", false)
+	if got := tok.DecodeCompletion(ids); got != "a\uFFFD"+"b" {
+		t.Fatalf("DecodeCompletion(%v) = %q, the fixture no longer makes the deferred-entry "+
+			"reply this test needs", ids, got)
+	}
+	samples := make([]sampledToken, len(ids))
+	for i, id := range ids {
+		samples[i] = sampledToken{id: id, logprob: -1}
+	}
+	for _, stop := range [][]string{nil, {"abc"}} {
+		p := generateParams{chat: false, responseID: "x", logprobs: true, stop: stop}
+		obj := srv.choiceObject(&choiceResult{out: ids, samples: samples, reason: "length"}, 0, p)
+		raw, _ := json.Marshal(obj)
+		var block struct {
+			Text     string `json:"text"`
+			Logprobs *struct {
+				Tokens  []string `json:"tokens"`
+				Offsets []int    `json:"text_offset"`
+			} `json:"logprobs"`
+		}
+		if err := json.Unmarshal(raw, &block); err != nil {
+			t.Fatalf("decode blocking: %v", err)
+		}
+		ch := make(chan engine.Event, len(ids)+1)
+		for i, id := range ids {
+			ch <- engine.Event{Token: id, HasToken: true, HasLogprob: true,
+				Logprob: samples[i].logprob}
+		}
+		ch <- engine.Event{Done: true, FinishReason: "length"}
+		close(ch)
+		var text strings.Builder
+		var tokens []string
+		var offsets []int
+		if _, _, ok := srv.streamOneChoice(ch, 0, p, func(it streamItem) bool {
+			text.WriteString(it.delta)
+			if it.logprobs != nil {
+				r, _ := json.Marshal(it.logprobs)
+				var lp struct {
+					Tokens  []string `json:"tokens"`
+					Offsets []int    `json:"text_offset"`
+				}
+				if err := json.Unmarshal(r, &lp); err == nil {
+					tokens = append(tokens, lp.Tokens...)
+					offsets = append(offsets, lp.Offsets...)
+				}
+			}
+			return true
+		}); !ok {
+			t.Fatal("streamOneChoice reported a failed write")
+		}
+		if text.String() != block.Text {
+			t.Errorf("stop %v: streamed text %q, blocking %q", stop, text.String(), block.Text)
+		}
+		if fmt.Sprint(tokens) != fmt.Sprint(block.Logprobs.Tokens) {
+			t.Errorf("stop %v: streamed tokens %q, blocking %q; entries must stay in token order",
+				stop, tokens, block.Logprobs.Tokens)
+		}
+		if fmt.Sprint(offsets) != fmt.Sprint(block.Logprobs.Offsets) {
+			t.Errorf("stop %v: streamed offsets %v, blocking %v", stop, offsets, block.Logprobs.Offsets)
+		}
+	}
+}
+
+// TestStreamingEchoLogprobsOffsetsStartAfterThePrompt pins where the streamed text_offset
 // TestStreamingEchoLogprobsOffsetsStartAfterThePrompt pins where the streamed text_offset
 // TestStreamingEchoLogprobsOffsetsStartAfterThePrompt pins where the streamed text_offset
 // TestStreamingEchoLogprobsOffsetsStartAfterThePrompt pins where the streamed text_offset
@@ -12952,13 +13026,32 @@ func TestStreamingCompletionsWithNoTopLogprobsSendsNull(t *testing.T) {
 		}
 		sawLogprobs = true
 		// The raw field, because the decoded form cannot tell null from an empty list: both
-		// unmarshal into a slice, and only the bytes say which was sent.
-		if bytes.Contains(chunk, []byte(`"top_logprobs":[[]]`)) {
-			t.Errorf("a position with no alternatives sent an empty list; the schema says null:\n%s",
-				chunk)
+		// unmarshal into a slice, and only the bytes say which was sent. Several positions may
+		// share one chunk -- deferred empty-text entries ride with the first visible chunk --
+		// so every position's array is checked, not one literal spelling.
+		var obj struct {
+			Choices []struct {
+				Logprobs *struct {
+					Top []json.RawMessage `json:"top_logprobs"`
+				} `json:"logprobs"`
+			} `json:"choices"`
 		}
-		if !bytes.Contains(chunk, []byte(`"top_logprobs":[null]`)) {
-			t.Errorf("a position with no alternatives did not send null:\n%s", chunk)
+		if err := json.Unmarshal(chunk, &obj); err != nil {
+			t.Fatalf("chunk %s: %v", chunk, err)
+		}
+		for _, c := range obj.Choices {
+			if c.Logprobs == nil {
+				continue
+			}
+			if len(c.Logprobs.Top) == 0 {
+				t.Errorf("top_logprobs is empty for a chunk that carries positions:\n%s", chunk)
+			}
+			for i, raw := range c.Logprobs.Top {
+				if string(raw) != "null" {
+					t.Errorf("top_logprobs[%d] = %s, want null; the schema says null for no "+
+						"alternatives rather than an empty list:\n%s", i, raw, chunk)
+				}
+			}
 		}
 	}); err != nil {
 		t.Fatalf("reading the stream: %v", err)

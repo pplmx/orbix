@@ -4490,6 +4490,77 @@ func TestLogprobsOnBothEndpoints(t *testing.T) {
 	})
 }
 
+// TestStopMatchEmitsTheLogprobsOfHeldVisibleText covers the entries for text the stop gate
+// released when it found the match.
+//
+// The gate holds back a token whose text may begin a stop string, with its logprob entry. When
+// a later token completes the match, the portion before the stop is still sent to the client,
+// but the found branch used to write that text with no descriptions at all. With two stops
+// ["bc","abd"] over "abcX" the token "b" was held (it begins "bc") and then "c" completed the
+// match: the stream sent "a" with no entries while the blocking body reported "a" for the same
+// request. The visible prefix's held entries now ride with the released text; entries that
+// cross the cut are dropped as before.
+func TestStopMatchEmitsTheLogprobsOfHeldVisibleText(t *testing.T) {
+	srv, tok := newTestServer(t)
+	ids := tok.Encode("abcX", false)
+	if len(ids) < 4 {
+		t.Fatalf("the fixture encodes %q to %d tokens; the case needs four", "abcX", len(ids))
+	}
+	cases := []struct {
+		name       string
+		stop       []string
+		wantText   string
+		wantJoined string
+	}{
+		{"stop in the second prefix closes a held entry", []string{"bc", "abd"}, "a", "a"},
+		{"stop covering the held token drops it", []string{"abc"}, "", ""},
+		{"the stop is the last token", []string{"c"}, "ab", "ab"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ch := make(chan engine.Event, len(ids)+1)
+			for i, id := range ids {
+				ch <- engine.Event{Token: id, HasToken: true, HasLogprob: true,
+					Logprob: float32(-0.5 - float64(i)/100)}
+			}
+			ch <- engine.Event{Done: true, FinishReason: "length"}
+			close(ch)
+
+			var content, entries strings.Builder
+			if _, _, ok := srv.streamOneChoice(ch, 0, generateParams{chat: false,
+				logprobs: true, stop: c.stop}, func(it streamItem) bool {
+				content.WriteString(it.delta)
+				if it.logprobs != nil {
+					raw, err := json.Marshal(it.logprobs)
+					if err != nil {
+						t.Fatalf("marshal logprobs: %v", err)
+					}
+					var obj struct {
+						Tokens []string `json:"tokens"`
+					}
+					if err := json.Unmarshal(raw, &obj); err != nil {
+						t.Fatalf("logprobs is not the completions shape (%s): %v", raw, err)
+					}
+					for _, s := range obj.Tokens {
+						entries.WriteString(s)
+					}
+				}
+				return true
+			}); !ok {
+				t.Fatal("streamOneChoice reported a failed write")
+			}
+			if got := content.String(); got != c.wantText {
+				t.Errorf("streamed text %q, want %q", got, c.wantText)
+			}
+			if got := entries.String(); got != c.wantJoined {
+				t.Errorf("the entries join to %q, want %q: they must cover the released prefix "+
+					"and nothing the stop cut away", got, c.wantJoined)
+			}
+		})
+	}
+}
+
+// TestStreamingLogprobsMatchBlocking pins the agreement between the two transports, which is
 // TestStreamingLogprobsMatchBlocking pins the agreement between the two transports, which is
 // the property most likely to break silently.
 //

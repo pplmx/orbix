@@ -2876,14 +2876,20 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 					// Output up to the stop string is the client's; the stop and anything
 					// after it are not. `sent` is what the client already has, so only the
 					// part between them still needs sending.
-					// No log probability travels with this tail, and none is sent for the
-					// token that completed the match. That token's text is the stop string,
-					// which is not in the response, so a logprob for it would describe
-					// something the caller cannot see -- and when its text straddles the cut,
-					// part of it survives and neither "include" nor "truncate" is right.
-					// Dropping the straddling token is what the blocking path does, so the two
-					// transports report the same list for the same request.
-					if !write(release, nil, 0) {
+					// The text before the stop can include bytes held back from earlier tokens,
+					// and their entries belong with it. Dropping everything held when the match
+					// was found left a visible prefix without its logprobs whenever a stop list
+					// made an earlier token look like a beginning: stop ["bc","abd"] over "abcX"
+					// streamed "a" with no entries while the blocking body reported "a".
+					//
+					// The token that completed the match is not described here. Its text holds
+					// (or follows) the stop string, so a logprob for it would describe something
+					// the caller cannot see -- and when its text straddles the cut, part of it
+					// survives and neither "include" nor "truncate" is right. Dropping the
+					// straddling token is what the blocking path does, so the two transports
+					// report the same list for the same request.
+					run, offset := heldUpTo(stopHeld, len(release))
+					if !write(release, run, offset) {
 						return generated, cancelled, false
 					}
 					// What the gate still held is the stop string and after it, which the caller
@@ -3023,7 +3029,8 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 				return generated, cancelled, false
 			}
 		} else if release, found := gate.push(tail); found {
-			if !write(release, nil, 0) {
+			run, offset := heldUpTo(stopHeld, len(release))
+			if !write(release, run, offset) {
 				return generated, cancelled, false
 			}
 			stopHeld = nil

@@ -522,6 +522,28 @@ func heldUpTo(held []heldToken, n int) ([]logprobText, int) {
 	return out, offset
 }
 
+// hasNonEmptyText reports whether any described entry has rendered text. It is the condition
+// under which the blocking path's keptTokens budget is positive, so empty-text entries survive
+// the cut.
+func hasNonEmptyText(described []logprobText) bool {
+	for _, d := range described {
+		if d.text != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// anyNonEmptyText reports whether any held run has an entry with rendered text.
+func anyNonEmptyText(held []heldToken) bool {
+	for _, h := range held {
+		if hasNonEmptyText(h.described) {
+			return true
+		}
+	}
+	return false
+}
+
 // mergeEmptyEntries inserts deferred empty-text descriptions into a released run at their
 // token offsets, so an entry for a token that rendered no text keeps the position it has in the
 // reply. Without this the deferred entries were emitted in their own chunks before the run that

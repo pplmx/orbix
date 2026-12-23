@@ -2767,6 +2767,12 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 	// whose text is empty), so the deferred ones belong at the end of a non-empty reply too; a
 	// reply that shows nothing drops them all.
 	visible := false
+	// entryShown records whether a chunk carrying a non-empty rendered logprob entry has gone
+	// out. The blocking path's retained budget is the rendered width of the entries wholly
+	// inside the cut: it is zero when no such entry exists, and keptTokens then drops every
+	// entry including empty-text ones. Tracking this is what lets the stop-match branch decide
+	// whether the deferred entries have a surviving non-empty entry to keep them alive.
+	entryShown := false
 	// write releases one piece of a choice's text to the client, routing it through the tool
 	// gate when the request declared tools. Every path below goes through it rather than
 	// straight to emit, because the tool gate is not an alternative to the other two
@@ -2792,7 +2798,15 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 	// JSON: it is one string per choice, and no other request needs it.
 	var shown strings.Builder
 	write := func(part string, described []logprobText, offset int) bool {
-		if part != "" && len(emptyHeld) > 0 {
+		// Deferred entries ride a chunk only when the cut leaves a rendered entry in it: a
+		// chunk carrying a non-empty entry, or the deferred entries themselves describing
+		// rendered text (a replacement character for a byte fragment). When neither holds --
+		// reply "  a中" with stop "a中" releases " " from a token that straddles the cut and
+		// whose entry is withheld -- the blocking body's retained budget is zero and it keeps
+		// no entries at all, including the deferred "" entries. Merging them here sent
+		// ["", ""] beside text " " while the blocking body sent none.
+		if part != "" && len(emptyHeld) > 0 &&
+			(hasNonEmptyText(described) || anyNonEmptyText(emptyHeld)) {
 			described, offset = mergeEmptyEntries(emptyHeld, described, offset)
 			emptyHeld = nil
 		}
@@ -2802,6 +2816,12 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 			}
 			if part != "" {
 				visible = true
+			}
+			for _, d := range described {
+				if d.text != "" {
+					entryShown = true
+					break
+				}
 			}
 			if p.jsonMode {
 				shown.WriteString(part)
@@ -2841,6 +2861,12 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 		}
 		if out != "" {
 			visible = true
+		}
+		for _, d := range described {
+			if d.text != "" {
+				entryShown = true
+				break
+			}
 		}
 		if p.jsonMode {
 			shown.WriteString(out)
@@ -2924,6 +2950,14 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 					// straddling token is what the blocking path does, so the two transports
 					// report the same list for the same request.
 					run, offset := heldUpTo(stopHeld, len(release))
+					if release != "" && !entryShown && !hasNonEmptyText(run) &&
+						!anyNonEmptyText(emptyHeld) {
+						// The cut leaves no rendered entry at all: reply "  a" with stop "a"
+						// keeps text " " whose only token straddles the cut, so the blocking
+						// body reports no entries. The deferred empty entries must not ride
+						// the released chunk either.
+						emptyHeld = nil
+					}
 					if !write(release, run, offset) {
 						return generated, cancelled, false
 					}

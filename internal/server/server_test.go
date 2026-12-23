@@ -4852,6 +4852,76 @@ func TestNonEmptyReplyKeepsTrailingEmptyLogprobEntries(t *testing.T) {
 	}
 }
 
+// TestStopMatchDropsDeferredEmptyLogprobEntries covers the deferred empty-text entries when a
+// stop string matches a character whose bytes span several tokens.
+//
+// The fixture's "中" is three byte tokens; the decoder renders the first two as nothing, so their
+// empty entries are deferred. When the stop is "中" the whole character is cut, and the blocking
+// path reports entries only for the text before the cut; the streamed path flushed the deferred
+// entries at the end and listed them beside a reply that had cut them. With reply " a中" and
+// stop "中", the blocking list is ["", "a"] and the stream used to report ["", "a", "\uFFFD",
+// "\uFFFD"].
+func TestStopMatchDropsDeferredEmptyLogprobEntries(t *testing.T) {
+	srv, tok := newTestServerModel(t, gguftest.Model{NoEOS: true, ContextLen: 256, NoBytes: false})
+	ids := tok.Encode(" a中", false)
+	samples := make([]sampledToken, len(ids))
+	for i, id := range ids {
+		samples[i] = sampledToken{id: id, logprob: -1}
+	}
+	p := generateParams{chat: true, responseID: "chatcmpl-stop-drop", logprobs: true,
+		stop: []string{"中"}}
+	obj := srv.choiceObject(&choiceResult{out: ids, samples: samples, reason: "length"}, 0, p)
+	b, _ := json.Marshal(obj)
+	var block struct {
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+		Logprobs *struct {
+			Content []struct {
+				Token string `json:"token"`
+			} `json:"content"`
+		} `json:"logprobs"`
+	}
+	if err := json.Unmarshal(b, &block); err != nil {
+		t.Fatalf("decode blocking: %v", err)
+	}
+	if block.Message.Content != "a" {
+		t.Fatalf("blocking text = %q, the fixture no longer produces the stop cut this test "+
+			"needs", block.Message.Content)
+	}
+	var blockTokens []string
+	if block.Logprobs != nil {
+		for _, e := range block.Logprobs.Content {
+			blockTokens = append(blockTokens, e.Token)
+		}
+	}
+
+	ch := make(chan engine.Event, len(ids)+1)
+	for i, id := range ids {
+		ch <- engine.Event{Token: id, HasToken: true, HasLogprob: true,
+			Logprob: samples[i].logprob}
+	}
+	ch <- engine.Event{Done: true, FinishReason: "length"}
+	close(ch)
+	var text strings.Builder
+	var streamed []string
+	if _, _, ok := srv.streamOneChoice(ch, 0, p, func(it streamItem) bool {
+		text.WriteString(it.delta)
+		streamed = append(streamed, decodedLogprobEntries(t, it.logprobs)...)
+		return true
+	}); !ok {
+		t.Fatal("streamOneChoice reported a failed write")
+	}
+	if text.String() != block.Message.Content {
+		t.Errorf("streamed text %q, blocking %q", text.String(), block.Message.Content)
+	}
+	if fmt.Sprint(streamed) != fmt.Sprint(blockTokens) {
+		t.Errorf("streamed entries %q, blocking %q: entries that describe the stop string's "+
+			"bytes must be dropped with it", streamed, blockTokens)
+	}
+}
+
+// TestStreamingEchoLogprobsOffsetsStartAfterThePrompt pins where the streamed text_offset
 // TestStreamingEchoLogprobsOffsetsStartAfterThePrompt pins where the streamed text_offset
 // TestStreamingEchoLogprobsOffsetsStartAfterThePrompt pins where the streamed text_offset
 // begins when the reply carries the echoed prompt.

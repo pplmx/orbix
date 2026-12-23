@@ -71,14 +71,34 @@ func (s *Server) describeTokens(tokens []sampledToken) []logprobText {
 	for i, t := range tokens {
 		ids[i] = t.id
 	}
-	// dropLeft is how many leading bytes the decoder removed: the pieces' own length minus what
-	// DecodeCompletion renders. Counting is safe because every dropped byte is a space, which is
-	// one byte in UTF-8 and renders as itself.
-	pieces := 0
+	// dropLeft is how many leading space bytes the decoder removed from the raw pieces. Counting
+	// the pieces' total length minus DecodeCompletion's length was wrong whenever a piece was
+	// not valid UTF-8 on its own: an invalid byte renders as a three-byte U+FFFD, so the decoded
+	// text can be longer than the raw bytes and the difference came out zero even though a
+	// leading space had been trimmed. Measured on "\xef" ([space, 0xef]): pieces 2, content 3
+	// bytes, dropLeft 0, and the entries described " \uFFFD" against a content of "\uFFFD".
+	// Counting spaces in the raw run and in the rendered content gives the number actually
+	// removed, whatever the byte-to-rune width is.
+	rawLeading := 0
+	counting := true
 	for _, t := range tokens {
-		pieces += len(s.tok.PieceBytes(t.id))
+		if !counting {
+			break
+		}
+		for _, b := range s.tok.PieceBytes(t.id) {
+			if b != ' ' {
+				counting = false
+				break
+			}
+			rawLeading++
+		}
 	}
-	dropLeft := max(0, pieces-len(s.tok.DecodeCompletion(ids)))
+	content := s.tok.DecodeCompletion(ids)
+	contentLeading := 0
+	for contentLeading < len(content) && content[contentLeading] == ' ' {
+		contentLeading++
+	}
+	dropLeft := max(0, rawLeading-contentLeading)
 	for i, t := range tokens {
 		raw := s.tok.PieceBytes(t.id)
 		if dropLeft > 0 && len(raw) > 0 {

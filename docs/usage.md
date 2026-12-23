@@ -362,6 +362,16 @@ for the first visible chunk, and are dropped when the reply stays empty. A reply
 tokens used to send two `""` entries on the stream while the blocking body reported none. A
 reply that does show text keeps those entries, including one whose token renders empty at the
 end: `"a@"` generates `[a, ""]` and decodes to `"a"`, and both transports report `["a", ""]`.
+When a stop string matches a character split across tokens, the deferred empty entries for its
+bytes are dropped with it: with reply `" a中"` and stop `"中"`, both transports report `["", "a"]`
+(the streamed path used to flush `"�"` entries for the cut character after the reply ended).
+
+The number of leading spaces `describeTokens` removes is counted from the leading spaces
+themselves, not from `len(pieces) - len(content)`. The latter broke whenever a piece was not valid
+UTF-8 on its own: an invalid byte renders as a three-byte `U+FFFD`, so the content can be longer
+than the raw piece bytes and the difference clamped to zero even though the decoder had trimmed a
+space. Measured on the byte-token fixture's `"ï"` (ids `[space, 0xef]`): the entries described
+`" �"` against a content of `"�"`; now they join to the content.
 
 **Read `bytes`, not `token`, on a vocabulary that splits characters.** A byte-level vocabulary
 spells one character as several single-byte tokens, and an entry is built from its own token's

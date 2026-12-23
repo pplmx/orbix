@@ -47,6 +47,39 @@ func TestDescribeStreamedTokenStripsTheFirstLeadingSpace(t *testing.T) {
 	}
 }
 
+// TestDescribeTokensTrimsLeadingSpacesWhenAPieceIsInvalidUTF8 covers the byte count describeTokens
+// uses to remove the leading space the decoder trimmed.
+//
+// It computed that count as the sum of raw piece lengths minus len(DecodeCompletion). A piece
+// that is not valid UTF-8 renders as a three-byte U+FFFD, so the content can be longer than the
+// raw bytes and the difference clamped to zero even though a leading space had been removed.
+// Measured on the byte-token fixture's "\xef" (ids [space, 0xef]): pieces 2, content 3 bytes,
+// and the entries described " \uFFFD" against a content of "\uFFFD". The count is now taken from
+// the leading spaces themselves.
+func TestDescribeTokensTrimsLeadingSpacesWhenAPieceIsInvalidUTF8(t *testing.T) {
+	srv, tok := newTestServerModel(t, gguftest.Model{NoEOS: true, ContextLen: 256, NoBytes: false})
+	for _, reply := range []string{"\xef", " \xef", " a\xef", "  a\xef", " Hi", " a中"} {
+		ids := tok.Encode(reply, false)
+		samples := make([]sampledToken, len(ids))
+		for i, id := range ids {
+			samples[i] = sampledToken{id: id, logprob: -1}
+		}
+		described := srv.describeTokens(samples)
+		var joined []byte
+		for _, d := range described {
+			joined = append(joined, d.raw...)
+		}
+		// The bytes render the way DecodeCompletion does: an invalid byte run becomes U+FFFD,
+		// so the comparison is on the rendered text, not on the raw bytes.
+		rendered := strings.ToValidUTF8(string(joined), "\uFFFD")
+		if want := tok.DecodeCompletion(ids); rendered != want {
+			t.Errorf("reply %q: the entries render to %q, the content is %q",
+				reply, rendered, want)
+		}
+	}
+}
+
+// TestCompletionAlternativesKeepTheMostLikelyOfATiedText pins which of two alternatives that
 // TestCompletionAlternativesKeepTheMostLikelyOfATiedText pins which of two alternatives that
 // render to the same string survives into the response.
 //

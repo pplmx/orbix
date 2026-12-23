@@ -2942,8 +2942,12 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 						return generated, cancelled, false
 					}
 					// What the gate still held is the stop string and after it, which the caller
-					// never receives, so those entries are dropped rather than described.
+					// never receives, so those entries are dropped rather than described. The
+					// deferred empty-text entries are dropped too: they describe the tokens that
+					// spell the stop string (a character split across tokens renders as nothing
+					// until its last byte arrives), which the blocking path cuts away.
 					stopHeld = nil
+					emptyHeld = nil
 					// The sequence is still running; its context drives it to completion
 					// unread, which is what the engine does for a client that stopped
 					// reading. What changes here is only what this response reports.
@@ -3090,7 +3094,7 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 			if !write(release, run, offset) {
 				return generated, cancelled, false
 			}
-			stopHeld = nil
+			stopHeld, emptyHeld = nil, nil
 			stopMatched = true
 			if !cancelled {
 				reason = "stop"
@@ -3134,6 +3138,7 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 			var offset int
 			if matched {
 				run, offset = heldUpTo(stopHeld, len(rest))
+				emptyHeld = nil
 			} else {
 				run, offset = appendHeld(stopHeld, nil, 0)
 			}

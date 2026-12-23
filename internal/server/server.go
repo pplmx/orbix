@@ -2762,6 +2762,11 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 	// nothing. Measured on a reply of two space tokens: blocking returned text "" with no
 	// entries, streaming sent two empty-delta chunks carrying "" entries.
 	var emptyHeld []heldToken
+	// visible records whether any text has reached the client for this choice. The blocking
+	// path keeps empty-text entries while the reply shows anything (keptTokens accepts an entry
+	// whose text is empty), so the deferred ones belong at the end of a non-empty reply too; a
+	// reply that shows nothing drops them all.
+	visible := false
 	// write releases one piece of a choice's text to the client, routing it through the tool
 	// gate when the request declared tools. Every path below goes through it rather than
 	// straight to emit, because the tool gate is not an alternative to the other two
@@ -2806,6 +2811,9 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 			if !flushEmptyHeld() {
 				return false
 			}
+			if part != "" {
+				visible = true
+			}
 			if p.jsonMode {
 				shown.WriteString(part)
 			}
@@ -2844,6 +2852,9 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 		if len(held) > 0 {
 			described, offset = appendHeld(held, described, offset)
 			held = nil
+		}
+		if out != "" {
+			visible = true
 		}
 		if p.jsonMode {
 			shown.WriteString(out)
@@ -3167,6 +3178,16 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 			reason = "tool_calls"
 			calls = assignToolCallIDs(p.responseID, parsed)
 		}
+	}
+	// A reply that showed text keeps the deferred empty-text entries at the end of its list,
+	// the way the blocking path keeps an empty entry while the budget allows; a reply that
+	// showed nothing reports none of them.
+	if visible {
+		if !flushEmptyHeld() {
+			return generated, cancelled, false
+		}
+	} else {
+		emptyHeld = nil
 	}
 	// The closing bytes go last, after every held byte has been released and before the terminal
 	// chunk, so the document a streaming client accumulates is the one the blocking path returns.

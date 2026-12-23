@@ -359,7 +359,9 @@ start them at 0, so the same request reported `[0, 1, 2, ...]` on the stream and
 A reply whose text is empty reports no entries on either transport: tokens that render no text
 (a leading space the decoder trims, or a byte fragment of a character) wait in the streamed path
 for the first visible chunk, and are dropped when the reply stays empty. A reply of two space
-tokens used to send two `""` entries on the stream while the blocking body reported none.
+tokens used to send two `""` entries on the stream while the blocking body reported none. A
+reply that does show text keeps those entries, including one whose token renders empty at the
+end: `"a@"` generates `[a, ""]` and decodes to `"a"`, and both transports report `["a", ""]`.
 
 **Read `bytes`, not `token`, on a vocabulary that splits characters.** A byte-level vocabulary
 spells one character as several single-byte tokens, and an entry is built from its own token's

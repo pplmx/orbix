@@ -4740,6 +4740,119 @@ func TestStreamingLogprobsMatchBlocking(t *testing.T) {
 	}
 }
 
+// TestNonEmptyReplyKeepsTrailingEmptyLogprobEntries covers a reply that shows text and ends on
+// a token whose piece renders empty. The blocking path keeps that token's entry (its empty text
+// costs nothing against keptTokens' budget), so a reply of "a" generated as [a, ""] reports
+// ["a", ""]. The streamed path used to hold the empty entry waiting for visible text, then never
+// flush it once text had already appeared, and reported ["a"] alone.
+//
+// The fixture's vocabulary spells "@" as a token with an empty piece; encoding "a@" produces the
+// ids [a, ""] and DecodeCompletion returns "a". Both transports now report ["a", ""].
+func TestNonEmptyReplyKeepsTrailingEmptyLogprobEntries(t *testing.T) {
+	srv, tok := newTestServerModel(t, gguftest.Model{NoEOS: true, ContextLen: 512, NoBytes: true})
+	ids := tok.Encode("a@", false)
+	if got := tok.DecodeCompletion(ids); got != "a" || len(ids) != 2 {
+		t.Fatalf("Encode(\"a@\") = %v decoding to %q; the fixture no longer produces the "+
+			"visible text plus a trailing empty piece this test needs", ids, got)
+	}
+	samples := make([]sampledToken, len(ids))
+	for i, id := range ids {
+		samples[i] = sampledToken{id: id, logprob: -1}
+	}
+	for _, chat := range []bool{false, true} {
+		p := generateParams{chat: chat, responseID: "chatcmpl-empty-tail", logprobs: true}
+		obj := srv.choiceObject(&choiceResult{out: ids, samples: samples, reason: "length"}, 0, p)
+		raw, _ := json.Marshal(obj)
+		var blockText string
+		var blockTokens []string
+		if chat {
+			var block struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+				Logprobs *struct {
+					Content []struct {
+						Token string `json:"token"`
+					} `json:"content"`
+				} `json:"logprobs"`
+			}
+			if err := json.Unmarshal(raw, &block); err != nil {
+				t.Fatalf("decode blocking: %v", err)
+			}
+			blockText = block.Message.Content
+			if block.Logprobs != nil {
+				for _, e := range block.Logprobs.Content {
+					blockTokens = append(blockTokens, e.Token)
+				}
+			}
+		} else {
+			var block struct {
+				Text     string `json:"text"`
+				Logprobs *struct {
+					Tokens []string `json:"tokens"`
+				} `json:"logprobs"`
+			}
+			if err := json.Unmarshal(raw, &block); err != nil {
+				t.Fatalf("decode blocking: %v", err)
+			}
+			blockText = block.Text
+			if block.Logprobs != nil {
+				blockTokens = block.Logprobs.Tokens
+			}
+		}
+		if blockText != "a" || len(blockTokens) != 2 || blockTokens[1] != "" {
+			t.Fatalf("chat=%v blocking = (%q, %q); the fixture no longer produces the trailing "+
+				"empty entry this test needs", chat, blockText, blockTokens)
+		}
+
+		ch := make(chan engine.Event, len(ids)+1)
+		for i, id := range ids {
+			ch <- engine.Event{Token: id, HasToken: true, HasLogprob: true,
+				Logprob: samples[i].logprob}
+		}
+		ch <- engine.Event{Done: true, FinishReason: "length"}
+		close(ch)
+		var text strings.Builder
+		var streamed []string
+		if _, _, ok := srv.streamOneChoice(ch, 0, p, func(it streamItem) bool {
+			text.WriteString(it.delta)
+			if it.logprobs != nil {
+				r, _ := json.Marshal(it.logprobs)
+				if chat {
+					var lp struct {
+						Content []struct {
+							Token string `json:"token"`
+						} `json:"content"`
+					}
+					if err := json.Unmarshal(r, &lp); err == nil {
+						for _, e := range lp.Content {
+							streamed = append(streamed, e.Token)
+						}
+					}
+				} else {
+					var lp struct {
+						Tokens []string `json:"tokens"`
+					}
+					if err := json.Unmarshal(r, &lp); err == nil {
+						streamed = append(streamed, lp.Tokens...)
+					}
+				}
+			}
+			return true
+		}); !ok {
+			t.Fatal("streamOneChoice reported a failed write")
+		}
+		if text.String() != blockText {
+			t.Errorf("chat=%v streamed text %q, blocking %q", chat, text.String(), blockText)
+		}
+		if fmt.Sprint(streamed) != fmt.Sprint(blockTokens) {
+			t.Errorf("chat=%v streamed entries %q, blocking %q: a reply that showed text keeps the "+
+				"trailing empty entry", chat, streamed, blockTokens)
+		}
+	}
+}
+
+// TestStreamingEchoLogprobsOffsetsStartAfterThePrompt pins where the streamed text_offset
 // TestStreamingEchoLogprobsOffsetsStartAfterThePrompt pins where the streamed text_offset
 // begins when the reply carries the echoed prompt.
 //

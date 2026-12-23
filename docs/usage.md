@@ -351,6 +351,11 @@ against: with `stop: "u"` the generated `"true"` is cut to `"tr"` and closes bac
 the blocking body used to report the stop-cut `"u"` and `"e"` entries beside a reply whose visible
 `"ue"` was closure bytes. Both transports now report the entries of `"tr"` only.
 
+A reply whose text is empty reports no entries on either transport: tokens that render no text
+(a leading space the decoder trims, or a byte fragment of a character) wait in the streamed path
+for the first visible chunk, and are dropped when the reply stays empty. A reply of two space
+tokens used to send two `""` entries on the stream while the blocking body reported none.
+
 **Read `bytes`, not `token`, on a vocabulary that splits characters.** A byte-level vocabulary
 spells one character as several single-byte tokens, and an entry is built from its own token's
 bytes: each of `"中文"`'s six bytes is a token, and each entry's `token` is one replacement

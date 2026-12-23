@@ -2746,6 +2746,13 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 	// which belongs to the tool gate: the two hold for different reasons, release on different
 	// events, and one book for both mixes two different lifetimes.
 	var stopHeld []heldToken
+	// emptyHeld holds entries for tokens that rendered no text yet -- a leading space the
+	// decoder trimmed, or a byte fragment of a character. The blocking path reports no entries
+	// for a reply whose text is empty, so these wait for the first visible text and are then
+	// sent before it; a reply that stays empty drops them instead of listing entries describing
+	// nothing. Measured on a reply of two space tokens: blocking returned text "" with no
+	// entries, streaming sent two empty-delta chunks carrying "" entries.
+	var emptyHeld []heldToken
 	// write releases one piece of a choice's text to the client, routing it through the tool
 	// gate when the request declared tools. Every path below goes through it rather than
 	// straight to emit, because the tool gate is not an alternative to the other two
@@ -2766,6 +2773,18 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 		}
 		return completionLogprobs(described, offset)
 	}
+	// flushEmptyHeld emits the deferred entries, one chunk each, in order. They keep their
+	// own chunks rather than being combined into the chunk that follows so a caller reading
+	// one position per chunk on completions keeps seeing that shape.
+	flushEmptyHeld := func() bool {
+		for _, h := range emptyHeld {
+			if !emit(streamItem{index: index, logprobs: chunkFor(h.described, h.offset)}) {
+				return false
+			}
+		}
+		emptyHeld = nil
+		return true
+	}
 	// shown accumulates the text the client's copy covers, so that a constrained reply can be
 	// closed at the end from the same view the caller has. Only built when the request asked for
 	// JSON: it is one string per choice, and no other request needs it.
@@ -2775,6 +2794,9 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 			if part == "" && described == nil {
 				return true
 			}
+			if !flushEmptyHeld() {
+				return false
+			}
 			if p.jsonMode {
 				shown.WriteString(part)
 			}
@@ -2783,6 +2805,9 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 		before := tcg.dropped
 		out := tcg.push(part)
 		if tcg.dropped > before {
+			// The reply starts with a call, so no text is visible yet and the deferred entries
+			// describe nothing the caller will receive; the blocking path drops them too.
+			emptyHeld = nil
 			// Some of these bytes turned out to be part of a call and will never reach the
 			// client. That settles every description the gate was still holding as well: they
 			// were waiting on exactly this decision, and it went against them.
@@ -2804,6 +2829,9 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 		// Whatever was held comes out with the first piece the gate releases, which is the same
 		// chunk the text itself arrives in. The entries are contiguous in the reply, so the
 		// first one's offset is where the run starts.
+		if !flushEmptyHeld() {
+			return false
+		}
 		if len(held) > 0 {
 			described, offset = appendHeld(held, described, offset)
 			held = nil
@@ -2981,15 +3009,23 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 					// stop=["</tool"]: the content was "x" and the entries joined to "x</too",
 					// with each withheld character sent as its own empty-delta chunk.
 					//
-					// A token whose text renders empty is the exception: the gate holds nothing on
-					// its behalf, and there is no later release to carry the entry, so it goes now.
+					// A token whose text renders empty carries an entry with no text. It waits
+					// in emptyHeld for a visible chunk rather than going out now: the blocking
+					// path reports no entries when the whole reply is empty, so sending these
+					// eagerly left the streamed list longer than the blocking one.
 					if text == "" {
-						if !emit(streamItem{index: index, logprobs: chunkFor(describedToken, tokenStart)}) {
-							return generated, cancelled, false
-						}
+						emptyHeld = append(emptyHeld, heldToken{describedToken, tokenStart})
 					} else {
 						stopHeld = append(stopHeld, heldToken{describedToken, tokenStart})
 					}
+				}
+				continue
+			}
+			if text == "" {
+				// A described token with no text waits for the first visible chunk; see
+				// emptyHeld.
+				if describedToken != nil {
+					emptyHeld = append(emptyHeld, heldToken{describedToken, tokenStart})
 				}
 				continue
 			}
@@ -3093,6 +3129,12 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 		// decided now: flush releases it when no complete call was in the reply, so the text is
 		// prose and its log probabilities belong to the chunk that carries it.
 		rest := tcg.flush()
+		// The deferred entries belong with the first visible text; when the gate releases
+		// prose at the end, that text is this. A reply that ends as a call shows nothing and
+		// keeps none of them.
+		if rest != "" && !flushEmptyHeld() {
+			return generated, cancelled, false
+		}
 		// flush releases the held region only when the whole reply held no complete call, and
 		// in that case the region is prose: its log probabilities belong to the chunk carrying
 		// it. When it stays empty the region was a call, and held == nil has just said so.

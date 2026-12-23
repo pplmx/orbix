@@ -4560,6 +4560,72 @@ func TestStopMatchEmitsTheLogprobsOfHeldVisibleText(t *testing.T) {
 	}
 }
 
+// TestEmptyReplyLogprobsMatchBlocking covers a reply that decodes to no text: the fixture
+// encodes " " to two space tokens, DecodeCompletion trims the first space, and the reply is "".
+//
+// The blocking path reports "" with no logprob entries (keptTokens keeps nothing when nothing is
+// retained). The stream sent each described token eagerly with an empty delta, so the streamed
+// list carried two "" entries for a reply with no text at all. Entries for tokens that render no
+// text now wait for the first visible chunk, and are dropped when the reply stays empty.
+func TestEmptyReplyLogprobsMatchBlocking(t *testing.T) {
+	srv, tok := newTestServer(t)
+	ids := tok.Encode(" ", false)
+	if got := tok.DecodeCompletion(ids); got != "" {
+		t.Fatalf("DecodeCompletion(%v) = %q, want the empty reply this test needs", ids, got)
+	}
+	samples := make([]sampledToken, len(ids))
+	for i, id := range ids {
+		samples[i] = sampledToken{id: id, logprob: -1}
+	}
+	for _, stop := range [][]string{nil, {"zzz"}} {
+		p := generateParams{chat: true, responseID: "chatcmpl-empty-reply", logprobs: true,
+			stop: stop}
+		obj := srv.choiceObject(&choiceResult{out: ids, samples: samples, reason: "length"}, 0, p)
+		b, _ := json.Marshal(obj)
+		var block struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+			Logprobs *struct {
+				Content []struct {
+					Token string `json:"token"`
+				} `json:"content"`
+			} `json:"logprobs"`
+		}
+		if err := json.Unmarshal(b, &block); err != nil {
+			t.Fatalf("decode blocking: %v", err)
+		}
+		if block.Message.Content != "" || (block.Logprobs != nil && len(block.Logprobs.Content) != 0) {
+			t.Fatalf("blocking reply is %q with logprobs %+v; the fixture no longer makes the "+
+				"empty reply this test needs", block.Message.Content, block.Logprobs)
+		}
+		ch := make(chan engine.Event, len(ids)+1)
+		for i, id := range ids {
+			ch <- engine.Event{Token: id, HasToken: true, HasLogprob: true,
+				Logprob: samples[i].logprob}
+		}
+		ch <- engine.Event{Done: true, FinishReason: "length"}
+		close(ch)
+		var content strings.Builder
+		var entries []string
+		if _, _, ok := srv.streamOneChoice(ch, 0, p, func(it streamItem) bool {
+			content.WriteString(it.delta)
+			entries = append(entries, decodedLogprobEntries(t, it.logprobs)...)
+			return true
+		}); !ok {
+			t.Fatal("streamOneChoice reported a failed write")
+		}
+		if content.String() != "" {
+			t.Errorf("stop %v: streamed text %q, want the empty reply", stop, content.String())
+		}
+		if len(entries) != 0 {
+			t.Errorf("stop %v: streamed %d logprob entries %q for a reply with no text, want none",
+				stop, len(entries), entries)
+		}
+	}
+}
+
+// TestStreamingLogprobsMatchBlocking pins the agreement between the two transports, which is
 // TestStreamingLogprobsMatchBlocking pins the agreement between the two transports, which is
 // TestStreamingLogprobsMatchBlocking pins the agreement between the two transports, which is
 // the property most likely to break silently.

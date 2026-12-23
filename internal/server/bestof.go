@@ -108,17 +108,22 @@ func (s *Server) shownTokens(c *choiceResult, p generateParams) int {
 	return keep
 }
 
-// renderedCovering reports how many bytes of rendered text the entries covering the first n raw
-// bytes account for.
+// renderedCovering reports how many bytes of rendered text the entries wholly inside the first
+// n raw bytes account for.
 //
 // It is the conversion keptTokens needs when the budget and the entries are counted in different
 // units: an entry's raw bytes sum to the content (that is what Decode concatenates), while its
 // text can be longer -- an invalid byte run renders as U+FFFD, three bytes for one.
+//
+// Only entries that fit entirely are counted. Including a straddling entry made its rendered
+// length a budget keptTokens then accepted in full, so a stop cut in the middle of a token kept
+// that token's logprob beside a reply whose text had been cut short -- and the streamed path,
+// which drops the straddling token, then disagreed with the blocking one about the list.
 func renderedCovering(described []logprobText, n int) int {
 	raw, rendered := 0, 0
 	for _, d := range described {
-		if raw >= n {
-			return rendered
+		if raw+len(d.raw) > n {
+			break
 		}
 		raw += len(d.raw)
 		rendered += len(d.text)

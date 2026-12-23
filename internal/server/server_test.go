@@ -11251,6 +11251,77 @@ func TestKeptTokens(t *testing.T) {
 	}
 }
 
+// TestLogprobsDropTheTokenStraddlingAStopCutOnBothTransports covers the rule that an entry
+// crossing a stop cut is dropped rather than half-reported, on both transports at once.
+//
+// keptTokens drops an entry whose rendered text crosses the retained length, but renderedCovering
+// used to count a straddling entry's full rendered length when it converted the content budget,
+// so keptTokens then accepted the entry whose own text ran past the cut. With the fixture's
+// spaced vocabulary the stop "e" cut the reply to "S'XirlEdi tim" and the blocking body still
+// listed the straddling " time" entry while the streamed response dropped it; the two transports
+// answered one request with different logprob lists. Both now drop it.
+func TestLogprobsDropTheTokenStraddlingAStopCutOnBothTransports(t *testing.T) {
+	srv, _ := newTestServerModel(t, gguftest.Model{NoEOS: true, ContextLen: 256, NoBytes: true})
+	const body = `{"prompt":"hi","max_tokens":8,"logprobs":2,"temperature":0.7,"seed":3,"stop":["e"]}`
+	resp := post(t, srv.Handler(), "/v1/completions", body)
+	var got struct {
+		Choices []struct {
+			Text     string `json:"text"`
+			Logprobs *struct {
+				Tokens []string `json:"tokens"`
+			} `json:"logprobs"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal([]byte(readBody(t, resp)), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	c := got.Choices[0]
+	if c.Text != "S'XirlEdi tim" {
+		t.Fatalf("text = %q, the fixture no longer produces the cut this test needs", c.Text)
+	}
+	if c.Logprobs == nil {
+		t.Fatal("no logprobs object for a request that asked for 2")
+	}
+	joined := strings.Join(c.Logprobs.Tokens, "")
+	if joined != "S'XirlEdi" {
+		t.Errorf("the entries join to %q, want %q: the straddling \" time\" entry describes "+
+			"text the stop cut away, so it must not be reported", joined, "S'XirlEdi")
+	}
+
+	// The streamed transport has to report the same list for the same request.
+	streamed := post(t, srv.Handler(), "/v1/completions",
+		strings.TrimSuffix(body, "}")+`,"stream":true}`)
+	var sText strings.Builder
+	var sTokens []string
+	if err := eachSSEChunk(streamed.Body, func(payload []byte) {
+		var chunk struct {
+			Choices []struct {
+				Text     string `json:"text"`
+				Logprobs *struct {
+					Tokens []string `json:"tokens"`
+				} `json:"logprobs"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal(payload, &chunk); err != nil {
+			t.Fatalf("chunk %s: %v", payload, err)
+		}
+		for _, ch := range chunk.Choices {
+			sText.WriteString(ch.Text)
+			if ch.Logprobs != nil {
+				sTokens = append(sTokens, ch.Logprobs.Tokens...)
+			}
+		}
+	}); err != nil {
+		t.Fatalf("reading the stream: %v", err)
+	}
+	if sText.String() != c.Text {
+		t.Errorf("streamed text %q, blocking %q", sText.String(), c.Text)
+	}
+	if got := strings.Join(sTokens, ""); got != joined {
+		t.Errorf("streamed entries join to %q, blocking entries join to %q", got, joined)
+	}
+}
+
 // TestModelObjectFields covers the three fields of a model entry that no test read.
 //
 // TestModelsAndHealth decodes only object and data[].id, so created, owned_by and the entry's own

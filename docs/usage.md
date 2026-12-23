@@ -339,6 +339,12 @@ none. That is a property with a test (`TestStreamedLogprobsCoverExactlyTheStream
 intention: emitting entries with the token as it arrives reported 8 for 9 tokens on `a < b tail`,
 and attaching them unconditionally reported the call's own bytes instead.
 
+A token whose text crosses the stop cut is dropped rather than half-reported, and that rule now
+holds on the blocking body as well: converting the content budget to the entries used to count a
+straddling entry's full rendered length, so the blocking body kept it while the stream dropped it.
+Measured with `stop: "e"` over a spaced reply cut to `"S'XirlEdi tim"`, the blocking body still
+listed the trailing `" time"` entry; both transports now report the same list without it.
+
 **Read `bytes`, not `token`, on a vocabulary that splits characters.** A byte-level vocabulary
 spells one character as several single-byte tokens, and an entry is built from its own token's
 bytes: each of `"中文"`'s six bytes is a token, and each entry's `token` is one replacement

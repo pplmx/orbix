@@ -238,6 +238,11 @@ func TestRenderedCoveringConvertsUnitsAtAnEntryBoundary(t *testing.T) {
 		// Past the end: everything.
 		{6, 8},
 		{100, 8},
+		// A budget that ends inside the second entry: only the first is wholly covered. Counting
+		// the straddling entry would hand keptTokens its full rendered length, and the entry would
+		// be reported beside a reply cut short.
+		{2, 3},
+		{3, 3},
 	}
 	for _, c := range cases {
 		if got := renderedCovering(described, c.raw); got != c.want {

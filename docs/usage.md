@@ -345,6 +345,12 @@ straddling entry's full rendered length, so the blocking body kept it while the 
 Measured with `stop: "e"` over a spaced reply cut to `"S'XirlEdi tim"`, the blocking body still
 listed the trailing `" time"` entry; both transports now report the same list without it.
 
+The closing bytes of `response_format: {"type": "json_object"}` are synthesized rather than
+generated and have no logprob entry. They are also not part of the text the list is filtered
+against: with `stop: "u"` the generated `"true"` is cut to `"tr"` and closes back to `"true"`, and
+the blocking body used to report the stop-cut `"u"` and `"e"` entries beside a reply whose visible
+`"ue"` was closure bytes. Both transports now report the entries of `"tr"` only.
+
 **Read `bytes`, not `token`, on a vocabulary that splits characters.** A byte-level vocabulary
 spells one character as several single-byte tokens, and an entry is built from its own token's
 bytes: each of `"中文"`'s six bytes is a token, and each entry's `token` is one replacement

@@ -4289,6 +4289,14 @@ func (s *Server) choiceObject(c *choiceResult, out int, p generateParams) map[st
 	// text the response shows. The suffix is not generated tokens -- the mask refuses to spend a
 	// token on what a closer can say for free -- so it is appended rather than sampled, and doing
 	// it after the cut keeps a stop string from landing inside the closing bytes.
+	// The logprob list describes the tokens the caller was shown as generated text. The closing
+	// bytes are synthesized rather than sampled, so they have no entry; and when they happen to
+	// spell out tokens the stop cut removed, filtering against the closed text would put those
+	// cut tokens' entries back. A stop "u" over "true" cuts to "tr", which closes to "true", and
+	// filtering against "true" reported the stop-cut "u" and "e" entries beside a reply whose
+	// visible "ue" was closure bytes -- while the streamed response reported only "t" and "r".
+	// Keep the cut text to filter with.
+	cutText := text
 	if p.jsonMode {
 		text = closeJSON(text)
 	}
@@ -4320,7 +4328,7 @@ func (s *Server) choiceObject(c *choiceResult, out int, p generateParams) map[st
 	var logprobs any
 	if p.logprobs {
 		described := s.describeTokens(c.samples)
-		described = shownLogprobTokens(described, text, calls, spans)
+		described = shownLogprobTokens(described, cutText, calls, spans)
 		if p.chat {
 			logprobs = chatLogprobs(described)
 		} else {

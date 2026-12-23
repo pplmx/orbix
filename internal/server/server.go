@@ -2809,6 +2809,11 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 			(hasNonEmptyText(described) || anyNonEmptyText(emptyHeld)) {
 			described, offset = mergeEmptyEntries(emptyHeld, described, offset)
 			emptyHeld = nil
+			var rest []heldToken
+			described, rest = splitChunkEntries(described, part, offset)
+			if len(rest) > 0 {
+				emptyHeld = append(emptyHeld, rest...)
+			}
 		}
 		if tcg == nil {
 			if part == "" && described == nil {

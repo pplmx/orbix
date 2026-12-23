@@ -4987,6 +4987,89 @@ func TestFlushedTailReleasesStopHeldLogprobs(t *testing.T) {
 	}
 }
 
+// TestSplitChunkEntriesCarryTheDeferredEntriesTheChunkDoesNotShow covers a stop match inside one
+// decoder emission.
+//
+// Reply "\xef中b中\xef" with stop ["中","A"] stops on the token that emits "\uFFFD中b": the
+// release is only "\uFFFD", while the deferred entries merged into that chunk describe all five
+// bytes of the emission (["", "\uFFFD", "\uFFFD", "\uFFFD", "\uFFFD"] at offsets [0,0,3,6,9]).
+// The blocking body cuts at the visible text and reports ["", "\uFFFD"] at [0,0]. The extra
+// entries now wait in emptyHeld for the chunk carrying their text; a reply that ends there
+// reports none of them.
+func TestSplitChunkEntriesCarryTheDeferredEntriesTheChunkDoesNotShow(t *testing.T) {
+	srv, tok := newTestServerModel(t, gguftest.Model{NoEOS: true, ContextLen: 256, NoBytes: false})
+	cases := []struct {
+		reply   string
+		stop    []string
+		wantTxt string
+	}{
+		{"\xef中b中\xef", []string{"中", "A"}, "\uFFFD"},
+		{"\xef中", []string{"中X"}, "\uFFFD中"},
+		{"\xefA", []string{"A"}, "\uFFFD"},
+	}
+	for _, c := range cases {
+		ids := tok.Encode(c.reply, false)
+		samples := make([]sampledToken, len(ids))
+		for i, id := range ids {
+			samples[i] = sampledToken{id: id, logprob: -1}
+		}
+		p := generateParams{chat: false, responseID: "x", logprobs: true, stop: c.stop}
+		obj := srv.choiceObject(&choiceResult{out: ids, samples: samples, reason: "length"}, 0, p)
+		raw, _ := json.Marshal(obj)
+		var block struct {
+			Text     string `json:"text"`
+			Logprobs *struct {
+				Tokens  []string `json:"tokens"`
+				Offsets []int    `json:"text_offset"`
+			} `json:"logprobs"`
+		}
+		if err := json.Unmarshal(raw, &block); err != nil {
+			t.Fatalf("reply %q: decode blocking: %v", c.reply, err)
+		}
+		if block.Text != c.wantTxt {
+			t.Fatalf("reply %q stop %v: blocking text %q, want %q",
+				c.reply, c.stop, block.Text, c.wantTxt)
+		}
+		ch := make(chan engine.Event, len(ids)+1)
+		for i, id := range ids {
+			ch <- engine.Event{Token: id, HasToken: true, HasLogprob: true,
+				Logprob: samples[i].logprob}
+		}
+		ch <- engine.Event{Done: true, FinishReason: "length"}
+		close(ch)
+		var text strings.Builder
+		var streamed []string
+		if _, _, ok := srv.streamOneChoice(ch, 0, p, func(it streamItem) bool {
+			text.WriteString(it.delta)
+			if it.logprobs != nil {
+				r, _ := json.Marshal(it.logprobs)
+				var lp struct {
+					Tokens  []string `json:"tokens"`
+					Offsets []int    `json:"text_offset"`
+				}
+				if err := json.Unmarshal(r, &lp); err == nil {
+					streamed = append(streamed, lp.Tokens...)
+				}
+			}
+			return true
+		}); !ok {
+			t.Fatal("streamOneChoice reported a failed write")
+		}
+		if text.String() != block.Text {
+			t.Errorf("reply %q stop %v: streamed text %q, blocking %q",
+				c.reply, c.stop, text.String(), block.Text)
+		}
+		if block.Logprobs == nil {
+			t.Fatalf("reply %q stop %v: blocking body has no logprobs", c.reply, c.stop)
+		}
+		if fmt.Sprint(streamed) != fmt.Sprint(block.Logprobs.Tokens) {
+			t.Errorf("reply %q stop %v: streamed tokens %q, blocking %q",
+				c.reply, c.stop, streamed, block.Logprobs.Tokens)
+		}
+	}
+}
+
+// TestDeferredEntriesDropWhenTheCutLeavesNoRenderedEntry covers the deferred empty-text entries
 // TestDeferredEntriesDropWhenTheCutLeavesNoRenderedEntry covers the deferred empty-text entries
 // when a stop cut keeps only text whose token straddles the cut.
 //

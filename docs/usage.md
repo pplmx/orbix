@@ -394,6 +394,14 @@ the `"\uFFFD"` entry at offset 1 in the blocking body, and the streamed chunk no
 too (it used to report 0, the caller's offset for the flushed tail). The same applied to `" a\xef"`
 with an unmatched stop (`[0, 0, 0]` against the blocking `[0, 0, 1]`).
 
+A stop match inside one decoder emission releases less text than the deferred entries merged into
+that chunk describe. Reply `"\xef中b中\xef"` with stops `["中","A"]` stops on the token that emits
+`"\uFFFD中b"`: the release is only `"\uFFFD"`, while the merged deferred entries cover all five
+bytes of the emission (`["", "\uFFFD", "\uFFFD", "\uFFFD", "\uFFFD"]` at offsets `[0,0,3,6,9]`)
+and the blocking body cuts at the visible text (`["", "\uFFFD"]` at `[0,0]`). The excess entries
+now wait in the deferred list for the chunk that carries their text, so the chunk's entries fit
+its text exactly.
+
 A token whose text waits in the stop gate until the decoder's flushed tail also keeps its entry.
 With reply `" a\xef"` and stop `["a中"]`, the `" a"` entry is held while the stop could still
 begin with it; the tail `"a\uFFFD"` matches nothing and is released, and the held entries wholly

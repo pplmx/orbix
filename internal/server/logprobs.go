@@ -544,6 +544,33 @@ func anyNonEmptyText(held []heldToken) bool {
 	return false
 }
 
+// splitChunkEntries keeps the described entries that fit the chunk's text and returns the rest
+// as held runs at their token offsets, for the next chunk that carries that text.
+//
+// A stop match inside one decoder emission releases less than the entries describe: stop
+// ["中","A"] over "\xef中b中\xef" releases only "\uFFFD" from the token that emits
+// "\uFFFD中b", while the merged deferred entries cover the whole emission. The blocking path
+// cuts its list at the visible text, so the entries past that boundary must wait for the chunk
+// that actually carries their text rather than riding this one or being dropped.
+func splitChunkEntries(described []logprobText, part string, offset int) ([]logprobText, []heldToken) {
+	if len(described) == 0 {
+		return described, nil
+	}
+	n, _ := keptTokens(described, renderedCovering(described, renderedPrefixRawBytes(described, part)))
+	if n >= len(described) {
+		return described, nil
+	}
+	rest := make([]heldToken, 0, len(described)-n)
+	at := offset
+	for i, d := range described {
+		if i >= n {
+			rest = append(rest, heldToken{described: []logprobText{d}, offset: at})
+		}
+		at += len(d.text)
+	}
+	return described[:n], rest
+}
+
 // mergeEmptyEntries inserts deferred empty-text descriptions into a released run at their
 // token offsets, so an entry for a token that rendered no text keeps the position it has in the
 // reply. Without this the deferred entries were emitted in their own chunks before the run that

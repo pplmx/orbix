@@ -2990,6 +2990,52 @@ func TestStreamFlushesTrailingPartialCharacter(t *testing.T) {
 	}
 }
 
+// TestStreamAppliesStopStringsToTheFlushedTail covers a stop string that matches the bytes the
+// stream decoder held back until Flush.
+//
+// The decoder emits nothing for the first two bytes of a three-byte character, and its Flush at
+// the end of the budget renders them as U+FFFD. The tail was written straight to the client
+// without consulting the stop gate, so a request with stop "\uFFFD" streamed the full "x\uFFFD"
+// and reported finish_reason "length", while the blocking endpoint cuts before U+FFFD and reports
+// "stop" for the same tokens. The tail now goes through the gate like any other text.
+func TestStreamAppliesStopStringsToTheFlushedTail(t *testing.T) {
+	// Token ids 3 and 4 are the first two bytes of a three-byte character, so the decoder holds
+	// them until Flush turns them into one replacement character.
+	srv, tok := newTestServerModel(t, gguftest.Model{
+		Vocab:          []string{"<unk>", "<s>", "</s>", "ä", "¸", "Ń", "x"},
+		TokenizerModel: "gpt2",
+		NoBytes:        false,
+	})
+	ids := []int32{6, 3, 4}
+	if got := tok.DecodeCompletion(ids); got != "x\uFFFD" {
+		t.Fatalf("DecodeCompletion(%v) = %q, the fixture no longer holds x then a partial character",
+			ids, got)
+	}
+
+	ch := make(chan engine.Event, len(ids)+1)
+	for _, id := range ids {
+		ch <- engine.Event{Token: id, HasToken: true}
+	}
+	ch <- engine.Event{Done: true, FinishReason: "length"}
+	close(ch)
+
+	w := httptest.NewRecorder()
+	srv.streamResponse(w, httptest.NewRequest(http.MethodPost, "/v1/completions", nil),
+		[]<-chan engine.Event{ch}, "cmpl-test", 1700000000,
+		generateParams{chat: false, stop: []string{"\uFFFD"}}, 0)
+	out, sawDone := readSSEChoices(t, io.NopCloser(strings.NewReader(w.Body.String())), 1)
+	if !sawDone {
+		t.Error("stream ended without [DONE]")
+	}
+	c := out[0]
+	if got := c.text.String(); got != "x" {
+		t.Errorf("streamed %q, want %q: the stop string was in the flushed tail", got, "x")
+	}
+	if len(c.finishReasons) != 1 || c.finishReasons[0] != "stop" {
+		t.Errorf("finish_reason = %v, want [stop]: the stop matched the flushed tail", c.finishReasons)
+	}
+}
+
 // TestSafePrefixLen covers the computation that decides how much streamed text is safe to send
 // when a stop list is configured.
 //

@@ -3010,9 +3010,31 @@ func (s *Server) streamOneChoice(ch <-chan engine.Event, index int, p generatePa
 	// byte that never arrives. Without this the stream would end one character short of what
 	// the same sequence produces without streaming, which breaks the contract
 	// TestStreamingReassemblesToSameText states.
+	//
+	// The tail goes through the stop gate like any token's text: a stop string can match the
+	// bytes the decoder had been holding (a stop "M" against the flushed "\ufffdM" from a
+	// stalled replacement character), and writing it straight out delivered text the blocking
+	// body cut, with finish "length" instead of "stop". On a match the gate's held text is
+	// dropped as it is for a mid-stream match; a tail with no match is released into the same
+	// end-of-stream flush below, so nothing is sent twice.
 	if tail := dec.Flush(); tail != "" {
-		if !write(tail, nil, 0) {
-			return generated, cancelled, false
+		if len(p.stop) == 0 {
+			if !write(tail, nil, 0) {
+				return generated, cancelled, false
+			}
+		} else if release, found := gate.push(tail); found {
+			if !write(release, nil, 0) {
+				return generated, cancelled, false
+			}
+			stopHeld = nil
+			stopMatched = true
+			if !cancelled {
+				reason = "stop"
+			}
+		} else if release != "" {
+			if !write(release, nil, 0) {
+				return generated, cancelled, false
+			}
 		}
 	}
 	// The rest of the text the stop gate holds is decided here, because generation has ended.

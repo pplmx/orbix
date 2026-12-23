@@ -715,6 +715,11 @@ Most of what used to illustrate this rule is now implemented rather than refused
 `logprobs`, `top_logprobs`, `echo`, `max_completion_tokens`, `best_of` and `suffix` all work,
 and each left this list when it did. Chat's `echo` is the one field still refused.
 
+A stop string can also match the bytes the stream decoder was still holding at the end of the
+budget: when a stop is U+FFFD and the reply ends on an incomplete character, the blocked body
+cuts before it and reports `stop`, and the streamed response now does the same instead of sending
+the flushed tail and reporting `length`.
+
 `suffix` is not refused as a field; it is refused for the checkpoints that cannot use it. A
 model declaring none of the known fill-in-the-middle markers answers 400 naming the sets that
 were looked for, because generating from the prefix alone would drop half of what the caller

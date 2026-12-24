@@ -1,6 +1,6 @@
 [global]
 disable = ["MD029", "MD034", "MD036", "MD059", "MD033", "MD025"]
-respect_gitignore = true
+respect-gitignore = true
 # The one entry is deliberate, and it is the only reason `just docs` can report fewer files than
 # `git ls-files '*.md'`. Today it changes nothing: CLAUDE.md is not in this repository, and an
 # exclusion that matches no file leaves the two counts equal -- run both rather than reading a
